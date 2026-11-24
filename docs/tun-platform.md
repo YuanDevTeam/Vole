@@ -174,6 +174,10 @@ CLI 的进程启动、后台管理及用户授权仍由调用方负责。
 缺失或消失的名称不匹配其他输入，之后出现或恢复同名接口可再次匹配，无需监视任务或重建规则。
 IPv4/IPv6 使用相同接口筛选；只改变本会话的捕获，不设置 forwarding、NAT 或防火墙。
 
+当设备作为同网段 IPv4 网关时，客户端把设备选为下一跳，宿主在实际接收流量的接口上启用转发。
+将该接口加入 `include-interface` 即可捕获到达的流量。物理出站可以使用同一个接口，
+Core 的出站 socket mark 仍绕过捕获。客户端的默认网关、DHCP、RA、防火墙、NAT 和 ICMP redirect 由宿主配置。
+
 `include-uid/include-uid-range` 限定本机 UID 捕获范围；省略时为全部 UID。
 `exclude-uid/exclude-uid-range` 优先排除，端口排除使用
 `exclude-src-port/exclude-src-port-range/exclude-dst-port/exclude-dst-port-range`。
