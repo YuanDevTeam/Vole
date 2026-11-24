@@ -26,6 +26,7 @@ use tokio::{io::AsyncWriteExt, net::TcpStream};
 
 use crate::{
     config::{ExternalControllerConfig, validate_route_target_name},
+    dns::source::{DnsNetworkUpdate, MAX_METADATA_BYTES, NetworkSources},
     routing::{ProxyGroupError, ProxyGroupState, ProxyGroups},
     traffic::TunTrafficStats,
 };
@@ -38,6 +39,7 @@ const MAX_CONTROLLER_BODY_BYTES: usize = 1024;
 #[derive(Clone)]
 struct RequestContext {
     secret: Option<Arc<str>>,
+    dns_network: Option<Arc<NetworkSources>>,
     traffic: Option<Arc<TunTrafficStats>>,
     proxy_groups: Arc<ProxyGroups>,
     resources: Option<Arc<dyn crate::resource::control::RuntimeResources>>,
@@ -49,9 +51,10 @@ struct RequestContext {
 
 #[cfg(any(target_os = "linux", test))]
 impl RequestContext {
-    fn for_local_transport(&self) -> Self {
+    fn for_local_transport(&self, dns_network: Option<Arc<NetworkSources>>) -> Self {
         Self {
             secret: None,
+            dns_network,
             ..self.clone()
         }
     }
@@ -67,6 +70,8 @@ enum AcceptedController {
 pub(crate) struct RuntimeController {
     #[cfg(target_os = "linux")]
     unix_listener: Option<unix::Listener>,
+    #[cfg(target_os = "linux")]
+    dns_network: Option<Arc<NetworkSources>>,
     listener: Option<TcpListener>,
     tls_listener: Option<TcpListener>,
     tls: Option<Arc<tls::ServerTls>>,
@@ -136,12 +141,15 @@ impl RuntimeController {
         Ok(Self {
             #[cfg(target_os = "linux")]
             unix_listener,
+            #[cfg(target_os = "linux")]
+            dns_network: None,
             listener,
             tls_listener,
             tls,
             routing_mark: config.routing_mark,
             context: RequestContext {
                 secret: config.secret.as_deref().map(Arc::from),
+                dns_network: None,
                 traffic,
                 proxy_groups,
                 resources: None,
@@ -158,6 +166,12 @@ impl RuntimeController {
         resources: Option<Arc<dyn crate::resource::control::RuntimeResources>>,
     ) -> Self {
         self.context.resources = resources;
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_dns_network(mut self, sources: Arc<NetworkSources>) -> Self {
+        self.dns_network = self.unix_listener.as_ref().map(|_| sources);
         self
     }
 
@@ -212,13 +226,19 @@ impl RuntimeController {
                 accepted = self.accept(), if tasks.len() < MAX_CONTROLLER_CONNECTIONS => {
                     let accepted = match accepted { Ok(value) => value, Err(error) => break Err(error) };
                     let context = self.context.clone(); let child = cancellation.clone();
+                    #[cfg(target_os = "linux")]
+                    let context = if matches!(accepted, AcceptedController::Unix(_)) {
+                        context.for_local_transport(self.dns_network.clone())
+                    } else {
+                        context
+                    };
                     let tls = self.tls.clone();
                     tasks.spawn(crate::resources::observation::task(async move {
                         match accepted {
                             AcceptedController::Http(stream) => { let _ = handle_connection(H1Io(stream), context, child).await; }
                             AcceptedController::Tls(stream) => { let _ = transport::serve_tls(stream, tls.expect("TLS listener owns TLS config"), context, child).await; }
                             #[cfg(target_os = "linux")]
-                            AcceptedController::Unix(stream) => { let _ = handle_connection(H1Io(stream), context.for_local_transport(), child).await; }
+                            AcceptedController::Unix(stream) => { let _ = handle_connection(H1Io(stream), context, child).await; }
                         }
                     }));
                 }
@@ -342,6 +362,8 @@ async fn handle_request<S: ControllerIo>(
     let subscription = websocket::requested(&request).then(|| context.clone());
     let RequestContext {
         secret,
+        dns_network,
+        requests,
         traffic,
         proxy_groups,
         resources,
@@ -366,6 +388,11 @@ async fn handle_request<S: ControllerIo>(
         .await;
     }
 
+    if request.target == "/dns/network"
+        && let Some(network) = dns_network
+    {
+        return update_dns_network(&mut stream, request, network, requests, cancellation).await;
+    }
     if request.target == "/version" {
         if request.method != "GET" {
             return write_error(&mut stream, 405, "Method not allowed", &[("Allow", "GET")]).await;
@@ -788,12 +815,12 @@ async fn delay_query<S: ControllerIo>(
     }
 }
 
-/// Small authenticated management writes share the existing 1 KiB envelope.
 /// None means a rejection response was written or the read was cancelled.
-async fn read_small_json_body<S: ControllerIo>(
+async fn read_bounded_json_body<S: ControllerIo>(
     stream: &mut S,
     headers: &[(String, String)],
     mut body: Vec<u8>,
+    limit: usize,
     cancellation: CancellationToken,
 ) -> io::Result<Option<Vec<u8>>> {
     if header_values(headers, "transfer-encoding").next().is_some() {
@@ -832,7 +859,7 @@ async fn read_small_json_body<S: ControllerIo>(
             .await
             .map(|()| None);
     };
-    if content_length > MAX_CONTROLLER_BODY_BYTES {
+    if content_length > limit {
         return write_error(stream, 413, "Payload too large", &[])
             .await
             .map(|()| None);
@@ -873,6 +900,50 @@ async fn read_small_json_body<S: ControllerIo>(
     Ok(Some(body))
 }
 
+async fn update_dns_network<S: ControllerIo>(
+    stream: &mut S,
+    request: crate::inbound::http::RequestHead,
+    network: Arc<NetworkSources>,
+    requests: tokio_util::task::TaskTracker,
+    cancellation: CancellationToken,
+) -> io::Result<()> {
+    if request.method != "PUT" {
+        return write_error(stream, 405, "Method not allowed", &[("Allow", "PUT")]).await;
+    }
+    let Some(body) = read_bounded_json_body(
+        stream,
+        &request.headers,
+        request.buffered,
+        MAX_METADATA_BYTES,
+        cancellation.clone(),
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    let Ok(update) = serde_json::from_slice::<DnsNetworkUpdate>(&body) else {
+        return write_error(stream, 400, "Invalid DNS network metadata", &[]).await;
+    };
+    if cancellation.is_cancelled() {
+        return Ok(());
+    }
+    // Keep an admitted update alive until it has published the snapshot and
+    // cleared every DNS cache. Stop waits for it through the request tracker.
+    let replacement = requests
+        .spawn(crate::resources::observation::task(async move {
+            network.replace(update).await
+        }))
+        .await
+        .map_err(io::Error::other)?;
+    match replacement {
+        Ok(()) => write_response(stream, 204, &[], &[]).await,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            write_error(stream, 409, "DNS network generation conflict", &[]).await
+        }
+        Err(_) => write_error(stream, 400, "Invalid DNS network metadata", &[]).await,
+    }
+}
+
 async fn handle_select<S: ControllerIo>(
     stream: &mut S,
     headers: &[(String, String)],
@@ -882,7 +953,15 @@ async fn handle_select<S: ControllerIo>(
     resources: Option<&dyn crate::resource::control::RuntimeResources>,
     cancellation: CancellationToken,
 ) -> io::Result<()> {
-    let Some(body) = read_small_json_body(stream, headers, body, cancellation).await? else {
+    let Some(body) = read_bounded_json_body(
+        stream,
+        headers,
+        body,
+        MAX_CONTROLLER_BODY_BYTES,
+        cancellation,
+    )
+    .await?
+    else {
         return Ok(());
     };
 
@@ -1268,6 +1347,7 @@ mod tests {
     async fn local_context_shares_limits_and_bypasses_only_local_rest_and_websocket_auth() {
         let network = RequestContext {
             secret: Some(Arc::from("network-token")),
+            dns_network: None,
             traffic: None,
             proxy_groups: test_groups(),
             resources: None,
@@ -1276,7 +1356,7 @@ mod tests {
             subscriptions: Arc::new(tokio::sync::Semaphore::new(websocket::MAX_SUBSCRIPTIONS)),
             logs: None,
         };
-        let local = network.for_local_transport();
+        let local = network.for_local_transport(None);
         assert!(network.secret.is_some());
         assert!(local.secret.is_none());
         assert!(Arc::ptr_eq(&network.proxy_groups, &local.proxy_groups));

@@ -28,6 +28,7 @@ vole -t -config "$(base64 < config.yaml)"
 | `-ext-ctl-unix <path>` | 非空时覆盖 Linux 本地 Controller 路径 |
 | `-ext-ctl-routing-mark <mark>` | 非零时覆盖 Linux 管理 TCP socket mark |
 | `-secret <token>` | 非空时覆盖 Controller 认证密钥 |
+| `-dns-network <file>` | 读取 Linux 启动时的物理 DNS 快照 |
 | `-http-param <index:key=JSON>` | 指定插件实例的本机参数，可重复传入。文件序号从 1 开始 |
 | `-http-config <file>` | HTTP 插件原文文件，可重复传入，按参数顺序执行 |
 | `-http-mitm` | 开启本机 MITM，默认关闭 |
@@ -66,6 +67,13 @@ Unix 用户目录取 `HOME`，Windows 取 `USERPROFILE`，缺失时使用工作�
 `VOLE_OVERRIDE_EXTERNAL_CONTROLLER_ROUTING_MARK` 是十进制环境默认，沿用 Mihomo 的 Atoi 返回值；缺失或语法错误使用 0，溢出返回平台饱和值后仍受 socket 范围校验；
 显式 0 屏蔽环境默认但保留 YAML mark。此项只用于管理 TCP，不改变业务 routing-mark 或 Unix socket。
 `-t` 与 Mihomo 一致，只校验输入配置，不读取环境／应用运行期覆盖；`-h/-v` 不读取其环境值。
+
+Linux 可用 `-dns-network` 提交物理 DNS 快照。文件使用
+[`updateDnsNetwork` 的 JSON payload](invoke-api.md#updatednsnetwork)，包含
+`generation`、`system` 和 `dhcp`。相对路径从启动工作目录解析。文件上限为 64 KiB，
+须是当前有效用户拥有的私有普通文件（如 `0600`），文件本身不能是符号链接。
+`-t` 校验显式提供的快照，运行模式在准备 Core 会话前应用快照。运行期间可通过
+[Unix Controller](controller-api.md) 更新快照。SIGHUP 仍只重载主配置。
 
 插件文件按 `-http-config <file>` 或 `--http-config=<file>` 的顺序读取，原文合计最多 1 MiB。省略参数时不探测文件。空路径和 `-` 拒绝。`-t` 校验主配置、插件 YAML 和脚本语法，不读取私密 CA、不初始化脚本后端。`-v/-h` 不读取插件文件。详细输入见 [HTTP 处理](http-processing.md)。
 

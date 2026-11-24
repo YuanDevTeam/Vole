@@ -71,7 +71,7 @@ OPTIONS 携带 Origin 和非空 `Access-Control-Request-Method` 时为预检，�
 
 ## 请求预算与停止
 
-HTTP/HTTPS/Unix 合计最多 8 条活动连接。普通 H1 每连接处理一个请求后关闭，WebSocket 升级后保持当前订阅；H2 每连接最多 8 条并发请求，超出准入复位 stream，接收窗口每流 1 KiB、连接 8 KiB，发送缓冲每流 16 KiB。头部上限 32 KiB/100 字段，H2 target 上限 8 KiB，组选择与 PATCH body 上限 1 KiB，内联配置 PUT body 上限 8 MiB；握手、H1 读头、body 与写响应各有 5 秒期限。停止取消活动请求与订阅、关闭协议 driver，并等待所有 H2 请求和文件候选读取完成。
+HTTP/HTTPS/Unix 合计最多 8 条活动连接。普通 H1 每连接处理一个请求后关闭，WebSocket 升级后保持当前订阅；H2 每连接最多 8 条并发请求，超出准入复位 stream，接收窗口每流 1 KiB、连接 8 KiB，发送缓冲每流 16 KiB。头部上限 32 KiB/100 字段，H2 target 上限 8 KiB，组选择与 PATCH body 上限 1 KiB，内联配置 PUT body 上限 8 MiB，物理 DNS 更新 body 上限 64 KiB。握手、H1 读头、body 与写响应各有 5 秒期限。停止取消活动请求与订阅、关闭协议 driver，并等待所有 H2 请求、文件候选读取及已接收的物理 DNS 更新完成。
 
 ## Bearer 鉴权
 
@@ -347,18 +347,29 @@ JSON 转义和名称展开后的正文最多 256 KiB。DNS 关闭、查询失败
 域名提示，成功返回 204；DNS 未启用时同样返回 204。旧在途查询可以完成，但不能回填
 清理后的缓存，新查询不会复用这些旧查询。fake-IP 映射和活动业务会话保留。
 
+### Linux Unix Controller 的物理 DNS 更新
+
+`PUT /dns/network` 只通过 Linux 的 `external-controller-unix` 提供，由 0600 socket 权限授权。
+网络 HTTP、HTTPS 和 HTTP/2 没有此入口。请求要求唯一 `Content-Length` 和严格
+`application/json`，正文最多 64 KiB，不接受分块编码或查询参数。
+正文沿用 Invoke [`updateDnsNetwork`](invoke-api.md#updatednsnetwork) 的 `generation`、
+`system` 和 `dhcp` 字段，更新同一份进程内物理 DNS 快照。
+成功返回 204，此时新快照已生效，旧 DNS 缓存及域名提示已失效。同代次同内容可以重试，
+旧代次或同代次冲突返回 409，格式或快照无效返回 400。内核保持现有 TUN、业务会话
+和 YAML，宿主继续负责发现物理接口与 DNS 服务器。
+
 ## HTTP 状态与协议边界
 
 | 状态 | 含义 |
 | --- | --- |
 | `200 OK` | 查询成功，返回 `application/json` |
-| `204 No Content` | 选择、规则开关、配置应用、刷新或清理成功，正文为空 |
+| `204 No Content` | 选择、规则开关、配置应用、物理 DNS 更新、刷新或清理成功，正文为空 |
 | `400 Bad Request` | 路径、JSON、长度格式、成员或候选配置无效 |
 | `401 Unauthorized` | Bearer 鉴权失败 |
 | `404 Not Found` | 路由、组、当前 session 的 TUN 流量或配置应用资源不存在 |
 | `405 Method Not Allowed` | 路由存在但方法不允许 |
 | `408 Request Timeout` | header 或 body 读取超时 |
-| `409 Conflict` | 在线配置修改涉及需重连的启动资源 |
+| `409 Conflict` | 在线配置修改涉及需重连的启动资源，或物理 DNS 代次过旧／冲突 |
 | `411 Length Required` | 管理写请求缺少 `Content-Length` |
 | `413 Payload Too Large` | 管理写请求正文超过对应路径预算 |
 | `415 Unsupported Media Type` | 管理写请求不是严格 `application/json` |

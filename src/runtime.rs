@@ -558,7 +558,12 @@ impl PreparedCore {
             let control = resources.as_ref().map(|resources| {
                 resources.clone() as Arc<dyn crate::resource::control::RuntimeResources>
             });
-            controller.map(|controller| controller.with_resources(control))
+            controller.map(|controller| {
+                let controller = controller.with_resources(control);
+                #[cfg(target_os = "linux")]
+                let controller = controller.with_dns_network(proxy_graph.dialer.dns_sources());
+                controller
+            })
         };
         RunningCore::start_components(
             &self.config.inbounds,
@@ -677,7 +682,12 @@ impl PreparedCore {
         let controller = self
             .bind_controller(Some(traffic_stats.clone()), proxy_groups)
             .await?
-            .map(|controller| controller.with_resources(control.clone()));
+            .map(|controller| {
+                let controller = controller.with_resources(control.clone());
+                #[cfg(target_os = "linux")]
+                let controller = controller.with_dns_network(proxy_graph.dialer.dns_sources());
+                controller
+            });
         let tun_runtime = TunRuntime::new_with_stats(
             tun,
             self.limits,

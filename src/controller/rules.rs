@@ -7,7 +7,9 @@ use serde::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{ControllerIo, read_small_json_body, write_error, write_response};
+use super::{
+    ControllerIo, MAX_CONTROLLER_BODY_BYTES, read_bounded_json_body, write_error, write_response,
+};
 use crate::resource::control::{RuleUpdateError, RuntimeResources};
 
 pub(super) async fn disable<S: ControllerIo>(
@@ -22,10 +24,11 @@ pub(super) async fn disable<S: ControllerIo>(
     let Some(resources) = resources else {
         return write_error(stream, 404, "Resource not found", &[]).await;
     };
-    let Some(body) = read_small_json_body(
+    let Some(body) = read_bounded_json_body(
         stream,
         &request.headers,
         request.buffered,
+        MAX_CONTROLLER_BODY_BYTES,
         cancellation.clone(),
     )
     .await?

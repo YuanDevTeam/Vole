@@ -33,6 +33,7 @@ struct Options {
     http_parameter_overrides: BTreeMap<usize, BTreeMap<String, Value>>,
     http_settings: HttpOptions,
     http_ca_file: Option<PathBuf>,
+    dns_network_file: Option<PathBuf>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -92,6 +93,7 @@ impl Options {
         let mut http_parameter_overrides = BTreeMap::new();
         let mut http_settings = HttpOptions::default();
         let mut http_ca_file = None;
+        let mut dns_network_file = None;
         while let Some(argument) = arguments.next() {
             let Some((flag, inline)) = flag_parts(&argument)? else {
                 // Like Go flag, a positional argument or -- ends parsing.
@@ -116,6 +118,7 @@ impl Options {
                         http_parameter_overrides,
                         http_settings,
                         http_ca_file,
+                        dns_network_file,
                     });
                 }
                 b"v" | b"t" => {
@@ -212,6 +215,13 @@ impl Options {
                         http_config_files.push(PathBuf::from(value));
                     }
                 }
+                b"dns-network" => {
+                    let value = inline
+                        .map(OsStr::to_owned)
+                        .or_else(|| arguments.next())
+                        .ok_or(CliError::argument("missing value for -dns-network"))?;
+                    dns_network_file = Some(PathBuf::from(value));
+                }
                 b"d" | b"f" => {
                     let value = inline
                         .map(OsStr::to_owned)
@@ -251,6 +261,7 @@ impl Options {
             http_parameter_overrides,
             http_settings,
             http_ca_file,
+            dns_network_file,
         })
     }
 }
@@ -444,6 +455,10 @@ fn request(options: Options) -> Value {
         payload["httpCaPath"] =
             serde_json::to_value(InvokePath::from(path)).expect("native path serialization");
     }
+    if let Some(path) = options.dns_network_file {
+        payload["dnsNetworkPath"] =
+            serde_json::to_value(InvokePath::from(path)).expect("native path serialization");
+    }
     let mut request = json!({"method":"foreground"});
     request["payload"] = payload;
     request
@@ -556,6 +571,25 @@ mod tests {
         let value = request(options);
         assert_eq!(value["payload"]["externalControllerUnix"], "/run/vole.sock");
         assert!(Options::parse(["-ext-ctl-unix".into()], None, None).is_err());
+    }
+
+    #[test]
+    fn dns_network_flag_transports_the_file_path_only_for_run_and_validate() {
+        for arguments in [
+            vec!["-dns-network", "state/dns.json"],
+            vec!["-t", "--dns-network=state/dns.json"],
+        ] {
+            let value = request(parse(&arguments).unwrap());
+            assert_eq!(value["payload"]["dnsNetworkPath"], "state/dns.json");
+        }
+        for action in ["-h", "-v"] {
+            assert!(
+                request(parse(&["-dns-network=missing", action]).unwrap())["payload"]
+                    .get("dnsNetworkPath")
+                    .is_none()
+            );
+        }
+        assert!(parse(&["-dns-network"]).is_err());
     }
 
     #[test]

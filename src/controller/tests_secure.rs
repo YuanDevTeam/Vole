@@ -5,6 +5,7 @@ use bytes::Bytes;
 fn context() -> RequestContext {
     RequestContext {
         secret: Some("token".into()),
+        dns_network: None,
         traffic: None,
         proxy_groups: tests::test_groups(),
         resources: None,
@@ -58,6 +59,79 @@ async fn controller_secure_http_cors_keeps_bearer_and_preflight_boundaries() {
     let body: serde_json::Value =
         serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(body["proxies"][0]["now"], "node-a");
+}
+
+#[tokio::test]
+async fn local_dns_network_uses_shared_state_and_rejects_network_and_invalid_updates() {
+    let network = context();
+    let sources = Arc::new(NetworkSources::default());
+    let local = network.for_local_transport(Some(sources.clone()));
+    let request = |body: &str, path: &str| {
+        format!(
+            "PUT {path} HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer token\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let first = r#"{"generation":5,"system":[],"dhcp":[]}"#;
+    let changed = r#"{"generation":6,"system":[{"address":"198.51.100.53","interface":"physical0"}],"dhcp":[]}"#;
+    for (context, request, status) in [
+        (network, request(first, "/dns/network"), 404),
+        (local.clone(), request(first, "/dns/network?extra"), 400),
+        (
+            local.clone(),
+            "GET /dns/network HTTP/1.1\r\nHost: local\r\n\r\n".into(),
+            405,
+        ),
+        (local.clone(), request(first, "/dns/network"), 204),
+        (local.clone(), request(first, "/dns/network"), 204),
+        (local.clone(), request(changed, "/dns/network"), 204),
+        (local.clone(), request(first, "/dns/network"), 409),
+        (
+            local.clone(),
+            request(r#"{"generation":6,"system":[],"dhcp":[]}"#, "/dns/network"),
+            409,
+        ),
+        (
+            local.clone(),
+            request(
+                r#"{"generation":7,"system":[],"dhcp":[],"unknown":1}"#,
+                "/dns/network",
+            ),
+            400,
+        ),
+        (
+            local.clone(),
+            request(first, "/dns/network")
+                .replace("Content-Type: application/json", "Content-Type: text/plain"),
+            415,
+        ),
+        (
+            local.clone(),
+            request(first, "/dns/network")
+                .replace("Content-Length:", "Content-Length: 1\r\nContent-Length:"),
+            400,
+        ),
+        (
+            local,
+            format!(
+                "PUT /dns/network HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\n\r\n",
+                MAX_METADATA_BYTES + 1,
+            ),
+            413,
+        ),
+    ] {
+        let response = h1(&request, context).await;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response}"
+        );
+        if status == 204 {
+            assert_eq!(response.split_once("\r\n\r\n").unwrap().1, "");
+        }
+    }
+    assert_eq!(*sources.epoch().read().await, 2);
 }
 
 fn tls() -> (Arc<tls::ServerTls>, Arc<rustls::ClientConfig>) {
@@ -135,6 +209,10 @@ async fn controller_secure_https_h1_and_real_h2_share_routes_and_stop_children()
                 }
                 request.body(()).unwrap()
             };
+            let (dns_network, _) = sender
+                .send_request(request("PUT", "/dns/network", false), true)
+                .unwrap();
+            assert_eq!(dns_network.await.unwrap().status(), 404);
             let (aborted, mut upload) = sender
                 .send_request(
                     request("PUT", "/proxies/%E4%B8%BB%E7%BA%BF%E8%B7%AF", true),

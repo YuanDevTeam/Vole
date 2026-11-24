@@ -365,10 +365,14 @@ Windows Session Snapshot 不由此重建；Windows UWP 的活动 Provider 配置
 非零值才覆盖，显式 0 不读环境且不清除 YAML mark。仅 Linux 网络 Controller 消费，沿用既有 socket mark 范围；
 它不更改业务 mark 或本地 Unix 入口。CLI 先执行 Go flag 整数语法检查，`validate` 仍不读取该环境默认或应用运行期覆盖。
 覆盖元数据不进入普通 `start` payload 或 Mihomo YAML schema；Controller 的 TLS 身份仍由主配置提供。新激活的入口保留主配置中的 secret/CORS；Unix 本地入口另依文件权限授权，不改变网络鉴权。
+Linux 可用可选路径 `dnsNetworkPath` 读取启动时的物理 DNS 快照。该文件采用
+[`updateDnsNetwork` 的 payload](#updatednsnetwork)，上限为 64 KiB，必须是当前有效用户拥有的
+私有普通文件（如 `0600`）。读取拒绝空路径、标准输入及符号链接文件。相对路径从启动工作目录解析。
+`validate` 只核对文件和元数据。`run` 在初始化并获得会话后、准备启动之前应用快照。
 前台运行可通过 `VOLE_SAFE_PATHS` 的系统原生路径列表扩展 provider 授权根；仅用于主配置 file provider 读取、
 远程 provider 缓存写入。目录在初始化时 canonicalize 并冻结，沿普通候选、HUP 和恢复快照继承。
 重复初始化不得改变已明确设置的授权上下文。空项不授权工作目录，读取不创建目录，路径 traversal 与符号链接逃逸拒绝。
-本次显式主配置／独立 HTTP 输入禁止被缓存覆盖，显式私密 CA 路径禁止 provider 读写。
+本次显式主配置／独立 HTTP 输入禁止被缓存覆盖，显式私密 CA 和物理 DNS 快照路径禁止 provider 读写。
 它不扩展主配置写回、客户端身份／私密 CA、独立 HTTP 设置或 Controller 清理权限，也不进入 YAML／普通 initialize payload。
 详细命令行映射见 [CLI](cli.md)。
 

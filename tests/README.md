@@ -29,12 +29,23 @@ cargo test --locked --features cli,interop-test --lib config::tests::
 cargo test --locked --lib geodata::tests::
 cargo test --locked --features cli --lib routing::proxy_group::tests::
 cargo test --locked --features cli --lib dns::runtime::tests::stale_refresh_
+cargo test --locked --features invoke --lib dns::runtime::tests::dns_source_replacement_
+cargo test --locked --features invoke --lib dns::source::tests::replacement
+cargo test --locked --features invoke --lib controller::secure_tests::
 cargo test --locked --features cli --lib invoke::foreground::tests::
 cargo test --locked --features cli --lib invoke::tests::envelope_and_payload_are_strict -- --exact
+cargo test --locked --features invoke --lib invoke::tests::update_dns_network
 cargo test --locked --features cli --bin vole cli::tests::
 ```
 
-覆盖配置准入、GeoData、选择与缓存、资源回收和 Invoke 边界。全量 `invoke::tests::` 含监听用例，宿主执行应使用明确的过滤器。集成范围见[配置与资源](../docs/http-processing.md#配置与资源)及 [Invoke API](../docs/invoke-api.md)。
+覆盖配置准入、GeoData、选择与缓存、资源回收、Controller 内存传输和 Invoke 边界。全量 `invoke::tests::` 含监听用例，宿主执行应使用明确的过滤器。集成范围见[配置与资源](../docs/http-processing.md#配置与资源)及 [Invoke API](../docs/invoke-api.md)。
+
+CLI 启动 DNS 快照参数和 Linux 文件校验使用以下定向检查：
+
+```sh
+cargo test --locked --features cli --bin vole cli::tests::dns_network_flag_transports_the_file_path_only_for_run_and_validate -- --exact
+cargo test --locked --features cli --lib invoke::foreground::tests::dns_network_snapshot_
+```
 
 ### 协议与传输
 
