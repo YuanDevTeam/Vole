@@ -770,7 +770,7 @@ impl UpstreamPath {
     #[cfg(any(
         feature = "inbound-http",
         feature = "outbound-vless",
-        all(target_os = "linux", feature = "outbound-tuic")
+        feature = "outbound-tuic"
     ))]
     pub(crate) fn literal_direct_dialer(&self, address: &SocketAddr) -> Option<&Dialer> {
         match self {

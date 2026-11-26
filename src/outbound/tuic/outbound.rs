@@ -362,7 +362,6 @@ impl Drop for TuicOutbound {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn direct_literal_tun_datagrams(
     session: &DatagramSession,
     upstream: &UpstreamPath,
@@ -401,10 +400,8 @@ async fn drive(
         let handshake = observation::track(ResourceKind::Handshake);
         let destination = upstream.datagram_server(&server, &context).await?;
         let peer = context.resolve_ip(&destination).await?;
-        #[cfg(target_os = "linux")]
-        let wider_uni_scope = direct_literal_tun_datagrams(&datagram, &upstream, &server, peer);
-        #[cfg(not(target_os = "linux"))]
-        let wider_uni_scope = cfg!(target_vendor = "apple");
+        let wider_uni_scope = cfg!(target_vendor = "apple")
+            || direct_literal_tun_datagrams(&datagram, &upstream, &server, peer);
         let budget = DatagramBudget::new(
             crate::limits::TUIC_QUIC_PAYLOAD as u16,
             crate::limits::TUIC_QUIC_PAYLOAD as u16,
@@ -613,7 +610,6 @@ fn current_tls(
 mod p08_tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn wider_udp_uni_scope_requires_a_tun_and_exact_literal_direct_path() {
         use crate::{
