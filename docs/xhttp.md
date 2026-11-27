@@ -182,6 +182,7 @@ Linux TUN UDP 使用实际建立的 VLESS H3 PacketUp Body h2mux 载体时，可
 使已排队 DATA 继续填充同一有界 PacketUp 批次。没有新写入进度便不重复唤醒，
 也不提前完成 flush 确认；显式 flush、FIN 与 Stop 仍遵守原屏障。
 私有 h2mux 在 codec 排空且底层 flush 挂起时保留当时的确认水位。旧前缀确认与后续 DATA 分别等待各自的实际 flush。有显式或强确认等待时，额外实际写入达到 128 KiB 后暂停，直到底层通知可推进。
+刷新已接纳的前缀时保留正在等待额度的下一次写入。部分写入返回时交还未接纳尾部的额度，关闭上传时撤回尚未满足的额度请求。
 h2mux 和 yamux 关闭上传后保留读取与租约，允许对端继续发送尾部；h2mux 的上传
 数据须到达上游 IO 的 flush 边界再发送 END_STREAM。节点 Stop 或 Drop 可取消待写，
 不承诺异常终止交付。

@@ -546,7 +546,8 @@ impl Grpc {
         }
         #[cfg(feature = "sing-mux")]
         if let Some(ack) = &self.coalesced {
-            self.send.reserve_capacity(0);
+            // TLS may flush an accepted prefix while its next write is
+            // waiting for credit. Keep that write's capacity wake registered.
             return ack.poll_flushed(cx);
         }
         for _ in 0..crate::limits::IO_POLL_BUDGET {
@@ -855,6 +856,10 @@ impl AsyncWrite for Grpc {
             return Poll::Ready(Ok(()));
         }
         if self.half_close {
+            #[cfg(feature = "sing-mux")]
+            if self.coalesced.is_some() {
+                self.send.reserve_capacity(0);
+            }
             ready!(self.drain(cx))?;
             self.send
                 .send_data(Payload::empty(), true)
@@ -885,11 +890,31 @@ impl AsyncWrite for Grpc {
 #[cfg(all(test, feature = "sing-mux"))]
 mod coalesced_partial_memory_tests {
     use super::*;
-    use std::time::Duration;
+    use std::{
+        sync::atomic::AtomicUsize,
+        task::{Wake, Waker},
+        time::Duration,
+    };
     use tokio::io::AsyncWriteExt;
 
-    #[tokio::test]
-    async fn private_h2mux_partial_write_releases_unaccepted_reservation() {
+    #[derive(Default)]
+    struct CallerWake {
+        count: AtomicUsize,
+        ready: tokio::sync::Notify,
+    }
+
+    impl Wake for CallerWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            self.ready.notify_one();
+        }
+    }
+
+    async fn exercise_partial_write(poll_tail: bool) {
         let (raw, peer) = tokio::io::duplex(65536);
         let (raw, writes) = Writes::wrap(Box::new(raw));
         let (mut sender, connection) = h2::client::Builder::new()
@@ -900,6 +925,7 @@ mod coalesced_partial_memory_tests {
             .unwrap();
         let client = tokio::spawn(connection);
         let (ready, ready_rx) = tokio::sync::oneshot::channel();
+        let (grant, grant_rx) = tokio::sync::oneshot::channel();
         let (grown, grown_rx) = tokio::sync::oneshot::channel();
         let (release, release_rx) = tokio::sync::oneshot::channel();
         let peer = tokio::spawn(async move {
@@ -933,13 +959,16 @@ mod coalesced_partial_memory_tests {
             let prefix = drive!(input.data()).unwrap().unwrap().to_vec();
             // Keep this one received byte's flow credit until cleanup. The
             // new stream window adds CHUNK-1 genuine peer credit, no payload.
+            drive!(grant_rx).unwrap();
             connection.set_initial_window_size(CHUNK as u32).unwrap();
             // h2 polls pending user PING before local SETTINGS. The second
             // PING is ordered after SETTINGS, making its ACK a real barrier.
             drive!(ping.ping(h2::Ping::opaque())).unwrap();
             drive!(ping.ping(h2::Ping::opaque())).unwrap();
             grown.send(prefix).unwrap();
-            drive!(release_rx).unwrap();
+            if drive!(release_rx).unwrap() {
+                assert_eq!(drive!(input.data()).unwrap().unwrap().as_ref(), b"t");
+            }
             drop((input, output, ping));
             while let Some(result) = connection.accept().await {
                 result.unwrap();
@@ -968,12 +997,38 @@ mod coalesced_partial_memory_tests {
             .await
             .unwrap()
             .unwrap();
-        let payload = [b'p'; CHUNK];
-        let accepted = tokio::time::timeout(Duration::from_secs(1), stream.write(&payload))
-            .await
-            .unwrap()
-            .unwrap();
-        // Caller stays idle: no second write, flush or capacity reservation.
+        let caller = Arc::new(CallerWake::default());
+        let waker = Waker::from(caller.clone());
+        let mut tail_waited = false;
+        let accepted = if poll_tail {
+            let (count, pending, mut flushed) = {
+                let mut cx = Context::from_waker(&waker);
+                let mut stream = Pin::new(&mut stream);
+                let Poll::Ready(Ok(count)) = stream.as_mut().poll_write(&mut cx, b"pt") else {
+                    panic!("first short write did not receive the initial stream credit");
+                };
+                let pending = stream.as_mut().poll_write(&mut cx, &b"pt"[count..]);
+                let flushed = stream.poll_flush(&mut cx);
+                (count, pending, flushed)
+            };
+            tail_waited = pending.is_pending();
+            while flushed.is_pending() {
+                tokio::time::timeout(Duration::from_secs(1), caller.ready.notified())
+                    .await
+                    .expect("the prefix did not trigger its physical flush wake");
+                flushed = Pin::new(&mut stream).poll_flush(&mut Context::from_waker(&waker));
+            }
+            assert!(matches!(flushed, Poll::Ready(Ok(()))));
+            count
+        } else {
+            tokio::time::timeout(Duration::from_secs(1), stream.write(&[b'p'; CHUNK]))
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let wakes_before_credit = caller.count.load(Ordering::SeqCst);
+        grant.send(()).unwrap();
+        // No caller write/flush polls while the peer delivers new credit.
         let prefix = tokio::time::timeout(Duration::from_secs(1), grown_rx)
             .await
             .unwrap()
@@ -982,7 +1037,17 @@ mod coalesced_partial_memory_tests {
             H2Send::Direct(native) => Some(native.capacity()),
             H2Send::Shared(_) => None,
         };
-        release.send(()).unwrap();
+        let woke_for_credit = caller.count.load(Ordering::SeqCst) > wakes_before_credit;
+        let mut tail_sent = false;
+        if poll_tail && woke_for_credit {
+            let attempted =
+                Pin::new(&mut stream).poll_write(&mut Context::from_waker(&waker), b"t");
+            if matches!(attempted, Poll::Ready(Ok(1))) {
+                stream.flush().await.unwrap();
+                tail_sent = true;
+            }
+        }
+        release.send(tail_sent).unwrap();
         drop((stream, sender));
         let client_result = tokio::time::timeout(Duration::from_secs(1), client)
             .await
@@ -1002,11 +1067,37 @@ mod coalesced_partial_memory_tests {
             prefix, b"p",
             "the idle caller delivered an unaccepted suffix"
         );
-        assert_eq!(
-            unused,
-            Some(0),
-            "private h2mux must return unaccepted partial-write credit before caller idle"
-        );
+        if poll_tail {
+            assert!(
+                tail_waited,
+                "second short write must have waited for credit"
+            );
+            assert!(
+                woke_for_credit,
+                "flush discarded a pending tail's send demand"
+            );
+            assert!(
+                unused.is_some_and(|credit| credit > 0),
+                "no credit was assigned"
+            );
+            assert!(tail_sent, "credit wake did not deliver and flush the tail");
+        } else {
+            assert_eq!(
+                unused,
+                Some(0),
+                "private h2mux must return unaccepted partial-write credit before caller idle"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn private_h2mux_partial_write_releases_unaccepted_reservation() {
+        exercise_partial_write(false).await;
+    }
+
+    #[tokio::test]
+    async fn private_h2mux_flush_preserves_pending_tail_demand() {
+        exercise_partial_write(true).await;
     }
 }
 
