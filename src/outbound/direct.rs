@@ -17,6 +17,9 @@ use crate::{
 
 use super::{ConnectedStream, DatagramRequest, EstablishContext, OutboundConnector};
 
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+use crate::dispatch::{HttpTcpPlan, HttpTcpReuseKey};
+
 #[cfg(target_vendor = "apple")]
 #[path = "direct_apple_batch.rs"]
 mod apple_batch;
@@ -89,12 +92,55 @@ impl DirectOutbound {
     }
 }
 
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+struct BoundDirectHttpPlan {
+    outbound: DirectOutbound,
+    session: StreamSession,
+    key: HttpTcpReuseKey,
+}
+
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[async_trait]
+impl HttpTcpPlan for BoundDirectHttpPlan {
+    fn reuse_key(&self) -> Option<&HttpTcpReuseKey> {
+        Some(&self.key)
+    }
+
+    async fn connect(self: Box<Self>) -> Result<BoxStream, DispatchError> {
+        let Self {
+            outbound, session, ..
+        } = *self;
+        outbound.connect_tcp(session).await
+    }
+}
+
 #[async_trait]
 impl Dispatcher for DirectOutbound {
     #[cfg(feature = "inbound-http")]
     fn permits_http_tcp_reuse(&self) -> bool {
         self.dialer.permits_static_direct_http_reuse() && !self.dialer.http_reuse_cancelled()
     }
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    async fn prepare_http_tcp(
+        &self,
+        session: StreamSession,
+    ) -> Result<Option<Box<dyn HttpTcpPlan>>, DispatchError> {
+        if session.inbound != crate::session::InboundKind::Tun {
+            return Ok(None);
+        }
+        let Destination::Ip(address) = session.destination else {
+            return Ok(None);
+        };
+        let Some((dialer, index)) = self.dialer.prepare_bound_http_direct(address) else {
+            return Ok(None);
+        };
+        Ok(Some(Box::new(BoundDirectHttpPlan {
+            outbound: Self::new(dialer),
+            session,
+            key: HttpTcpReuseKey::new(index),
+        })))
+    }
+
     async fn connect_tcp(&self, session: StreamSession) -> Result<BoxStream, DispatchError> {
         OutboundConnector::connect_stream(self, session, &EstablishContext::default())
             .await

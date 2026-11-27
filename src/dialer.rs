@@ -465,6 +465,8 @@ pub struct Dialer {
     #[cfg(target_os = "android")]
     bind_direct_tcp: bool,
     source_binding: Option<SourceBinding>,
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    http_bound_interface: Option<u32>,
     #[cfg(all(windows, feature = "windows-uwp"))]
     interface_binding: Option<InterfaceBinding>,
     ipv6: bool,
@@ -509,6 +511,8 @@ impl Default for Dialer {
             #[cfg(target_os = "android")]
             bind_direct_tcp: false,
             source_binding: None,
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            http_bound_interface: None,
             #[cfg(all(windows, feature = "windows-uwp"))]
             interface_binding: None,
             ipv6: true,
@@ -543,9 +547,13 @@ impl Dialer {
 
     #[cfg(any(feature = "outbound-vless", feature = "inbound-http"))]
     fn permits_static_http_path(&self) -> bool {
+        self.egress.interface.is_none() && self.permits_static_http_path_with_interface()
+    }
+
+    #[cfg(any(feature = "outbound-vless", feature = "inbound-http"))]
+    fn permits_static_http_path_with_interface(&self) -> bool {
         if self.dns_binding.is_some()
             || self.source_binding.is_some()
-            || self.egress.interface.is_some()
             // Apple targets keep this preference on ordinary TCP sockets.
             || (self.mptcp && !cfg!(target_vendor = "apple"))
             || self.ip_version != crate::config::IpVersion::Dual
@@ -565,6 +573,26 @@ impl Dialer {
             return false;
         }
         true
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    pub(crate) fn prepare_bound_http_direct(&self, address: SocketAddr) -> Option<(Self, u32)> {
+        if !address.is_ipv4()
+            || address.ip().is_loopback()
+            || self.protector.is_some()
+            || self.egress.routing_mark != 0
+            || self.connections.dialer_ip4p_convert
+            || !self.permits_static_http_path_with_interface()
+            || self.http_reuse_cancelled()
+        {
+            return None;
+        }
+        let interface = self.egress.interface.as_deref()?;
+        let name = std::ffi::CString::new(interface).ok()?;
+        let index = interface_index(&name).ok()?;
+        let mut dialer = self.clone();
+        dialer.http_bound_interface = Some(index);
+        Some((dialer, index))
     }
 
     #[cfg(all(
@@ -695,6 +723,12 @@ impl Dialer {
         destination: SocketAddr,
     ) -> io::Result<()> {
         self.validate_egress()?;
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        if self.http_bound_interface.is_some()
+            && (!destination.is_ipv4() || destination.ip().is_loopback())
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         if destination.ip().is_loopback() && self.dns_binding.is_none() {
             // Local proxies must remain reachable when a physical default
             // interface is selected. Keep native TUN's private isolation.
@@ -739,12 +773,15 @@ impl Dialer {
         };
         let name = std::ffi::CString::new(binding.interface.as_ref())
             .map_err(|_| io::ErrorKind::InvalidInput)?;
-        // SAFETY: `name` is terminated and only inspected by the kernel.
-        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-        if index == 0 {
+        let index = interface_index(&name)?;
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        if self
+            .http_bound_interface
+            .is_some_and(|expected| expected != index)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                "outbound interface is unavailable",
+                "HTTP outbound interface index changed",
             ));
         }
         if binding
@@ -805,9 +842,14 @@ impl Dialer {
         #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
         return Err(io::ErrorKind::Unsupported.into());
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-        if status < 0 {
-            Err(io::Error::last_os_error())
-        } else {
+        {
+            if status < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            if let Some(expected) = self.http_bound_interface {
+                verify_ipv4_socket_interface(socket, expected)?;
+            }
             Ok(())
         }
     }
@@ -1459,6 +1501,46 @@ impl Dialer {
         }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn interface_index(name: &std::ffi::CStr) -> io::Result<u32> {
+    // SAFETY: The name is NUL-terminated and the kernel only inspects it.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if index == 0 {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "outbound interface is unavailable",
+        ))
+    } else {
+        Ok(index)
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+fn verify_ipv4_socket_interface(socket: &impl AsRawFd, expected: u32) -> io::Result<()> {
+    let mut actual = 0_u32;
+    let mut size = size_of::<u32>() as libc::socklen_t;
+    // SAFETY: The socket is live and both output pointers are valid for this call.
+    let status = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_BOUND_IF,
+            (&raw mut actual).cast(),
+            &raw mut size,
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if size as usize != size_of::<u32>() || actual != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "HTTP outbound socket interface does not match the plan",
+        ));
+    }
+    Ok(())
 }
 
 /// Conversion cannot grant a loopback exemption forbidden by the original

@@ -806,10 +806,8 @@ impl Dispatcher for RoutingDispatcher {
         let (decision, selected) = prepared?;
         let direct =
             decision.action == RuleAction::Direct || selected.as_ref().is_some_and(|s| s.direct);
-        let static_connector = selected
-            .as_ref()
-            .map_or(&self.direct, |s| &s.dispatcher)
-            .permits_http_tcp_reuse();
+        let connector = selected.as_ref().map_or(&self.direct, |s| &s.dispatcher);
+        let static_connector = connector.permits_http_tcp_reuse();
         // DIRECT still needs a fixed selected IP without address racing. A
         // proven proxy has its own immutable physical path; its business
         // destination may remain a remotely resolved name. No route is rerun
@@ -824,12 +822,29 @@ impl Dispatcher for RoutingDispatcher {
         } else {
             selected.as_ref().is_some_and(|s| !s.direct)
         };
+        #[cfg(target_vendor = "apple")]
+        let bound_direct = if direct && stable_route && !static_connector {
+            let mut physical = session.clone();
+            physical.destination = decision.destination.clone();
+            physical.sniffed_domain = None;
+            connector
+                .prepare_http_tcp(physical)
+                .await?
+                .filter(|plan| plan.reuse_key().is_some())
+        } else {
+            None
+        };
+        #[cfg(target_vendor = "apple")]
+        let physical_binding = bound_direct
+            .as_ref()
+            .and_then(|plan| plan.reuse_key())
+            .cloned();
+        #[cfg(target_vendor = "apple")]
+        let static_connector = static_connector || physical_binding.is_some();
         let key = if static_connector && stable_route {
             Some(crate::dispatch::HttpTcpReuseKey::new(HttpRouteIdentity {
                 rules: self.rules.clone(),
-                leaf: selected
-                    .as_ref()
-                    .map_or_else(|| self.direct.clone(), |s| s.dispatcher.clone()),
+                leaf: connector.clone(),
                 session: session.clone(),
                 action: decision.action,
                 rule_index: decision.rule_index,
@@ -839,6 +854,8 @@ impl Dispatcher for RoutingDispatcher {
                 process: decision.process.clone(),
                 dns_mode: decision.dns_mode,
                 chain: selected.as_ref().map_or_else(Vec::new, |s| s.chain.clone()),
+                #[cfg(target_vendor = "apple")]
+                physical_binding,
             }))
         } else {
             None
@@ -851,6 +868,8 @@ impl Dispatcher for RoutingDispatcher {
             key,
             trace,
             traced,
+            #[cfg(target_vendor = "apple")]
+            bound_direct,
         })))
     }
 
@@ -932,10 +951,18 @@ struct HttpRouteIdentity {
     process: crate::process::Identity,
     dns_mode: &'static str,
     chain: Vec<String>,
+    #[cfg(target_vendor = "apple")]
+    physical_binding: Option<crate::dispatch::HttpTcpReuseKey>,
 }
 #[cfg(feature = "inbound-http")]
 impl PartialEq for HttpRouteIdentity {
     fn eq(&self, other: &Self) -> bool {
+        #[cfg(target_vendor = "apple")]
+        match (&self.physical_binding, &other.physical_binding) {
+            (None, None) => {}
+            (Some(left), Some(right)) if left.same(right) => {}
+            _ => return false,
+        }
         Arc::ptr_eq(&self.rules, &other.rules)
             && Arc::ptr_eq(&self.leaf, &other.leaf)
             && self.session == other.session
@@ -960,6 +987,8 @@ struct RoutingHttpTcpPlan {
     key: Option<crate::dispatch::HttpTcpReuseKey>,
     trace: Vec<&'static str>,
     traced: bool,
+    #[cfg(target_vendor = "apple")]
+    bound_direct: Option<Box<dyn crate::dispatch::HttpTcpPlan>>,
 }
 #[cfg(feature = "inbound-http")]
 #[async_trait]
@@ -975,23 +1004,28 @@ impl crate::dispatch::HttpTcpPlan for RoutingHttpTcpPlan {
             selected,
             trace,
             traced,
+            #[cfg(target_vendor = "apple")]
+            bound_direct,
             ..
         } = *self;
+        let connect = router.connect_tcp_decision(
+            session,
+            decision,
+            selected,
+            #[cfg(target_vendor = "apple")]
+            bound_direct,
+        );
         if traced {
             crate::dns::trace::capture(async {
                 for step in trace {
                     crate::dns::trace::record(step);
                 }
-                router
-                    .connect_tcp_decision(session, decision, selected)
-                    .await
+                connect.await
             })
             .await
             .0
         } else {
-            router
-                .connect_tcp_decision(session, decision, selected)
-                .await
+            connect.await
         }
     }
 }
@@ -1036,8 +1070,14 @@ impl RoutingDispatcher {
         }
 
         let (decision, resolved_target) = self.prepare_tcp_route(&session).await?;
-        self.connect_tcp_decision(session, decision, resolved_target)
-            .await
+        self.connect_tcp_decision(
+            session,
+            decision,
+            resolved_target,
+            #[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
+            None,
+        )
+        .await
     }
 
     async fn prepare_tcp_route(
@@ -1067,6 +1107,9 @@ impl RoutingDispatcher {
         mut session: StreamSession,
         decision: RouteDecision,
         resolved_target: Option<ResolvedProxyGroupLeaf>,
+        #[cfg(all(feature = "inbound-http", target_vendor = "apple"))] bound_direct: Option<
+            Box<dyn crate::dispatch::HttpTcpPlan>,
+        >,
     ) -> Result<BoxStream, DispatchError> {
         let chain = resolved_target
             .as_ref()
@@ -1083,6 +1126,15 @@ impl RoutingDispatcher {
         let setup = async {
             let direct = decision.action == RuleAction::Direct
                 || resolved_target.as_ref().is_some_and(|target| target.direct);
+            #[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
+            if let Some(plan) = bound_direct {
+                debug_assert!(direct);
+                let result = plan.connect().await;
+                if let Some(target) = &resolved_target {
+                    target.report(&result);
+                }
+                return result;
+            }
             if direct
                 && self.tcp_concurrent
                 && let Some(addresses) = &decision.resolved_addresses
