@@ -1161,7 +1161,6 @@ impl OutboundConnector for VlessOutbound {
     ) -> Option<Box<dyn crate::dispatch::HttpTcpPlan>> {
         if session.inbound != crate::session::InboundKind::Tun
             || self.cancellation.is_cancelled()
-            || !matches!(self.transport, StreamTransport::Tcp)
             || self.vision
             || self.encryption.is_some()
             || self.download.is_some()
@@ -1169,9 +1168,16 @@ impl OutboundConnector for VlessOutbound {
             return None;
         }
 
-        match (&self.xhttp, self.upload.http_reuse_security) {
-            (None, HttpReuseSecurity::Plain) => {}
-            (Some(carrier), HttpReuseSecurity::Reality) if carrier.permits_bound_http_reuse() => {}
+        match (
+            &self.transport,
+            &self.xhttp,
+            self.upload.http_reuse_security,
+        ) {
+            (StreamTransport::Tcp, None, HttpReuseSecurity::Plain) => {}
+            (StreamTransport::Http { uris, headers, .. }, None, HttpReuseSecurity::Plain)
+                if uris.len() == 1 && headers.values().all(|values| values.len() == 1) => {}
+            (StreamTransport::Tcp, Some(carrier), HttpReuseSecurity::Reality)
+                if carrier.permits_bound_http_reuse() => {}
             _ => return None,
         }
         let crate::session::Destination::Ip(peer) = self.upload.server else {

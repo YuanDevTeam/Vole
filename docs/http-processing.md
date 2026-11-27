@@ -220,7 +220,7 @@ H1 上游协商 HTTP/1.1，H2 下游对接实际协商的 H2 或 H1。普通 H2 
 
 固定连接器资格由实际出站图提供。动态策略组、未知上游路径、会改变安全身份的外部资源以及已停止的节点走单次路径。VLESS 的上传、下载腿分别校验其真实 TCP 或 UDP 载体；在 Apple 平台上，`mptcp: true` 沿用普通 TCP 路径。各协议的静态端点、安全身份和封装限制见 [出站契约](outbounds.md)、[VLESS](vless.md) 和 [XHTTP](xhttp.md)。保留的业务连接继续拥有其协议逻辑流和租约，直到退役、下游结束或 Stop。
 
-Apple TUN 上显式绑定物理接口的 DIRECT IPv4 路径，以及直连固定 IPv4 对端的明文 VLESS TCP 和单腿 REALITY XHTTP/H2 `stream-one`，将当前接口索引纳入业务上游复用身份。VLESS 路径禁用 Vision 和 VLESS Encryption，XHTTP 使用独占承载。每个请求重新选路并解析接口索引。新建上游按计划复核接口索引，设置并读回 `IP_BOUND_IF` 后才连接。接口消失或索引变化时，原连接停止接收新请求。
+Apple TUN 上显式绑定物理接口的 DIRECT IPv4 路径，以及直连固定 IPv4 对端的明文 VLESS TCP、明文 VLESS HTTP cover 和单腿 REALITY XHTTP/H2 `stream-one`，将当前接口索引纳入业务上游复用身份。HTTP cover 使用单一路径和固定请求头，保留同一条已建立的 VLESS 流。VLESS 路径禁用 Vision 和 VLESS Encryption，XHTTP 使用独占承载。每个请求重新选路并解析接口索引。新建上游按计划复核接口索引，设置并读回 `IP_BOUND_IF` 后才连接。接口消失或索引变化时，原连接停止接收新请求。
 
 Android 宿主用[固定物理 Network 注册](invoke-api.md#android-protect)时，实际保护
 并绑定的 DIRECT TCP 可复用。会话停止时关闭其上游的复用和后续 I/O，物理网络注册失效

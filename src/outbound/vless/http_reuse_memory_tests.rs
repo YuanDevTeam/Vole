@@ -202,6 +202,30 @@ async fn apple_bound_vless_reuse_stays_at_the_routed_leaf() {
             .is_none()
     );
 
+    let mut cover = base();
+    cover["network"] = json!("http");
+    cover["http-opts"] =
+        json!({"method": "GET", "path": ["/cover"], "headers": {"Host": ["cover.invalid"]}});
+    let cover_route = dispatcher(
+        Arc::new(node(cover.clone(), lazy_path.clone())),
+        IpVersion::Dual,
+    );
+    let first = cover_route
+        .prepare_http_tcp(target.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = cover_route
+        .prepare_http_tcp(target.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.reuse_key().unwrap().same(second.reuse_key().unwrap()));
+    let mut multiple_cover_paths = cover.clone();
+    multiple_cover_paths["http-opts"]["path"] = json!(["/cover", "/different"]);
+    let mut multiple_cover_hosts = cover;
+    multiple_cover_hosts["http-opts"]["headers"]["Host"] =
+        json!(["cover.invalid", "other.invalid"]);
     let mut explicit_pool = raw.clone();
     explicit_pool["xhttp-opts"]["reuse-settings"] = json!({"max-concurrency":"4"});
     let mut named_peer = raw.clone();
@@ -210,6 +234,8 @@ async fn apple_bound_vless_reuse_stays_at_the_routed_leaf() {
         (xhttp(false, "h2", "stream-one"), lazy_path.clone()),
         (xhttp(true, "h2", "packet-up"), lazy_path.clone()),
         (explicit_pool, lazy_path.clone()),
+        (multiple_cover_paths, lazy_path.clone()),
+        (multiple_cover_hosts, lazy_path.clone()),
         (named_peer, lazy_path),
         (raw.clone(), UpstreamPath::proxy(Arc::new(Unknown))),
     ] {
