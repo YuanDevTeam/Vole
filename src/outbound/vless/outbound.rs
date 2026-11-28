@@ -46,6 +46,8 @@ use super::{VlessCommand, VlessStream};
 mod fingerprint_leg_tests;
 #[cfg(all(test, feature = "outbound-socks5"))]
 use crate::outbound::Socks5Outbound;
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+use crate::outbound::connector::BoundHttpTcpPlan;
 use crate::outbound::{
     ConnectedStream, DatagramRequest, EstablishContext, OutboundConnector, UpstreamPath,
     server_destination,
@@ -103,20 +105,16 @@ fn static_h2_security(config: &crate::config::SecurityConfig) -> bool {
 impl VlessTransportLeg {
     #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
     fn bind_for_http_reuse(&self) -> Option<(Self, (std::net::SocketAddr, u32))> {
-        let crate::session::Destination::Ip(peer) = self.server else {
-            return None;
-        };
-        let dialer = self.upstream.literal_direct_dialer(&peer)?;
-        let (dialer, index) = dialer.prepare_bound_http_direct(peer)?;
-        let mut leg = self.clone();
-        match &mut leg.upstream {
-            UpstreamPath::Direct {
-                dialer: physical, ..
-            }
-            | UpstreamPath::LazyDirect { dialer: physical } => *physical = dialer,
-            _ => return None,
-        }
-        Some((leg, (peer, index)))
+        let (upstream, binding) = self.upstream.bind_for_http_reuse(&self.server)?;
+        Some((
+            Self {
+                server: self.server.clone(),
+                upstream,
+                security: self.security.clone(),
+                http_reuse_security: self.http_reuse_security,
+            },
+            binding,
+        ))
     }
 
     #[cfg(feature = "inbound-http")]
@@ -1082,39 +1080,6 @@ impl PreparedStream {
         Ok(stream)
     }
 }
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-struct BoundVlessHttpPlan {
-    owner: Arc<VlessOutbound>,
-    upload: VlessTransportLeg,
-    download: Option<VlessDownloadLeg>,
-    session: StreamSession,
-    context: EstablishContext,
-    key: crate::dispatch::HttpTcpReuseKey,
-}
-
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-#[async_trait]
-impl crate::dispatch::HttpTcpPlan for BoundVlessHttpPlan {
-    fn reuse_key(&self) -> Option<&crate::dispatch::HttpTcpReuseKey> {
-        Some(&self.key)
-    }
-
-    async fn connect(self: Box<Self>) -> Result<BoxStream, DispatchError> {
-        let Self {
-            owner,
-            upload,
-            download,
-            session,
-            context,
-            ..
-        } = *self;
-        owner
-            .connect_on(&upload, download.as_ref(), session, &context)
-            .await
-            .map(|connected| connected.io)
-    }
-}
-
 impl VlessOutbound {
     async fn connect_on(
         &self,
@@ -1228,14 +1193,11 @@ impl OutboundConnector for VlessOutbound {
             }
             None => (None, crate::dispatch::HttpTcpReuseKey::new(upload_binding)),
         };
-        Some(Box::new(BoundVlessHttpPlan {
-            owner: self,
-            upload,
-            download,
-            session,
-            context,
-            key,
-        }))
+        Some(Box::new(BoundHttpTcpPlan::new(key, move || async move {
+            self.connect_on(&upload, download.as_ref(), session, &context)
+                .await
+                .map(|connected| connected.io)
+        })))
     }
 
     async fn connect_stream(

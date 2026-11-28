@@ -14,6 +14,8 @@ use std::{
 use async_trait::async_trait;
 use tokio::time::{Instant, timeout_at};
 
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+use crate::dispatch::{HttpTcpPlan, HttpTcpReuseKey};
 use crate::{
     dialer::{Dialer, ResolvedEndpoint},
     dispatch::{BoxStream, DatagramTransport, DispatchError, Dispatcher},
@@ -578,6 +580,36 @@ impl DatagramRequest {
     }
 }
 
+/// Retains a proven route and constructs its connection future only on a miss.
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+pub(crate) struct BoundHttpTcpPlan<F> {
+    key: HttpTcpReuseKey,
+    connect: F,
+}
+
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+impl<F> BoundHttpTcpPlan<F> {
+    pub(crate) fn new(key: HttpTcpReuseKey, connect: F) -> Self {
+        Self { key, connect }
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[async_trait]
+impl<F, Fut> HttpTcpPlan for BoundHttpTcpPlan<F>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<BoxStream, DispatchError>> + Send + 'static,
+{
+    fn reuse_key(&self) -> Option<&HttpTcpReuseKey> {
+        Some(&self.key)
+    }
+
+    async fn connect(self: Box<Self>) -> Result<BoxStream, DispatchError> {
+        (self.connect)().await
+    }
+}
+
 /// Internal composable outbound boundary.
 ///
 /// Unlike [`Dispatcher`], this boundary retains effective-peer metadata,
@@ -798,6 +830,26 @@ impl UpstreamPath {
             }
             _ => None,
         }
+    }
+
+    /// Prepare the literal physical TCP hop. The returned path retains its
+    /// existing endpoint and resolution behavior when it opens a socket.
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    pub(crate) fn bind_for_http_reuse(
+        &self,
+        server: &Destination,
+    ) -> Option<(Self, (SocketAddr, u32))> {
+        let Destination::Ip(peer) = *server else {
+            return None;
+        };
+        let dialer = self.literal_direct_dialer(&peer)?;
+        let (dialer, index) = dialer.prepare_bound_http_direct(peer)?;
+        let path = match self {
+            Self::Direct { endpoint, .. } => Self::direct(endpoint.clone(), dialer),
+            Self::LazyDirect { .. } => Self::LazyDirect { dialer },
+            Self::Proxy(_) | Self::Group { .. } => return None,
+        };
+        Some((path, (peer, index)))
     }
 
     /// A retained HTTP stream must not hide a new physical path selection.
@@ -1348,6 +1400,30 @@ mod tests {
     };
 
     use super::*;
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[tokio::test]
+    async fn bound_http_plan_opens_only_when_consumed() {
+        let openings = Arc::new(AtomicUsize::new(0));
+        let key = HttpTcpReuseKey::new(1_u32);
+        let prepare = || {
+            let openings = openings.clone();
+            BoundHttpTcpPlan::new(key.clone(), move || {
+                openings.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(Err::<BoxStream, _>(DispatchError::NotAllowed))
+            })
+        };
+
+        let unused = prepare();
+        assert!(unused.reuse_key().unwrap().same(&key));
+        drop(unused);
+        assert_eq!(openings.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            Box::new(prepare()).connect().await,
+            Err(DispatchError::NotAllowed)
+        ));
+        assert_eq!(openings.load(Ordering::Relaxed), 1);
+    }
 
     #[cfg(feature = "outbound-hysteria2")]
     #[tokio::test]
