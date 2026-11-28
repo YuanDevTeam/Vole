@@ -282,6 +282,64 @@ async fn apple_bound_vless_reuse_stays_at_the_routed_leaf() {
 
 #[cfg(all(target_vendor = "apple", feature = "tun"))]
 #[tokio::test]
+async fn apple_bound_exclusive_streams_require_static_security() {
+    use crate::{outbound::connector::ConnectorDispatcher, session::InboundKind};
+
+    let dialer = Dialer::default().with_egress(&crate::config::EgressOptions {
+        interface: Some("lo0".into()),
+        ..Default::default()
+    });
+    let target = StreamSession {
+        inbound: InboundKind::Tun,
+        source: "198.18.0.2:31000".parse().unwrap(),
+        destination: Destination::Ip("192.0.2.20:443".parse().unwrap()),
+        metadata: crate::session::InboundMetadata::new(443),
+        sniffed_domain: None,
+    };
+    let plan = |raw| {
+        let outbound = Arc::new(node(raw, path(dialer.clone())));
+        assert!(!capable(&outbound));
+        let target = target.clone();
+        async move {
+            ConnectorDispatcher::new(outbound)
+                .prepare_http_tcp(target)
+                .await
+                .unwrap()
+        }
+    };
+
+    let mut tls = base();
+    tls["tls"] = json!(true);
+    tls["servername"] = json!("proxy.invalid");
+    let mut ws = base();
+    ws["network"] = json!("ws");
+    ws["ws-opts"] = json!({"path":"/memory/?ed=4096"});
+    let mut ws_tls = ws.clone();
+    ws_tls["tls"] = json!(true);
+    ws_tls["servername"] = json!("proxy.invalid");
+    let mut upgrade = ws_tls.clone();
+    upgrade["ws-opts"] = json!({"path":"/memory/","v2ray-http-upgrade":true,
+        "v2ray-http-upgrade-fast-open":true});
+    let mut grpc = tls.clone();
+    grpc["network"] = json!("grpc");
+    let mut dynamic_ech = tls.clone();
+    dynamic_ech["ech-opts"] = json!({"enable":true});
+
+    for raw in [tls, reality(base()), jls(base()), ws, ws_tls, upgrade] {
+        assert!(plan(raw).await.is_some());
+    }
+    for raw in [
+        grpc,
+        dynamic_ech,
+        vision(),
+        with_owned_encryption(base(), "native", "1rtt"),
+    ] {
+        assert!(plan(raw).await.is_none());
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "tun"))]
+#[tokio::test]
 async fn apple_bound_plain_h1_pair_proves_each_download_and_upload_leg() {
     use crate::{
         dispatch::HttpTcpReuseKey, outbound::connector::ConnectorDispatcher, session::InboundKind,

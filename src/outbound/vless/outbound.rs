@@ -1166,7 +1166,8 @@ impl OutboundConnector for VlessOutbound {
             self.upload.http_reuse_security,
             &self.download,
         ) {
-            (StreamTransport::Tcp, None, HttpReuseSecurity::Plain, None) => {}
+            (StreamTransport::Tcp | StreamTransport::WebSocket { .. }, None, _, None)
+                if self.upload.permits_http_security_reuse(false) => {}
             (StreamTransport::Http { uris, headers, .. }, None, HttpReuseSecurity::Plain, None)
                 if uris.len() == 1 && headers.values().all(|values| values.len() == 1) => {}
             (StreamTransport::Tcp, Some(carrier), _, download)
