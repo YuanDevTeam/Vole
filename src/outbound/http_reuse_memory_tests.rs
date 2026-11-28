@@ -207,6 +207,74 @@ fn static_socks5_plain_and_tls_share_the_connector_proof() {
     }
 }
 
+#[cfg(all(
+    target_vendor = "apple",
+    feature = "tun",
+    feature = "outbound-http",
+    feature = "outbound-socks5"
+))]
+#[tokio::test]
+async fn apple_bound_connect_reuse_preserves_leaf_and_ingress() {
+    let dialer = Dialer::default().with_egress(&EgressOptions {
+        interface: Some("lo0".into()),
+        ..Default::default()
+    });
+    let path = UpstreamPath::direct(endpoint(), dialer.clone());
+    let Destination::Ip(peer) = server() else {
+        unreachable!()
+    };
+    let (_, index) = dialer.prepare_bound_http_direct(peer).unwrap();
+    let expected = crate::dispatch::HttpTcpReuseKey::new((peer, index));
+    let mut session = StreamSession {
+        inbound: crate::session::InboundKind::Tun,
+        source: "198.18.0.2:31000".parse().unwrap(),
+        destination: Destination::domain("origin.invalid", 443).unwrap(),
+        metadata: crate::session::InboundMetadata::new(443),
+        sniffed_domain: None,
+    };
+    for tls in [false, true] {
+        let config = crate::config::Socks5OutboundConfig {
+            address: "192.0.2.10".into(),
+            port: 8443,
+            username: None,
+            password: None,
+            tls: tls.then(Default::default),
+        };
+        let socks = Arc::new(
+            crate::outbound::Socks5Outbound::new_with_path(&config, path.clone()).unwrap(),
+        );
+        for leaf in [http(path.clone(), tls), socks] {
+            let route = ConnectorDispatcher::new(leaf);
+            let plan = route
+                .prepare_http_tcp(session.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(plan.reuse_key().unwrap().same(&expected));
+            let proxy_session = StreamSession {
+                inbound: crate::session::InboundKind::Http,
+                ..session.clone()
+            };
+            assert!(
+                route
+                    .prepare_http_tcp(proxy_session)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+    session.destination = server();
+    dialer.begin_shutdown();
+    assert!(
+        ConnectorDispatcher::new(http(path, false))
+            .prepare_http_tcp(session)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[cfg(feature = "outbound-shadowsocks")]
 #[test]
 fn static_shadowsocks_all_ciphers_preserve_obfs_path_and_stop_guards() {
