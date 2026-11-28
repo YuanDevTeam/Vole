@@ -466,6 +466,10 @@ TLS 支持独立的 `name-cert-verify` 和成对内联 PEM 或文件路径 `cert
 
 启用 `inbound-http` 时，HTTP 首包伪装仅在实际节点为明文安全身份、恰有一个固定 URI、每个已声明头恰有一个值（无头也固定），且完整静态上游和节点所有者均通过原门禁时，提供同 origin 业务 HTTP 复用资格。TLS 即使身份固定、多 URI 或多头值候选及其它安全模式仍为单次路径；不在资格查询时选择随机值。每条上述固定明文 HTTP 的完整 TCP 流沿原 child 绑定独立读写唤醒，绑定按固定类型决定，不因 Stop 已撤销许可而省略。父停止唤醒两个方向，后续轮询按原取消错误释放 IO；单流 Drop 不停止父或兄弟流，HTTP 父级仍负责实际缓存退役与释放。该绑定不增加任务，不改变原 raw owner、VMess AEAD／目标、整流关闭、传输、建链期限或 UDP 路径；没有 `inbound-http` 时不新增资格或绑定。
 
+Apple TUN 上，明文或静态标准 TLS 的 TCP、WebSocket 和单 URI legacy H2，以及满足上述固定条件的
+明文 HTTP 首包伪装，可以复用直连固定 IPv4 对端的业务 HTTP 流。每个请求校验物理接口与对端，连接
+保留原 VMess 流及其关闭责任。gRPC 继续由节点载体池管理。[业务上游复用](http-processing.md#业务上游复用)
+
 关闭对齐 Mihomo：TCP/WS 可保留上传 EOF 后的读取；gRPC/HTTP/H2 关闭整条逻辑流，
 完整响应应在关闭前读取，不统一要求半关闭尾包。
 

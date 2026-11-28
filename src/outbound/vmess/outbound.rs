@@ -132,13 +132,26 @@ impl VmessOutbound {
                 if uris.len() == 1 && headers.values().all(|values| values.len() == 1))
     }
 
+    #[cfg(feature = "inbound-http")]
+    fn permits_http_transport_reuse(&self) -> bool {
+        !self.cancellation.is_cancelled()
+            && match &self.options.transport {
+                VmessTransport::Tcp
+                | VmessTransport::WebSocket { .. }
+                | VmessTransport::Grpc { .. } => true,
+                VmessTransport::H2 { uris } => uris.len() == 1,
+                VmessTransport::Http { .. } => self.has_fixed_plain_http_cover(),
+            }
+            && self.security.permits_static_http_reuse()
+    }
+
     async fn connect_transport(
         &self,
+        upstream: &UpstreamPath,
         session: StreamSession,
         context: &EstablishContext,
     ) -> Result<BoxStream, DispatchError> {
-        let raw = self
-            .upstream
+        let raw = upstream
             .connect_server(session, &self.server, context)
             .await?
             .io;
@@ -151,6 +164,7 @@ impl VmessOutbound {
     }
     async fn prepare(
         &self,
+        upstream: &UpstreamPath,
         session: StreamSession,
         context: &EstablishContext,
     ) -> Result<PreparedStream, DispatchError> {
@@ -162,13 +176,38 @@ impl VmessOutbound {
             result=async {
                 let raw=if let VmessTransport::Grpc { uri, .. }=&self.options.transport {
                     self.grpc_pool.as_ref().expect("gRPC pool").open(uri,context.deadline(),||async {
-                        self.connect_transport(session,context).await.map_err(io::Error::other)
+                        self.connect_transport(&self.upstream,session,context).await.map_err(io::Error::other)
                     }).await?
-                } else { self.connect_transport(session,context).await? };
+                } else { self.connect_transport(upstream,session,context).await? };
                 let token=self.cancellation.child_token();
                 Ok(PreparedStream { raw:Box::new(OwnedStream::new(raw,token.clone())),options:self.options.clone(),deadline:context.deadline(),tasks:self.tasks.clone(),token,driver_admission:self.driver_admission.clone() })
             }=>result,
         }
+    }
+
+    async fn connect_on(
+        &self,
+        upstream: &UpstreamPath,
+        session: StreamSession,
+        context: &EstablishContext,
+    ) -> Result<ConnectedStream, DispatchError> {
+        let effective_peer = session.destination.clone();
+        let prepared = self.prepare(upstream, session, context).await?;
+        let token = prepared.token.clone();
+        let stream = prepared.finish(Command::Tcp, &effective_peer).await?;
+        #[cfg(feature = "inbound-http")]
+        if self.has_fixed_plain_http_cover() {
+            // Shape, rather than live reuse permission, selects binding even
+            // when node Stop races the completed setup and cancels this child.
+            return Ok(ConnectedStream {
+                io: Box::new(HttpCoverReuseOwner::new(Box::new(stream), token)),
+                effective_peer,
+            });
+        }
+        Ok(ConnectedStream {
+            io: Box::new(OwnedStream::new(Box::new(stream), token)),
+            effective_peer,
+        })
     }
 }
 
@@ -291,16 +330,32 @@ impl PreparedStream {
 impl OutboundConnector for VmessOutbound {
     #[cfg(feature = "inbound-http")]
     fn permits_http_tcp_reuse(&self) -> bool {
-        !self.cancellation.is_cancelled()
-            && match &self.options.transport {
-                VmessTransport::Tcp
-                | VmessTransport::WebSocket { .. }
-                | VmessTransport::Grpc { .. } => true,
-                VmessTransport::H2 { uris } => uris.len() == 1,
-                VmessTransport::Http { .. } => self.has_fixed_plain_http_cover(),
-            }
-            && self.security.permits_static_http_reuse()
-            && self.upstream.permits_static_http_reuse(&self.server)
+        self.permits_http_transport_reuse() && self.upstream.permits_static_http_reuse(&self.server)
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn prepare_bound_http_tcp(
+        self: Arc<Self>,
+        session: StreamSession,
+        context: EstablishContext,
+    ) -> Option<Box<dyn crate::dispatch::HttpTcpPlan>> {
+        if session.inbound != crate::session::InboundKind::Tun
+            || !self.permits_http_transport_reuse()
+            || matches!(self.options.transport, VmessTransport::Grpc { .. })
+        {
+            return None;
+        }
+
+        let (upstream, binding) = self.upstream.bind_for_http_reuse(&self.server)?;
+        let key = crate::dispatch::HttpTcpReuseKey::new(binding);
+        Some(Box::new(crate::outbound::connector::BoundHttpTcpPlan::new(
+            key,
+            move || async move {
+                self.connect_on(&upstream, session, &context)
+                    .await
+                    .map(|connected| connected.io)
+            },
+        )))
     }
 
     async fn connect_stream(
@@ -308,23 +363,7 @@ impl OutboundConnector for VmessOutbound {
         session: StreamSession,
         context: &EstablishContext,
     ) -> Result<ConnectedStream, DispatchError> {
-        let effective_peer = session.destination.clone();
-        let prepared = self.prepare(session, context).await?;
-        let token = prepared.token.clone();
-        let stream = prepared.finish(Command::Tcp, &effective_peer).await?;
-        #[cfg(feature = "inbound-http")]
-        if self.has_fixed_plain_http_cover() {
-            // Shape, rather than live reuse permission, selects binding even
-            // when node Stop races the completed setup and cancels this child.
-            return Ok(ConnectedStream {
-                io: Box::new(HttpCoverReuseOwner::new(Box::new(stream), token)),
-                effective_peer,
-            });
-        }
-        Ok(ConnectedStream {
-            io: Box::new(OwnedStream::new(Box::new(stream), token)),
-            effective_peer,
-        })
+        self.connect_on(&self.upstream, session, context).await
     }
     async fn open_datagram(
         &self,
@@ -340,7 +379,7 @@ impl OutboundConnector for VmessOutbound {
         };
         // Select the physical upstream once now. Raw UDP learns its authenticated
         // target from the first send, under this same absolute setup deadline.
-        let prepared = self.prepare(session, context).await?;
+        let prepared = self.prepare(&self.upstream, session, context).await?;
         let token = prepared.token.clone();
         let budget = request.budget().intersect(DatagramBudget::new(
             MAX_PACKET_BYTES as u16,
