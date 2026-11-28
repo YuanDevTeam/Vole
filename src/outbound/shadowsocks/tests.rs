@@ -19,6 +19,70 @@ fn config(cipher: ShadowsocksCipher) -> ShadowsocksOutboundConfig {
     }
 }
 
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[test]
+fn apple_bound_plan_requires_exclusive_shadowsocks_tcp() {
+    use crate::config::{EgressOptions, ShadowsocksPlugin, StreamTransport, WebSocketHandshake};
+
+    let dialer = Dialer::default().with_egress(&EgressOptions {
+        interface: Some("lo0".into()),
+        ..Default::default()
+    });
+    let session = StreamSession {
+        inbound: InboundKind::Tun,
+        source: "198.18.0.2:31000".parse().unwrap(),
+        destination: Destination::Ip("192.0.2.20:443".parse().unwrap()),
+        metadata: crate::session::InboundMetadata::new(443),
+        sniffed_domain: None,
+    };
+    let plan = |node: &Arc<ShadowsocksOutbound>| {
+        node.clone()
+            .prepare_bound_http_tcp(session.clone(), EstablishContext::default())
+    };
+    let outbound = |config, dialer| {
+        Arc::new(
+            ShadowsocksOutbound::new_with_path(&config, UpstreamPath::LazyDirect { dialer })
+                .unwrap(),
+        )
+    };
+    let mut bare = config(ShadowsocksCipher::Aes128Gcm);
+    bare.address = "192.0.2.10".into();
+    bare.udp_over_tcp = true;
+    let uot = outbound(bare.clone(), dialer.clone());
+    let first = plan(&uot).unwrap();
+    let second = plan(&uot).unwrap();
+    assert!(first.reuse_key().unwrap().same(second.reuse_key().unwrap()));
+    bare.udp_over_tcp = false;
+    assert!(plan(&outbound(bare.clone(), dialer.clone())).is_some());
+
+    let mut obfs = bare.clone();
+    obfs.plugin = Some(ShadowsocksPlugin::Obfs {
+        tls: true,
+        host: "cover.invalid".into(),
+    });
+    let obfs = outbound(obfs, dialer.clone());
+    assert!(plan(&obfs).is_some());
+    obfs.begin_shutdown();
+    assert!(plan(&obfs).is_none());
+
+    let mut mux = bare.clone();
+    mux.plugin = Some(ShadowsocksPlugin::WebSocket {
+        gost: false,
+        mux: true,
+        tls: None,
+        transport: StreamTransport::WebSocket {
+            uri: "ws://cover.invalid/".into(),
+            headers: Default::default(),
+            max_early_data: 0,
+            early_data_header_name: String::new(),
+            handshake: WebSocketHandshake::WebSocket,
+        },
+    });
+    assert!(plan(&outbound(mux, dialer.clone())).is_none());
+    dialer.begin_shutdown();
+    assert!(plan(&outbound(bare, dialer)).is_none());
+}
+
 #[tokio::test]
 async fn official_tcp_codecs_all_ciphers_first_payload_read_first_and_backpressure() {
     for cipher in [

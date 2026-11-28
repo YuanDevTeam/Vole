@@ -12,6 +12,13 @@ use async_trait::async_trait;
 use shadowsocks::{ServerConfig, config::ServerType, context::Context};
 use std::{io, sync::Arc};
 
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+use crate::{
+    dispatch::{HttpTcpPlan, HttpTcpReuseKey},
+    outbound::connector::BoundHttpTcpPlan,
+    session::InboundKind,
+};
+
 mod datagram;
 mod datagram_codec;
 #[cfg(test)]
@@ -102,30 +109,20 @@ impl ShadowsocksOutbound {
             plugin,
         })
     }
-}
 
-#[async_trait]
-impl OutboundConnector for ShadowsocksOutbound {
-    #[cfg(feature = "inbound-http")]
-    fn permits_http_tcp_reuse(&self) -> bool {
-        self.plugin
-            .as_ref()
-            .is_none_or(|owner| owner.permits_http_tcp_reuse())
-            && self.upstream.permits_static_http_reuse(&self.server)
-    }
-
-    async fn connect_stream(
+    async fn connect_stream_on(
         &self,
+        upstream: &UpstreamPath,
         session: StreamSession,
         context: &EstablishContext,
     ) -> Result<ConnectedStream, DispatchError> {
         let target = session.destination.clone();
         let io = if let Some(plugin) = &self.plugin {
             plugin
-                .open(&self.upstream, &self.server, session, context)
+                .open(upstream, &self.server, session, context)
                 .await?
         } else {
-            self.upstream
+            upstream
                 .connect_server(session, &self.server, context)
                 .await?
                 .io
@@ -145,6 +142,51 @@ impl OutboundConnector for ShadowsocksOutbound {
             io: stream,
             effective_peer: target,
         })
+    }
+}
+
+#[async_trait]
+impl OutboundConnector for ShadowsocksOutbound {
+    #[cfg(feature = "inbound-http")]
+    fn permits_http_tcp_reuse(&self) -> bool {
+        self.plugin
+            .as_ref()
+            .is_none_or(|owner| owner.permits_http_tcp_reuse())
+            && self.upstream.permits_static_http_reuse(&self.server)
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn prepare_bound_http_tcp(
+        self: Arc<Self>,
+        session: StreamSession,
+        context: EstablishContext,
+    ) -> Option<Box<dyn HttpTcpPlan>> {
+        if session.inbound != InboundKind::Tun
+            || self
+                .plugin
+                .as_ref()
+                .is_some_and(|owner| !owner.permits_bound_http_tcp_reuse())
+        {
+            return None;
+        }
+        let (upstream, binding) = self.upstream.bind_for_http_reuse(&self.server)?;
+        Some(Box::new(BoundHttpTcpPlan::new(
+            HttpTcpReuseKey::new(binding),
+            move || async move {
+                self.connect_stream_on(&upstream, session, &context)
+                    .await
+                    .map(|stream| stream.io)
+            },
+        )))
+    }
+
+    async fn connect_stream(
+        &self,
+        session: StreamSession,
+        context: &EstablishContext,
+    ) -> Result<ConnectedStream, DispatchError> {
+        self.connect_stream_on(&self.upstream, session, context)
+            .await
     }
 
     async fn open_datagram(
