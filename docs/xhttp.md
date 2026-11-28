@@ -55,6 +55,8 @@ h2mux 接收信用为每流 128 KiB、每连接 1 MiB，帧上限 16 KiB。共�
 
 无 Encryption、无显式下载、无 padding 且 `only-tcp: false` 的 VLESS h2mux／yamux，H3 PacketUp 的 body/auto 上传可持有两个有序响应槽。仅使用一个最多 128 KiB 的正文工作区，真实发送 FIN 和最后正文引用释放后才复用。两个槽满时暂停，按顺序收到 200 及读完最多 16 KiB 的响应体后确认连续前缀。错误取消未完成的上传，Stop 等待所有者退出。
 
+macOS、iOS、tvOS 的 TUN XUDP 通过直连 VLESS 节点的 H3 PacketUp body/auto 上传时，也可使用两个有序响应槽。此路径要求无 VLESS Encryption、sing-mux、独立下载腿或显式复用设置，沿用单个最多 48 KiB 的正文工作区和 10 ms 默认聚合间隔。显式间隔照常生效，原物理载体池和 QUIC 发送预算保持。
+
 合格 h2mux 的发送留存从 64 KiB 起，在同一物理连接成功写入并 flush 首个 mux UDP 请求的元数据后升至 256 KiB。合格 yamux 固定为 128 KiB。预算资格在工厂发布前固定，不同资格使用独立池。
 
 合格 Smux v1（同样无 Encryption、无显式下载、enabled、无 padding、only-tcp=false）

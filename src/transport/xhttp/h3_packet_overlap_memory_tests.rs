@@ -444,7 +444,7 @@ fn overlap_other_http_versions_and_stream_modes_keep_original_factories() {
             let node = overlap_version_mode_node(protocol, alpn, mode);
             let (client, download) = node.test_xhttp_clients().unwrap();
             assert!(download.is_none());
-            assert!(!client.packet_up_response_overlap);
+            assert!(client.packet_up_response_overlap.is_none());
             assert!(!client.shared_packet_up);
             assert!(!client.udp_budget_qualified());
             OutboundConnector::begin_shutdown(&node);
@@ -596,57 +596,92 @@ async fn two_held_post_responses_reuse_one_body_backing_and_bound_the_third_writ
             let node = shared_node(protocol, placement);
             let (client, download) = node.test_xhttp_clients().unwrap();
             assert!(download.is_none());
-            let mut fixture = Fixture::new(client, false, 16, 256 * 1024);
-            let result = AssertUnwindSafe(timeout(LIMIT, async {
-                let mut peer = fixture.initialize().await;
-                let (first, arrived_first) = oneshot::channel();
-                let (second, arrived_second) = oneshot::channel();
-                let (release, released) = oneshot::channel();
-                fixture.spawn(async move {
-                    let mut a = accept(&mut peer, "two", 0).await;
-                    body(&mut a, 0).await;
-                    first.send(()).unwrap();
-                    let mut b = accept(&mut peer, "two", 1).await;
-                    body(&mut b, 1).await;
-                    second.send(()).unwrap();
-                    released.await.unwrap();
-                    respond(&mut a, 200).await;
-                    respond(&mut b, 200).await;
-                    let _ = peer.accept().await;
-                });
-                let mut writer = fixture.writer("two");
-                writer.write_all(&payload(0)).await.unwrap();
-                // This immediate read occurs before yielding to the worker in the
-                // current-thread runtime. Do not inspect the taken/empty Vec later.
-                let first = writer.snapshot();
-                assert_eq!(first.buffer_len, BATCH);
-                assert_eq!(first.buffer_capacity, BATCH);
-                arrived_first.await.unwrap();
-                writer.write_all(&payload(1)).await.unwrap();
-                let second = writer.snapshot();
-                assert_eq!(second.buffer_len, BATCH);
-                assert_eq!(second.buffer_capacity, BATCH);
-                assert_eq!(
-                    second.buffer_ptr, first.buffer_ptr,
-                    "the body backing must be recovered, not copied into a parallel workspace"
-                );
-                arrived_second.await.unwrap();
-                pending_write(&mut writer).await;
-                pending_flush(&mut writer).await;
-                assert_eq!(writer.snapshot().accepted, (2 * BATCH) as u64);
-                assert_eq!(writer.snapshot().committed, 0);
-                release.send(()).unwrap();
-                writer.flush().await.unwrap();
-                writer.shutdown().await.unwrap();
-                assert_eq!(writer.snapshot().committed, (2 * BATCH) as u64);
-            }))
-            .catch_unwind()
-            .await;
-            fixture.stop().await;
+            check_two_held_post_responses(client, BATCH).await;
             node.shutdown().await;
-            finish(result);
         }
     }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "tun"))]
+#[tokio::test]
+async fn apple_tun_xudp_overlaps_responses_with_one_48k_body() {
+    use crate::session::InboundKind;
+
+    let plain = node(None, "auto", false);
+    let (ordinary, _) = plain.test_xhttp_clients().unwrap();
+    let client = plain.tun_xudp_xhttp(InboundKind::Tun).unwrap();
+    assert!(Arc::ptr_eq(&client.pool, &ordinary.pool));
+    assert!(Arc::ptr_eq(&client.owner, &ordinary.owner));
+    assert!(ordinary.packet_up_response_overlap.is_none());
+    assert_eq!(
+        client.h3_initial_send_window(),
+        ordinary.h3_initial_send_window()
+    );
+    assert!(plain.tun_xudp_xhttp(InboundKind::Socks5).is_none());
+    assert!(
+        node(None, "body", true)
+            .tun_xudp_xhttp(InboundKind::Tun)
+            .is_none()
+    );
+    assert!(
+        node(None, "header", false)
+            .tun_xudp_xhttp(InboundKind::Tun)
+            .is_none()
+    );
+    assert!(
+        shared_node("smux", "body")
+            .tun_xudp_xhttp(InboundKind::Tun)
+            .is_none()
+    );
+    check_two_held_post_responses(client, crate::limits::XHTTP_H3_SERIAL_PACKET_BATCH_BYTES).await;
+    plain.shutdown().await;
+}
+
+async fn check_two_held_post_responses(client: XHttpClient, batch: usize) {
+    let mut fixture = Fixture::new(client, false, 16, 256 * 1024);
+    let result = AssertUnwindSafe(timeout(LIMIT, async {
+        let mut peer = fixture.initialize().await;
+        let (first, arrived_first) = oneshot::channel();
+        let (second, arrived_second) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        fixture.spawn(async move {
+            let mut a = accept(&mut peer, "two", 0).await;
+            body_len(&mut a, 0, batch).await;
+            first.send(()).unwrap();
+            let mut b = accept(&mut peer, "two", 1).await;
+            body_len(&mut b, 1, batch).await;
+            second.send(()).unwrap();
+            released.await.unwrap();
+            respond(&mut a, 200).await;
+            respond(&mut b, 200).await;
+            let _ = peer.accept().await;
+        });
+        let mut writer = fixture.writer("two");
+        writer.write_all(&payload_len(0, batch)).await.unwrap();
+        // Read before the current-thread worker takes the Vec.
+        let first = writer.snapshot();
+        assert_eq!(first.buffer_len, batch);
+        assert_eq!(first.buffer_capacity, batch);
+        arrived_first.await.unwrap();
+        writer.write_all(&payload_len(1, batch)).await.unwrap();
+        let second = writer.snapshot();
+        assert_eq!(second.buffer_len, batch);
+        assert_eq!(second.buffer_capacity, batch);
+        assert_eq!(second.buffer_ptr, first.buffer_ptr);
+        arrived_second.await.unwrap();
+        pending_write(&mut writer).await;
+        pending_flush(&mut writer).await;
+        assert_eq!(writer.snapshot().accepted, (2 * batch) as u64);
+        assert_eq!(writer.snapshot().committed, 0);
+        release.send(()).unwrap();
+        writer.flush().await.unwrap();
+        writer.shutdown().await.unwrap();
+        assert_eq!(writer.snapshot().committed, (2 * batch) as u64);
+    }))
+    .catch_unwind()
+    .await;
+    fixture.stop().await;
+    finish(result);
 }
 
 #[tokio::test]
@@ -1078,7 +1113,7 @@ async fn qualified_smux_overlap_keeps_native_send64_and_no_udp_raise_control() {
         let mut fixture = Fixture::new(client, false, 16, 256 * 1024);
         let result = AssertUnwindSafe(timeout(LIMIT, async {
             let peer = fixture.initialize().await;
-            assert!(fixture.client.packet_up_response_overlap);
+            assert!(fixture.client.packet_up_response_overlap.is_some());
             assert!(!fixture.client.shared_packet_up);
             assert!(!fixture.client.yamux_packet_up_send_retention);
             assert!(!fixture.client.udp_budget_qualified());

@@ -100,7 +100,14 @@ impl Fixture {
         };
         let session = Arc::from("session");
         let writer = if let Some(delay) = overlap_delay {
-            Writer::new_overlapping(sender, request, session, chunk, &owner, delay)
+            Writer::new_overlapping(
+                sender,
+                request,
+                session,
+                chunk,
+                &owner,
+                Overlap::shared(delay),
+            )
         } else {
             Writer::new(sender, request, session, chunk, &owner)
         }

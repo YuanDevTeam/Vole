@@ -138,12 +138,19 @@ pub struct XHttpClient {
     send_buffer_size: usize,
     upload_chunk_size: usize,
     shared_packet_up: bool,
-    packet_up_response_overlap: bool,
+    packet_up_response_overlap: Option<PacketUpResponseOverlap>,
     yamux_packet_up_send_retention: bool,
     http_version: crate::config::XHttpVersion,
     owner: Arc<DriverOwner>,
     reuse: Option<Arc<crate::config::XHttpReuseConfig>>,
     pool: Arc<pool::Pool>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PacketUpResponseOverlap {
+    Shared,
+    #[cfg(all(target_vendor = "apple", feature = "outbound-vless", feature = "tun"))]
+    TunXudp,
 }
 
 #[derive(Debug)]
@@ -184,7 +191,7 @@ impl XHttpClient {
             send_buffer_size: DEFAULT_H2_SEND_BUFFER_SIZE,
             upload_chunk_size: DEFAULT_UPLOAD_CHUNK_SIZE,
             shared_packet_up: false,
-            packet_up_response_overlap: false,
+            packet_up_response_overlap: None,
             yamux_packet_up_send_retention: false,
             http_version,
             owner: Arc::default(),
@@ -212,13 +219,36 @@ impl XHttpClient {
     /// Fixed by the VLESS factory before publication; geometry grants no UDP credit.
     #[cfg(any(feature = "invoke", test))]
     pub(crate) fn set_packet_up_response_overlap(&mut self, enabled: bool) {
-        self.packet_up_response_overlap = enabled
+        self.packet_up_response_overlap = (enabled
             && self.http_version == crate::config::XHttpVersion::Http3
             && self.mode == XHttpMode::PacketUp
             && matches!(
                 &self.request.options.data,
                 crate::config::xhttp::DataPlacement::Body
-            );
+            ))
+        .then_some(PacketUpResponseOverlap::Shared);
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "outbound-vless", feature = "tun"))]
+    pub(crate) fn for_tun_xudp_packet_up(&self) -> Option<Self> {
+        if self.http_version != crate::config::XHttpVersion::Http3
+            || self.mode != XHttpMode::PacketUp
+            || self.reuse.is_some()
+            || self.shared_packet_up
+            || self.packet_up_response_overlap.is_some()
+            || self.yamux_packet_up_send_retention
+            || !matches!(
+                &self.request.options.data,
+                crate::config::xhttp::DataPlacement::Body
+            )
+        {
+            return None;
+        }
+        // Keep the original H3 pool, connection budget, and driver owner.
+        Some(Self {
+            packet_up_response_overlap: Some(PacketUpResponseOverlap::TunXudp),
+            ..self.clone()
+        })
     }
 
     /// Fixed by the VLESS/Yamux factory before publication; this is not an
@@ -731,7 +761,7 @@ impl XHttpClient {
             && self.mode == XHttpMode::PacketUp
             && self.reuse.is_none()
             && !self.shared_packet_up
-            && !self.packet_up_response_overlap
+            && self.packet_up_response_overlap.is_none()
             && !self.yamux_packet_up_send_retention
             && matches!(
                 &self.request.options.data,
@@ -832,21 +862,34 @@ impl XHttpClient {
         session: Arc<str>,
         default_delay: Duration,
     ) -> io::Result<packet_up::Writer> {
-        let overlap = (self.shared_packet_up || self.packet_up_response_overlap)
+        let overlap = self.packet_up_response_overlap.or(self
+            .shared_packet_up
+            .then_some(PacketUpResponseOverlap::Shared));
+        if let Some(overlap) = overlap
             && self.mode == XHttpMode::PacketUp
             && matches!(&sender, SendRequest::H3(_))
             && matches!(
                 &self.request.options.data,
                 crate::config::xhttp::DataPlacement::Body
-            );
-        if overlap {
+            )
+        {
+            let overlap = match overlap {
+                PacketUpResponseOverlap::Shared => packet_up::Overlap::shared(default_delay),
+                #[cfg(all(target_vendor = "apple", feature = "outbound-vless", feature = "tun"))]
+                PacketUpResponseOverlap::TunXudp => packet_up::Overlap {
+                    default_delay: Duration::from_millis(
+                        self.request.options.post_interval_ms.min as u64,
+                    ),
+                    batch_limit: crate::limits::XHTTP_H3_SERIAL_PACKET_BATCH_BYTES,
+                },
+            };
             packet_up::Writer::new_overlapping(
                 sender,
                 self.request.clone(),
                 session,
                 self.upload_chunk_size,
                 &self.owner,
-                default_delay,
+                overlap,
             )
         } else {
             packet_up::Writer::new(

@@ -254,6 +254,8 @@ pub struct VlessOutbound {
     upload: VlessTransportLeg,
     xhttp: Option<XHttpClient>,
     download: Option<VlessDownloadLeg>,
+    #[cfg(all(target_vendor = "apple", feature = "tun"))]
+    sing_mux_enabled: bool,
     encoding: VlessPacketEncoding,
     transport: StreamTransport,
     stream_options: crate::config::VlessStreamOptions,
@@ -404,6 +406,10 @@ impl VlessOutbound {
         &mut self,
         smux: Option<&crate::config::SingMuxConfig>,
     ) {
+        #[cfg(all(target_vendor = "apple", feature = "tun"))]
+        {
+            self.sing_mux_enabled = smux.is_some_and(|options| options.enabled);
+        }
         let shared = self.encryption.is_none()
             && self.download.is_none()
             && smux.is_some_and(|options| {
@@ -437,6 +443,27 @@ impl VlessOutbound {
             upload.set_packet_up_response_overlap(response_overlap || smux_response_overlap);
             upload.set_yamux_packet_up_send_retention(response_overlap);
         }
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "tun"))]
+    pub(crate) fn tun_xudp_xhttp(
+        &self,
+        inbound: crate::session::InboundKind,
+    ) -> Option<XHttpClient> {
+        if inbound != crate::session::InboundKind::Tun
+            || self.encoding != VlessPacketEncoding::Xudp
+            || self.encryption.is_some()
+            || self.vision
+            || self.download.is_some()
+            || self.sing_mux_enabled
+            || !matches!(
+                self.upload.upstream,
+                UpstreamPath::Direct { .. } | UpstreamPath::LazyDirect { .. }
+            )
+        {
+            return None;
+        }
+        self.xhttp.as_ref()?.for_tun_xudp_packet_up()
     }
 
     #[cfg(test)]
@@ -736,6 +763,8 @@ impl VlessOutbound {
             },
             xhttp,
             download,
+            #[cfg(all(target_vendor = "apple", feature = "tun"))]
+            sing_mux_enabled: false,
             encoding: config.packet_encoding,
             cancellation: CancellationToken::new(),
             stream_options: config.stream_options.clone(),
@@ -785,11 +814,12 @@ impl VlessOutbound {
         &'a self,
         upload_leg: &'a VlessTransportLeg,
         download: Option<&'a VlessDownloadLeg>,
+        xhttp: Option<&'a XHttpClient>,
         session: StreamSession,
         context: &'a EstablishContext,
     ) -> futures_util::future::BoxFuture<'a, Result<BoxStream, DispatchError>> {
         Box::pin(async move {
-            let Some(xhttp) = &self.xhttp else {
+            let Some(xhttp) = xhttp else {
                 return Self::connect_transport_leg(upload_leg, session, context).await;
             };
             #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
@@ -904,6 +934,7 @@ impl VlessOutbound {
         &self,
         upload: &VlessTransportLeg,
         download: Option<&VlessDownloadLeg>,
+        xhttp: Option<&XHttpClient>,
         session: StreamSession,
         context: &EstablishContext,
     ) -> Result<PreparedStream, DispatchError> {
@@ -921,10 +952,10 @@ impl VlessOutbound {
                     (raw,StreamTransport::Tcp)
                 } else if let StreamTransport::Grpc{uri,..}=&self.transport {
                     let io=self.grpc_pool.as_ref().expect("gRPC pool").open(uri,context.deadline(),||async {
-                        self.connect_transport(upload,download,session,context).await.map_err(io::Error::other)
+                        self.connect_transport(upload,download,xhttp,session,context).await.map_err(io::Error::other)
                     }).await?;
                     (io,StreamTransport::Tcp)
-                } else {(self.connect_transport(upload,download,session,context).await?,self.transport.clone())};
+                } else {(self.connect_transport(upload,download,xhttp,session,context).await?,self.transport.clone())};
                 if self.vision && self.encryption.is_some() {
                     vision_control=Some(crate::security::vision::SpliceControl::default());
                 }
@@ -1147,7 +1178,9 @@ impl VlessOutbound {
         context: &EstablishContext,
     ) -> Result<ConnectedStream, DispatchError> {
         let effective_peer = session.destination.clone();
-        let prepared = self.prepare(upload, download, session, context).await?;
+        let prepared = self
+            .prepare(upload, download, self.xhttp.as_ref(), session, context)
+            .await?;
         let io = prepared
             .finish(VlessCommand::Tcp, Some(&effective_peer))
             .await?;
@@ -1290,10 +1323,16 @@ impl OutboundConnector for VlessOutbound {
         request: DatagramRequest,
         context: &EstablishContext,
     ) -> Result<Box<dyn DatagramTransport>, DispatchError> {
-        let prepared = self
-            .prepare(
+        let prepared = {
+            let xhttp = self.xhttp.as_ref();
+            #[cfg(all(target_vendor = "apple", feature = "tun"))]
+            let xudp_client = self.tun_xudp_xhttp(request.session.inbound);
+            #[cfg(all(target_vendor = "apple", feature = "tun"))]
+            let xhttp = xudp_client.as_ref().or(xhttp);
+            self.prepare(
                 &self.upload,
                 self.download.as_ref(),
+                xhttp,
                 StreamSession {
                     metadata: request.session.metadata.clone(),
                     inbound: request.session.inbound,
@@ -1303,7 +1342,8 @@ impl OutboundConnector for VlessOutbound {
                 },
                 context,
             )
-            .await?;
+            .await?
+        };
         let transport: Box<dyn DatagramTransport> = if self.encoding == VlessPacketEncoding::Xudp {
             let mut io = prepared.finish(VlessCommand::Mux, None).await?;
             context.run_io("VLESS XUDP request", io.flush()).await?;
