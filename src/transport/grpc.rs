@@ -118,7 +118,7 @@ pub async fn grpc_duplex(
     connect(stream, uri, deadline, Framing::Gun, true).await
 }
 
-/// Legacy VMess/VLESS H2: PUT with an unframed byte stream, not gRPC.
+/// Legacy VMess H2 uses PUT with an unframed byte stream.
 pub async fn legacy_h2(
     stream: BoxStream,
     uri: &str,

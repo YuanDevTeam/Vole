@@ -102,6 +102,8 @@ mod trojan;
 pub use trojan::{TrojanOutboundConfig, TrojanTransport, WebSocketHandshake};
 mod vless;
 pub use vless::VlessStreamOptions;
+#[cfg(feature = "outbound-vless")]
+pub(crate) use vless::vless_ws_early_data_header_supported;
 pub(crate) mod xhttp;
 pub use xhttp::{XHttpHeaders, XHttpRequestOptions, XHttpReuseConfig, XHttpVersion};
 mod vmess;

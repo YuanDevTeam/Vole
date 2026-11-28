@@ -163,7 +163,6 @@ async fn apple_bound_vless_reuse_stays_at_the_routed_leaf() {
         .unwrap();
     assert!(first.reuse_key().unwrap().same(second.reuse_key().unwrap()));
     assert!(!capable(&leaf));
-    assert_eq!(leaf.tasks.len(), 0);
     assert!(
         dispatcher(leaf.clone(), IpVersion::Ipv4)
             .prepare_http_tcp(target.clone())
@@ -289,7 +288,6 @@ fn static_vless_actual_constructors_cover_three_matrix_paths_and_stop() {
         .unwrap();
         assert!(capable(&node));
         assert!(Dispatcher::permits_http_tcp_reuse(&node));
-        assert_eq!(node.tasks.len(), 0);
         if matches!(&config.security, crate::config::SecurityConfig::Reality(_)) {
             assert!(
                 !node.upload.security.permits_static_http_reuse(),
@@ -331,7 +329,6 @@ fn actual_xhttp_versions_cover_implicit_and_explicit_download_legs() {
             let implicit = node(raw.clone(), path(Dialer::default()));
             assert!(capable(&implicit));
             assert!(implicit.download.is_none());
-            assert_eq!(implicit.tasks.len(), 0);
 
             raw["xhttp-opts"]["download-settings"] = json!({});
             let config = config(raw);
@@ -343,7 +340,6 @@ fn actual_xhttp_versions_cover_implicit_and_explicit_download_legs() {
             .unwrap();
             assert!(capable(&explicit));
             assert!(explicit.download.is_some());
-            assert_eq!(explicit.tasks.len(), 0);
         }
     }
 }
@@ -517,7 +513,6 @@ fn static_encrypted_vless_actual_clients_qualify_without_io() {
         assert!(client.permits_http_tcp_reuse());
         assert!(capable(&outbound));
         assert!(Dispatcher::permits_http_tcp_reuse(&outbound));
-        assert_eq!(outbound.tasks.len(), 0);
     }
 }
 
@@ -532,16 +527,13 @@ fn static_encrypted_vless_actual_client_and_node_stop_revoke_qualification() {
         }
         let node_still_open = !stopped_client.cancellation.is_cancelled();
         let after_client = capable(&stopped_client);
-        let client_tasks = stopped_client.tasks.len();
         drop(stopped_client);
         let stopped_node = node(raw, path(Dialer::default()));
         let before_node = capable(&stopped_node);
         OutboundConnector::begin_shutdown(&stopped_node);
         let after_node = capable(&stopped_node);
-        let node_tasks = stopped_node.tasks.len();
         drop(stopped_node);
         assert!(actual_client && node_still_open);
-        assert_eq!((client_tasks, node_tasks), (0, 0));
         assert!(before_client && before_node);
         assert!(!after_client && !after_node);
     }
@@ -618,7 +610,6 @@ fn static_random_vless_each_actual_upstream_dependency_stop_revokes_child_proof(
                 let child_owner_open = !child.cancellation.is_cancelled();
                 let client_close_keeps_parent_owner_open =
                     !stop_client || !stopped.cancellation.is_cancelled();
-                let tasks = child.tasks.len() + upload.tasks.len() + download.tasks.len();
                 drop(child);
                 drop(upload);
                 drop(download);
@@ -627,7 +618,6 @@ fn static_random_vless_each_actual_upstream_dependency_stop_revokes_child_proof(
                     "invalid control: actual Random dependency did not qualify"
                 );
                 assert!(child_owner_open && client_close_keeps_parent_owner_open);
-                assert_eq!(tasks, 0);
                 assert!(dependency_revoked && child_revoked);
             }
         }
@@ -787,7 +777,6 @@ fn static_vless_jls_actual_factories_keep_shared_security_keyless_and_stop() {
             if let Some(download) = &outbound.download {
                 assert!(!download.transport.security.permits_static_http_reuse());
             }
-            assert_eq!(outbound.tasks.len(), 0);
             OutboundConnector::begin_shutdown(&outbound);
             assert!(!capable(&outbound));
         }
@@ -986,7 +975,6 @@ fn apple_mptcp_preference_preserves_the_actual_vless_static_tcp_proof() {
     let configured = VlessOutbound::new_with_path(config, path(dialer.clone())).unwrap();
     let before = capable(&configured);
     let dispatcher_before = Dispatcher::permits_http_tcp_reuse(&configured);
-    let tasks = configured.tasks.len();
     dialer.begin_shutdown();
     let after = capable(&configured);
     drop(configured);
@@ -995,7 +983,6 @@ fn apple_mptcp_preference_preserves_the_actual_vless_static_tcp_proof() {
     drop(ordinary);
     assert!(requested && parsed.proxies[0].mptcp);
     assert!(ordinary_permitted);
-    assert_eq!(tasks, 0);
     assert_eq!(before, cfg!(target_vendor = "apple"));
     assert_eq!(dispatcher_before, before);
     assert!(!after);
@@ -1011,9 +998,7 @@ fn apple_mptcp_preference_preserves_the_actual_vless_static_tcp_proof() {
     ] {
         let outbound = node(raw.clone(), path(restricted.with_mptcp(true)));
         let permitted = capable(&outbound);
-        let tasks = outbound.tasks.len();
         drop(outbound);
-        assert_eq!(tasks, 0);
         assert!(
             !permitted,
             "a configured MPTCP preference must not bypass physical restrictions"

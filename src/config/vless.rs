@@ -1,7 +1,7 @@
 //! VLESS public normalization. Transport options share the common stream adapters;
 //! security and VLESS-specific behavior remain independent of VMess.
 use super::grpc::RawGrpc;
-use super::vmess::{RawH2, RawHttp, RawWs};
+use super::vmess::{RawHttp, RawWs};
 use super::*;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -9,6 +9,11 @@ pub struct VlessStreamOptions {
     pub http_upgrade: bool,
     pub fast_open: bool,
 }
+
+pub(crate) fn vless_ws_early_data_header_supported(maximum: u16, header: Option<&str>) -> bool {
+    maximum == 0 || header.is_none_or(|name| name.eq_ignore_ascii_case("Sec-WebSocket-Protocol"))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawVlessWs {
@@ -108,12 +113,6 @@ pub(super) struct RawVless {
     )]
     http: Option<RawHttp>,
     #[serde(
-        rename = "h2-opts",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
-    h2: Option<RawH2>,
-    #[serde(
         rename = "skip-cert-verify",
         default,
         deserialize_with = "deserialize_present_option"
@@ -176,6 +175,9 @@ impl RawVless {
             .as_deref()
             .filter(|network| !network.is_empty())
             .unwrap_or("tcp");
+        if network == "h2" {
+            return invalid("VLESS network h2 is unsupported");
+        }
         let flow = self.flow.unwrap_or_default();
         let vision = flow == "xtls-rprx-vision";
         if self.shadow_tls_opts.is_some() && vision {
@@ -209,6 +211,12 @@ impl RawVless {
                 {
                     return invalid("invalid VLESS HTTPUpgrade options");
                 }
+                if !vless_ws_early_data_header_supported(
+                    ws.max_early_data,
+                    ws.early_data_header_name.as_deref(),
+                ) {
+                    return invalid("VLESS WebSocket early data requires Sec-WebSocket-Protocol");
+                }
                 stream_options.http_upgrade = ws.http_upgrade;
                 stream_options.fast_open = ws.fast_open;
                 Ok(RawWs {
@@ -225,8 +233,7 @@ impl RawVless {
             .transpose()?;
         let grpc = self.grpc;
         if (network != "xhttp" && self.xhttp_opts.is_some())
-            || (network == "xhttp"
-                && (ws.is_some() || grpc.is_some() || self.http.is_some() || self.h2.is_some()))
+            || (network == "xhttp" && (ws.is_some() || grpc.is_some() || self.http.is_some()))
         {
             return invalid("VLESS transport options do not match network");
         }
@@ -241,7 +248,7 @@ impl RawVless {
                 ws,
                 grpc,
                 self.http,
-                self.h2,
+                None,
                 self.servername.as_deref().filter(|name| !name.is_empty()),
             )?
         };

@@ -2,12 +2,12 @@ use std::{io, sync::Arc};
 
 use async_trait::async_trait;
 use tokio::io::AsyncWriteExt as _;
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::{
         StreamTransport, VlessOutboundConfig, VlessPacketEncoding, VlessTransport,
-        XHttpMode as ConfigXHttpMode,
+        XHttpMode as ConfigXHttpMode, vless_ws_early_data_header_supported,
     },
     dialer::{Dialer, ResolvedEndpoint},
     dispatch::{BoxStream, DatagramTransport, DispatchError, Dispatcher},
@@ -219,7 +219,6 @@ pub struct VlessOutbound {
     transport: StreamTransport,
     stream_options: crate::config::VlessStreamOptions,
     cancellation: CancellationToken,
-    tasks: TaskTracker,
     grpc_pool: Option<crate::transport::GrpcPool>,
     vision: bool,
     vision_stats: Arc<crate::security::vision::SpliceStats>,
@@ -595,6 +594,30 @@ impl VlessOutbound {
         download_security: Option<SecurityClient>,
         mut build_xhttp: impl FnMut(XHttpConfig) -> io::Result<XHttpClient>,
     ) -> io::Result<Self> {
+        let transport = match &config.transport {
+            VlessTransport::Stream(StreamTransport::H2 { .. }) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "VLESS network h2 is unsupported",
+                ));
+            }
+            VlessTransport::Stream(StreamTransport::WebSocket {
+                max_early_data,
+                early_data_header_name,
+                ..
+            }) if !vless_ws_early_data_header_supported(
+                *max_early_data,
+                Some(early_data_header_name),
+            ) =>
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "VLESS WebSocket early data requires Sec-WebSocket-Protocol",
+                ));
+            }
+            VlessTransport::Stream(transport) => transport.clone(),
+            VlessTransport::Xhttp(_) => StreamTransport::Tcp,
+        };
         let encryption = match &config.encryption {
             crate::config::VlessEncryption::None => None,
             crate::config::VlessEncryption::MlKem768X25519Plus(value) => {
@@ -654,10 +677,6 @@ impl VlessOutbound {
                 ));
             }
         };
-        let transport = match &config.transport {
-            VlessTransport::Stream(transport) => transport.clone(),
-            VlessTransport::Xhttp(_) => StreamTransport::Tcp,
-        };
         let mut outbound = Self {
             uuid: config.id,
             encryption,
@@ -673,7 +692,6 @@ impl VlessOutbound {
             encoding: config.packet_encoding,
             cancellation: CancellationToken::new(),
             stream_options: config.stream_options.clone(),
-            tasks: TaskTracker::new(),
             grpc_pool: match &transport {
                 StreamTransport::Grpc { options, .. } => Some(
                     crate::transport::GrpcPool::new_client_first(options.clone()),
@@ -832,7 +850,7 @@ impl VlessOutbound {
                 }).transpose()?;
                 let token=self.cancellation.child_token();
                 Ok(PreparedStream { raw:Box::new(crate::outbound::owned_stream::OwnedStream::new(raw,token.clone())),
-                    id:self.uuid, encryption, transport, options:self.stream_options.clone(), vision_control, deadline:context.deadline(), tasks:self.tasks.clone(), token })
+                    id:self.uuid, encryption, transport, options:self.stream_options.clone(), vision_control, deadline:context.deadline(), token })
             }=>result,
         }
     }
@@ -925,7 +943,6 @@ pub(super) struct PreparedStream {
     options: crate::config::VlessStreamOptions,
     vision_control: Option<crate::security::vision::SpliceControl>,
     pub(super) deadline: tokio::time::Instant,
-    tasks: TaskTracker,
     pub(super) token: CancellationToken,
 }
 impl PreparedStream {
@@ -943,7 +960,6 @@ impl PreparedStream {
             options: Default::default(),
             vision_control: None,
             deadline,
-            tasks: TaskTracker::new(),
             token,
         }
     }
@@ -967,7 +983,6 @@ impl PreparedStream {
         let guard = token.clone().drop_guard();
         let stream = tokio::time::timeout_at(deadline, async {
             let mut raw = self.raw;
-            let mut driver = None;
             let mut prefix_sent = false;
             match &self.transport {
                 StreamTransport::Tcp => {}
@@ -1009,28 +1024,9 @@ impl PreparedStream {
                     }
                 }
                 StreamTransport::Grpc { .. } => unreachable!("gRPC opened during prepare"),
-                StreamTransport::H2 { uris } => {
-                    let connected = crate::transport::legacy_h2(
-                        raw,
-                        &uris[rand::random_range(0..uris.len())],
-                        deadline,
-                    )
-                    .await?;
-                    raw = connected.0;
-                    driver = Some(connected.1);
+                StreamTransport::H2 { .. } => {
+                    return Err(io::ErrorKind::InvalidInput.into());
                 }
-            }
-            if let Some(driver) = driver {
-                let token = token.clone();
-                let observation = crate::resources::observation::track(
-                    crate::resources::observation::ResourceKind::Task,
-                );
-                self.tasks
-                    .spawn(crate::resources::observation::bind(async move {
-                        let _observation = observation;
-                        token.cancelled().await;
-                        let _ = driver.stop().await;
-                    }));
             }
             if let Some(flight) = self.encryption {
                 raw = flight.finish(raw, prefix_sent, deadline).await?;
@@ -1278,8 +1274,6 @@ impl OutboundConnector for VlessOutbound {
     }
     async fn shutdown(&self) {
         self.begin_shutdown();
-        self.tasks.close();
-        self.tasks.wait().await;
         if let Some(pool) = &self.grpc_pool {
             pool.shutdown().await;
         }
@@ -1534,6 +1528,7 @@ mod active_h2_memory_tests {
         time::Duration,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_util::task::TaskTracker;
 
     type Downloads = Arc<Mutex<HashMap<String, h2::SendStream<bytes::Bytes>>>>;
 
@@ -1574,26 +1569,21 @@ mod active_h2_memory_tests {
                 .upstream
                 .static_h2_dialer(&outbound.upload.server)
                 .map(Dialer::h2_reuse_cancellation);
-            let tasks = outbound.tasks.len();
-            drop(outbound);
-            (active, tasks, requested, cancellation)
+            (active, requested, cancellation)
         };
-        let (ordinary, ordinary_tasks, ordinary_requested, token) =
-            observe(&base, Dialer::default());
+        let (ordinary, ordinary_requested, token) = observe(&base, Dialer::default());
         drop(token);
         let mut marked = base.clone();
         marked["proxies"][0]["mptcp"] = serde_json::json!(true);
         let dialer = Dialer::default().with_mptcp(true);
-        let (active, tasks, requested, token) = observe(&marked, dialer.clone());
+        let (active, requested, token) = observe(&marked, dialer.clone());
         let before_stop = token.as_ref().map(CancellationToken::is_cancelled);
         dialer.begin_shutdown();
         let after_stop = token.as_ref().map(CancellationToken::is_cancelled);
         drop(token);
         drop(dialer);
         assert_eq!(ordinary, [true, true]);
-        assert_eq!(ordinary_tasks, 0);
         assert!(!ordinary_requested && requested && marked["proxies"][0]["mptcp"] == true);
-        assert_eq!(tasks, 0);
         assert_eq!(active, [cfg!(target_vendor = "apple"); 2]);
         assert_eq!(before_stop, cfg!(target_vendor = "apple").then_some(false));
         assert_eq!(after_stop, cfg!(target_vendor = "apple").then_some(true));
@@ -1608,9 +1598,8 @@ mod active_h2_memory_tests {
                 ..Default::default()
             }),
         ] {
-            let (active, tasks, requested, token) = observe(&marked, restricted.with_mptcp(true));
+            let (active, requested, token) = observe(&marked, restricted.with_mptcp(true));
             drop(token);
-            assert_eq!(tasks, 0);
             assert!(requested);
             assert_eq!(active, [false, false]);
         }
@@ -1622,10 +1611,8 @@ mod active_h2_memory_tests {
                 "security" => raw["proxies"][0]["ech-opts"] = serde_json::json!({"enable": true}),
                 _ => unreachable!(),
             }
-            let (active, tasks, requested, token) =
-                observe(&raw, Dialer::default().with_mptcp(true));
+            let (active, requested, token) = observe(&raw, Dialer::default().with_mptcp(true));
             drop(token);
-            assert_eq!(tasks, 0);
             assert!(requested);
             assert_eq!(
                 active,
