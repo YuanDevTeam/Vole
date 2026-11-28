@@ -222,6 +222,8 @@ H1 上游协商 HTTP/1.1，H2 下游对接实际协商的 H2 或 H1。普通 H2 
 
 Apple TUN 上显式绑定物理接口的 DIRECT IPv4 路径，以及直连固定 IPv4 对端的明文 VLESS TCP、明文 VLESS HTTP cover 和使用固定安全身份的独占 VLESS XHTTP/H1/H2 路径，将当前接口索引纳入业务上游复用身份。HTTP cover 使用单一路径和固定请求头，保留同一条已建立的 VLESS 流。VLESS 路径禁用 Vision 和 VLESS Encryption。配置独立下载腿时，将上传、下载各自的对端与接口索引按顺序纳入复用身份。每个请求重新选路并解析接口索引。新建上游按计划复核接口索引，设置并读回 `IP_BOUND_IF` 后才连接。接口消失或索引变化时，原连接停止接收新请求。
 
+Trojan TCP 在使用固定标准 TLS 身份时，也可通过 Apple TUN 的固定 IPv4 接口绑定证明复用业务流。
+
 Android 宿主用[固定物理 Network 注册](invoke-api.md#android-protect)时，实际保护
 并绑定的 DIRECT TCP 可复用。会话停止时关闭其上游的复用和后续 I/O，物理网络注册失效
 时关闭所有依赖该注册的 DIRECT TCP。普通 protect 回调继续采用单次路径。
