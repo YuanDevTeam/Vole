@@ -615,8 +615,9 @@ Authenticate 与 Connect 没有成功 ACK；本地 open 成功不是密码通过
 或 DIRECT。业务 UDP 能力声明不替代上游实际数据报能力和预算检查。
 SS UoT、AnyTLS 与支持 UDP ASSOCIATE 的 SOCKS5 可作为上游；组快照绑定物理会话。
 
-`udp-relay-mode` 为 native（默认）或 quic。native 使用 DATAGRAM，按实际容量拆为
+`udp-relay-mode` 控制发送方式，取 native（默认）或 quic。native 使用 DATAGRAM，按实际容量拆为
 最多 255 片；quic 每包使用一条单向流，不受单 DATAGRAM MTU 限制，也不是 UoT。
+对端可以通过协商的 DATAGRAM 回包，同一已登记关联仍执行原有长度和重组预算校验。
 quic 收齐声明长度的报文后立即交付并释放接收流，TCP 通道的关闭与 FIN 保留规则不变。
 两者逐包携带 IPv4/IPv6/域名，业务负载取 u16 和调用方双向预算交集，超限不截断。
 未知关联不分配状态；每关联最多 64 个未完成包、256 KiB 分片负载、TTL 5 秒和

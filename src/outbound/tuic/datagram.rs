@@ -515,12 +515,11 @@ pub(super) async fn receive(
             _=expiry.tick()=>registry.expire(),
             result=connection.read_datagram()=>{
                 let raw=result.map_err(|_|DispatchError::ConnectionRefused)?;
-                // A peer's fragmentation is independent of our send frame
-                // limit. The physical adapter already enforces its RX budget.
+                // A peer may reply with DATAGRAM even when we send on UNI.
+                // Its fragmentation is independent of our send frame limit.
                 // Reject unknown associations and excess declared payload
                 // before allocating an address or reassembly state.
-                if registry.mode==TuicUdpMode::Native
-                    && raw.len()<=crate::limits::TUIC_QUIC_PAYLOAD
+                if raw.len()<=crate::limits::TUIC_QUIC_PAYLOAD
                     && let Some(header)=raw.get(..10)
                     && let Some(budget)=registry.budget(u16::from_be_bytes([header[2],header[3]]))
                     && u16::from_be_bytes([header[8],header[9]])<=budget
