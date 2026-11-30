@@ -370,6 +370,8 @@ pub(super) async fn drive(
     registry: Arc<Registry>,
     routes: Arc<Routes>,
     updated: Arc<Mutex<Instant>>,
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    bound_peer: Option<SocketAddr>,
 ) {
     let driver = Driver {
         config,
@@ -387,6 +389,10 @@ pub(super) async fn drive(
     };
     let setup = async {
         let (endpoint, path) = driver.endpoint(&context, false).await?;
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        if bound_peer.is_some_and(|expected| expected != endpoint) {
+            return Err(DispatchError::NotAllowed);
+        }
         Ok((endpoint, driver.transport(endpoint, &path, &context).await?))
     };
     let result = tokio::select! {biased;()=driver.cancel.cancelled()=>Err(DispatchError::NotAllowed),result=context.run("WireGuard outer UDP",setup)=>result};

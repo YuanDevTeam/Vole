@@ -849,6 +849,10 @@ Dialer/UpstreamPath，节点端点由 Core 代理 DNS 角色解析；旧会话�
 入站身份。真实握手完成才交付业务流，握手重试与保活使用官方定时器；一个 peer
 失败不会关闭其他 peer 或整个共享栈，后续新业务可重建失败会话，不重放旧业务。
 
+Apple TUN 在单一固定 IPv4 对端、直连、显式接口绑定且未开启节点私有 DNS 或端点刷新时，
+可复用字面 IPv4 业务目标的同源 HTTP 连接。复用身份取已完成 Noise 握手的同一个 UDP 载体代际。
+接口绑定发生变化时取消旧载体，后续流量仍使用同一个共享 TCP 栈。
+
 remote-dns-resolve 默认 false；只有 true 且 dns 非空时，业务域名使用节点私有 DNS，
 查询经过该 WireGuard 节点的内层 TCP/UDP。dns 支持 Core 的 UDP/TCP/DoT/DoH/DoQ/RCODE
 上游；fragment 中的出口 token（包括未定义的名称）不改变这个固定出口，键值参数仍按
