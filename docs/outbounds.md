@@ -593,6 +593,8 @@ pacer；这是混淆不是认证，错误密钥由 QUIC 拒绝，短包有界丢
 
 在业务 HTTP/MITM 中，仅字面IP、固定客户端TLS身份、无跳端口/Realm且物理直接UDP出口可证明固定的 Hysteria2 节点，才可保留同origin业务TCP/TLS连接。代理UDP链和动态身份仍走原单次路径。该资格不改变上述认证会话槽、拥塞/带宽、接收窗口、队列、定时器和Stop所有权；规则与脚本仍每HTTP请求执行，边界见[HTTP处理](http-processing.md)。
 
+Apple TUN 可复用已认证的固定 IPv4 直连 QUIC 槽位。适用配置显式指定正上下行带宽并协商出正发送速率，使用固定标准 TLS 验证，且未启用客户端证书、ECH、混淆、端口跳跃或 Realm。UDP socket 按既有 `IP_BOUND_IF` 绑定及读回后完成认证。同原站 HTTP 复用绑定到实际槽位代次，物理接口丢失或索引变化后永久撤销该代次的复用资格。
+
 ## TUIC v5
 
 固定 QUIC/TLS 1.3，复用官方 Quinn、rustls/ring 与共享受控数据报适配器。

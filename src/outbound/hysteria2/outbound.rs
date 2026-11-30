@@ -19,6 +19,7 @@ use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
     io,
+    net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -27,6 +28,15 @@ use tokio::{
     sync::{Mutex as AsyncMutex, watch},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+use crate::{
+    dispatch::{HttpTcpPlan, HttpTcpReuseKey},
+    outbound::connector::BoundHttpTcpPlan,
+    session::InboundKind,
+};
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A node owns its authenticated sessions and all their drivers. Individual
 /// streams never own a shared session's cancellation token.
@@ -48,8 +58,44 @@ struct Session {
     cancel: CancellationToken,
     udp_enabled: bool,
     datagrams: Arc<super::datagram::Registry>,
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    bound_http: Option<Arc<BoundHttpGeneration>>,
     #[cfg(feature = "interop-test")]
     bandwidth: Arc<super::bandwidth::Bandwidth>,
+}
+
+impl Session {
+    fn is_open(&self) -> bool {
+        !self.cancel.is_cancelled() && self.connection.close_reason().is_none()
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+struct BoundHttpGeneration {
+    binding: (SocketAddr, u32),
+    revoked: AtomicBool,
+}
+
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+impl BoundHttpGeneration {
+    fn authenticated(binding: Option<(SocketAddr, u32)>, rate: u64) -> Option<Arc<Self>> {
+        Some(Arc::new(Self {
+            binding: binding.filter(|_| rate > 0)?,
+            revoked: AtomicBool::new(false),
+        }))
+    }
+
+    fn recheck(&self, binding: Option<(SocketAddr, u32)>) -> bool {
+        if binding != Some(self.binding) {
+            self.revoked.store(true, Ordering::Release);
+            return false;
+        }
+        !self.revoked.load(Ordering::Acquire)
+    }
+
+    fn key(self: &Arc<Self>) -> HttpTcpReuseKey {
+        HttpTcpReuseKey::new(self.binding).with_generation(self.clone())
+    }
 }
 
 #[derive(Clone)]
@@ -81,8 +127,7 @@ impl Handshake {
             let state = ready.borrow_and_update().clone();
             match state {
                 Ready::Open(session) => {
-                    if session.cancel.is_cancelled() || session.connection.close_reason().is_some()
-                    {
+                    if !session.is_open() {
                         return Err(DispatchError::ConnectionRefused);
                     }
                     return Ok(session);
@@ -235,6 +280,46 @@ impl Hysteria2Outbound {
         })
     }
 
+    fn session_index(&self, source: SocketAddr) -> usize {
+        let mut hash = DefaultHasher::new();
+        source.hash(&mut hash);
+        (hash.finish() % self.current.len() as u64) as usize
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn bound_http_path(&self, inbound: InboundKind) -> Option<(UpstreamPath, (SocketAddr, u32))> {
+        if inbound != InboundKind::Tun
+            || !bound_http_profile(&self.config)
+            || !self.tls.permits_static_http_reuse()
+        {
+            return None;
+        }
+        self.upstream.bind_for_http_reuse(&self.server)
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn ready_bound_http(
+        &self,
+        source: SocketAddr,
+    ) -> Option<(Arc<Session>, Arc<BoundHttpGeneration>)> {
+        let session = {
+            let slot = self.current[self.session_index(source)].try_lock().ok()?;
+            let ready = slot.as_ref()?.ready.borrow();
+            let Ready::Open(session) = &*ready else {
+                return None;
+            };
+            session.clone()
+        };
+        let generation = session.bound_http.as_ref()?.clone();
+        let binding = self
+            .bound_http_path(InboundKind::Tun)
+            .map(|(_, binding)| binding);
+        if !generation.recheck(binding) || self.cancel.is_cancelled() || !session.is_open() {
+            return None;
+        }
+        Some((session, generation))
+    }
+
     async fn session(
         &self,
         datagram: DatagramSession,
@@ -244,9 +329,7 @@ impl Hysteria2Outbound {
             return Err(DispatchError::TimedOut);
         }
         let _waiter = observation::track(ResourceKind::Waiter);
-        let mut hash = DefaultHasher::new();
-        datagram.source.hash(&mut hash);
-        let index = (hash.finish() % self.current.len() as u64) as usize;
+        let index = self.session_index(datagram.source);
         tokio::select! {biased;
             () = self.cancel.cancelled() => Err(DispatchError::NotAllowed),
             result = context.run("Hysteria2 session", async {
@@ -299,6 +382,12 @@ impl Hysteria2Outbound {
             ready: receive,
         });
         let config = self.config.clone();
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        let (upstream, bound_http) = self.bound_http_path(datagram.inbound).map_or_else(
+            || (self.upstream.clone(), None),
+            |(upstream, binding)| (upstream, Some(binding)),
+        );
+        #[cfg(not(all(target_vendor = "apple", feature = "inbound-http", feature = "tun")))]
         let upstream = self.upstream.clone();
         let server = self.server.clone();
         let tls = self.tls.clone();
@@ -323,11 +412,26 @@ impl Hysteria2Outbound {
                 bandwidth,
                 receive_rate,
                 count as usize,
+                #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+                bound_http,
             )
             .await;
         }));
         Ok(handshake)
     }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+fn bound_http_profile(config: &Hysteria2OutboundConfig) -> bool {
+    config.up > 0
+        && config.down > 0
+        && config.hopping.is_none()
+        && config.realm.is_none()
+        && config.gecko.is_none()
+        && config.obfs_password.is_none()
+        && config.tls.identity.is_none()
+        && config.tls.ech.is_none()
+        && !config.tls.certificate.skip_cert_verify
 }
 
 #[async_trait]
@@ -339,6 +443,31 @@ impl OutboundConnector for Hysteria2Outbound {
             && self.config.realm.is_none()
             && self.tls.permits_static_http_reuse()
             && self.upstream.permits_static_direct_http_reuse(&self.server)
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn prepare_bound_http_tcp(
+        self: Arc<Self>,
+        session: StreamSession,
+        context: EstablishContext,
+    ) -> Option<Box<dyn HttpTcpPlan>> {
+        if session.inbound != InboundKind::Tun {
+            return None;
+        }
+        let (_, generation) = self.ready_bound_http(session.source)?;
+        let key = generation.key();
+        Some(Box::new(BoundHttpTcpPlan::new(key, move || async move {
+            let (shared, current) = self
+                .ready_bound_http(session.source)
+                .ok_or(DispatchError::NotAllowed)?;
+            if !Arc::ptr_eq(&current, &generation) {
+                return Err(DispatchError::NotAllowed);
+            }
+            let request = super::wire::tcp_request(&session.destination)?;
+            open_stream(&shared, session.destination, request, &context)
+                .await
+                .map(|connected| connected.io)
+        })))
     }
 
     async fn connect_stream(
@@ -354,19 +483,7 @@ impl OutboundConnector for Hysteria2Outbound {
                 context,
             )
             .await?;
-        tokio::select! {biased;
-            () = shared.cancel.cancelled() => Err(DispatchError::ConnectionRefused),
-            result = context.run_io("Hysteria2 TCP request", async {
-                let (mut send, recv) = shared.connection.open_bi().await.map_err(failure)?;
-                tokio::io::AsyncWriteExt::write_all(&mut send, &request).await?;
-                send.flush().await?;
-                let stream = super::stream::TcpStream::new(recv, send);
-                Ok(ConnectedStream {
-                    io: Box::new(OwnedStream::new(Box::new(stream), shared.cancel.child_token())),
-                    effective_peer: session.destination,
-                })
-            }) => result,
-        }
+        open_stream(&shared, session.destination, request, context).await
     }
 
     async fn open_datagram(
@@ -401,6 +518,27 @@ impl OutboundConnector for Hysteria2Outbound {
     }
 }
 
+async fn open_stream(
+    shared: &Session,
+    destination: Destination,
+    request: Vec<u8>,
+    context: &EstablishContext,
+) -> Result<ConnectedStream, DispatchError> {
+    tokio::select! {biased;
+        () = shared.cancel.cancelled() => Err(DispatchError::ConnectionRefused),
+        result = context.run_io("Hysteria2 TCP request", async {
+            let (mut send, recv) = shared.connection.open_bi().await.map_err(failure)?;
+            tokio::io::AsyncWriteExt::write_all(&mut send, &request).await?;
+            send.flush().await?;
+            let stream = super::stream::TcpStream::new(recv, send);
+            Ok(ConnectedStream {
+                io: Box::new(OwnedStream::new(Box::new(stream), shared.cancel.child_token())),
+                effective_peer: destination,
+            })
+        }) => result,
+    }
+}
+
 impl Drop for Hysteria2Outbound {
     fn drop(&mut self) {
         self.cancel.cancel();
@@ -421,6 +559,8 @@ async fn drive(
     bandwidth: Arc<super::bandwidth::Bandwidth>,
     receive_rate: u64,
     session_count: usize,
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    bound_http: Option<(SocketAddr, u32)>,
 ) {
     let runtime = Arc::new(OwnedRuntime::new(CancellationToken::new()));
     let mut endpoint = None;
@@ -453,6 +593,12 @@ async fn drive(
         let peer = path.peer;
         let mtu = path.mtu;
         paths = Some(path);
+        // The DIRECT transport opens its socket on the first send. The bound
+        // dialer verifies the interface before that first packet leaves.
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        if bound_http.is_some_and(|(expected, _)| expected != peer) {
+            return Err(DispatchError::NotAllowed);
+        }
         let mut limits = quinn::TransportConfig::default();
         quic::configure_receive_windows(
             &mut limits,
@@ -539,6 +685,11 @@ async fn drive(
             cancel: cancel.clone(),
             udp_enabled,
             datagrams: datagrams.clone(),
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            bound_http: BoundHttpGeneration::authenticated(
+                bound_http,
+                bandwidth.rate.load(Ordering::Relaxed),
+            ),
             #[cfg(feature = "interop-test")]
             bandwidth: bandwidth.clone(),
         });
@@ -580,6 +731,102 @@ async fn drive(
 
 fn failure(_: impl std::fmt::Display) -> io::Error {
     io::Error::other("Hysteria2 QUIC exchange failed")
+}
+
+#[cfg(all(
+    test,
+    target_vendor = "apple",
+    feature = "inbound-http",
+    feature = "tun"
+))]
+mod bound_http_memory_tests {
+    use super::*;
+    use crate::{
+        config::{Config, EgressOptions, ProxyProtocol, TlsIdentityPem},
+        dialer::Dialer,
+    };
+
+    fn config(fields: &str) -> Hysteria2OutboundConfig {
+        let config = Config::parse_yaml(
+            format!(
+                "proxies:\n  - name: synthetic\n    type: hysteria2\n    server: 192.0.2.10\n    port: 443\n    password: synthetic\n{fields}"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let ProxyProtocol::Hysteria2(config) = &config.proxies[0].protocol else {
+            panic!("Hysteria2 fixture configuration")
+        };
+        config.as_ref().clone()
+    }
+
+    #[test]
+    fn apple_bound_brutal_http_requires_exact_path_and_profile() {
+        let bandwidth = "    up: 2000\n    down: 2000\n";
+        assert!(!bound_http_profile(&config("")));
+        for fields in [
+            "    ports: '443,8443'\n",
+            "    obfs: salamander\n    obfs-password: synthetic\n",
+            "    obfs: gecko\n    obfs-password: synthetic\n",
+            "    realm-opts: {enable: true, server-url: 'http://realm.invalid', realm-id: synthetic, stun-servers: ['192.0.2.30:3478']}\n",
+            "    ech-opts: {enable: true}\n",
+            "    skip-cert-verify: true\n",
+        ] {
+            assert!(!bound_http_profile(&config(&format!(
+                "{bandwidth}{fields}"
+            ))));
+        }
+        let positive = config(bandwidth);
+        let mut mtls = positive.clone();
+        mtls.tls.identity = Some(TlsIdentityPem {
+            certificate: String::new(),
+            private_key: String::new(),
+            origin: None,
+        });
+        assert!(!bound_http_profile(&mtls));
+
+        let dialer = Dialer::default().with_egress(&EgressOptions {
+            interface: Some("lo0".into()),
+            ..Default::default()
+        });
+        let direct = UpstreamPath::LazyDirect {
+            dialer: dialer.clone(),
+        };
+        let outbound = Hysteria2Outbound::new_with_path(&positive, direct.clone()).unwrap();
+        assert!(outbound.bound_http_path(InboundKind::Tun).is_some());
+        assert!(outbound.bound_http_path(InboundKind::Socks5).is_none());
+        assert!(
+            outbound
+                .ready_bound_http("198.18.0.2:40000".parse().unwrap())
+                .is_none()
+        );
+        let mut domain = positive;
+        domain.address = "quic.invalid".into();
+        let domain = Hysteria2Outbound::new_with_path(&domain, direct).unwrap();
+        assert!(domain.bound_http_path(InboundKind::Tun).is_none());
+        dialer.begin_shutdown();
+        assert!(outbound.bound_http_path(InboundKind::Tun).is_none());
+    }
+
+    #[test]
+    fn apple_bound_brutal_http_uses_revocable_authenticated_generations() {
+        let peer = "192.0.2.10:443".parse().unwrap();
+        let binding = Some((peer, 7));
+        assert!(BoundHttpGeneration::authenticated(None, 1).is_none());
+        assert!(BoundHttpGeneration::authenticated(binding, 0).is_none());
+
+        let first = BoundHttpGeneration::authenticated(binding, 1).unwrap();
+        let replacement = BoundHttpGeneration::authenticated(binding, 1).unwrap();
+        assert!(first.key().same(&first.key()));
+        assert!(!first.key().same(&replacement.key()));
+
+        assert!(first.recheck(binding));
+        assert!(!first.recheck(Some((peer, 8))));
+        assert!(!first.recheck(binding));
+        assert!(replacement.recheck(binding));
+        assert!(!replacement.recheck(None));
+        assert!(!replacement.recheck(binding));
+    }
 }
 
 #[cfg(test)]
