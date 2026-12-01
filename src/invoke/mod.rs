@@ -1918,6 +1918,7 @@ fn run_engine(
             tracing::error!(
                 instance_id,
                 error_kind = ?error.kind(),
+                os_error = ?error.raw_os_error(),
                 "Vole runtime engine failed"
             );
         }

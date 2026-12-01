@@ -73,6 +73,8 @@ OPTIONS 携带 Origin 和非空 `Access-Control-Request-Method` 时为预检，�
 
 HTTP/HTTPS/Unix 合计最多 8 条活动连接。普通 H1 每连接处理一个请求后关闭，WebSocket 升级后保持当前订阅；H2 每连接最多 8 条并发请求，超出准入复位 stream，接收窗口每流 1 KiB、连接 8 KiB，发送缓冲每流 16 KiB。头部上限 32 KiB/100 字段，H2 target 上限 8 KiB，组选择与 PATCH body 上限 1 KiB，内联配置 PUT body 上限 8 MiB，物理 DNS 更新 body 上限 64 KiB。握手、H1 读头、body 与写响应各有 5 秒期限。停止取消活动请求与订阅、关闭协议 driver，并等待所有 H2 请求、文件候选读取及已接收的物理 DNS 更新完成。
 
+系统因文件描述符耗尽而拒绝接受新连接时，该监听器每隔 100 毫秒重试，已有请求和会话继续运行。恢复后可再次接收请求；停止可随时取消等待。首次拒绝记录监听器和系统错误码。其他监听错误仍按运行时故障处理。
+
 ## Bearer 鉴权
 
 配置非空 `secret` 后，除上述 CORS 预检外每个请求都必须携带：

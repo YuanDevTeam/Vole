@@ -1,15 +1,88 @@
 //! Shared client-proxy binding policy. All sockets are owned before serving.
 use std::{
+    future::Future,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
 };
 
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
 #[cfg(feature = "inbound-socks5")]
 use tokio::net::UdpSocket;
+use tokio::time::{Instant, sleep_until};
 
 use crate::config::ProxyAccess;
+
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Retains the retry deadline when another select branch wins during accept.
+pub(crate) struct AcceptRetry {
+    listener: &'static str,
+    retry_at: Option<Instant>,
+}
+
+impl AcceptRetry {
+    pub(crate) fn new(listener: &'static str) -> Self {
+        Self {
+            listener,
+            retry_at: None,
+        }
+    }
+
+    pub(crate) async fn accept<T, F>(&mut self, mut accept: impl FnMut() -> F) -> io::Result<T>
+    where
+        F: Future<Output = io::Result<T>>,
+    {
+        loop {
+            if let Some(deadline) = self.retry_at {
+                sleep_until(deadline).await;
+            }
+            match accept().await {
+                Ok(accepted) => {
+                    self.retry_at = None;
+                    return Ok(accepted);
+                }
+                Err(error) if is_fd_exhaustion(&error) => {
+                    if self.retry_at.is_none() {
+                        tracing::warn!(
+                            listener = self.listener,
+                            os_error = ?error.raw_os_error(),
+                            "Socket accept deferred because file descriptors are exhausted"
+                        );
+                    }
+                    self.retry_at = Some(Instant::now() + ACCEPT_RETRY_DELAY);
+                }
+                Err(error) => {
+                    tracing::error!(
+                        listener = self.listener,
+                        error_kind = ?error.kind(),
+                        os_error = ?error.raw_os_error(),
+                        "Socket accept failed"
+                    );
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+fn is_fd_exhaustion(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+    }
+    #[cfg(windows)]
+    {
+        const WSAEMFILE: i32 = 10024;
+        error.raw_os_error() == Some(WSAEMFILE)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = error;
+        false
+    }
+}
 
 pub(crate) fn bind_tcp(address: SocketAddr) -> io::Result<TcpListener> {
     let socket = Socket::new(
@@ -99,6 +172,47 @@ pub(crate) fn address_family_unavailable(error: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn accepts_again_after_descriptor_pressure_without_resetting_the_delay() {
+        for errno in [libc::EMFILE, libc::ENFILE] {
+            let mut retry = AcceptRetry::new("test listener");
+            let attempts = std::cell::Cell::new(0);
+            let accept = || {
+                let attempt = attempts.get();
+                attempts.set(attempt + 1);
+                std::future::ready(if attempt == 0 {
+                    Err(io::Error::from_raw_os_error(errno))
+                } else {
+                    Ok(())
+                })
+            };
+            let start = Instant::now();
+            {
+                let pending = retry.accept(accept);
+                tokio::pin!(pending);
+                assert!(futures_util::poll!(&mut pending).is_pending());
+            }
+            assert_eq!(attempts.get(), 1);
+            retry.accept(accept).await.unwrap();
+            assert_eq!(attempts.get(), 2);
+            assert!(start.elapsed() >= ACCEPT_RETRY_DELAY);
+            assert!(retry.retry_at.is_none());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn returns_permanent_accept_errors_without_retrying() {
+        let mut retry = AcceptRetry::new("test listener");
+        let start = Instant::now();
+        let error = retry
+            .accept(|| std::future::ready(Err::<(), _>(io::ErrorKind::PermissionDenied.into())))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
 
     #[cfg(feature = "inbound-socks5")]
     #[tokio::test]

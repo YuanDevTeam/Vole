@@ -16,7 +16,7 @@ use crate::{
 
 use super::{
     http::{HttpServerConfig, handle_connection_with_deadline},
-    listen::{bind_proxy_tcp, bind_udp},
+    listen::{AcceptRetry, bind_proxy_tcp, bind_udp},
     socks5::{Socks5Handler, UDP_CLEANUP_INTERVAL},
 };
 
@@ -70,11 +70,17 @@ impl MixedServer {
         self.listeners.iter().map(TcpListener::local_addr).collect()
     }
 
-    async fn accept(&self) -> io::Result<(usize, TcpStream, SocketAddr)> {
+    async fn accept(
+        &self,
+        [first, second]: &mut [AcceptRetry; 2],
+    ) -> io::Result<(usize, TcpStream, SocketAddr)> {
         let (index, accepted) = match self.listeners.as_slice() {
-            [one] => (0, one.accept().await),
-            [v4, v6] => {
-                tokio::select! { result = v4.accept() => (0, result), result = v6.accept() => (1, result) }
+            [one] => (0, first.accept(|| one.accept()).await),
+            [one, two] => {
+                tokio::select! {
+                    result = first.accept(|| one.accept()) => (0, result),
+                    result = second.accept(|| two.accept()) => (1, result),
+                }
             }
             _ => unreachable!("one or two listener families"),
         };
@@ -92,6 +98,10 @@ impl MixedServer {
             }));
         }
         let mut connections = JoinSet::new();
+        let mut retries = [
+            AcceptRetry::new("mixed TCP listener 0"),
+            AcceptRetry::new("mixed TCP listener 1"),
+        ];
         let mut cleanup = interval_at(Instant::now() + UDP_CLEANUP_INTERVAL, UDP_CLEANUP_INTERVAL);
         cleanup.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let result = loop {
@@ -104,7 +114,7 @@ impl MixedServer {
                 },
                 joined = connections.join_next(), if !connections.is_empty() => { let _ = joined; },
                 _ = cleanup.tick() => self.socks.cleanup(Instant::now()),
-                accepted = self.accept() => {
+                accepted = self.accept(&mut retries) => {
                     let (index, stream, peer) = match accepted {
                         Ok(value) => value,
                         Err(error) => break Err(error),

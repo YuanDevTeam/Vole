@@ -27,6 +27,7 @@ use tokio::{io::AsyncWriteExt, net::TcpStream};
 use crate::{
     config::{ExternalControllerConfig, validate_route_target_name},
     dns::source::{DnsNetworkUpdate, MAX_METADATA_BYTES, NetworkSources},
+    inbound::listen::AcceptRetry,
     routing::{ProxyGroupError, ProxyGroupState, ProxyGroups},
     traffic::TunTrafficStats,
 };
@@ -184,28 +185,6 @@ impl RuntimeController {
             .local_addr()
     }
 
-    async fn accept(&self) -> io::Result<AcceptedController> {
-        let network = async {
-            tokio::select! {
-                accepted = async { self.listener.as_ref().unwrap().accept().await }, if self.listener.is_some() => {
-                    accepted.and_then(|(stream, _)| mark_accepted_tcp(stream, self.routing_mark)).map(AcceptedController::Http)
-                }
-                accepted = async { self.tls_listener.as_ref().unwrap().accept().await }, if self.tls_listener.is_some() => {
-                    accepted.and_then(|(stream, _)| mark_accepted_tcp(stream, self.routing_mark)).map(AcceptedController::Tls)
-                }
-                else => std::future::pending().await,
-            }
-        };
-        #[cfg(target_os = "linux")]
-        if let Some(listener) = &self.unix_listener {
-            return tokio::select! {
-                result = network => result,
-                result = listener.accept() => result.map(AcceptedController::Unix),
-            };
-        }
-        network.await
-    }
-
     pub(crate) async fn serve(self, cancellation: CancellationToken) -> io::Result<()> {
         let watcher = self
             .tls
@@ -216,14 +195,39 @@ impl RuntimeController {
                 let child = cancellation.clone();
                 tokio::spawn(crate::resources::observation::task(tls.watch(child)))
             });
+        let mut http_retry = AcceptRetry::new("controller HTTP");
+        let mut tls_retry = AcceptRetry::new("controller HTTPS");
+        #[cfg(target_os = "linux")]
+        let mut unix_retry = AcceptRetry::new("controller Unix");
         let mut tasks = JoinSet::new();
         let result = loop {
+            let accept = async {
+                let unix = async {
+                    #[cfg(target_os = "linux")]
+                    if let Some(listener) = &self.unix_listener {
+                        return unix_retry
+                            .accept(|| listener.accept())
+                            .await
+                            .map(AcceptedController::Unix);
+                    }
+                    std::future::pending().await
+                };
+                tokio::select! {
+                    accepted = async { http_retry.accept(|| self.listener.as_ref().unwrap().accept()).await }, if self.listener.is_some() => {
+                        accepted.and_then(|(stream, _)| mark_accepted_tcp(stream, self.routing_mark)).map(AcceptedController::Http)
+                    }
+                    accepted = async { tls_retry.accept(|| self.tls_listener.as_ref().unwrap().accept()).await }, if self.tls_listener.is_some() => {
+                        accepted.and_then(|(stream, _)| mark_accepted_tcp(stream, self.routing_mark)).map(AcceptedController::Tls)
+                    }
+                    accepted = unix => accepted,
+                }
+            };
             tokio::select! { biased;
                 () = cancellation.cancelled() => break Ok(()),
                 joined = tasks.join_next(), if !tasks.is_empty() => {
                     if let Some(Err(error)) = joined { break Err(io::Error::other(error)); }
                 }
-                accepted = self.accept(), if tasks.len() < MAX_CONTROLLER_CONNECTIONS => {
+                accepted = accept, if tasks.len() < MAX_CONTROLLER_CONNECTIONS => {
                     let accepted = match accepted { Ok(value) => value, Err(error) => break Err(error) };
                     let context = self.context.clone(); let child = cancellation.clone();
                     #[cfg(target_os = "linux")]
