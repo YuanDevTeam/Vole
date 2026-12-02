@@ -602,6 +602,17 @@ pub trait OutboundConnector: Send + Sync {
         self.permits_http_tcp_reuse()
     }
 
+    /// Prepares a route leaf's interface-bound TCP path without opening a socket.
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[doc(hidden)]
+    fn prepare_bound_http_tcp(
+        self: Arc<Self>,
+        _session: StreamSession,
+        _context: EstablishContext,
+    ) -> Option<Box<dyn crate::dispatch::HttpTcpPlan>> {
+        None
+    }
+
     async fn connect_stream(
         &self,
         session: StreamSession,
@@ -1137,6 +1148,19 @@ impl OutboundConnector for IpVersionConnector {
             && self.inner.permits_http_tcp_reuse_as_route_leaf()
     }
 
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn prepare_bound_http_tcp(
+        self: Arc<Self>,
+        session: StreamSession,
+        mut context: EstablishContext,
+    ) -> Option<Box<dyn crate::dispatch::HttpTcpPlan>> {
+        if self.version != crate::config::IpVersion::Dual {
+            return None;
+        }
+        context.resolution = context.resolution.with_ip_version(self.version);
+        self.inner.clone().prepare_bound_http_tcp(session, context)
+    }
+
     async fn connect_stream(
         &self,
         session: StreamSession,
@@ -1264,6 +1288,18 @@ impl Dispatcher for ConnectorDispatcher {
         {
             self.inner.permits_http_tcp_reuse()
         }
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    async fn prepare_http_tcp(
+        &self,
+        session: StreamSession,
+    ) -> Result<Option<Box<dyn crate::dispatch::HttpTcpPlan>>, DispatchError> {
+        if session.inbound != crate::session::InboundKind::Tun {
+            return Ok(None);
+        }
+        let context = self.context(session.source, &session.metadata);
+        Ok(self.inner.clone().prepare_bound_http_tcp(session, context))
     }
 
     fn supports_udp(&self) -> bool {

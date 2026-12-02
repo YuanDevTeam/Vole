@@ -822,24 +822,26 @@ impl Dispatcher for RoutingDispatcher {
         } else {
             selected.as_ref().is_some_and(|s| !s.direct)
         };
-        #[cfg(target_vendor = "apple")]
-        let bound_direct = if direct && stable_route && !static_connector {
-            let mut physical = session.clone();
-            physical.destination = decision.destination.clone();
-            physical.sniffed_domain = None;
+        #[cfg(all(target_vendor = "apple", feature = "tun"))]
+        let bound_leaf = if stable_route && !static_connector {
+            let leaf_session = StreamSession {
+                destination: decision.destination.clone(),
+                sniffed_domain: None,
+                ..session.clone()
+            };
             connector
-                .prepare_http_tcp(physical)
+                .prepare_http_tcp(leaf_session)
                 .await?
                 .filter(|plan| plan.reuse_key().is_some())
         } else {
             None
         };
-        #[cfg(target_vendor = "apple")]
-        let physical_binding = bound_direct
+        #[cfg(all(target_vendor = "apple", feature = "tun"))]
+        let physical_binding = bound_leaf
             .as_ref()
             .and_then(|plan| plan.reuse_key())
             .cloned();
-        #[cfg(target_vendor = "apple")]
+        #[cfg(all(target_vendor = "apple", feature = "tun"))]
         let static_connector = static_connector || physical_binding.is_some();
         let key = if static_connector && stable_route {
             Some(crate::dispatch::HttpTcpReuseKey::new(HttpRouteIdentity {
@@ -854,7 +856,7 @@ impl Dispatcher for RoutingDispatcher {
                 process: decision.process.clone(),
                 dns_mode: decision.dns_mode,
                 chain: selected.as_ref().map_or_else(Vec::new, |s| s.chain.clone()),
-                #[cfg(target_vendor = "apple")]
+                #[cfg(all(target_vendor = "apple", feature = "tun"))]
                 physical_binding,
             }))
         } else {
@@ -868,8 +870,8 @@ impl Dispatcher for RoutingDispatcher {
             key,
             trace,
             traced,
-            #[cfg(target_vendor = "apple")]
-            bound_direct,
+            #[cfg(all(target_vendor = "apple", feature = "tun"))]
+            bound_leaf,
         })))
     }
 
@@ -951,13 +953,13 @@ struct HttpRouteIdentity {
     process: crate::process::Identity,
     dns_mode: &'static str,
     chain: Vec<String>,
-    #[cfg(target_vendor = "apple")]
+    #[cfg(all(target_vendor = "apple", feature = "tun"))]
     physical_binding: Option<crate::dispatch::HttpTcpReuseKey>,
 }
 #[cfg(feature = "inbound-http")]
 impl PartialEq for HttpRouteIdentity {
     fn eq(&self, other: &Self) -> bool {
-        #[cfg(target_vendor = "apple")]
+        #[cfg(all(target_vendor = "apple", feature = "tun"))]
         match (&self.physical_binding, &other.physical_binding) {
             (None, None) => {}
             (Some(left), Some(right)) if left.same(right) => {}
@@ -987,8 +989,8 @@ struct RoutingHttpTcpPlan {
     key: Option<crate::dispatch::HttpTcpReuseKey>,
     trace: Vec<&'static str>,
     traced: bool,
-    #[cfg(target_vendor = "apple")]
-    bound_direct: Option<Box<dyn crate::dispatch::HttpTcpPlan>>,
+    #[cfg(all(target_vendor = "apple", feature = "tun"))]
+    bound_leaf: Option<Box<dyn crate::dispatch::HttpTcpPlan>>,
 }
 #[cfg(feature = "inbound-http")]
 #[async_trait]
@@ -1004,16 +1006,16 @@ impl crate::dispatch::HttpTcpPlan for RoutingHttpTcpPlan {
             selected,
             trace,
             traced,
-            #[cfg(target_vendor = "apple")]
-            bound_direct,
+            #[cfg(all(target_vendor = "apple", feature = "tun"))]
+            bound_leaf,
             ..
         } = *self;
         let connect = router.connect_tcp_decision(
             session,
             decision,
             selected,
-            #[cfg(target_vendor = "apple")]
-            bound_direct,
+            #[cfg(all(target_vendor = "apple", feature = "tun"))]
+            bound_leaf,
         );
         if traced {
             crate::dns::trace::capture(async {
@@ -1074,7 +1076,7 @@ impl RoutingDispatcher {
             session,
             decision,
             resolved_target,
-            #[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
             None,
         )
         .await
@@ -1107,9 +1109,8 @@ impl RoutingDispatcher {
         mut session: StreamSession,
         decision: RouteDecision,
         resolved_target: Option<ResolvedProxyGroupLeaf>,
-        #[cfg(all(feature = "inbound-http", target_vendor = "apple"))] bound_direct: Option<
-            Box<dyn crate::dispatch::HttpTcpPlan>,
-        >,
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        bound_leaf: Option<Box<dyn crate::dispatch::HttpTcpPlan>>,
     ) -> Result<BoxStream, DispatchError> {
         let chain = resolved_target
             .as_ref()
@@ -1126,9 +1127,8 @@ impl RoutingDispatcher {
         let setup = async {
             let direct = decision.action == RuleAction::Direct
                 || resolved_target.as_ref().is_some_and(|target| target.direct);
-            #[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
-            if let Some(plan) = bound_direct {
-                debug_assert!(direct);
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            if let Some(plan) = bound_leaf {
                 let result = plan.connect().await;
                 if let Some(target) = &resolved_target {
                     target.report(&result);

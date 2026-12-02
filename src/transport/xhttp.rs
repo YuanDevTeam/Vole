@@ -623,6 +623,22 @@ impl XHttpClient {
         !self.owner.cancellation.is_cancelled()
     }
 
+    /// Only an exclusive carrier can be opened with the plan's frozen socket
+    /// binding. A shared carrier may already have been opened by another path.
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "outbound-vless",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    pub(crate) fn permits_bound_http_reuse(&self) -> bool {
+        self.mode == XHttpMode::StreamOne
+            && self.http_version == crate::config::XHttpVersion::Http2
+            && self.reuse.is_none()
+            && !self.uses_active_h2_reuse()
+            && self.is_http_reuse_owner_open()
+    }
+
     #[cfg(feature = "interop-test")]
     pub(crate) fn quic_pings(&self) -> Vec<u64> {
         self.pool.quic_pings()

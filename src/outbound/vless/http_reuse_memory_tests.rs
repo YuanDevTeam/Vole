@@ -123,6 +123,108 @@ fn static_plain_mptcp_reuse_stays_at_the_routed_vless_leaf() {
     assert!(!bare.permits_http_tcp_reuse_as_route_leaf());
 }
 
+#[cfg(all(target_vendor = "apple", feature = "tun"))]
+#[tokio::test]
+async fn apple_bound_vless_reuse_stays_at_the_routed_leaf() {
+    use crate::{
+        outbound::connector::{ConnectorDispatcher, IpVersionConnector},
+        session::InboundKind,
+    };
+
+    let dialer = Dialer::default().with_egress(&crate::config::EgressOptions {
+        interface: Some("lo0".into()),
+        ..Default::default()
+    });
+    let raw = xhttp(true, "h2", "stream-one");
+    let lazy_path = UpstreamPath::LazyDirect {
+        dialer: dialer.clone(),
+    };
+    let leaf = Arc::new(node(raw.clone(), lazy_path.clone()));
+    let dispatcher = |inner: Arc<dyn OutboundConnector>, version| {
+        ConnectorDispatcher::new(Arc::new(IpVersionConnector { inner, version }))
+    };
+    let target = StreamSession {
+        inbound: InboundKind::Tun,
+        source: "198.18.0.2:31000".parse().unwrap(),
+        destination: Destination::Ip("192.0.2.20:443".parse().unwrap()),
+        metadata: crate::session::InboundMetadata::new(443),
+        sniffed_domain: None,
+    };
+    let dual = dispatcher(leaf.clone(), IpVersion::Dual);
+    let first = dual
+        .prepare_http_tcp(target.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = dual
+        .prepare_http_tcp(target.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.reuse_key().unwrap().same(second.reuse_key().unwrap()));
+    assert!(!capable(&leaf));
+    assert_eq!(leaf.tasks.len(), 0);
+    assert!(
+        dispatcher(leaf.clone(), IpVersion::Ipv4)
+            .prepare_http_tcp(target.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let direct = dispatcher(
+        Arc::new(node(raw.clone(), path(dialer.clone()))),
+        IpVersion::Dual,
+    );
+    assert!(
+        direct
+            .prepare_http_tcp(target.clone())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let plain = Arc::new(node(base(), lazy_path.clone()));
+    let plain_route = dispatcher(plain.clone(), IpVersion::Dual);
+    assert!(
+        plain_route
+            .prepare_http_tcp(target.clone())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(!capable(&plain));
+    plain.begin_shutdown();
+    assert!(
+        plain_route
+            .prepare_http_tcp(target.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let mut explicit_pool = raw.clone();
+    explicit_pool["xhttp-opts"]["reuse-settings"] = json!({"max-concurrency":"4"});
+    let mut named_peer = raw.clone();
+    named_peer["server"] = json!("proxy.invalid");
+    for (config, upstream) in [
+        (xhttp(false, "h2", "stream-one"), lazy_path.clone()),
+        (xhttp(true, "h2", "packet-up"), lazy_path.clone()),
+        (explicit_pool, lazy_path.clone()),
+        (named_peer, lazy_path),
+        (raw.clone(), UpstreamPath::proxy(Arc::new(Unknown))),
+    ] {
+        assert!(
+            dispatcher(Arc::new(node(config, upstream)), IpVersion::Dual)
+                .prepare_http_tcp(target.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    leaf.begin_shutdown();
+    assert!(dual.prepare_http_tcp(target).await.unwrap().is_none());
+}
+
 struct Unknown;
 #[async_trait]
 impl OutboundConnector for Unknown {
