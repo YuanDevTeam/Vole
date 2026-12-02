@@ -38,7 +38,7 @@ cargo test --locked --features invoke --lib invoke::tests::update_dns_network
 cargo test --locked --features cli --bin vole cli::tests::
 ```
 
-覆盖配置准入、GeoData、选择与缓存、资源回收、Controller 内存传输和 Invoke 边界。全量 `invoke::tests::` 含监听用例，宿主执行应使用明确的过滤器。集成范围见[配置与资源](../docs/http-processing.md#配置与资源)及 [Invoke API](../docs/invoke-api.md)。
+覆盖配置准入、GeoData、选择与缓存、资源回收、Controller 内存传输和 Invoke 边界。全量 `invoke::tests::` 含监听用例，宿主执行应使用明确的过滤器。集成范围见[HTTP 会话边界](../docs/http-processing.md#会话边界)及 [Invoke API](../docs/invoke-api.md)。
 
 CLI 启动 DNS 快照参数和 Linux 文件校验使用以下定向检查：
 
@@ -88,7 +88,7 @@ cargo test --locked --features invoke --lib shared_collector
 cargo test --locked --features invoke --lib outbound::connector::http_reuse_memory_tests::
 cargo test --locked --features invoke --lib invoke::http::tests::
 cargo test --locked --features invoke --lib invoke::http::evaluation::tests::
-cargo test --locked --features invoke --lib invoke::tests::p0_managed_plugin_validation
+cargo test --locked --features invoke --lib invoke::tests::managed_plugin_validation
 cargo test --locked --features invoke,http-diagnostics --lib invoke::tests::http_diagnostics_
 ```
 

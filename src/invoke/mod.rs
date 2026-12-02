@@ -3654,12 +3654,12 @@ rules:
     }
 
     #[test]
-    fn p0_managed_plugin_validation_shares_the_raw_document_and_checks_its_digest() {
+    fn managed_plugin_validation_shares_the_raw_document_and_checks_its_digest() {
         use sha2::{Digest, Sha256};
         let yaml = "# preserve this original document\nname: Test plugin\nparameters: {flag: {type: boolean, default: true}}\ntargets: [{origins: ['https://*.cdn.example.com:8443'], rules: [{id: sample, request: {respond: {status: 204}}}]}]\n";
         let mut payload = json!({
             "configYaml": "rules: ['MATCH,DIRECT']",
-            "httpPlugins":[{"id":"example-p0","yaml":yaml,
+            "httpPlugins":[{"id":"managed-example","yaml":yaml,
                 "digest":Sha256::digest(yaml.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
                 "parameters":{"flag":false}, "permissions": {}}]
         });

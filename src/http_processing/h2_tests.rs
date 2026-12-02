@@ -563,12 +563,12 @@ enum OriginMode {
     },
     Rewrite,
     #[cfg(all(feature = "invoke", target_vendor = "apple"))]
-    P1(P1Case),
+    BodyScript(BodyScriptCase),
 }
 
 #[cfg(all(feature = "invoke", target_vendor = "apple"))]
 #[derive(Clone, Copy)]
-struct P1Case {
+struct BodyScriptCase {
     path: &'static str,
     media: &'static str,
     original: &'static [u8],
@@ -578,20 +578,20 @@ struct P1Case {
 
 #[cfg(all(feature = "invoke", target_vendor = "apple"))]
 #[tokio::test]
-async fn p1_same_yaml_matches_offline_h1_and_h2() {
+async fn body_and_scripts_match_offline_h1_and_h2() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use serde_json::{Value, json};
 
-    let yaml = include_str!("p1_memory_fixture.yaml");
+    let yaml = include_str!("body_script_parity.yaml");
     for case in [
-        P1Case {
+        BodyScriptCase {
             path: "/filter",
             media: "application/json",
             original: br#"{"data":{"bottomBarControl":{"tabs":[{"tabType":"home"},{"tabType":"keep","weight":1.2000},{"tabType":"mall"},{"future":17}]}}}"#,
             changed: br#"{"data":{"bottomBarControl":{"tabs":[{"tabType":"keep","weight":1.2000},{"future":17}]}}}"#,
             witness: "json",
         },
-        P1Case {
+        BodyScriptCase {
             path: "/protobuf",
             media: "application/protobuf",
             original: &[0x3a, 2, 0xff, 0, 0x4a, 8, 0x90, 1, 1, 8, 0x96, 1, 8, 2],
@@ -599,7 +599,7 @@ async fn p1_same_yaml_matches_offline_h1_and_h2() {
             witness: "protobuf",
         },
     ] {
-        let url = format!("https://a.test{}?probe=p1+ok", case.path);
+        let url = format!("https://a.test{}?probe=rewrite+ok", case.path);
         let input = json!({
             "method":"testHttp",
             "payload": {
@@ -619,10 +619,10 @@ async fn p1_same_yaml_matches_offline_h1_and_h2() {
         assert_eq!(stage["bodyOutcome"], "changed", "{stage}");
         let offline_body = STANDARD.decode(stage["bodyBase64"].as_str().unwrap()).unwrap();
         assert_eq!(offline_body, case.changed);
-        assert!(stage["headers"].as_array().unwrap().contains(&json!(["x-p1",case.witness])));
+        assert!(stage["headers"].as_array().unwrap().contains(&json!(["x-body-rewrite",case.witness])));
 
         let (context, origin) =
-            prepared_origin_rules(true, false, false, OriginMode::P1(case), yaml);
+            prepared_origin_rules(true, false, false, OriginMode::BodyScript(case), yaml);
         let h2 = script_memory_response(
             context,
             Request::builder().uri(&url).body(()).unwrap(),
@@ -631,13 +631,13 @@ async fn p1_same_yaml_matches_offline_h1_and_h2() {
         .await;
         assert_eq!(h2.status(), StatusCode::OK);
         assert_eq!(h2.body(), &offline_body);
-        assert_eq!(h2.headers()["x-p1"], case.witness);
+        assert_eq!(h2.headers()["x-body-rewrite"], case.witness);
         assert_eq!(h2.headers()["alt-svc"], "h2=\":444\"");
         assert_eq!(h2.headers()["content-length"], case.changed.len().to_string());
         origin.join().await;
 
         let (context, origin) =
-            prepared_origin_rules(false, false, false, OriginMode::P1(case), yaml);
+            prepared_origin_rules(false, false, false, OriginMode::BodyScript(case), yaml);
         let (mut client, mut server) = tokio::io::duplex(8192);
         let worker = tokio::spawn(async move {
             context
@@ -646,7 +646,7 @@ async fn p1_same_yaml_matches_offline_h1_and_h2() {
                 .unwrap();
         });
         let request = format!(
-            "GET {}?probe=p1+ok HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n",
+            "GET {}?probe=rewrite+ok HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n",
             case.path
         );
         client.write_all(request.as_bytes()).await.unwrap();
@@ -657,7 +657,7 @@ async fn p1_same_yaml_matches_offline_h1_and_h2() {
         let end = h1.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap();
         let head = std::str::from_utf8(&h1[..end + 2]).unwrap().to_ascii_lowercase();
         assert!(head.starts_with("http/1.1 200 "));
-        assert!(head.contains(&format!("x-p1: {}\r\n", case.witness)));
+        assert!(head.contains(&format!("x-body-rewrite: {}\r\n", case.witness)));
         assert!(head.contains("alt-svc: h2=\":444\"\r\n"));
         assert!(head.contains(&format!("content-length: {}\r\n", case.changed.len())));
         assert_eq!(&h1[end + 4..], offline_body);
@@ -724,9 +724,9 @@ impl Dispatcher for Origin {
                 let (request, mut response) = connection.accept().await.unwrap().unwrap();
                 let exchange = async move {
                     #[cfg(all(feature = "invoke", target_vendor = "apple"))]
-                    if let OriginMode::P1(case) = mode {
+                    if let OriginMode::BodyScript(case) = mode {
                         assert_eq!(request.uri().path(), case.path);
-                        assert_eq!(request.headers()["x-p1-query"], "p1 ok");
+                        assert_eq!(request.headers()["x-probe-query"], "rewrite ok");
                         let out = Response::builder()
                             .header("content-type", case.media)
                             .header("content-length", case.original.len())
@@ -849,11 +849,17 @@ impl Dispatcher for Origin {
                 }
                 let head = String::from_utf8(head).unwrap();
                 #[cfg(all(feature = "invoke", target_vendor = "apple"))]
-                if let OriginMode::P1(case) = mode {
+                if let OriginMode::BodyScript(case) = mode {
                     assert!(
-                        head.starts_with(&format!("GET {}?probe=p1+ok HTTP/1.1\r\n", case.path))
+                        head.starts_with(&format!(
+                            "GET {}?probe=rewrite+ok HTTP/1.1\r\n",
+                            case.path
+                        ))
                     );
-                    assert!(head.to_ascii_lowercase().contains("x-p1-query: p1 ok\r\n"));
+                    assert!(
+                        head.to_ascii_lowercase()
+                            .contains("x-probe-query: rewrite ok\r\n")
+                    );
                     tls.write_all(format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nAlt-Svc: h3=\":443\", h2=\":444\"\r\nConnection: close\r\n\r\n",
                         case.media, case.original.len()

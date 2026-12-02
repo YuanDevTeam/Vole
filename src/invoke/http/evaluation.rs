@@ -741,7 +741,7 @@ mod tests {
 
     #[cfg(target_vendor = "apple")]
     #[test]
-    fn p1_terminal_script_skips_response_sample_validation_and_later_scripts() {
+    fn terminal_script_skips_response_sample_validation_and_later_scripts() {
         let yaml = r#"
 targets:
   - origins: [http://old.example]
@@ -779,7 +779,7 @@ targets:
 
     #[cfg(target_vendor = "apple")]
     #[test]
-    fn p1_offline_keeps_successful_stages_and_distinguishes_missing_body() {
+    fn offline_keeps_successful_stages_and_distinguishes_missing_body() {
         let yaml = r#"
 targets:
   - origins: [http://old.example]
@@ -848,7 +848,7 @@ targets:
     }
 
     #[test]
-    fn p0_a_managed_plugin_cannot_borrow_another_plugins_https_scope() {
+    fn managed_plugin_cannot_borrow_another_plugins_https_scope() {
         use sha2::{Digest, Sha256};
         let denied = "targets: [{origins: ['https://*.cdn.example.com'], rules: [{response: {headers: [{set: {x-denied: yes}}]}}]}]";
         let allowed = "targets: [{origins: ['https://api.cdn.example.com'], rules: [{response: {headers: [{set: {x-allowed: yes}}]}}]}]";
@@ -870,7 +870,7 @@ targets:
     }
 
     #[test]
-    fn p0_local_response_is_terminal_for_offline_samples() {
+    fn local_response_is_terminal_for_offline_samples() {
         let yaml = "targets: [{origins: ['http://example.com'], rules: [{match: {request-headers: [{name: x-mode, equals: mock}]}, request: {respond: {status: 200, body: {base64: AAAAAAA=}}}}, {request: {url: {reject: true}}}]}]";
         let input = json!({"url":"http://example.com/v1","httpConfigYaml":yaml,
             "request":{"headers":[["X-Mode","mock"]]}, "response":{"status":600}});

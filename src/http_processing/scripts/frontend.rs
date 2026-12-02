@@ -1121,7 +1121,7 @@ mod prelude_tests {
     }
 
     #[tokio::test]
-    async fn p1_query_preserves_original_order_unset_values_and_plus_mode() {
+    async fn query_preserves_original_order_unset_values_and_plus_mode() {
         let (_, body) = run_with_url(
             r#"function rewrite(input){
                 input.original.url="https://example.test/?ignored=1";
@@ -1144,7 +1144,7 @@ mod prelude_tests {
     }
 
     #[tokio::test]
-    async fn p1_binary_tools_preserve_exact_bytes_and_unicode() {
+    async fn binary_tools_preserve_exact_bytes_and_unicode() {
         let (_, bytes) = run(
             r#"function rewrite(input){
                 const original=Vole.base64Decode("AAEC/w==");
@@ -1182,7 +1182,7 @@ mod prelude_tests {
     }
 
     #[tokio::test]
-    async fn p1_tools_reject_bad_encodings_ranges_and_excess_work() {
+    async fn tools_reject_bad_encodings_ranges_and_excess_work() {
         for expression in [
             "Vole.query('form')",
             "Vole.percentDecode('%ED%A0%80')",

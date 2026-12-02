@@ -195,8 +195,8 @@ fn shared_rewrite_document_rejects_host_controls_and_invalid_selectors() {
 }
 
 #[cfg(feature = "inbound-http")]
-const P0_SOURCE: &str = r#"name: Scoped responses
-description: Verify the P0 raw plugin syntax
+const SCOPED_PLUGIN: &str = r#"name: Scoped responses
+description: Verify scoped rules and local responses
 parameters:
   mock:
     type: boolean
@@ -238,12 +238,12 @@ targets:
 
 #[cfg(feature = "inbound-http")]
 #[test]
-fn p0_schema_filters_on_frozen_request_and_response_facts() {
+fn schema_filters_on_frozen_request_and_response_facts() {
     use crate::http_processing::{
         headers,
         rules::{HeaderView, Phase, RequestMatch, UrlAction},
     };
-    let document = Document::parse(P0_SOURCE).unwrap();
+    let document = Document::parse(SCOPED_PLUGIN).unwrap();
     let compiled = document.candidate();
     let target = Url::parse("http://a.b.cdn.example.com:8080/test?query=1").unwrap();
     let original = document.request_conditions(HeaderView::Fields(&[
@@ -310,8 +310,8 @@ fn p0_schema_filters_on_frozen_request_and_response_facts() {
 
 #[cfg(feature = "inbound-http")]
 #[test]
-fn p0_parameter_overrides_are_typed_and_keep_raw_identity_distinct() {
-    let documents = [P0_SOURCE.to_owned()];
+fn parameter_overrides_are_typed_and_keep_raw_identity_distinct() {
+    let documents = [SCOPED_PLUGIN.to_owned()];
     let defaults = Document::parse_documents(&documents).unwrap();
     let overrides = BTreeMap::from([(
         0,
@@ -342,8 +342,8 @@ fn p0_parameter_overrides_are_typed_and_keep_raw_identity_distinct() {
 
 #[cfg(feature = "inbound-http")]
 #[test]
-fn p0_managed_documents_verify_digest_and_do_not_borrow_permissions() {
-    let yaml = P0_SOURCE.replace("http://", "https://");
+fn managed_documents_verify_digest_and_do_not_borrow_permissions() {
+    let yaml = SCOPED_PLUGIN.replace("http://", "https://");
     let approved = PluginInput {
         id: "approved".into(),
         digest: super::document::sha256_hex(&yaml),
@@ -381,7 +381,7 @@ fn p0_managed_documents_verify_digest_and_do_not_borrow_permissions() {
 
 #[cfg(feature = "inbound-http")]
 #[test]
-fn p0_unapproved_fixed_upstream_does_not_shadow_a_local_decision() {
+fn unapproved_fixed_upstream_does_not_shadow_a_local_decision() {
     let yaml = r#"targets:
   - origins: ['http://api.example.com']
     rules:
@@ -420,7 +420,7 @@ fn p0_unapproved_fixed_upstream_does_not_shadow_a_local_decision() {
 
 #[cfg(feature = "inbound-http")]
 #[test]
-fn p0_preview_tracks_rule_content_and_fixed_client_redirects() {
+fn preview_tracks_rule_content_and_fixed_client_redirects() {
     let input = r#"targets:
   - origins: ['http://api.example.com']
     rules:
@@ -452,8 +452,8 @@ fn p0_preview_tracks_rule_content_and_fixed_client_redirects() {
 
 #[cfg(feature = "inbound-http")]
 #[test]
-fn p0_retains_initial_utf8_bom_and_crlf_in_managed_plugin_identity() {
-    let yaml = format!("\u{feff}{}", P0_SOURCE.replace('\n', "\r\n"));
+fn retains_initial_utf8_bom_and_crlf_in_managed_plugin_identity() {
+    let yaml = format!("\u{feff}{}", SCOPED_PLUGIN.replace('\n', "\r\n"));
     let mut input = PluginInput {
         id: "instance".into(),
         digest: super::document::sha256_hex(&yaml),
@@ -465,48 +465,48 @@ fn p0_retains_initial_utf8_bom_and_crlf_in_managed_plugin_identity() {
     assert_eq!(document.raw_documents(), &[yaml]);
     assert_ne!(
         document.identity(),
-        Document::parse(P0_SOURCE).unwrap().identity()
+        Document::parse(SCOPED_PLUGIN).unwrap().identity()
     );
-    input.digest = super::document::sha256_hex(P0_SOURCE);
+    input.digest = super::document::sha256_hex(SCOPED_PLUGIN);
     assert!(Document::parse_managed(&[input]).is_err());
 }
 
 #[cfg(feature = "inbound-http")]
 #[test]
-fn p0_rejects_malformed_terminal_actions_and_conditions_even_if_disabled() {
+fn rejects_malformed_terminal_actions_and_conditions_even_if_disabled() {
     for invalid in [
-        P0_SOURCE.replace(
+        SCOPED_PLUGIN.replace(
             "status: 200\n            headers",
             "status: 204\n            headers",
         ),
-        P0_SOURCE.replace(
+        SCOPED_PLUGIN.replace(
             "status: 200\n            headers",
             "status: 206\n            headers",
         ),
-        P0_SOURCE.replace("AAAAAAA=", "AAAAAAA"),
-        P0_SOURCE.replace(
+        SCOPED_PLUGIN.replace("AAAAAAA=", "AAAAAAA"),
+        SCOPED_PLUGIN.replace(
             "content-type, value: application/json",
             "content-length, value: '4'",
         ),
-        P0_SOURCE.replace("equals: mock", "equals: mock, exists: true"),
-        P0_SOURCE.replace("equals: mock", "equals: null"),
-        P0_SOURCE.replace(
+        SCOPED_PLUGIN.replace("equals: mock", "equals: mock, exists: true"),
+        SCOPED_PLUGIN.replace("equals: mock", "equals: null"),
+        SCOPED_PLUGIN.replace(
             "when:\n            status: 200",
             "when:\n            status: 103",
         ),
-        P0_SOURCE.replace("id: label", "id: reply"),
-        P0_SOURCE.replace("x-profile: {param: profile}", "location: {param: profile}"),
-        P0_SOURCE.replace("x-profile: {param: profile}", "x-profile: {param: count}"),
-        P0_SOURCE.replace(
+        SCOPED_PLUGIN.replace("id: label", "id: reply"),
+        SCOPED_PLUGIN.replace("x-profile: {param: profile}", "location: {param: profile}"),
+        SCOPED_PLUGIN.replace("x-profile: {param: profile}", "x-profile: {param: count}"),
+        SCOPED_PLUGIN.replace(
             "        request:\n          respond:",
             "        request:\n          url: {reject: true}\n          respond:",
         ),
-        P0_SOURCE.replace("default: true", "default: 'true'"),
+        SCOPED_PLUGIN.replace("default: true", "default: 'true'"),
     ] {
-        assert_ne!(invalid, P0_SOURCE, "fixture mutation did not match");
+        assert_ne!(invalid, SCOPED_PLUGIN, "fixture mutation did not match");
         assert!(Document::parse(&invalid).is_err(), "accepted {invalid}");
     }
-    let disabled = P0_SOURCE
+    let disabled = SCOPED_PLUGIN
         .replace("default: true", "default: false")
         .replace(
             "status: 200\n            headers",

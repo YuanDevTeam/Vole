@@ -12,7 +12,7 @@ const PROTOBUF_OUTPUT: &[u8] = &[0x4a, 5, 0x08, 0x96, 0x01, 0x08, 2];
 
 fn plugin(body: &str) -> String {
     format!(
-        "targets:\n  - origins: [http://p1.example.test]\n    rules:\n      - response:\n          body:\n{}\n",
+        "targets:\n  - origins: [http://body.example.test]\n    rules:\n      - response:\n          body:\n{}\n",
         body.lines()
             .map(|line| format!("            {line}"))
             .collect::<Vec<_>>()
@@ -29,7 +29,7 @@ fn run(
 ) -> (Vec<u8>, bool, Option<Bypass>) {
     let policy = Policy::compile(&plugin(body)).unwrap();
     let budget = policy.body_budget();
-    let url = Url::parse("http://p1.example.test/").unwrap();
+    let url = Url::parse("http://body.example.test/").unwrap();
     let original = OriginalRequestMeta::new("GET", &vec![]);
     let wire = WireBodyMeta::new(
         fields,
@@ -66,7 +66,7 @@ fn run(
 }
 
 #[test]
-fn p1_body_schema_rejects_invalid_predicates_and_field_paths() {
+fn schema_rejects_invalid_predicates_and_field_paths() {
     for invalid in [
         "- json-filter: {path: /items~2, remove-where: {path: /kind, equals: ad}}",
         "- json-filter: {path: /items, remove-where: {path: /kind, equals: [ad]}}",
@@ -94,7 +94,7 @@ fn p1_body_schema_rejects_invalid_predicates_and_field_paths() {
 }
 
 #[test]
-fn p1_json_filter_preserves_numbers_and_untouched_compressed_representations() {
+fn json_filter_preserves_numbers_and_untouched_compressed_representations() {
     let input = br#"{ "other":0.00001, "items":[{"kind":"ad"},{"kind":9007199254740993.0},{"kind":null},{"other":1e2},{"kind":"9007199254740993"},{"kind":9007199254740992.0}] }"#;
     for shared in [false, true] {
         let mut fields = vec![("content-type".into(), "application/json".into())];
@@ -127,7 +127,7 @@ fn p1_json_filter_preserves_numbers_and_untouched_compressed_representations() {
 }
 
 #[test]
-fn p1_protobuf_preserves_wire_bytes_and_rewrites_only_changed_nested_lengths() {
+fn protobuf_preserves_wire_bytes_and_rewrites_only_changed_nested_lengths() {
     for size in [2058, 16394, 65548, 131084] {
         // An untouched fixed32 field follows two occurrences of field 9.
         // The second child shrinks from 130 to 2, shortening its length prefix.
@@ -165,9 +165,9 @@ fn p1_protobuf_preserves_wire_bytes_and_rewrites_only_changed_nested_lengths() {
 }
 
 #[test]
-fn p1_protobuf_media_admission_and_later_failures_are_atomic() {
+fn protobuf_media_admission_and_later_failures_are_atomic() {
     let policy = Policy::compile(&plugin(PROTOBUF)).unwrap();
-    let url = Url::parse("http://p1.example.test/").unwrap();
+    let url = Url::parse("http://body.example.test/").unwrap();
     let original = OriginalRequestMeta::new("GET", &vec![]);
     for value in [
         "application/octet-stream",

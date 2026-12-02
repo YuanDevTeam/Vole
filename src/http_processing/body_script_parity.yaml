@@ -1,4 +1,4 @@
-name: P1 body and script parity
+name: Body and script parity
 targets:
   - origins: [https://a.test]
     rules:
@@ -9,9 +9,9 @@ targets:
               function rewrite(input) {
                 const parameters = Vole.query(true);
                 if (parameters.length !== 1 || parameters[0].name !== "probe" ||
-                    parameters[0].value !== "p1 ok") return {type: "abort"};
+                    parameters[0].value !== "rewrite ok") return {type: "abort"};
                 return {type: "modify", headers: [
-                  {op: "set", name: "x-p1-query", values: [parameters[0].value]}
+                  {op: "set", name: "x-probe-query", values: [parameters[0].value]}
                 ]};
               }
       - id: filter
@@ -31,12 +31,12 @@ targets:
                 let matched = false;
                 for (let i = 0; i < input.request.headers.length; i++) {
                   const header = input.request.headers[i];
-                  if (header.name === "x-p1-query" && header.value === "p1 ok") matched = true;
+                  if (header.name === "x-probe-query" && header.value === "rewrite ok") matched = true;
                 }
                 const tabs = JSON.parse(input.body.data).data.bottomBarControl.tabs;
                 if (!matched || tabs.length !== 2 || tabs[0].tabType !== "keep")
                   return {type: "abort"};
-                return {type: "modify", headers: [{op: "set", name: "x-p1", values: ["json"]}]};
+                return {type: "modify", headers: [{op: "set", name: "x-body-rewrite", values: ["json"]}]};
               }
       - id: remove-field
         match: {path-exact: /protobuf}
@@ -49,5 +49,5 @@ targets:
             source: |
               function rewrite(input) {
                 if (Vole.base64Encode(input.body.data) !== "SgUIlgEIAg==") return {type: "abort"};
-                return {type: "modify", headers: [{op: "set", name: "x-p1", values: ["protobuf"]}]};
+                return {type: "modify", headers: [{op: "set", name: "x-body-rewrite", values: ["protobuf"]}]};
               }

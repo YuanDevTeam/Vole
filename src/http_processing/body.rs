@@ -843,8 +843,8 @@ pub(crate) fn repair_metadata_kind(fields: &mut Fields, length: usize, text: boo
 }
 
 #[cfg(all(test, feature = "inbound-http"))]
-#[path = "body_p1_tests.rs"]
-mod p1_tests;
+#[path = "body_actions_tests.rs"]
+mod actions_tests;
 
 #[cfg(all(
     feature = "inbound-http",
