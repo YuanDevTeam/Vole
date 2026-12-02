@@ -652,7 +652,8 @@ impl HttpContext {
         target: Target,
         metadata: MessageMeta,
     ) -> io::Result<()> {
-        let (sender, driver) = h2_reuse::handshake(io, Instant::now() + SETUP).await?;
+        let (sender, driver) =
+            h2_reuse::handshake(io, Instant::now() + SETUP, h2_reuse::CONNECTION_WINDOW).await?;
         inline_driver(
             driver,
             self.h2_exchange(

@@ -421,11 +421,28 @@ impl InvocationLane {
         Self::acquire(cancellation, phase_deadline).await
     }
 
-    // Only cancellation and the original phase bound enter this future. No
-    // mutable message/output is held by the lane acquisition helper.
     pub(crate) async fn acquire(
         cancellation: &tokio_util::sync::CancellationToken,
         phase_deadline: std::time::Instant,
+    ) -> io::Result<Self> {
+        Self::acquire_inner(cancellation, phase_deadline, false).await
+    }
+
+    pub(super) async fn acquire_plan(
+        cancellation: &tokio_util::sync::CancellationToken,
+        phase_deadline: std::time::Instant,
+    ) -> io::Result<Self> {
+        #[cfg(target_vendor = "apple")]
+        let yield_before_wait = plan_can_run_direct();
+        #[cfg(not(target_vendor = "apple"))]
+        let yield_before_wait = false;
+        Self::acquire_inner(cancellation, phase_deadline, yield_before_wait).await
+    }
+
+    async fn acquire_inner(
+        cancellation: &tokio_util::sync::CancellationToken,
+        phase_deadline: std::time::Instant,
+        yield_before_wait: bool,
     ) -> io::Result<Self> {
         // This is an execution lane, not a limit on HTTP connections. Waiting
         // inherits this invocation's deadline and never runs on a TUN callback.
@@ -449,14 +466,24 @@ impl InvocationLane {
         if std::time::Instant::now() >= deadline {
             return Err(lane_error(io::ErrorKind::TimedOut, "deadline"));
         }
+        let acquire_permit = async {
+            if yield_before_wait {
+                tokio::task::yield_now().await;
+            }
+            EXECUTION_LANE.acquire().await
+        };
         let permit = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(lane_error(io::ErrorKind::Interrupted, "cancel")),
-            permit = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), EXECUTION_LANE.acquire()) => {
+            permit = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), acquire_permit) => {
                 permit.map_err(|_| lane_error(io::ErrorKind::TimedOut, "deadline"))?
                     .map_err(|_| lane_error(io::ErrorKind::BrokenPipe, "closed"))?
             }
         };
+        // Tokio polls the permit future before checking the timeout.
+        if yield_before_wait && std::time::Instant::now() >= deadline {
+            return Err(lane_error(io::ErrorKind::TimedOut, "deadline"));
+        }
         queue.acquired();
         Ok(Self {
             _permit: permit,
@@ -665,6 +692,12 @@ fn evaluate_acquired(
         tracing::trace!(target: "vole::http_processing::script", backend = name, result = ?status, "HTTP script backend completed");
         result
     };
+    // The bounded static plan can finish on this worker while other workers
+    // poll I/O. Avoid handing off the worker on each short execution.
+    #[cfg(all(target_os = "android", feature = "http-js-quickjs"))]
+    if backend.is_plan() && plan_can_run_direct() {
+        return operation();
+    }
     // A borrowed message and the lane outlive the actual backend return.
     // A dropped HTTP future never detaches a backend execution.
     if tokio::runtime::Handle::current().runtime_flavor()
@@ -813,9 +846,15 @@ fn run_on_scoped_thread_named<T: Send>(
 #[cfg(all(test, feature = "inbound-http", target_vendor = "apple"))]
 mod borrowed_input_owner_tests;
 
-/// Same capability check for the Message yield and synchronous Plan policy.
+/// Shared capability check for yielding before lane acquisition and running the plan inline.
 /// A query only: no worker/CPU/affinity override or availability guarantee.
-#[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
+#[cfg(all(
+    feature = "inbound-http",
+    any(
+        target_vendor = "apple",
+        all(target_os = "android", feature = "http-js-quickjs")
+    )
+))]
 pub(crate) fn plan_can_run_direct() -> bool {
     tokio::runtime::Handle::try_current().is_ok_and(|handle| {
         handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread

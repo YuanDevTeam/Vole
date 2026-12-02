@@ -949,9 +949,9 @@ async fn run_until_observed(
             match PendingPlanOutput::new(policy.body_budget(), bytes, script.body, backend) {
                 Err(error) => Err(error),
                 Ok(pending) => {
-                    let lane = match super::scripts::InvocationLane::acquire(cancellation, deadline)
-                        .await
-                    {
+                    let queued =
+                        super::scripts::InvocationLane::acquire_plan(cancellation, deadline).await;
+                    let lane = match queued {
                         Ok(lane) => lane,
                         Err(error) => {
                             super::diagnostics::increment(
@@ -1009,12 +1009,6 @@ async fn run_until_observed(
             continue;
         };
         let result = if let Some(lane) = &acquired_lane {
-            #[cfg(target_vendor = "apple")]
-            if super::scripts::plan_can_run_direct() {
-                // Keep this exact paid output and acquired lane/deadline.
-                // One scheduling opportunity, not an IO-poll guarantee.
-                tokio::task::yield_now().await;
-            }
             super::scripts::evaluate_backend_in_lane(
                 backend,
                 &metadata,

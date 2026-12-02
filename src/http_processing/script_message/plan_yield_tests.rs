@@ -60,19 +60,14 @@ fn message(policy: &Policy) -> (Message, Bytes, Fields) {
     let headers = message.request.headers.clone();
     (message, last, headers)
 }
-async fn suspend_with_paid_output(
+async fn assert_pending_with_bookkeeping(
     mut future: Pin<&mut impl Future<Output = io::Result<Outcome>>>,
     budget: &Budget,
     expected: usize,
 ) {
-    // Queue contention may first yield with only Q. Stop only at a real Pending
-    // after the full output owner is charged, before synchronous Plan starts.
-    poll_fn(|cx| match future.as_mut().poll(cx) {
-        Poll::Pending if budget.used() == expected => Poll::Ready(()),
-        Poll::Pending => Poll::Pending,
-        Poll::Ready(_) => panic!("Message did not suspend with its paid output"),
-    })
-    .await;
+    let result = poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await;
+    assert!(matches!(result, Poll::Pending));
+    assert_eq!(budget.used(), expected);
 }
 fn unchanged(message: &Message, headers: &Fields, pointer: *const u8) {
     assert_eq!(message.request.url.as_str(), "https://a.example/path");
@@ -87,7 +82,7 @@ fn unchanged(message: &Message, headers: &Fields, pointer: *const u8) {
 }
 
 #[test]
-fn direct_plan_yield_drop_keeps_same_lane_and_refunds_actual_output() {
+fn direct_plan_yield_holds_only_bookkeeping_and_still_shares_the_lane() {
     let runtime = runtime();
     runtime.block_on(async {
         let policy = policy();
@@ -108,7 +103,7 @@ fn direct_plan_yield_drop_keeps_same_lane_and_refunds_actual_output() {
             &cancellation,
             deadline,
         ));
-        suspend_with_paid_output(running.as_mut(), budget, 3 * cost).await;
+        assert_pending_with_bookkeeping(running.as_mut(), budget, 2 * cost + q).await;
         let mut waiting = Box::pin(run_until(
             &policy,
             &url,
@@ -116,25 +111,22 @@ fn direct_plan_yield_drop_keeps_same_lane_and_refunds_actual_output() {
             &cancellation,
             deadline,
         ));
-        let queued = poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx))).await;
-        assert!(matches!(queued, Poll::Pending));
-        assert_eq!(
-            budget.used(),
-            3 * cost + q,
-            "second actual Message cannot acquire the same lane/output"
-        );
+        assert_pending_with_bookkeeping(waiting.as_mut(), budget, 2 * cost + 2 * q).await;
+        let lane = super::super::scripts::InvocationLane::acquire(&cancellation, deadline)
+            .await
+            .expect("the initial yield must leave the lane free");
+        assert_pending_with_bookkeeping(waiting.as_mut(), budget, 2 * cost + 2 * q).await;
         drop(waiting);
-        assert_eq!(budget.used(), 3 * cost);
+        assert_eq!(budget.used(), 2 * cost + q);
         unchanged(&second, &second_headers, second_pointer);
+        drop(lane);
         drop(running);
         assert_eq!(
             budget.used(),
             2 * cost,
-            "dropped future refunds its real output owner"
+            "dropping the future refunds the bookkeeping owner"
         );
         unchanged(&first, &first_headers, first_pointer);
-        // A new actual invocation must be healthy: the dropped future released
-        // the real permit, rather than only decreasing an accounting number.
         assert!(matches!(
             run_until(&policy, &url, &mut second, &cancellation, deadline)
                 .await
@@ -176,6 +168,7 @@ fn direct_plan_yield_cancel_or_original_phase_deadline_rolls_back_before_executi
         for cancel in [true, false] {
             let budget = policy.body_budget();
             let cost = BudgetedBytes::allocation_cost(LENGTH).unwrap();
+            let q = BudgetedBytes::allocation_cost(0).unwrap();
             let (mut value, last, headers) = message(&policy);
             let pointer = value.body.as_ref().unwrap().wire().as_ptr();
             let url = value.original.url.clone();
@@ -188,12 +181,12 @@ fn direct_plan_yield_cancel_or_original_phase_deadline_rolls_back_before_executi
                 };
             let mut running =
                 Box::pin(run_until(&policy, &url, &mut value, &token, phase_deadline));
-            suspend_with_paid_output(running.as_mut(), budget, 2 * cost).await;
+            assert_pending_with_bookkeeping(running.as_mut(), budget, cost + q).await;
             if cancel {
                 token.cancel();
                 assert_eq!(
                     budget.used(),
-                    2 * cost,
+                    cost + q,
                     "cancellation signal is not owner completion"
                 );
             } else {
@@ -227,13 +220,14 @@ fn direct_plan_yield_preserves_invocation_expiry_while_original_phase_is_live() 
         let policy = policy();
         let budget = policy.body_budget();
         let cost = BudgetedBytes::allocation_cost(LENGTH).unwrap();
+        let q = BudgetedBytes::allocation_cost(0).unwrap();
         let (mut value, last, headers) = message(&policy);
         let pointer = value.body.as_ref().unwrap().wire().as_ptr();
         let url = value.original.url.clone();
         let token = CancellationToken::new();
         let phase_deadline = Instant::now() + Duration::from_secs(1);
         let mut running = Box::pin(run_until(&policy, &url, &mut value, &token, phase_deadline));
-        suspend_with_paid_output(running.as_mut(), budget, 2 * cost).await;
+        assert_pending_with_bookkeeping(running.as_mut(), budget, cost + q).await;
         // The original invocation started before this real suspension. Waiting
         // 110ms here exceeds its 100ms bound without expiring the 1s phase.
         tokio::time::sleep(Duration::from_millis(110)).await;
@@ -241,7 +235,7 @@ fn direct_plan_yield_preserves_invocation_expiry_while_original_phase_is_live() 
             Instant::now() < phase_deadline,
             "setup no longer isolates invocation expiry"
         );
-        assert_eq!(budget.used(), 2 * cost, "sleeping is not owner completion");
+        assert_eq!(budget.used(), cost + q, "sleeping is not owner completion");
         let result = running.as_mut().await;
         drop(running);
         // Invocation timeout is recoverable; phase timeout would be Err.
