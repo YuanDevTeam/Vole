@@ -125,7 +125,7 @@ stopped -> preparing -> prepared -> starting -> running
 {"method":"getHttpDiagnostics","payload":{}}
 ```
 
-省略 `instanceId`，使用空 payload。此调用直接读取 [进程级观测](http-processing.md#编译期诊断)，无需初始化。Apple 另提供本 Core 自有线程的 QoS 请求记录。累计量可比较同一进程的前后读数，峰值应按其实际覆盖范围解释。App 和 Network Extension 各自报告本进程。默认构建返回未知方法。
+省略 `instanceId`，使用空 payload。此调用直接读取 [进程级观测](http-processing.md#编译期诊断)，无需初始化。`planEntered` 和 `quickjsEngineEntered` 分别记录静态计划和 QuickJS-NG 适配器的调用入口。执行是否成功仍看结果或成功计数。Apple 另提供本 Core 自有线程的 QoS 请求记录。累计量可比较同一进程的前后读数，峰值应按其实际覆盖范围解释。App 和 Network Extension 各自报告本进程。默认构建返回未知方法。
 
 ### `runHttpScriptPlanValidation`（仅 tvOS 诊断构建）
 
@@ -474,7 +474,7 @@ public final class NativeVole {
 }
 ```
 
-仅导出该命名空间下的三个 JNI 方法，不提供其它包名别名。宿主声明必须与原生库一致；
+宿主声明必须与原生库一致；
 代码压缩和混淆必须保留该类、这些 native 方法以及 controller 的 `boolean protect(int)`
 方法名。`nativeInvoke` 的请求与响应均为标准 UTF-8 JSON `byte[]`，由 JVM 管理，
 不使用 C ABI 的 `VoleFree` 释放。
@@ -495,6 +495,10 @@ ProtectFd(fd) -> bool
 - 回调必须快速、同步、非阻塞，且不能重入 Invoke 或注册接口。
 - TUN 租约存活期间不能替换或注销 controller；`stop`/`destroyInstance` 是释放屏障。
 - Android binding 使用 UTF-8 `byte[]`，不依赖 Modified UTF-8。
+
+### Android HTTP 脚本
+
+Android 发行工具默认启用 `http-js-quickjs`，HTTP 脚本复用 Core 进程内的 QuickJS-NG；符合条件的静态文本计划直接在 Core 执行。宿主通过同一 `nativeInvoke` 交付 HTTP 插件和离线 `testHttp` 样本，TUN 实例继续按上述接口注册 protect controller。正文预算、执行期限、取消和同步停止沿用 [HTTP 处理](http-processing.md#内联-http-脚本)。
 
 ## Controller
 
@@ -644,7 +648,7 @@ Core 验证原文摘要、已有参数声明及权限范围。HTTPS 及脚本即
 
 ### `testHttp`
 
-运行时级离线演算，无需 `initialize` 或运行中的实例。执行使用提交的插件原文、非私密 `httpContext` 和显式样本，全程无网络、文件或 CA I/O。
+运行时级离线演算，无需 `initialize` 或运行中的实例。执行使用提交的插件原文、非私密 `httpContext` 和显式样本，无业务网络、配置文件或 CA I/O。
 
 ```json
 {
@@ -662,7 +666,7 @@ Core 验证原文摘要、已有参数声明及权限范围。HTTPS 及脚本即
 
 method 默认 GET，response.status 必填。headers 保留顺序与重复项。bodyBase64 表示原始编码实体，空字符串明确提供零字节实体，省略表示正文未知。没有样本时报告可能匹配的规则和 `sampleRequired`，由请求和响应样本提供头及状态条件。
 
-`executeScripts` 默认 false，使用样本演算原生动作，命中的脚本报告 `not-run`。显式传 true 时按已启用许可执行 Apple JS，命中脚本需提供 request，未终止且需要执行响应阶段时还需提供 response。响应 JS 可读取请求阶段提交后的当前视图。请求本地回包、重定向、拒绝或终止会跳过后续阶段。每个脚本结果报告规则位置、可用的 ID、执行、跳过或回退原因。终止、阶段超时和后端失败通过 `terminal` 报告。样本和 Base64 输出受共享正文预算约束，并行演算最多两个。静态 `validateConfig` 只校验脚本源码。
+`executeScripts` 默认 false，使用样本演算原生动作，命中的脚本报告 `not-run`。显式传 true 时按已启用许可使用本机脚本后端。命中脚本需提供 request，未终止且需要执行响应阶段时还需提供 response。响应 JS 可读取请求阶段提交后的当前视图。请求本地回包、重定向、拒绝或终止会跳过后续阶段。每个脚本结果报告规则位置、可用的 ID、执行、跳过或回退原因。终止、阶段超时和后端失败通过 `terminal` 报告。样本和 Base64 输出受共享正文预算约束，并行演算最多两个。静态 `validateConfig` 只校验脚本源码。
 
 结果包含原始 URL、最终 URL、原生 URL 动作和各阶段的变换结果。`httpsReady` 始终为 false，真实 TLS 信任取决于运行环境。Core 不持久化样本。
 

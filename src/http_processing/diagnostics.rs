@@ -141,6 +141,14 @@ pub(crate) enum Counter {
     TunNetstackDriverWaitNotify,
     #[cfg_attr(not(feature = "tun"), allow(dead_code))]
     TunNetstackDriverWaitTimer,
+    #[cfg_attr(
+        not(all(
+            feature = "http-js-quickjs",
+            any(target_os = "android", target_os = "linux", windows)
+        )),
+        allow(dead_code)
+    )]
+    QuickjsEngineEntered,
 }
 
 #[derive(Clone, Copy)]
@@ -281,14 +289,14 @@ pub(crate) fn context_released() {
     }
 }
 
-#[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
+#[cfg(feature = "inbound-http")]
 pub(crate) struct QueueGuard {
     #[cfg(feature = "http-diagnostics")]
     started: std::time::Instant,
     #[cfg(feature = "http-diagnostics")]
     finished: bool,
 }
-#[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
+#[cfg(feature = "inbound-http")]
 impl QueueGuard {
     #[inline]
     pub(crate) fn new() -> Self {
@@ -340,7 +348,7 @@ impl QueueGuard {
         enabled::STATS.timings[Timing::Queue as usize].record(self.started.elapsed().as_micros());
     }
 }
-#[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
+#[cfg(feature = "inbound-http")]
 impl Drop for QueueGuard {
     fn drop(&mut self) {
         #[cfg(feature = "http-diagnostics")]
@@ -395,7 +403,7 @@ mod enabled {
     use serde_json::{Map, Value, json};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    const COUNTERS: [&str; 104] = [
+    const COUNTERS: [&str; 105] = [
         "scriptMatched",
         "skipAsteriskBody",
         "skipBodyUnavailable",
@@ -500,6 +508,7 @@ mod enabled {
         "tunNetstackDriverWaitIngress",
         "tunNetstackDriverWaitNotify",
         "tunNetstackDriverWaitTimer",
+        "quickjsEngineEntered",
     ];
     const TIMINGS: [&str; 10] = [
         "queue",

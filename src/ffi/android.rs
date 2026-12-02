@@ -308,6 +308,10 @@ unsafe fn detach_current_thread(vm: JavaVm) -> JInt {
 }
 
 unsafe fn copy_byte_array(env: JniEnv, array: JByteArray) -> Option<Vec<u8>> {
+    unsafe { copy_byte_array_bounded(env, array, MAX_INVOKE_BYTES) }
+}
+
+unsafe fn copy_byte_array_bounded(env: JniEnv, array: JByteArray, limit: usize) -> Option<Vec<u8>> {
     if env.is_null() || array.is_null() {
         return None;
     }
@@ -316,13 +320,13 @@ unsafe fn copy_byte_array(env: JniEnv, array: JByteArray) -> Option<Vec<u8>> {
     let get_length: unsafe extern "system" fn(JniEnv, JByteArray) -> JSize =
         unsafe { transmute(length_pointer) };
     let length = usize::try_from(unsafe { get_length(env, array) }).ok()?;
-    // Enforce the Invoke limit before allocating or copying untrusted Java
-    // input. Returning None is dispatched as a normal invalid-request
-    // envelope by nativeInvoke.
-    if length > MAX_INVOKE_BYTES {
+    // Enforce the caller's bound before allocating or copying Java input.
+    if length > limit || unsafe { clear_pending_exception(env) } {
         return None;
     }
-    let mut output = vec![0_u8; length];
+    let mut output = Vec::new();
+    output.try_reserve_exact(length).ok()?;
+    output.resize(length, 0);
     if length != 0 {
         let region_pointer = unsafe { env_function(env, JNI_GET_BYTE_ARRAY_REGION) }?;
         // SAFETY: function-table slot is specified by JNINativeInterface.

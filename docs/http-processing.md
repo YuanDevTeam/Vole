@@ -96,7 +96,7 @@ targets:
 
 ## 内联 HTTP 脚本
 
-`request.js` 或 `response.js` 使用内联 `source` 和可选的 `body`（默认 `none`，可选 `text`、`bytes`）。作用阶段由所在字段决定，命中条件与原生动作相同。静态校验始终检查选择器与脚本 AST。运行时依据本机开关和有效目标决定是否准备脚本后端，当前后端可用性限于 Apple。用户脚本在命中业务请求或响应时执行。
+`request.js` 或 `response.js` 使用内联 `source` 和可选的 `body`（默认 `none`，可选 `text`、`bytes`）。作用阶段由所在字段决定，命中条件与原生动作相同。静态校验始终检查选择器与脚本 AST。运行时依据本机开关和有效目标决定是否准备脚本后端。用户脚本在命中业务请求或响应时执行。
 
 源码必须定义唯一同步入口 `function rewrite(input) { ... }`。当前语法支持 let/const、if/else、return、普通 for/while/do-while、无标签 break/continue、普通对象和稠密数组、成员读取/简单赋值、局部变量自增减及赋值运算、条件/逻辑表达式与原始值的有限算术比较。对象不会被隐式转换成字符串或数字。静态 AST 检查遍历最多 16,384 项、递归深度 128；未知语法明确拒绝，不用字符串过滤代替语法解析。
 
@@ -126,13 +126,18 @@ AST 解析前限制词法扫描工作、局部运算链与嵌套深度。平铺�
 
 原生与 JS 共用 256 KiB 单份实体和 4 MiB 非等待正文账本，桥接实际副本与输出也计费。没有正文需求时保留流式传输。原生文本动作和 JS text 要求 UTF-8。原生 protobuf 和 JS bytes 沿用 HEAD、无体、部分响应、流式、trailer 和原始协商排除。文本变化输出 UTF-8 identity，二进制变化输出 binary identity。无变化保留该次输入表示。正文不可用时跳过要求正文的脚本，none 仍可执行。
 
-Apple 后端对可证明等价的闭合脚本使用静态执行计划，其余受支持的脚本使用独立 JavaScriptCore 上下文。两条分支执行相同的事务、期限与资源准入规则。调用内对输入对象的修改仍需经结果校验才能应用。
+各平台使用同一份插件 YAML、脚本语义和事务校验。调用内对输入对象的修改需经结果校验才能应用。
+
+- Apple，以及启用 `http-js-quickjs` 的 Android 和 Linux，对可证明等价的文本脚本使用静态执行计划。计划在同一正文账本内计费，取得执行许可后分配输出。
+- Apple 的其他受支持脚本使用独立 JavaScriptCore 上下文。Android、Linux 的其他受支持脚本以及 Windows CLI、Wintun 和 UWP 通过 `http-js-quickjs` 在 Core 进程内使用 QuickJS-NG。每次调用创建独立运行时和上下文，返回前同步回收。Android 宿主继续通过 JNI 提供 TUN socket protect。Windows UWP 构建使用动态 CRT。 [编译与发布](../scripts/README.md) · [JNI](invoke-api.md#android-protect)
 
 单次调用的期限为 100 ms（包含排队），最多 100,000 次受控 tick。请求和响应 JS 阶段各有 1 秒总期限，正文收集与传输使用各自的期限。取消及超时后的回收等待同步操作和实际执行 owner 结束；2 MiB 的累计分配工作预算约束执行工作量。正文许可随实际输入、输出、桥接副本和发送引用持有至最后一次释放。
 
+可证明保持长度上界的 `Vole.copyBytes(input.body.data)` 返回值按输入长度预留。Android 和 Linux 的业务二进制调用在排队期间持有已收集的输入，取得执行许可后再预留输出与桥接缓冲。Android 动态文本调用在获得执行许可后预留桥接空间，校验实际输出字节数后再分配输出。账本不足时回退当前脚本。
+
 ## 编译期诊断
 
-启用非默认构建功能 `http-diagnostics` 后，可通过 [Invoke](invoke-api.md#gethttpdiagnostics仅-http-diagnostics-构建) 读取 HTTP、脚本与 TUN 的进程级计数。活动工作、累计量与峰值分开解释。通过真实 Stop 和 owner 退出后的静止快照核对资源释放。脚本计量区分静态 Plan 与 JavaScriptCore；设备或性能验收使用实际测试窗口。
+启用非默认构建功能 `http-diagnostics` 后，可通过 [Invoke](invoke-api.md#gethttpdiagnostics仅-http-diagnostics-构建) 读取 HTTP、脚本与 TUN 的进程级计数。活动工作、累计量与峰值分开解释。通过真实 Stop 和 owner 退出后的静止快照核对资源释放。脚本计量区分静态执行计划与平台引擎；设备或性能验收使用实际测试窗口。
 
 ## URL 阶段
 
@@ -182,6 +187,8 @@ body:
 `protobuf-remove` 处理单个 raw protobuf 实体。每项最多 32 个路径，深度最多 8，声明中拒绝空、重复或重叠的路径。删除所有终点匹配项，只沿指定路径解释嵌套消息。保留未知字段和原始顺序，仅修正发生变化的祖先长度前缀。默认接受原始 `Content-Type` 为 `application/protobuf` 或 `application/x-protobuf`。可通过 `media-types` 指定非空子集，也可明确允许 `application/octet-stream`。非法 wire、截断或嵌套字段类型不符导致原生正文阶段回退。零删项保留原始字节及编码。
 
 只有被正文规则选中的消息才缓冲。原始、解码、中间和最终正文各限 256 KiB；进程共享 4 MiB 正文工作区，包含 JSON 与 codec 临时空间。先预留再分配，无额度直接旁路；发送期间保留额度。未知长度最多探测上限加一字节，超限按原实体字节回放已读前缀和余下数据，不截断。传输中断、超时和取消仍是错误，不能假装完成。
+
+Android 的共享收集器在读取未知长度正文时按需扩容。复制已收集的前缀期间，新旧缓冲一起计入同一账本。扩容额度不足时，回放已收集前缀并继续原样转发。
 
 符合正文条件的消息在限额内收集一次，原生规则和脚本共用工作区。收集或解码失败时回放原始消息，传输失败按真实错误处理。发送切片保留实际缓冲区的预算占用。
 

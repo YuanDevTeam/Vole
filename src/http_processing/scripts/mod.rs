@@ -7,6 +7,11 @@ mod apple;
 mod frontend;
 #[cfg(all(feature = "inbound-http", any(target_vendor = "apple", test)))]
 mod platform_init;
+#[cfg(all(
+    feature = "http-js-quickjs",
+    any(target_os = "android", target_os = "linux", windows)
+))]
+mod quickjs_engine;
 #[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
 mod scoped_qos;
 #[cfg(all(test, feature = "inbound-http", target_vendor = "apple"))]
@@ -18,10 +23,19 @@ mod tests;
     target_os = "tvos"
 ))]
 pub(crate) mod plan_validation;
-#[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
+#[cfg(all(
+    feature = "inbound-http",
+    any(
+        target_vendor = "apple",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            feature = "http-js-quickjs"
+        ),
+    )
+))]
 mod static_literal_plan;
 
-#[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
+#[cfg(feature = "inbound-http")]
 static EXECUTION_LANE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,13 +51,28 @@ pub(crate) enum OutputBound {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CompiledSource {
     #[cfg_attr(
-        not(all(feature = "inbound-http", target_vendor = "apple")),
+        not(any(
+            all(feature = "inbound-http", target_vendor = "apple"),
+            all(
+                feature = "http-js-quickjs",
+                any(target_os = "android", target_os = "linux", windows)
+            )
+        )),
         allow(dead_code)
     )]
     pub(crate) code: Arc<str>,
     #[cfg_attr(not(feature = "inbound-http"), allow(dead_code))]
     pub(crate) output_bound: OutputBound,
-    #[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
+    #[cfg(all(
+        feature = "inbound-http",
+        any(
+            target_vendor = "apple",
+            all(
+                any(target_os = "linux", target_os = "android"),
+                feature = "http-js-quickjs"
+            ),
+        )
+    ))]
     plan: Option<Arc<static_literal_plan::Plan>>,
 }
 
@@ -95,7 +124,13 @@ pub(crate) fn validate_source(source: &str) -> io::Result<CompiledSource> {
         Ok(CompiledSource {
             code: prepared.code.into(),
             output_bound: prepared.output_bound,
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(
+                target_vendor = "apple",
+                all(
+                    any(target_os = "linux", target_os = "android"),
+                    feature = "http-js-quickjs"
+                ),
+            ))]
             plan: prepared.plan.map(Arc::new),
         })
     }
@@ -109,8 +144,14 @@ pub(crate) fn validate_source(source: &str) -> io::Result<CompiledSource> {
 #[cfg(feature = "inbound-http")]
 #[derive(Clone, Copy)]
 pub(crate) enum Backend<'a> {
-    Jsc(&'a CompiledSource),
-    #[cfg(target_vendor = "apple")]
+    Engine(&'a CompiledSource),
+    #[cfg(any(
+        target_vendor = "apple",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            feature = "http-js-quickjs"
+        ),
+    ))]
     Plan(&'a static_literal_plan::Plan),
 }
 #[cfg(feature = "inbound-http")]
@@ -120,7 +161,13 @@ impl CompiledSource {
         metadata: &serde_json::Value,
         input: Option<super::body::BorrowedBody<'_>>,
     ) -> Backend<'_> {
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(
+            target_vendor = "apple",
+            all(
+                any(target_os = "linux", target_os = "android"),
+                feature = "http-js-quickjs"
+            ),
+        ))]
         if let Some(plan) = &self.plan {
             if plan.accepts_input(metadata, input) {
                 super::diagnostics::increment(super::diagnostics::Counter::PlanSelected);
@@ -130,25 +177,44 @@ impl CompiledSource {
         } else {
             super::diagnostics::increment(super::diagnostics::Counter::PlanAstFallback);
         }
-        #[cfg(not(target_vendor = "apple"))]
+        #[cfg(not(any(
+            target_vendor = "apple",
+            all(
+                any(target_os = "linux", target_os = "android"),
+                feature = "http-js-quickjs"
+            ),
+        )))]
         let _ = (metadata, input);
+        #[cfg(target_vendor = "apple")]
         super::diagnostics::increment(super::diagnostics::Counter::JscSelected);
-        Backend::Jsc(self)
+        Backend::Engine(self)
     }
 }
 #[cfg(feature = "inbound-http")]
 impl Backend<'_> {
     pub(crate) fn is_plan(self) -> bool {
         match self {
-            Self::Jsc(_) => false,
-            #[cfg(target_vendor = "apple")]
+            Self::Engine(_) => false,
+            #[cfg(any(
+                target_vendor = "apple",
+                all(
+                    any(target_os = "linux", target_os = "android"),
+                    feature = "http-js-quickjs"
+                ),
+            ))]
             Self::Plan(_) => true,
         }
     }
     pub(crate) fn output_bound(self, input: usize) -> usize {
         match self {
-            Self::Jsc(program) => program.maximum_output_bytes(input),
-            #[cfg(target_vendor = "apple")]
+            Self::Engine(program) => program.maximum_output_bytes(input),
+            #[cfg(any(
+                target_vendor = "apple",
+                all(
+                    any(target_os = "linux", target_os = "android"),
+                    feature = "http-js-quickjs"
+                ),
+            ))]
             Self::Plan(plan) => plan
                 .maximum_output_bytes(input)
                 .unwrap_or(super::body_budget::MAX_BODY),
@@ -157,30 +223,37 @@ impl Backend<'_> {
 }
 #[cfg(feature = "inbound-http")]
 #[derive(Clone, Copy)]
-#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 enum InvocationInput<'a> {
-    #[cfg_attr(not(test), allow(dead_code))]
-    JscOnly(Option<&'a [u8]>),
+    #[cfg(all(test, target_vendor = "apple"))]
+    EngineOnly(Option<&'a [u8]>),
     Borrowed(Option<super::body::BorrowedBody<'a>>),
 }
 #[cfg(feature = "inbound-http")]
 impl<'a> InvocationInput<'a> {
-    #[cfg(target_vendor = "apple")]
     fn bytes(self) -> Option<&'a [u8]> {
         match self {
-            Self::JscOnly(bytes) => bytes,
+            #[cfg(all(test, target_vendor = "apple"))]
+            Self::EngineOnly(bytes) => bytes,
             Self::Borrowed(body) => body.map(|body| body.as_bytes()),
         }
     }
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(
+        target_vendor = "apple",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            feature = "http-js-quickjs"
+        ),
+    ))]
     fn witness(self) -> Option<super::body::BorrowedBody<'a>> {
         match self {
-            Self::JscOnly(_) => None,
+            #[cfg(all(test, target_vendor = "apple"))]
+            Self::EngineOnly(_) => None,
             Self::Borrowed(body) => body,
         }
     }
 }
 
+#[allow(dead_code)]
 fn unsupported() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
@@ -189,7 +262,13 @@ fn unsupported() -> io::Error {
 }
 
 pub(crate) fn ensure_available() -> io::Result<()> {
-    if cfg!(all(feature = "inbound-http", target_vendor = "apple")) {
+    if cfg!(any(
+        all(feature = "inbound-http", target_vendor = "apple"),
+        all(
+            feature = "http-js-quickjs",
+            any(target_os = "android", target_os = "linux", windows)
+        )
+    )) {
         Ok(())
     } else {
         Err(unsupported())
@@ -234,9 +313,18 @@ pub(crate) fn prepare_platform(
         })
     }
     #[cfg(not(all(feature = "inbound-http", target_vendor = "apple")))]
-    {
-        let _ = cancellation;
-        Err(unsupported())
+    if cancellation.is_cancelled() {
+        Err(io::ErrorKind::Interrupted.into())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "inbound-http")]
+pub(super) fn bridge_cost(input: Option<usize>, text: bool, output: usize) -> Option<usize> {
+    match input {
+        Some(input) => super::body_budget::BridgePlan::new(input, text, output)?.cost(),
+        None => Some(0),
     }
 }
 
@@ -252,7 +340,7 @@ pub(crate) fn platform_prepare_requests_for_test() -> usize {
     PLATFORM_PREPARE_REQUESTS.with(std::cell::Cell::get)
 }
 
-#[cfg(all(test, feature = "inbound-http"))]
+#[cfg(all(test, feature = "inbound-http", target_vendor = "apple"))]
 pub(crate) async fn evaluate(
     program: &CompiledSource,
     metadata: &serde_json::Value,
@@ -272,9 +360,8 @@ pub(crate) async fn evaluate(
     .await
 }
 
-// Explicit JSC-only reference seam for existing direct-adapter tests/validation.
-#[cfg(feature = "inbound-http")]
-#[cfg_attr(not(test), allow(dead_code))]
+// Bypass the static plan in direct backend tests.
+#[cfg(all(test, feature = "inbound-http", target_vendor = "apple"))]
 pub(crate) async fn evaluate_until(
     program: &CompiledSource,
     metadata: &serde_json::Value,
@@ -285,9 +372,9 @@ pub(crate) async fn evaluate_until(
     phase_deadline: std::time::Instant,
 ) -> io::Result<serde_json::Value> {
     evaluate_internal(
-        Backend::Jsc(program),
+        Backend::Engine(program),
         metadata,
-        InvocationInput::JscOnly(input_body),
+        InvocationInput::EngineOnly(input_body),
         output_body,
         bridge_workspace,
         cancellation,
@@ -318,13 +405,22 @@ pub(crate) async fn evaluate_backend_until(
     .await
 }
 
-#[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
+#[cfg(feature = "inbound-http")]
 pub(crate) struct InvocationLane {
     _permit: tokio::sync::SemaphorePermit<'static>,
     deadline: std::time::Instant,
 }
-#[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
+#[cfg(feature = "inbound-http")]
 impl InvocationLane {
+    #[cfg(not(target_vendor = "apple"))]
+    pub(super) async fn acquire_engine(
+        cancellation: &tokio_util::sync::CancellationToken,
+        phase_deadline: std::time::Instant,
+    ) -> io::Result<Self> {
+        ensure_available()?;
+        Self::acquire(cancellation, phase_deadline).await
+    }
+
     // Only cancellation and the original phase bound enter this future. No
     // mutable message/output is held by the lane acquisition helper.
     pub(crate) async fn acquire(
@@ -369,24 +465,60 @@ impl InvocationLane {
     }
 }
 
-#[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
-pub(crate) fn evaluate_plan_in_lane(
-    backend: Backend<'_>,
+#[cfg(all(
+    feature = "inbound-http",
+    any(
+        target_vendor = "apple",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            feature = "http-js-quickjs"
+        ),
+    )
+))]
+fn evaluate_selected_plan(
+    plan: &static_literal_plan::Plan,
     metadata: &serde_json::Value,
     input_body: Option<super::body::BorrowedBody<'_>>,
     output_body: &mut super::body_budget::BudgetedBytes,
     cancellation: &tokio_util::sync::CancellationToken,
-    lane: InvocationLane,
+    deadline: std::time::Instant,
 ) -> io::Result<serde_json::Value> {
-    if !backend.is_plan() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
+    super::diagnostics::increment(super::diagnostics::Counter::PlanEntered);
+    let result = match plan.try_execute(metadata, input_body, output_body, cancellation, deadline) {
+        Some(attempt) => {
+            tracing::trace!(target: "vole::http_processing::script", backend = attempt.backend, ticks = attempt.ticks, allocation_work = attempt.allocation_work, "HTTP script backend completed");
+            attempt.result
+        }
+        // Selection was already fixed before any output admission.
+        // A failed invariant is a rollback, never another backend.
+        None => Err(io::ErrorKind::InvalidInput.into()),
+    };
+    let counter = match result.as_ref().map_err(io::Error::kind) {
+        Ok(_) => super::diagnostics::Counter::PlanSucceeded,
+        Err(io::ErrorKind::TimedOut) => super::diagnostics::Counter::PlanTimedOut,
+        Err(io::ErrorKind::Interrupted) => super::diagnostics::Counter::PlanCancelled,
+        Err(_) => super::diagnostics::Counter::PlanFailed,
+    };
+    super::diagnostics::increment(counter);
+    result
+}
+
+#[cfg(feature = "inbound-http")]
+pub(super) fn evaluate_backend_in_lane(
+    backend: Backend<'_>,
+    metadata: &serde_json::Value,
+    input_body: Option<super::body::BorrowedBody<'_>>,
+    output_body: &mut super::body_budget::BudgetedBytes,
+    bridge_workspace: Option<&super::body_budget::Reservation>,
+    cancellation: &tokio_util::sync::CancellationToken,
+    lane: &InvocationLane,
+) -> io::Result<serde_json::Value> {
     evaluate_acquired(
         backend,
         metadata,
         InvocationInput::Borrowed(input_body),
         output_body,
-        None,
+        bridge_workspace,
         cancellation,
         lane,
     )
@@ -400,12 +532,11 @@ fn evaluate_acquired(
     output_body: &mut super::body_budget::BudgetedBytes,
     bridge_workspace: Option<&super::body_budget::Reservation>,
     cancellation: &tokio_util::sync::CancellationToken,
-    lane: InvocationLane,
+    lane: &InvocationLane,
 ) -> io::Result<serde_json::Value> {
     let deadline = lane.deadline;
-    let _lane = lane; // Keep the exact permit through real return/unwind/join.
     let mut operation = || match backend {
-        Backend::Jsc(program) => {
+        Backend::Engine(program) => {
             super::diagnostics::increment(super::diagnostics::Counter::EvaluationEntered);
             let result = apple::evaluate(
                 program,
@@ -425,32 +556,14 @@ fn evaluate_acquired(
             super::diagnostics::increment(counter);
             result
         }
-        Backend::Plan(plan) => {
-            super::diagnostics::increment(super::diagnostics::Counter::PlanEntered);
-            let result = match plan.try_execute(
-                metadata,
-                input_body.witness(),
-                output_body,
-                cancellation,
-                deadline,
-            ) {
-                Some(attempt) => {
-                    tracing::trace!(target: "vole::http_processing::script", backend = attempt.backend, ticks = attempt.ticks, allocation_work = attempt.allocation_work, "HTTP script backend completed");
-                    attempt.result
-                }
-                // Selection was already fixed before any output admission.
-                // A failed invariant is a rollback, never another backend.
-                None => Err(io::ErrorKind::InvalidInput.into()),
-            };
-            let counter = match result.as_ref().map_err(io::Error::kind) {
-                Ok(_) => super::diagnostics::Counter::PlanSucceeded,
-                Err(io::ErrorKind::TimedOut) => super::diagnostics::Counter::PlanTimedOut,
-                Err(io::ErrorKind::Interrupted) => super::diagnostics::Counter::PlanCancelled,
-                Err(_) => super::diagnostics::Counter::PlanFailed,
-            };
-            super::diagnostics::increment(counter);
-            result
-        }
+        Backend::Plan(plan) => evaluate_selected_plan(
+            plan,
+            metadata,
+            input_body.witness(),
+            output_body,
+            cancellation,
+            deadline,
+        ),
     };
     if tokio::runtime::Handle::current().runtime_flavor()
         == tokio::runtime::RuntimeFlavor::MultiThread
@@ -478,31 +591,111 @@ async fn evaluate_internal(
     phase_deadline: std::time::Instant,
 ) -> io::Result<serde_json::Value> {
     #[cfg(target_vendor = "apple")]
-    {
-        let lane = InvocationLane::acquire(cancellation, phase_deadline).await?;
-        evaluate_acquired(
-            backend,
-            metadata,
-            input_body,
-            output_body,
-            bridge_workspace,
-            cancellation,
-            lane,
-        )
-    }
+    let lane = InvocationLane::acquire(cancellation, phase_deadline).await?;
     #[cfg(not(target_vendor = "apple"))]
-    {
-        let _ = (
-            backend,
+    let lane = InvocationLane::acquire_engine(cancellation, phase_deadline).await?;
+    evaluate_acquired(
+        backend,
+        metadata,
+        input_body,
+        output_body,
+        bridge_workspace,
+        cancellation,
+        &lane,
+    )
+}
+
+#[cfg(all(feature = "inbound-http", not(target_vendor = "apple")))]
+fn evaluate_acquired(
+    backend: Backend<'_>,
+    metadata: &serde_json::Value,
+    input_body: InvocationInput<'_>,
+    output_body: &mut super::body_budget::BudgetedBytes,
+    bridge_workspace: Option<&super::body_budget::Reservation>,
+    cancellation: &tokio_util::sync::CancellationToken,
+    lane: &InvocationLane,
+) -> io::Result<serde_json::Value> {
+    let deadline = lane.deadline;
+    let mut operation = || {
+        let program = match backend {
+            Backend::Engine(program) => program,
+            #[cfg(all(
+                feature = "http-js-quickjs",
+                any(target_os = "android", target_os = "linux")
+            ))]
+            Backend::Plan(plan) => {
+                return evaluate_selected_plan(
+                    plan,
+                    metadata,
+                    input_body.witness(),
+                    output_body,
+                    cancellation,
+                    deadline,
+                );
+            }
+        };
+        #[cfg(all(
+            feature = "http-js-quickjs",
+            any(target_os = "android", target_os = "linux", windows)
+        ))]
+        let (name, evaluate) = ("quickjs-ng", quickjs_engine::evaluate);
+        #[cfg(not(all(
+            feature = "http-js-quickjs",
+            any(target_os = "android", target_os = "linux", windows)
+        )))]
+        let (name, evaluate) = ("unavailable", no_engine);
+        use super::diagnostics::{Counter, increment};
+        increment(Counter::EvaluationEntered);
+        let result = evaluate(
+            program,
             metadata,
-            input_body,
+            input_body.bytes(),
             output_body,
             bridge_workspace,
             cancellation,
-            phase_deadline,
+            deadline,
         );
-        Err(unsupported())
+        let status = result.as_ref().map(|_| ()).map_err(io::Error::kind);
+        increment(match status {
+            Ok(()) => Counter::EvaluationSucceeded,
+            Err(io::ErrorKind::TimedOut) => Counter::EvaluationTimedOut,
+            Err(io::ErrorKind::Interrupted) => Counter::EvaluationCancelled,
+            Err(_) => Counter::EvaluationFailed,
+        });
+        tracing::trace!(target: "vole::http_processing::script", backend = name, result = ?status, "HTTP script backend completed");
+        result
+    };
+    // A borrowed message and the lane outlive the actual backend return.
+    // A dropped HTTP future never detaches a backend execution.
+    if tokio::runtime::Handle::current().runtime_flavor()
+        == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        tokio::task::block_in_place(operation)
+    } else {
+        operation()
     }
+}
+
+#[cfg(all(
+    feature = "inbound-http",
+    not(any(
+        target_vendor = "apple",
+        all(
+            feature = "http-js-quickjs",
+            any(target_os = "android", target_os = "linux", windows)
+        )
+    ))
+))]
+fn no_engine(
+    _: &CompiledSource,
+    _: &serde_json::Value,
+    _: Option<&[u8]>,
+    _: &mut super::body_budget::BudgetedBytes,
+    _: Option<&super::body_budget::Reservation>,
+    _: &tokio_util::sync::CancellationToken,
+    _: std::time::Instant,
+) -> io::Result<serde_json::Value> {
+    Err(unsupported())
 }
 
 #[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
