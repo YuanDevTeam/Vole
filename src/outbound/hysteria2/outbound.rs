@@ -62,6 +62,11 @@ struct Session {
     bound_http: Option<Arc<BoundHttpGeneration>>,
     #[cfg(feature = "interop-test")]
     bandwidth: Arc<super::bandwidth::Bandwidth>,
+    #[cfg(all(
+        any(target_os = "linux", target_vendor = "apple"),
+        feature = "interop-test-hy2-hop"
+    ))]
+    hop_observer: Option<super::hop_observer::Generation>,
 }
 
 impl Session {
@@ -500,6 +505,13 @@ impl OutboundConnector for Hysteria2Outbound {
             session.cancel.clone(),
             self.config.udp_mtu,
             request.budget(),
+            #[cfg(all(
+                any(target_os = "linux", target_vendor = "apple"),
+                feature = "interop-test-hy2-hop"
+            ))]
+            session
+                .hop_observer
+                .map(|observer| (observer, request.session.source)),
         )
     }
 
@@ -562,6 +574,11 @@ async fn drive(
     #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
     bound_http: Option<(SocketAddr, u32)>,
 ) {
+    #[cfg(all(
+        any(target_os = "linux", target_vendor = "apple"),
+        feature = "interop-test-hy2-hop"
+    ))]
+    let hop_observer = super::hop_observer::Generation::begin(&config, &upstream, &server);
     let runtime = Arc::new(OwnedRuntime::new(CancellationToken::new()));
     let mut endpoint = None;
     let mut paths = None;
@@ -577,7 +594,7 @@ async fn drive(
             .quic_config_with_context(&context)
             .await
             .map_err(failure)?;
-        let (path, socket) = super::paths::Paths::open(
+        let path = super::paths::Paths::open(
             config.clone(),
             upstream,
             &server,
@@ -588,8 +605,23 @@ async fn drive(
                 tls: realm_tls.as_ref(),
                 pending: &mut realm_pending,
             },
+            #[cfg(all(
+                any(target_os = "linux", target_vendor = "apple"),
+                feature = "interop-test-hy2-hop"
+            ))]
+            hop_observer,
         )
-        .await?;
+        .await;
+        #[cfg(all(
+            any(target_os = "linux", target_vendor = "apple"),
+            feature = "interop-test-hy2-hop"
+        ))]
+        let path = path.inspect_err(|_| {
+            if let Some(observer) = hop_observer {
+                observer.error("initial_path_failed");
+            }
+        });
+        let (path, socket) = path?;
         let peer = path.peer;
         let mtu = path.mtu;
         paths = Some(path);
@@ -692,9 +724,24 @@ async fn drive(
             ),
             #[cfg(feature = "interop-test")]
             bandwidth: bandwidth.clone(),
+            #[cfg(all(
+                any(target_os = "linux", target_vendor = "apple"),
+                feature = "interop-test-hy2-hop"
+            ))]
+            hop_observer,
         });
         if tokio::time::Instant::now() >= deadline {
             return Err(DispatchError::TimedOut);
+        }
+        #[cfg(all(
+            any(target_os = "linux", target_vendor = "apple"),
+            feature = "interop-test-hy2-hop"
+        ))]
+        if udp_enabled
+            && connection.max_datagram_size().is_some()
+            && let Some(observer) = hop_observer
+        {
+            observer.authenticated();
         }
         established.cancel();
         ready.send_replace(Ready::Open(session));
@@ -703,7 +750,12 @@ async fn drive(
             _ = control.wait_idle() => {},
             _ = super::datagram::receive(&connection, &datagrams) => {},
             _ = super::datagram::transmit(&connection, &datagrams, submissions) => {},
-            _ = paths.as_mut().unwrap().hopping(endpoint.as_ref().unwrap()) => {},
+            _hop_result = paths.as_mut().unwrap().hopping(endpoint.as_ref().unwrap()) => {
+                #[cfg(all(any(target_os = "linux", target_vendor = "apple"), feature = "interop-test-hy2-hop"))]
+                if _hop_result.is_err() && let Some(observer) = hop_observer {
+                    observer.error("hopping_failed");
+                }
+            },
         }
         drop(requests);
         Ok::<_, DispatchError>(())
@@ -723,6 +775,13 @@ async fn drive(
     realm_pending.stop().await;
     if let Some(mut paths) = paths {
         paths.stop().await;
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_vendor = "apple"),
+        feature = "interop-test-hy2-hop"
+    ))]
+    if let Some(observer) = hop_observer {
+        observer.end();
     }
     ready.send_replace(Ready::Failed(Arc::new(
         result.err().unwrap_or(DispatchError::ConnectionRefused),

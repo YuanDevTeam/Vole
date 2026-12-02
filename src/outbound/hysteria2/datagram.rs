@@ -61,6 +61,11 @@ impl Registry {
         cancel: CancellationToken,
         mtu: u16,
         budget: DatagramBudget,
+        #[cfg(all(
+            any(target_os = "linux", target_vendor = "apple"),
+            feature = "interop-test-hy2-hop"
+        ))]
+        observed: Option<(super::hop_observer::Generation, std::net::SocketAddr)>,
     ) -> Result<Box<dyn DatagramTransport>, DispatchError> {
         let id = self
             .next
@@ -81,6 +86,14 @@ impl Registry {
                 _observation: observation::track(ResourceKind::Association),
             },
         );
+        #[cfg(all(
+            any(target_os = "linux", target_vendor = "apple"),
+            feature = "interop-test-hy2-hop"
+        ))]
+        if let Some((observer, source)) = observed {
+            // Registry shutdown takes the same lock before ending the generation.
+            observer.udp_registered(source);
+        }
         Ok(Box::new(Transport {
             id,
             packet: 0,

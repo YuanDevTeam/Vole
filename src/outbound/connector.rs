@@ -831,7 +831,12 @@ impl UpstreamPath {
     #[cfg(any(
         feature = "inbound-http",
         feature = "outbound-vless",
-        feature = "outbound-tuic"
+        feature = "outbound-tuic",
+        all(
+            target_vendor = "apple",
+            feature = "tun",
+            feature = "outbound-hysteria2"
+        )
     ))]
     pub(crate) fn literal_direct_dialer(&self, address: &SocketAddr) -> Option<&Dialer> {
         match self {

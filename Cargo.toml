@@ -81,6 +81,8 @@ dns-quic = ["quinn-h3-transport"]
 # Enables local interoperability-only trust-root injection. Release build
 # scripts must not enable this feature.
 interop-test = ["outbound-anytls", "outbound-vless"]
+# Enables bounded, explicitly armed hop receipts for isolated tests only.
+interop-test-hy2-hop = ["outbound-hysteria2"]
 invoke = ["tun", "dns-quic", "tokio/rt-multi-thread", "tokio/signal"]
 ffi = ["invoke"]
 cli = ["invoke", "http-js-quickjs"]
