@@ -15,6 +15,8 @@ fn install(client: &Client, business: Business) -> (Arc<Carrier>, mpsc::Receiver
     shared.sessions.lock().unwrap().insert(1, state);
     let (writer, receiver) = mpsc::channel(WRITER_COMMANDS);
     let carrier = Arc::new(Carrier {
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        bound_http: None,
         shared,
         writer,
         bytes: Arc::new(Semaphore::new(CREDIT)),
@@ -265,6 +267,8 @@ fn install_counted(
     }
     let (writer, receiver) = mpsc::channel(WRITER_COMMANDS);
     let carrier = Arc::new(Carrier {
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        bound_http: None,
         shared,
         writer,
         bytes: Arc::new(Semaphore::new(CREDIT)),
@@ -508,4 +512,61 @@ async fn least_load_keeps_random_ties_new_bucket_and_other_modes() {
     for (name, passed) in observed {
         assert!(passed, "{name}");
     }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[test]
+fn bound_udp_pool_rejects_unbound_and_previous_generations() {
+    let mut settings = config(MieruHandshake::Standard);
+    settings.transport = MieruTransport::Udp;
+    settings.multiplexing = MieruMultiplexing::Low;
+    let upstream = UpstreamPath::LazyDirect {
+        dialer: crate::dialer::Dialer::default(),
+    };
+    let client = Client::new(&settings, upstream.clone(), CREDIT).unwrap();
+    let (mut carrier, _receiver) = install(&client, Business::TcpConnect);
+    let binding = Arc::new(("192.0.2.10:443".parse().unwrap(), 2));
+    let path = CarrierPath::BoundHttp {
+        upstream: upstream.clone(),
+        binding: binding.clone(),
+    };
+    assert!(
+        client
+            .reserve_on(Business::TcpConnect, &path, |_| 0)
+            .unwrap()
+            .is_none()
+    );
+
+    let mut registry = client.registry.lock().unwrap();
+    registry.carriers.clear();
+    Arc::get_mut(&mut carrier).unwrap().bound_http = Some(binding.clone());
+    registry.carriers.insert(1, carrier.clone());
+    drop(registry);
+    let stale = CarrierPath::BoundHttp {
+        upstream,
+        binding: Arc::new(*binding),
+    };
+    assert!(
+        client
+            .reserve_on(Business::TcpConnect, &stale, |_| 0)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        client
+            .reserve_reusable(Business::TcpConnect, |_| 0)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        client
+            .reserve_on(Business::UdpAssociate, &path, |_| 0)
+            .unwrap()
+            .is_none()
+    );
+    let reservation = client
+        .reserve_on(Business::TcpConnect, &path, |_| 0)
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&reservation.0, &carrier));
 }

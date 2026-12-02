@@ -228,6 +228,8 @@ Trojan 的 TCP、WebSocket 和 HTTPUpgrade 在使用固定标准 TLS 身份时�
 
 SS2022 的无插件、固定 obfs、固定 ShadowTLS v3 和符合[出站契约](outbounds.md)的明文 WebSocket 单通道 V2Ray mux 传输，也可通过 Apple TUN 的固定 IPv4 接口绑定证明复用业务流。SS2022 插件流同时受各自的 Stop 所有者约束。
 
+Apple TUN 的 Mieru 固定 IPv4 单端口直连，在标准握手、LOW 复用模式下，可复用绑定在同一接口代际的同源 HTTP 流。适用的载体为 UDP，以及显式模式中启用控制帧分片且配置非零间隔的 TCP。UDP 载体的流量模式仍由同一节点固定。TCP 载体的 TCP CONNECT 仍只从空闲连接建立新逻辑流。
+
 Android 宿主用[固定物理 Network 注册](invoke-api.md#android-protect)时，实际保护
 并绑定的 DIRECT TCP 可复用。会话停止时关闭其上游的复用和后续 I/O，物理网络注册失效
 时关闭所有依赖该注册的 DIRECT TCP。普通 protect 回调继续采用单次路径。

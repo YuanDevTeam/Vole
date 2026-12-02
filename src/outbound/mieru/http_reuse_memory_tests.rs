@@ -173,3 +173,98 @@ fn mieru_tcp_graph_proof_does_not_authorize_the_same_proxied_udp_carrier() {
         !outbound(&self::config("UDP"), UpstreamPath::proxy(upstream)).permits_http_tcp_reuse()
     );
 }
+
+#[cfg(all(target_vendor = "apple", feature = "tun"))]
+#[tokio::test]
+async fn apple_bound_mieru_plan_keeps_one_live_binding() {
+    use crate::session::{InboundKind, InboundMetadata};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let dialer = Dialer::default().with_egress(&EgressOptions {
+        interface: Some("lo0".into()),
+        ..Default::default()
+    });
+    let session = StreamSession {
+        inbound: InboundKind::Tun,
+        source: "198.18.0.2:31000".parse().unwrap(),
+        destination: Destination::Ip("192.0.2.20:443".parse().unwrap()),
+        metadata: InboundMetadata::new(443),
+        sniffed_domain: None,
+    };
+    let plan = |node: &Arc<MieruOutbound>, session: StreamSession| {
+        node.clone()
+            .prepare_bound_http_tcp(session, EstablishContext::default())
+    };
+    let fixed = config("UDP");
+    let node = Arc::new(outbound(&fixed, direct(dialer.clone())));
+    let first = plan(&node, session.clone()).unwrap();
+    let second = plan(&node, session.clone()).unwrap();
+    assert!(first.reuse_key().unwrap().same(second.reuse_key().unwrap()));
+
+    let sibling = Arc::new(outbound(&fixed, direct(dialer.clone())));
+    let third = plan(&sibling, session.clone()).unwrap();
+    assert!(!first.reuse_key().unwrap().same(third.reuse_key().unwrap()));
+
+    let mut non_tun = session.clone();
+    non_tun.inbound = InboundKind::Http;
+    assert!(plan(&node, non_tun).is_none());
+    let mut range = fixed.clone();
+    range.port_end += 1;
+    let pattern = |enabled: u8, delay: u8| {
+        // Delayed TCP control fragmentation and rotating LE32 DATA.
+        STANDARD.encode([0x1a, 4, 8, enabled, 16, delay, 0x32, 4, 8, 1, 16, 7])
+    };
+    let mut tcp_pattern = config("TCP");
+    tcp_pattern.traffic_pattern = Some(pattern(1, 1));
+    let patterned = Arc::new(outbound(&tcp_pattern, direct(dialer.clone())));
+    let patterned_first = plan(&patterned, session.clone()).unwrap();
+    let patterned_second = plan(&patterned, session.clone()).unwrap();
+    assert!(
+        patterned_first
+            .reuse_key()
+            .unwrap()
+            .same(patterned_second.reuse_key().unwrap())
+    );
+    assert!(
+        !first
+            .reuse_key()
+            .unwrap()
+            .same(patterned_first.reuse_key().unwrap())
+    );
+
+    let mut udp_pattern = fixed.clone();
+    udp_pattern.traffic_pattern = Some(pattern(1, 1));
+    let patterned_udp = Arc::new(outbound(&udp_pattern, direct(dialer.clone())));
+    let udp_first = plan(&patterned_udp, session.clone()).unwrap();
+    let udp_second = plan(&patterned_udp, session.clone()).unwrap();
+    assert!(
+        udp_first
+            .reuse_key()
+            .unwrap()
+            .same(udp_second.reuse_key().unwrap())
+    );
+    assert!(
+        !first
+            .reuse_key()
+            .unwrap()
+            .same(udp_first.reuse_key().unwrap())
+    );
+
+    let mut no_wait = tcp_pattern.clone();
+    no_wait.handshake_mode = MieruHandshake::NoWait;
+    let mut no_delay = tcp_pattern.clone();
+    no_delay.traffic_pattern = Some(pattern(1, 0));
+    let mut disabled = tcp_pattern;
+    disabled.traffic_pattern = Some(pattern(0, 1));
+    for ineligible in [range, config("TCP"), no_wait, no_delay, disabled] {
+        let excluded = Arc::new(outbound(&ineligible, direct(dialer.clone())));
+        assert!(plan(&excluded, session.clone()).is_none());
+    }
+    node.begin_shutdown();
+    assert!(plan(&node, session.clone()).is_none());
+    assert!(first.connect().await.is_err());
+    dialer.begin_shutdown();
+    assert!(plan(&sibling, session.clone()).is_none());
+    assert!(plan(&patterned, session).is_none());
+    assert!(patterned_first.connect().await.is_err());
+}
