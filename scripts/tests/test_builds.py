@@ -137,6 +137,77 @@ class BuildTests(unittest.TestCase):
             ["cli", "ffi,http-js-quickjs"],
         )
 
+    def test_native_musl_cli_selects_a_static_crt_and_keeps_ffi_gnu_only(self):
+        for machine in ("x86_64", "aarch64"):
+            target = machine + "-unknown-linux-musl"
+            with (
+                self.subTest(target=target),
+                patch.object(builds.platform, "system", return_value="Linux"),
+                patch.object(builds.platform, "machine", return_value=machine),
+                patch.object(
+                    builds.subprocess, "check_output", return_value=f"host: {target}\n"
+                ),
+                patch.dict(
+                    os.environ,
+                    {"RUSTFLAGS": "-C debuginfo=1", "RUSTC_WRAPPER": "cache-compiler"},
+                ),
+            ):
+                self.assertEqual(builds.native_target(), target)
+                self.assertEqual(
+                    builds.build_cli(),
+                    self.root / "cache" / target / "release" / "vole",
+                )
+                with self.assertRaisesRegex(ValueError, "native GNU Rust target"):
+                    builds.build_linux()
+                with self.assertRaisesRegex(ValueError, "matching native musl"):
+                    builds.build_cli(
+                        next(item for item in builds.MUSL_TARGETS if item != target)
+                    )
+            command, env = self.commands[-1]
+            self.assertEqual(command[command.index("--target") + 1], target)
+            self.assertEqual(command[command.index("--features") + 1], "cli")
+            self.assertEqual(
+                env["RUSTC_WRAPPER"], str(self.root / "scripts/musl-rustc-wrapper.sh")
+            )
+            self.assertEqual(env["VOLE_MUSL_RUSTC_WRAPPER"], "cache-compiler")
+            prepared = builds._musl_runtime_environment(target, target, env)
+            self.assertEqual(prepared["VOLE_MUSL_RUSTC_WRAPPER"], "cache-compiler")
+            self.assertEqual(
+                env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"),
+                [
+                    "-C",
+                    "debuginfo=1",
+                    "-C",
+                    "target-feature=+crt-static",
+                    "-C",
+                    "link-self-contained=no",
+                ],
+            )
+
+    def test_native_musl_deps_emit_host_wrapper_and_target_link_settings(self):
+        target = "aarch64-unknown-linux-musl"
+        suffix = "_AARCH64_UNKNOWN_LINUX_MUSL"
+        paths = {name + suffix: "/locked" for name in builds.blake3.DEPENDENCY_NAMES}
+        exported = self.root / "env"
+        with (
+            patch.object(builds.platform, "system", return_value="Linux"),
+            patch.object(builds, "native_target", return_value=target),
+            patch.dict(os.environ, {"RUSTC_WRAPPER": "cache-compiler"}),
+            patch.object(
+                builds.blake3,
+                "environment",
+                side_effect=lambda target, host, env, backend: env | paths,
+            ),
+            redirect_stdout(io.StringIO()),
+        ):
+            builds.prepare_native_dependencies(target, github_env=exported)
+        values = dict(line.split("=", 1) for line in exported.read_text().splitlines())
+        self.assertEqual(
+            values["RUSTC_WRAPPER"], str(self.root / "scripts/musl-rustc-wrapper.sh")
+        )
+        self.assertEqual(values["VOLE_MUSL_RUSTC_WRAPPER"], "cache-compiler")
+        self.assertIn("target-feature=+crt-static", values["CARGO_ENCODED_RUSTFLAGS"])
+
     def test_uwp_build_selects_dynamic_crt_and_preserves_cargo_flag_precedence(self):
         target_flags = "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS"
         cases = (
@@ -324,6 +395,9 @@ class BuildTests(unittest.TestCase):
             )
         with (
             patch.object(builds.platform, "system", return_value="Linux"),
+            patch.object(
+                builds, "native_target", return_value="x86_64-unknown-linux-gnu"
+            ),
             patch.object(builds, "_android_toolchain", return_value=toolchain),
             patch.dict(
                 os.environ,

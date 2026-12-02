@@ -23,7 +23,7 @@ Windows 需先安装本架构的 Python 并加入 `PATH`；为上述 `uv run` �
 
 | 目标 | 工具链与输出 |
 | --- | --- |
-| CLI | Linux/macOS/Windows amd64、arm64；`target/<triple>/<profile>/vole[.exe]` |
+| CLI | Linux GNU／musl、macOS、Windows 的 amd64、arm64，输出到 `target/<triple>/<profile>/vole[.exe]` |
 | Apple FFI | macOS/Xcode；`dist/apple/LibVole.xcframework`，iOS/tvOS ARM64 真机及模拟器、macOS universal 共五切片 |
 | Android FFI | macOS/Linux + NDK 30；`dist/android/<abi>`，ARM64、x86_64 的 `libvole.so` 与匹配的 `libc++_shared.so` |
 | Linux FFI | 原生 GNU 工具链；`dist/linux/<architecture>` 的静态库、动态库和头文件 |
@@ -46,9 +46,10 @@ Linux 需要 `clang` 和 `libclang`。Windows 需要同架构 LLVM 的 `clang-cl
 UWP 的 C 编译与绑定生成使用 `WINAPI_FAMILY=WINAPI_FAMILY_APP` 和
 `_WIN32_WINNT=0x0A00`。
 
-所有编译入口自动准备官方 BLAKE3 1.8.7 C 静态库。依赖通过
-`native/blake3/vcpkg.json` 锁定正式 vcpkg registry/port，正常 bootstrap 和 install
-使用宿主网络及用户缓存；首次构建需要联网。默认缓存位于 macOS 的
+所有编译入口自动准备官方 BLAKE3 1.8.7 C 静态库。`native/blake3/vcpkg.json`
+锁定正式 vcpkg registry/port 和 BLAKE3 版本。Linux musl 构建校验同版本官方源码的
+SHA-512，直接运行上游 CMake。其他目标使用 vcpkg bootstrap 和 install。
+首次准备使用宿主网络及用户缓存。默认缓存位于 macOS 的
 `~/Library/Caches/vole/native`、Linux 的 `$XDG_CACHE_HOME/vole/native`
 （未设置时为 `~/.cache/vole/native`）、Windows 的 `%LOCALAPPDATA%/vole/native`，
 可用 `VOLE_NATIVE_CACHE_DIR` 覆盖。第三方源、工具、头文件和静态库留在依赖缓存，
@@ -78,7 +79,7 @@ CI 使用 `deps --github-env "$GITHUB_ENV"` 自动传给后续步骤。
 ## 发布
 
 `main` 上的 [Tests workflow](../.github/workflows/test.yml) 直接调用只读的
-[Release build](../.github/workflows/release-build.yml)，构建和汇总全部十四个归档。
+[Release build](../.github/workflows/release-build.yml)，构建和汇总全部十六个归档。
 
 [Release workflow](../.github/workflows/release.yml) 在手动运行或推送 `vX.Y.Z` 标签时
 也调用 Release build。手动运行完成后可从该运行的 Artifacts 下载同一套归档。标签必须与
@@ -92,6 +93,8 @@ CLI 构建后执行 `-h/-v/-t` 检查。发布矩阵的 Windows CLI、Wintun FFI
 x64/ARM64 job，每个 job 的 runner、Python、工具链和验证产物必须同架构；
 UWP 的 COM 回归只加载当前 job 构建的 DLL。ARM64 MSVC 使用原生 `vcvarsall arm64`，
 不使用 `amd64_arm64` 交叉工具链。
+Linux musl CLI 在对应架构的 Linux runner 上使用官方 Rust Alpine 镜像构建。
+打包前检查 ELF 没有动态解释器和共享库依赖，再执行 CLI 冒烟检查。
 Apple 发布使用四个 Apple Silicon job。macOS job 按架构相邻编译 CLI 和 FFI，共享依赖缓存，
 其中 x86_64 CLI 通过 Rosetta 执行冒烟检查。iOS 和 tvOS 各自在一个 job 内编译真机与模拟器
 目标。`FFI Apple` 汇总六个静态库，将 macOS 两个架构合并为一个切片，生成并打包五切片
@@ -101,6 +104,7 @@ CI 的依赖来源检查见 [TLS 依赖](../docs/tls-dependencies.md)。
 | 归档 | 内容 |
 | --- | --- |
 | `vole-{linux,darwin}-{amd64,arm64}.gz` | 单个 CLI 可执行文件 |
+| `vole-linux-{amd64,arm64}-musl.gz` | 静态链接 musl 的 Linux CLI |
 | `vole-windows-{amd64,arm64}.zip` | `vole.exe`，Wintun 后端 |
 | `vole-ffi-apple.tar.gz` | XCFramework，含 headers/module maps |
 | `vole-ffi-android.tar.gz` | 两种 ABI 的核心库、C++ runtime 和 C 头文件 |
@@ -118,6 +122,14 @@ Linux/macOS 的 CLI 使用 gzip 单文件归档，解压后需设置执行权限
 gzip -dc vole-linux-amd64.gz > vole
 chmod +x vole
 ./vole -v
+```
+
+本地复用 Linux musl 发布入口时，在对应架构的 Linux 容器中运行下列命令。示例为 ARM64。
+
+```sh
+docker run --rm --volume "$PWD:/workspace" --workdir /workspace \
+  docker.io/library/rust:1.100.0-alpine3.24 \
+  sh scripts/build-musl-release.sh aarch64-unknown-linux-musl dist/release/cli-linux-arm64-musl
 ```
 
 发布入口为 `python -m vole_scripts.release`，参数见 `--help`；

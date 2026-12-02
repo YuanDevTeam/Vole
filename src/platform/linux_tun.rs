@@ -91,7 +91,7 @@ fn validate_link(name: [libc::c_char; libc::IFNAMSIZ], mtu: u16) -> io::Result<(
     let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
     request.ifr_name = name;
     // SAFETY: control is open in the owning netns and request is writable.
-    if unsafe { libc::ioctl(control.as_raw_fd(), libc::SIOCGIFINDEX, &mut request) } < 0 {
+    if unsafe { libc::ioctl(control.as_raw_fd(), libc::SIOCGIFINDEX as _, &mut request) } < 0 {
         return Err(os_error("Linux TUN interface index query"));
     }
     // SAFETY: successful SIOCGIFINDEX initializes the index union member.

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import platform
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 CONFIG_DIR = Path(__file__).resolve().parents[2] / "native/blake3"
@@ -25,6 +27,11 @@ ANDROID_ABIS = {
     "x86_64-linux-android": "x86_64",
     "armv7-linux-androideabi": "armeabi-v7a",
 }
+# The official source digest used by the locked vcpkg BLAKE3 1.8.7 port.
+BLAKE3_MUSL_SHA512 = (
+    "02374ce3c4fe11cabaf16ba1fb711058411818778dceccd7723b765aaf5436d2ec"
+    "1419c28ebce6b3085ff96384f80ddccbca10d992bdc997f4e7429320c310de"
+)
 
 
 def _run(command: list[str], env: dict[str, str]) -> None:
@@ -160,6 +167,87 @@ def _paths(target: str, include: str, lib: str) -> dict[str, str]:
     )
 
 
+def _musl_package(target: str, env: dict[str, str], manifest: bytes) -> Path:
+    # Build the same locked source directly using the native musl toolchain.
+    # The upstream vcpkg bootstrap and host tools need a GNU/Linux environment.
+    version = next(
+        item["version"]
+        for item in json.loads(manifest)["overrides"]
+        if item["name"] == "blake3"
+    )
+    config = CONFIG_DIR / "musl.cmake"
+    compiler = subprocess.check_output(
+        [env.get("CC", "cc"), "-v"], env=env, stderr=subprocess.STDOUT
+    )
+    identity = hashlib.sha256(
+        manifest
+        + config.read_bytes()
+        + (CONFIG_DIR / "namespace.cmake").read_bytes()
+        + BLAKE3_MUSL_SHA512.encode()
+        + compiler
+    ).hexdigest()[:16]
+    cache = _cache_dir(env) / "blake3"
+    cache.mkdir(parents=True, exist_ok=True)
+    package = cache / f"{target}-{identity}"
+    if package.exists():
+        return package
+
+    with tempfile.TemporaryDirectory(prefix="build-", dir=cache) as directory:
+        work = Path(directory)
+        archive = work / "blake3.tar.gz"
+        _run(
+            [
+                "curl",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--location",
+                "--retry",
+                "3",
+                "--output",
+                str(archive),
+                f"https://codeload.github.com/BLAKE3-team/BLAKE3/tar.gz/{version}",
+            ],
+            env,
+        )
+        if hashlib.sha512(archive.read_bytes()).hexdigest() != BLAKE3_MUSL_SHA512:
+            raise RuntimeError("official BLAKE3 source digest does not match")
+        _run(["tar", "-xzf", str(archive), "-C", str(work)], env)
+        build = work / "cmake"
+        install = work / "install"
+        compile_args = [
+            "cmake",
+            "-S",
+            str(work / f"BLAKE3-{version}" / "c"),
+            "-B",
+            str(build),
+            "-C",
+            str(config),
+            "-G",
+            "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
+            "-DBUILD_SHARED_LIBS=OFF",
+            "-DBUILD_TESTING=OFF",
+            "-DBLAKE3_USE_TBB=OFF",
+            "-DBLAKE3_EXAMPLES=OFF",
+            "-DCMAKE_INSTALL_LIBDIR=lib",
+            f"-DCMAKE_INSTALL_PREFIX={install}",
+        ]
+        if target.startswith("x86_64-"):
+            compile_args.append("-DBLAKE3_SIMD_TYPE=x86-intrinsics")
+        _run(compile_args, env)
+        _run(["cmake", "--build", str(build)], env)
+        _run(["cmake", "--install", str(build)], env)
+        _paths(target, str(install / "include"), str(install / "lib"))
+        try:
+            os.rename(install, package)
+        except OSError:
+            if not package.is_dir():
+                raise
+    return package
+
+
 def environment(
     target: str, host: str, env: dict[str, str], backend: str = "wintun"
 ) -> dict[str, str]:
@@ -180,6 +268,11 @@ def environment(
         return env | _paths(target, *overrides)
 
     manifest = (CONFIG_DIR / "vcpkg.json").read_bytes()
+    if target.endswith("-unknown-linux-musl"):
+        if target != host:
+            raise ValueError("musl BLAKE3 build requires a native musl toolchain")
+        package = _musl_package(target, env, manifest)
+        return env | _paths(target, str(package / "include"), str(package / "lib"))
     registry = json.loads(manifest)["builtin-baseline"]
     triplet_text, tracked = _triplet(target, env, backend)
     # Only our small package configuration enters this cache identity. Third-

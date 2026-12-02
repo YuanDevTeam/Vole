@@ -20,7 +20,8 @@ not establish the security of VLESS Encryption's protocol design.
 ## Dependency and build
 
 The implementation is official [BLAKE3 1.8.7](https://github.com/BLAKE3-team/BLAKE3/tree/1.8.7/c),
-installed as a static library through the official
+installed as a static library. Linux musl uses the checksum-pinned upstream
+CMake source. Other targets use the official
 [vcpkg port](https://github.com/microsoft/vcpkg/tree/e456309491fd875487bf02b8a0dca76c1b1b00cc/ports/blake3).
 [The manifest](../../scripts/native/blake3/vcpkg.json) locks the registry commit
 and exact port version. vcpkg manages release acquisition, checksum verification,
@@ -32,7 +33,7 @@ links the supplied static archive. It never downloads dependencies or searches
 Cargo source caches. Platform build scripts prepare the dependency automatically;
 see [build instructions](../../scripts/README.md).
 
-The Vole-owned package triplet sets compile-time `vole_c_blake3_*` names for all
+The Vole-owned build configuration sets compile-time `vole_c_blake3_*` names for all
 C symbols, keeping the official source and port unchanged. This prevents
 collisions with the official Rust crate's native SIMD callbacks in the same
 Core or test executable. ARM retains official NEON; x86 uses the official C

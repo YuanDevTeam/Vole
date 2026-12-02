@@ -38,6 +38,18 @@ jobs:
             runner: ubuntu-24.04-arm
             platform: linux
             archive: vole-linux-arm64.gz
+          - name: cli-linux-amd64-musl
+            label: Linux amd64 (musl)
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            platform: linux-musl
+            archive: vole-linux-amd64-musl.gz
+          - name: cli-linux-arm64-musl
+            label: Linux arm64 (musl)
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            platform: linux-musl
+            archive: vole-linux-arm64-musl.gz
           - name: cli-windows-wintun-amd64
             label: Windows amd64
             target: x86_64-pc-windows-msvc
@@ -56,20 +68,24 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        if: matrix.platform != 'linux-musl'
         with:
           targets: ${{ matrix.target }}
       - uses: actions/setup-python@v7
+        if: matrix.platform != 'linux-musl'
         with:
           python-version: "3.x"
           check-latest: true
           architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
       - uses: astral-sh/setup-uv@v10.4.0
+        if: matrix.platform != 'linux-musl'
       - name: Linux native dependencies
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y clang libclang-dev cmake ninja-build perl pkg-config
       - name: Cache native Rust dependencies
+        if: matrix.platform != 'linux-musl'
         uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.name }}-${{ hashFiles('scripts/src/vole_scripts/*.py', 'scripts/cmake/**', 'scripts/native/**') }}
@@ -77,6 +93,7 @@ jobs:
           env-vars: ImageOS ImageVersion SDKROOT DEVELOPER_DIR VOLE BORING AWS_LC LIBCLANG BINDGEN
           cache-bin: "false"
       - name: Build and package production CLI
+        if: matrix.platform != 'linux-musl'
         shell: bash
         env:
           VOLE_TARGET: ${{ matrix.target }}
@@ -88,6 +105,19 @@ jobs:
           if [[ -n "$VOLE_RELEASE_TAG" ]]; then args+=(--tag "$VOLE_RELEASE_TAG"); fi
           # The CLI helper selects windows-wintun on MSVC, never UWP or FFI.
           uv run --project scripts --locked python -m vole_scripts.release "${args[@]}"
+          test -f "dist/release/$VOLE_GROUP/$VOLE_ARCHIVE"
+      - name: Build and package production musl CLI
+        if: matrix.platform == 'linux-musl'
+        shell: bash
+        env:
+          VOLE_TARGET: ${{ matrix.target }}
+          VOLE_GROUP: ${{ matrix.name }}
+          VOLE_ARCHIVE: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          docker run --rm --volume "$PWD:/workspace" --workdir /workspace \
+            --env VOLE_RELEASE_TAG docker.io/library/rust:1.100.0-alpine3.24 \
+            sh scripts/build-musl-release.sh "$VOLE_TARGET" "dist/release/$VOLE_GROUP"
           test -f "dist/release/$VOLE_GROUP/$VOLE_ARCHIVE"
       - name: Upload release archive
         uses: actions/upload-artifact@v7

@@ -41,8 +41,19 @@ class ReleaseTests(unittest.TestCase):
                 patch.object(builds, "native_target", return_value=host),
                 patch.object(builds, "build_cli", return_value=binary),
                 patch.object(release.subprocess, "run") as run,
+                patch.object(
+                    release.subprocess, "check_output", return_value=""
+                ) as readelf,
             ):
                 archive = release.build_cli(target, None, Path("dist/cli"))
+            if target.endswith("-linux-musl"):
+                readelf.assert_called_once_with(
+                    ["readelf", "--program-headers", "--dynamic", str(binary)],
+                    text=True,
+                    timeout=30,
+                )
+            else:
+                readelf.assert_not_called()
             command = [str(binary)]
             if host != target:
                 command = ["/usr/bin/arch", "-x86_64", *command]
@@ -81,6 +92,22 @@ class ReleaseTests(unittest.TestCase):
             ):
                 release.build_cli(target, None, Path("dist/cli"))
             build.assert_not_called()
+
+    def test_musl_cli_rejects_an_elf_interpreter_or_shared_library(self):
+        target = "aarch64-unknown-linux-musl"
+        binary = self.write("build/vole")
+        for metadata in ("  INTERP    0x000000", " 0x00000001 (NEEDED) libc.so"):
+            with (
+                self.subTest(metadata=metadata),
+                patch.object(builds, "native_target", return_value=target),
+                patch.object(builds, "build_cli", return_value=binary),
+                patch.object(release.subprocess, "check_output", return_value=metadata),
+                patch.object(release.subprocess, "run") as smoke,
+                self.assertRaisesRegex(ValueError, "self-contained ELF"),
+            ):
+                release.build_cli(target, None, Path("dist/cli"))
+            smoke.assert_not_called()
+            self.assertFalse((self.root / "dist/cli").exists())
 
     def test_cli_tag_uses_workflow_environment_by_default(self):
         target = "aarch64-apple-darwin"
@@ -167,20 +194,29 @@ class ReleaseTests(unittest.TestCase):
             for name, data in contents.items():
                 self.assertEqual(data, Path(name).name.encode())
 
-    def test_assembly_requires_all_fourteen_archives(self):
+    def test_assembly_requires_all_sixteen_archives(self):
         incoming = self.root / "dist/incoming"
         for index, name in enumerate(sorted(release.ASSETS)):
             self.write(incoming / str(index) / name)
         output = self.root / "dist/ready/assets"
         notes = output.parent / "notes.md"
         paths = release.assemble_release(None, incoming, output, notes)
-        self.assertEqual(len(paths), 14)
-        self.assertEqual({p.name for p in output.iterdir()}, release.ASSETS)
+        self.assertEqual(len(paths), 16)
+        names = {p.name for p in output.iterdir()}
+        self.assertEqual(names, release.ASSETS)
+        self.assertTrue(
+            {
+                "vole-linux-arm64.gz",
+                "vole-linux-amd64.gz",
+                "vole-linux-arm64-musl.gz",
+                "vole-linux-amd64-musl.gz",
+            }.issubset(names)
+        )
         self.assertIn("/tree/" + INFO["commit"], notes.read_text())
-        next(incoming.glob("*/*")).unlink()
-        with self.assertRaisesRegex(ValueError, "fourteen"):
+        next(incoming.glob("*/vole-linux-arm64-musl.gz")).unlink()
+        with self.assertRaisesRegex(ValueError, "exactly 16"):
             release.assemble_release(None, incoming, output, notes)
-        self.assertEqual(len(list(output.iterdir())), 14)
+        self.assertEqual(len(list(output.iterdir())), 16)
 
     def test_apple_assembly_consumes_independently_built_targets(self):
         incoming = self.root / "dist/apple-targets"

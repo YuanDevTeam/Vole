@@ -103,7 +103,7 @@ impl SocketState {
         header.msg_iovlen = 1;
         if length > 0 {
             header.msg_control = control.0.as_mut_ptr().cast();
-            header.msg_controllen = length;
+            header.msg_controllen = length as _;
         }
         let sent = unsafe {
             libc::sendmsg(
@@ -125,6 +125,10 @@ impl SocketState {
         }
         Err(error)
     }
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "GNU and musl use different ancillary length types"
+    )]
     pub(super) fn recv(
         &self,
         io: &UdpSocket,
@@ -148,7 +152,7 @@ impl SocketState {
         header.msg_iov = &mut iov;
         header.msg_iovlen = 1;
         header.msg_control = control.0.as_mut_ptr().cast();
-        header.msg_controllen = mem::size_of_val(&control);
+        header.msg_controllen = mem::size_of_val(&control) as _;
         let received = unsafe { libc::recvmsg(io.as_raw_fd(), &mut header, libc::MSG_DONTWAIT) };
         if received < 0 {
             return Err(io::Error::last_os_error());
@@ -177,7 +181,7 @@ impl SocketState {
             len: length,
             stride: length,
             ecn: if header.msg_flags & libc::MSG_CTRUNC == 0 {
-                control.ecn(header.msg_controllen)?
+                control.ecn(header.msg_controllen as usize)?
             } else {
                 None
             },
@@ -253,12 +257,16 @@ impl Control {
                 .cast::<libc::cmsghdr>();
             (*header).cmsg_level = level;
             (*header).cmsg_type = kind;
-            (*header).cmsg_len = libc::CMSG_LEN(mem::size_of::<T>() as _) as usize;
+            (*header).cmsg_len = libc::CMSG_LEN(mem::size_of::<T>() as _) as _;
             ptr::write_unaligned(libc::CMSG_DATA(header).cast::<T>(), *value);
         }
         *used += space;
         Ok(())
     }
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "GNU and musl use different ancillary length types"
+    )]
     fn ecn(&self, used: usize) -> io::Result<Option<EcnCodepoint>> {
         if used > mem::size_of_val(self) {
             return Err(io::ErrorKind::InvalidData.into());
@@ -268,25 +276,26 @@ impl Control {
         let minimum = unsafe { libc::CMSG_LEN(0) } as usize;
         while used.saturating_sub(offset) >= mem::size_of::<libc::cmsghdr>() {
             let header = unsafe { &*base.add(offset).cast::<libc::cmsghdr>() };
-            if header.cmsg_len < minimum || header.cmsg_len > used - offset {
+            let cmsg_len = header.cmsg_len as usize;
+            if cmsg_len < minimum || cmsg_len > used - offset {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             let data = unsafe { base.add(offset + minimum) };
             if header.cmsg_level == libc::IPPROTO_IP
                 && header.cmsg_type == libc::IP_TOS
-                && header.cmsg_len > minimum
+                && cmsg_len > minimum
             {
                 return Ok(EcnCodepoint::from_bits(unsafe { *data }));
             }
             if header.cmsg_level == libc::IPPROTO_IPV6
                 && header.cmsg_type == libc::IPV6_TCLASS
-                && header.cmsg_len >= minimum + mem::size_of::<libc::c_int>()
+                && cmsg_len >= minimum + mem::size_of::<libc::c_int>()
             {
                 return Ok(EcnCodepoint::from_bits(unsafe {
                     ptr::read_unaligned(data.cast::<libc::c_int>())
                 } as u8));
             }
-            let space = unsafe { libc::CMSG_SPACE((header.cmsg_len - minimum) as _) } as usize;
+            let space = unsafe { libc::CMSG_SPACE((cmsg_len - minimum) as _) } as usize;
             if space == 0 || space > used - offset {
                 break;
             }

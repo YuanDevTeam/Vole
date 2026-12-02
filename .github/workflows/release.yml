@@ -33,7 +33,7 @@ jobs:
         with:
           name: vole-release-ready-${{ github.sha }}
           path: dist/release-ready
-      - name: Create one release with exactly fourteen archives
+      - name: Create one release with exactly sixteen archives
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -44,6 +44,8 @@ jobs:
           archives=(
             dist/release-ready/assets/vole-linux-amd64.gz
             dist/release-ready/assets/vole-linux-arm64.gz
+            dist/release-ready/assets/vole-linux-amd64-musl.gz
+            dist/release-ready/assets/vole-linux-arm64-musl.gz
             dist/release-ready/assets/vole-darwin-amd64.gz
             dist/release-ready/assets/vole-darwin-arm64.gz
             dist/release-ready/assets/vole-windows-amd64.zip
@@ -57,7 +59,7 @@ jobs:
             dist/release-ready/assets/vole-ffi-windows-uwp-amd64.zip
             dist/release-ready/assets/vole-ffi-windows-uwp-arm64.zip
           )
-          test "${#archives[@]}" -eq 14
+          test "${#archives[@]}" -eq 16
           for archive in "${archives[@]}"; do test -f "$archive"; done
           gh release create "$VOLE_RELEASE_TAG" "${archives[@]}" \
             --verify-tag --title "Vole $VOLE_RELEASE_TAG" \

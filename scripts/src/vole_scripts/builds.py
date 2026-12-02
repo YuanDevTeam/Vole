@@ -27,9 +27,12 @@ APPLE_TARGETS = (
     "aarch64-apple-tvos-sim",
 )
 WINDOWS_BACKENDS = {"wintun", "uwp"}
+MUSL_TARGETS = ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl")
 CLI_TARGETS = {
     "x86_64-unknown-linux-gnu": ("Linux", "x64"),
     "aarch64-unknown-linux-gnu": ("Linux", "arm64"),
+    "x86_64-unknown-linux-musl": ("Linux", "x64"),
+    "aarch64-unknown-linux-musl": ("Linux", "arm64"),
     "x86_64-apple-darwin": ("Darwin", "x64"),
     "aarch64-apple-darwin": ("Darwin", "arm64"),
     "x86_64-pc-windows-msvc": ("Windows", "x64"),
@@ -56,6 +59,19 @@ def native_target() -> str:
             "arm64": "arm64",
         }.get(machine)
     )
+    if system == "Linux" and architecture is not None:
+        details = subprocess.check_output(["rustc", "-vV"], cwd=CORE_DIR, text=True)
+        host = next(
+            (
+                line.removeprefix("host: ")
+                for line in details.splitlines()
+                if line.startswith("host: ")
+            ),
+            None,
+        )
+        if host not in CLI_TARGETS or CLI_TARGETS[host] != (system, architecture):
+            raise RuntimeError("Rust toolchain does not match the native Linux host")
+        return host
     for target, identity in CLI_TARGETS.items():
         if identity == (system, architecture):
             return target
@@ -134,6 +150,34 @@ def _windows_runtime_environment(
     }
 
 
+def _musl_runtime_environment(
+    target: str, host: str, env: dict[str, str]
+) -> dict[str, str]:
+    if target not in MUSL_TARGETS:
+        return env
+    if target != host:
+        raise ValueError("musl CLI build requires a matching native musl toolchain")
+    target_flags = "CARGO_TARGET_" + target.upper().replace("-", "_") + "_RUSTFLAGS"
+    encoded = env.get("CARGO_ENCODED_RUSTFLAGS")
+    if encoded is not None:
+        flags = encoded.split("\x1f") if encoded else []
+    else:
+        flags = env.get("RUSTFLAGS", env.get(target_flags, "")).split()
+    rustc_wrapper = str(CORE_DIR / "scripts/musl-rustc-wrapper.sh")
+    previous_wrapper = env.get("RUSTC_WRAPPER", "")
+    if previous_wrapper == rustc_wrapper:
+        previous_wrapper = env.get("VOLE_MUSL_RUSTC_WRAPPER", "")
+    # Use the same musl CRT as the native C and C++ libraries and link it
+    # statically so the CLI can run without a matching dynamic loader.
+    return env | {
+        "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(
+            [*flags, "-C", "target-feature=+crt-static", "-C", "link-self-contained=no"]
+        ),
+        "RUSTC_WRAPPER": rustc_wrapper,
+        "VOLE_MUSL_RUSTC_WRAPPER": previous_wrapper,
+    }
+
+
 def _windows_quickjs_variables(
     target: str, env: dict[str, str], backend: str
 ) -> dict[str, str]:
@@ -205,10 +249,12 @@ def _cargo_build(
 ) -> Path:
     _production_features(features)
     backend = "uwp" if "windows-uwp" in re.split(r"[,\s]+", features) else "wintun"
+    host = native_target()
     env = _windows_runtime_environment(target, env, backend)
+    env = _musl_runtime_environment(target, host, env)
     env = blake3.environment(
         target,
-        native_target(),
+        host,
         env,
         backend,
     )
@@ -259,12 +305,22 @@ def prepare_native_dependencies(
     if platform.system() == "Windows":
         env = _windows_msvc_environment(CLI_TARGETS[host][1])
     env = _windows_runtime_environment(target, env, backend)
+    env = _musl_runtime_environment(target, host, env)
     env = blake3.environment(target, host, env, backend)
     suffix = "_" + target.upper().replace("-", "_")
     entries = [
         f"{name + suffix}={env[name + suffix]}" for name in blake3.DEPENDENCY_NAMES
     ]
-    if target.endswith("-pc-windows-msvc") and backend == "uwp":
+    if target in MUSL_TARGETS:
+        entries.extend(
+            f"{name}={env[name]}"
+            for name in (
+                "CARGO_ENCODED_RUSTFLAGS",
+                "RUSTC_WRAPPER",
+                "VOLE_MUSL_RUSTC_WRAPPER",
+            )
+        )
+    elif target.endswith("-pc-windows-msvc") and backend == "uwp":
         entries.append("CARGO_ENCODED_RUSTFLAGS=" + env["CARGO_ENCODED_RUSTFLAGS"])
     entries.extend(
         f"{name}={value}"
@@ -310,7 +366,7 @@ def build_linux(target: str | None = None) -> Path:
         raise RuntimeError("Linux artifacts must be built on native Linux")
     native = native_target()
     target = native if target is None else target
-    if target != native:
+    if target != native or not target.endswith("-unknown-linux-gnu"):
         raise ValueError("Linux FFI build requires the native GNU Rust target")
     architecture = CLI_TARGETS[target][1]
     environment = os.environ.copy()

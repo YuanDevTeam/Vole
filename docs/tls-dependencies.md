@@ -53,7 +53,8 @@ Vision 仍单独随 VLESS 编译。ShadowTLS 由 `shadow-tls-v3` 独立控制。
 普通 TLS 与 REALITY 使用独立的不可变连接器。REALITY/JLS 握手、临时密钥和原生
 验证边界见 [REALITY](reality-wire-protocol.md)；模板与证书策略见 [TLS 指纹](tls-client-fingerprint.md)。
 Encryption 的二进制 context 使用 [薄 FFI](../crates/vole-blake3-raw/README.md) 调用
-官方 BLAKE3 C API；平台脚本通过官方 vcpkg 准备静态包，编译时隔离符号，不内置第三方源码。
+官方 BLAKE3 C API。Linux musl 以同一锁定版本和校验值构建官方源码，其他平台通过
+vcpkg 准备静态包。所有平台在编译时隔离符号。
 
 本地 path 验证需要配套 fork checkout，不代表固定 Git commit 的独立构建通过。
 PR 和发布验收使用实际锁定 commit；直接依赖、quiche patch、锁文件与 CI 必须一致。
