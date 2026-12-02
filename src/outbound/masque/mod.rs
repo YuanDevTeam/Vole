@@ -21,6 +21,8 @@ use crate::{
     session::InboundKind,
 };
 use async_trait::async_trait;
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::{
     io,
     net::SocketAddr,
@@ -38,6 +40,8 @@ pub(super) struct ConnectionFactory {
     udp_receive_buffer_size: Option<usize>,
     #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
     bound_peer: Option<SocketAddr>,
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    bound_ip: Option<Arc<BoundIpGeneration>>,
 }
 impl ConnectionFactory {
     /// This concrete factory owns parsed immutable SPKI/client ECDSA material.
@@ -62,6 +66,13 @@ impl ConnectionFactory {
             .connect_server(session, &self.server, context)
             .await
             .map_err(io::Error::other)?;
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        if self
+            .bound_peer
+            .is_some_and(|peer| raw.effective_peer != Destination::Ip(peer))
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let name = rustls::pki_types::ServerName::try_from(self.server_name.clone())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid MASQUE SNI"))?;
         let io = context
@@ -77,6 +88,8 @@ impl ConnectionFactory {
                 "MASQUE requires H2 ALPN",
             ));
         }
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        self.witness_ip_carrier();
         Ok(Box::new(io))
     }
     pub(super) async fn connect(
@@ -93,7 +106,23 @@ impl ConnectionFactory {
         session: StreamSession,
         context: &EstablishContext,
     ) -> io::Result<h3_connect::QuicTransport> {
-        self.connect_inner(session, context, true).await
+        let transport = self.connect_inner(session, context, true).await?;
+        // The fixed-peer UDP socket opens on first send. Engine readiness
+        // requires a successful QUIC handshake and CONNECT-IP on this path.
+        #[cfg(all(feature = "inbound-http", feature = "tun"))]
+        self.witness_ip_carrier();
+        Ok(transport)
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn witness_ip_carrier(&self) {
+        // Each Engine submits one CONNECT-IP. Both pools acquire one lease and
+        // only call its FnOnce factory when that same lease needs a new carrier.
+        // A failed Engine never publishes Ready or lends this proof to its
+        // replacement, which may get a cached lease without a factory call.
+        if let Some(generation) = &self.bound_ip {
+            generation.witness_carrier();
+        }
     }
     async fn connect_inner(
         &self,
@@ -146,6 +175,52 @@ impl ConnectionFactory {
             tls,
             server_name: self.server_name.clone(),
         })
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+struct BoundIpGeneration {
+    binding: (SocketAddr, u32),
+    state: AtomicU8,
+}
+
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[repr(u8)]
+enum BoundIpProof {
+    Unproven,
+    Attested,
+    Revoked,
+}
+
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+impl BoundIpGeneration {
+    fn new(binding: (SocketAddr, u32)) -> Self {
+        Self {
+            binding,
+            state: AtomicU8::new(BoundIpProof::Unproven as u8),
+        }
+    }
+
+    fn witness_carrier(&self) {
+        let _ = self.state.compare_exchange(
+            BoundIpProof::Unproven as u8,
+            BoundIpProof::Attested as u8,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+
+    fn is_attested(&self) -> bool {
+        self.state.load(Ordering::Acquire) == BoundIpProof::Attested as u8
+    }
+
+    fn recheck(&self, current: Option<(SocketAddr, u32)>) -> bool {
+        if current != Some(self.binding) {
+            self.state
+                .store(BoundIpProof::Revoked as u8, Ordering::Release);
+            return false;
+        }
+        self.is_attested()
     }
 }
 
@@ -208,6 +283,8 @@ impl MasqueOutbound {
                     .then_some(512 * 1024),
                 #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
                 bound_peer: None,
+                #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+                bound_ip: None,
             }),
             pool: Arc::new(pool),
             #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
@@ -221,6 +298,46 @@ impl MasqueOutbound {
             admission: Mutex::new(()),
             retired: TaskTracker::new(),
         })
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn bind_ip_factory(&self, inbound: InboundKind) -> Option<Arc<ConnectionFactory>> {
+        if inbound != InboundKind::Tun || self.config.network == MasqueNetwork::H3L4Proxy {
+            return None;
+        }
+        let (upstream, binding) = self
+            .connection
+            .upstream
+            .bind_for_http_reuse(&self.connection.server)?;
+        Some(Arc::new(ConnectionFactory {
+            upstream,
+            bound_peer: Some(binding.0),
+            bound_ip: Some(Arc::new(BoundIpGeneration::new(binding))),
+            ..self.connection.as_ref().clone()
+        }))
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn bound_ip_engine(&self) -> Option<(Arc<ip::Engine>, Arc<BoundIpGeneration>)> {
+        // Drop the current guard before resolving the interface index. Only a
+        // cancelled Engine can be replaced, so check liveness again afterwards.
+        let engine = self.current.try_lock().ok()?.as_ref()?.clone();
+        let generation = engine.ready_bound_http()?.clone();
+        if !generation.is_attested() {
+            return None;
+        }
+        let current = self
+            .connection
+            .upstream
+            .bind_for_http_reuse(&self.connection.server)
+            .map(|(_, binding)| binding);
+        if !generation.recheck(current)
+            || self.cancel.is_cancelled()
+            || engine.ready_bound_http().is_none()
+        {
+            return None;
+        }
+        Some((engine, generation))
     }
 
     #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
@@ -313,7 +430,10 @@ impl MasqueOutbound {
                 let setup = if self.config.handshake_timeout > 0 {
                     setup.masque_handshake(self.config.handshake_timeout)
                 } else { setup };
-                let engine=ip::Engine::start(self.config.clone(),self.connection.clone(),self.pool.clone(),self.h2_pool.clone(),self.security.clone(),session,setup,self.cancel.child_token())?;
+                let factory = self.connection.clone();
+                #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+                let factory = self.bind_ip_factory(session.inbound).unwrap_or(factory);
+                let engine=ip::Engine::start(self.config.clone(),factory,self.pool.clone(),self.h2_pool.clone(),self.security.clone(),session,setup,self.cancel.child_token())?;
                 *current=Some(engine.clone());
                 Ok((engine,true))
             })=>result?,
@@ -404,6 +524,25 @@ impl OutboundConnector for MasqueOutbound {
         mut session: StreamSession,
         context: EstablishContext,
     ) -> Option<Box<dyn HttpTcpPlan>> {
+        if self.config.network != MasqueNetwork::H3L4Proxy {
+            if session.inbound != InboundKind::Tun
+                || !matches!(&session.destination, Destination::Ip(_))
+            {
+                return None;
+            }
+            let (_, generation) = self.bound_ip_engine()?;
+            let key = HttpTcpReuseKey::new(generation.binding).with_generation(generation.clone());
+            return Some(Box::new(BoundHttpTcpPlan::new(key, move || async move {
+                let (engine, current) = self.bound_ip_engine().ok_or(DispatchError::NotAllowed)?;
+                if !Arc::ptr_eq(&current, &generation) {
+                    return Err(DispatchError::NotAllowed);
+                }
+                engine
+                    .connect_tcp(&session.destination, &context)
+                    .await
+                    .map(|connected| connected.io)
+            })));
+        }
         // Only an effective IP bypasses the configured private resolver in resolve_l4.
         if !self.config.dns.is_empty() && !matches!(&session.destination, Destination::Ip(_)) {
             return None;
@@ -428,24 +567,7 @@ impl OutboundConnector for MasqueOutbound {
     ) -> Result<ConnectedStream, DispatchError> {
         if self.config.network != MasqueNetwork::H3L4Proxy {
             let engine = self.engine(session.clone(), context).await?;
-            let remote = engine
-                .resolve(
-                    &session.destination,
-                    &context.resolution(),
-                    context.deadline(),
-                )
-                .await?;
-            let io = tokio::select! {biased;
-                ()=engine.cancel.cancelled()=>return Err(DispatchError::ConnectionRefused),
-                result=context.run_io("MASQUE IP TCP",engine.tcp.connect(remote,context.deadline()))=>result?,
-            };
-            return Ok(ConnectedStream {
-                io: Box::new(crate::outbound::owned_stream::OwnedStream::new(
-                    Box::new(io),
-                    engine.cancel.child_token(),
-                )),
-                effective_peer: Destination::Ip(remote),
-            });
+            return engine.connect_tcp(&session.destination, context).await;
         }
         let remote = self.resolve_l4(&session.destination, context).await?;
         let target = Destination::Ip(remote);

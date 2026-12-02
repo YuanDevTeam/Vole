@@ -305,6 +305,10 @@ PMTU 反馈按连接生效，通过包层软件分段恢复，重传由官方 sm
 H3 IP 的物理 UDP 请求沿原受控 dialer 携带 512 KiB 接收缓冲提示；系统可限制或忽略该提示，不构成进程 RSS 或真机内存保证。
 Apple 平台的 MASQUE H3/IP 与 H3/L4 的 Direct/LazyDirect 路径可在首次发送时为同一受控 UDP socket 固定完整 peer。绑定、保护和接口检查完成后才 connect 并发布，初始化失败结束本代际。Group、Proxy 和 codec 路径仍使用各自的传输。
 
+Apple TUN 上，H2/IP 和 H3/IP 已就绪的共享隧道可保留同原站 HTTP 的内层 TCP 流。
+要求该隧道从绑定接口并核验过的固定 IPv4 物理连接建立，且最终业务目标已是字面 IP。
+复用使用原有隧道和内部栈。观察到接口丢失或索引变化时，该隧道停止接受新的 HTTP 复用。
+
 `network: h3-l4proxy` 使用 Cloudflare L4 HTTP/3 CONNECT，每个 TCP 目标独占请求流，共享受控 QUIC 连接；
 等待 2xx 响应后才交付业务流，拒绝响应不取消其它流，节点 Stop 等待所有驱动退出。
 基础 UDP 始终关闭，`udp: true` 也不启用它。

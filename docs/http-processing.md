@@ -232,6 +232,8 @@ Apple TUN 的 Mieru 固定 IPv4 单端口直连，在标准握手、LOW 复用�
 
 Apple TUN 的 MASQUE H3/L4 可通过[固定 IPv4 对端和接口绑定](outbounds.md#masque)保留同原站的 CONNECT 流。复用身份包含接口索引和节点的池代际。观察到接口丢失或索引变化时，旧代际停止服务。
 
+MASQUE H2/IP 和 H3/IP 在同样的绑定条件下，可使用已就绪的 CONNECT-IP 隧道保留同原站且最终目标为字面 IP 的 TCP 流。复用身份包含实际建立隧道的接口索引及其代际。
+
 Android 宿主用[固定物理 Network 注册](invoke-api.md#android-protect)时，实际保护
 并绑定的 DIRECT TCP 可复用。会话停止时关闭其上游的复用和后续 I/O，物理网络注册失效
 时关闭所有依赖该注册的 DIRECT TCP。普通 protect 回调继续采用单次路径。

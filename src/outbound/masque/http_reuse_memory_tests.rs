@@ -55,6 +55,53 @@ fn modes() -> [MasqueNetwork; 3] {
 }
 
 #[cfg(all(target_vendor = "apple", feature = "tun"))]
+#[test]
+fn apple_bound_ip_requires_a_warm_attested_engine() {
+    use crate::config::EgressOptions;
+
+    let dialer = Dialer::default().with_egress(&EgressOptions {
+        interface: Some("lo0".into()),
+        ..Default::default()
+    });
+    let session = StreamSession {
+        inbound: InboundKind::Tun,
+        source: "192.0.2.15:31000".parse().unwrap(),
+        destination: Destination::Ip("192.0.2.20:443".parse().unwrap()),
+        metadata: crate::session::InboundMetadata::new(443),
+        sniffed_domain: None,
+    };
+    for network in [MasqueNetwork::H2, MasqueNetwork::Quic] {
+        let outbound = Arc::new(node(&config(network), direct(dialer.clone())));
+        let factory = outbound.bind_ip_factory(InboundKind::Tun).unwrap();
+        assert!(outbound.bind_ip_factory(InboundKind::Http).is_none());
+        let generation = factory.bound_ip.as_ref().unwrap();
+        let binding = generation.binding;
+        assert!(!generation.recheck(Some(binding)));
+        assert!(
+            outbound
+                .clone()
+                .prepare_bound_http_tcp(session.clone(), EstablishContext::default())
+                .is_none()
+        );
+
+        factory.witness_ip_carrier();
+        assert!(generation.recheck(Some(binding)));
+        assert!(!generation.recheck(Some((binding.0, binding.1 + 1))));
+        factory.witness_ip_carrier();
+        assert!(!generation.recheck(Some(binding)));
+
+        // A fresh Engine could have the same literal peer and interface but
+        // its plan must not inherit a cached stream of the previous Engine.
+        let fresh = outbound.bind_ip_factory(InboundKind::Tun).unwrap();
+        let fresh = fresh.bound_ip.as_ref().unwrap();
+        assert!(!fresh.recheck(Some(binding)));
+        let old_key = HttpTcpReuseKey::new(binding).with_generation(generation.clone());
+        let new_key = HttpTcpReuseKey::new(binding).with_generation(fresh.clone());
+        assert!(!old_key.same(&new_key));
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "tun"))]
 #[tokio::test]
 async fn apple_bound_l4_reuses_only_the_current_tun_epoch() {
     use crate::config::EgressOptions;
