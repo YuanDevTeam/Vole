@@ -93,7 +93,7 @@ CLI 构建后执行 `-h/-v/-t` 检查。发布矩阵的 Windows CLI、Wintun FFI
 x64/ARM64 job，每个 job 的 runner、Python、工具链和验证产物必须同架构；
 UWP 的 COM 回归只加载当前 job 构建的 DLL。ARM64 MSVC 使用原生 `vcvarsall arm64`，
 不使用 `amd64_arm64` 交叉工具链。
-Linux musl CLI 在对应架构的 Linux runner 上使用官方 Rust Alpine 镜像构建。
+Linux musl CLI 在对应架构的 Linux runner 上通过 Docker Buildx Actions 构建，每次拉取官方 `rust:1-alpine`。
 打包前检查 ELF 没有动态解释器和共享库依赖，再执行 CLI 冒烟检查。
 Apple 发布使用四个 Apple Silicon job。macOS job 按架构相邻编译 CLI 和 FFI，共享依赖缓存，
 其中 x86_64 CLI 通过 Rosetta 执行冒烟检查。iOS 和 tvOS 各自在一个 job 内编译真机与模拟器
@@ -124,12 +124,12 @@ chmod +x vole
 ./vole -v
 ```
 
-本地复用 Linux musl 发布入口时，在对应架构的 Linux 容器中运行下列命令。示例为 ARM64。
+本地可在包含 `.git` 目录的克隆中复用 Linux musl 发布构建。示例为 ARM64。
 
 ```sh
-docker run --rm --volume "$PWD:/workspace" --workdir /workspace \
-  docker.io/library/rust:1.100.0-alpine3.24 \
-  sh scripts/build-musl-release.sh aarch64-unknown-linux-musl dist/release/cli-linux-arm64-musl
+docker buildx build --pull --platform linux/arm64 --file scripts/musl-release.Dockerfile \
+  --build-arg RUST_TARGET=aarch64-unknown-linux-musl \
+  --output type=local,dest=dist/release/cli-linux-arm64-musl .
 ```
 
 发布入口为 `python -m vole_scripts.release`，参数见 `--help`；

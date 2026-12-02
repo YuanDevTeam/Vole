@@ -43,12 +43,14 @@ jobs:
             target: x86_64-unknown-linux-musl
             runner: ubuntu-24.04
             platform: linux-musl
+            docker-platform: linux/amd64
             archive: vole-linux-amd64-musl.gz
           - name: cli-linux-arm64-musl
             label: Linux arm64 (musl)
             target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
             platform: linux-musl
+            docker-platform: linux/arm64
             archive: vole-linux-arm64-musl.gz
           - name: cli-windows-wintun-amd64
             label: Windows amd64
@@ -77,7 +79,7 @@ jobs:
           python-version: "3.x"
           check-latest: true
           architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.1
         if: matrix.platform != 'linux-musl'
       - name: Linux native dependencies
         if: matrix.platform == 'linux'
@@ -106,19 +108,20 @@ jobs:
           # The CLI helper selects windows-wintun on MSVC, never UWP or FFI.
           uv run --project scripts --locked python -m vole_scripts.release "${args[@]}"
           test -f "dist/release/$VOLE_GROUP/$VOLE_ARCHIVE"
+      - uses: docker/setup-buildx-action@v4
+        if: matrix.platform == 'linux-musl'
       - name: Build and package production musl CLI
         if: matrix.platform == 'linux-musl'
-        shell: bash
-        env:
-          VOLE_TARGET: ${{ matrix.target }}
-          VOLE_GROUP: ${{ matrix.name }}
-          VOLE_ARCHIVE: ${{ matrix.archive }}
-        run: |
-          set -euo pipefail
-          docker run --rm --volume "$PWD:/workspace" --workdir /workspace \
-            --env VOLE_RELEASE_TAG docker.io/library/rust:1.100.0-alpine3.24 \
-            sh scripts/build-musl-release.sh "$VOLE_TARGET" "dist/release/$VOLE_GROUP"
-          test -f "dist/release/$VOLE_GROUP/$VOLE_ARCHIVE"
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: scripts/musl-release.Dockerfile
+          platforms: ${{ matrix.docker-platform }}
+          pull: true
+          build-args: |
+            RUST_TARGET=${{ matrix.target }}
+            VOLE_RELEASE_TAG=${{ inputs.tag }}
+          outputs: type=local,dest=dist/release/${{ matrix.name }}
       - name: Upload release archive
         uses: actions/upload-artifact@v7
         with:
@@ -205,7 +208,7 @@ jobs:
           python-version: "3.x"
           check-latest: true
           architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.1
       - name: Locked source
         run: cargo fetch --locked
       - name: Audit the official h2 dependency
@@ -313,7 +316,7 @@ jobs:
           python-version: "3.x"
           check-latest: true
           architecture: arm64
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.1
       - name: Cache native Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
@@ -380,7 +383,7 @@ jobs:
           python-version: "3.x"
           check-latest: true
           architecture: arm64
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.1
       - uses: actions/download-artifact@v8
         with:
           pattern: vole-apple-*-${{ github.sha }}
@@ -411,7 +414,7 @@ jobs:
         with:
           python-version: "3.x"
           check-latest: true
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.1
       - uses: actions/download-artifact@v8
         with:
           pattern: vole-release-build-*-${{ github.sha }}

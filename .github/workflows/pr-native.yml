@@ -60,7 +60,7 @@ jobs:
           python-version: "3.x"
           check-latest: true
           architecture: arm64
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.1
       - uses: Swatinem/rust-cache@v2
         with:
           key: pr-native-apple-arm64-${{ steps.scope.outputs.build }}-${{ steps.xcode.outputs.version }}-${{ hashFiles('scripts/src/vole_scripts/*.py', 'scripts/cmake/**', 'scripts/native/**') }}
@@ -102,7 +102,7 @@ jobs:
           python-version: "3.x"
           check-latest: true
           architecture: arm64
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.1
       - uses: Swatinem/rust-cache@v2
         with:
           key: pr-native-windows-arm64-${{ hashFiles('scripts/src/vole_scripts/*.py', 'scripts/cmake/**', 'scripts/native/**') }}
@@ -143,7 +143,7 @@ jobs:
         with:
           python-version: "3.x"
           check-latest: true
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.1
         if: steps.scope.outputs.build == 'true'
       - name: Android native build dependencies
         if: steps.scope.outputs.build == 'true'
