@@ -133,18 +133,61 @@ fn static_plain_mptcp_reuse_stays_at_the_routed_vless_leaf() {
 }
 
 #[cfg(all(target_vendor = "apple", feature = "tun"))]
-#[tokio::test]
-async fn apple_bound_vless_reuse_stays_at_the_routed_leaf() {
-    use crate::{
-        dispatch::HttpTcpReuseKey,
-        outbound::connector::{ConnectorDispatcher, IpVersionConnector},
-        session::InboundKind,
-    };
-
-    let dialer = Dialer::default().with_egress(&crate::config::EgressOptions {
+fn apple_bound_dialer() -> Dialer {
+    Dialer::default().with_egress(&crate::config::EgressOptions {
         interface: Some("lo0".into()),
         ..Default::default()
-    });
+    })
+}
+
+#[cfg(all(target_vendor = "apple", feature = "tun"))]
+fn tun_http_target() -> StreamSession {
+    use crate::session::InboundKind;
+    StreamSession {
+        inbound: InboundKind::Tun,
+        source: "198.18.0.2:31000".parse().unwrap(),
+        destination: Destination::Ip("192.0.2.20:443".parse().unwrap()),
+        metadata: crate::session::InboundMetadata::new(443),
+        sniffed_domain: None,
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "tun"))]
+async fn assert_split_xhttp_reuse(
+    route: &crate::outbound::connector::ConnectorDispatcher,
+    outbound: &VlessOutbound,
+    dialer: &Dialer,
+    target: &StreamSession,
+) {
+    use crate::dispatch::HttpTcpReuseKey;
+
+    let plan = route
+        .prepare_http_tcp(target.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let upload = "192.0.2.10:443".parse().unwrap();
+    let download: std::net::SocketAddr = "192.0.2.11:8443".parse().unwrap();
+    let index = dialer.prepare_bound_http_direct(upload).unwrap().1;
+    let key = plan.reuse_key().unwrap();
+    assert!(key.same(&HttpTcpReuseKey::new(((upload, index), (download, index)))));
+    assert!(!key.same(&HttpTcpReuseKey::new(((download, index), (upload, index)))));
+    outbound.download.as_ref().unwrap().xhttp.begin_stop();
+    assert!(
+        route
+            .prepare_http_tcp(target.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[cfg(all(target_vendor = "apple", feature = "tun"))]
+#[tokio::test]
+async fn apple_bound_vless_reuse_stays_at_the_routed_leaf() {
+    use crate::outbound::connector::{ConnectorDispatcher, IpVersionConnector};
+
+    let dialer = apple_bound_dialer();
     let raw = xhttp(true, "h2", "stream-one");
     let lazy_path = UpstreamPath::LazyDirect {
         dialer: dialer.clone(),
@@ -153,13 +196,7 @@ async fn apple_bound_vless_reuse_stays_at_the_routed_leaf() {
     let dispatcher = |inner: Arc<dyn OutboundConnector>, version| {
         ConnectorDispatcher::new(Arc::new(IpVersionConnector { inner, version }))
     };
-    let target = StreamSession {
-        inbound: InboundKind::Tun,
-        source: "198.18.0.2:31000".parse().unwrap(),
-        destination: Destination::Ip("192.0.2.20:443".parse().unwrap()),
-        metadata: crate::session::InboundMetadata::new(443),
-        sniffed_domain: None,
-    };
+    let target = tun_http_target();
     let dual = dispatcher(leaf.clone(), IpVersion::Dual);
     let first = dual
         .prepare_http_tcp(target.clone())
@@ -283,25 +320,7 @@ async fn apple_bound_vless_reuse_stays_at_the_routed_leaf() {
     h3_split["xhttp-opts"]["download-settings"] = json!({"server":"192.0.2.11","port":8443});
     let split = Arc::new(node(h3_split, lazy_path.clone()));
     let split_route = dispatcher(split.clone(), IpVersion::Dual);
-    let split_plan = split_route
-        .prepare_http_tcp(target.clone())
-        .await
-        .unwrap()
-        .unwrap();
-    let upload = "192.0.2.10:443".parse().unwrap();
-    let download: std::net::SocketAddr = "192.0.2.11:8443".parse().unwrap();
-    let index = dialer.prepare_bound_http_direct(upload).unwrap().1;
-    let key = split_plan.reuse_key().unwrap();
-    assert!(key.same(&HttpTcpReuseKey::new(((upload, index), (download, index)))));
-    assert!(!key.same(&HttpTcpReuseKey::new(((download, index), (upload, index)))));
-    split.download.as_ref().unwrap().xhttp.begin_stop();
-    assert!(
-        split_route
-            .prepare_http_tcp(target.clone())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert_split_xhttp_reuse(&split_route, &split, &dialer, &target).await;
 
     let mut h3_pool = h3.clone();
     h3_pool["xhttp-opts"]["reuse-settings"] = json!({});
@@ -351,19 +370,10 @@ async fn apple_bound_vless_reuse_stays_at_the_routed_leaf() {
 #[cfg(all(target_vendor = "apple", feature = "tun"))]
 #[tokio::test]
 async fn apple_bound_exclusive_streams_require_static_security() {
-    use crate::{outbound::connector::ConnectorDispatcher, session::InboundKind};
+    use crate::outbound::connector::ConnectorDispatcher;
 
-    let dialer = Dialer::default().with_egress(&crate::config::EgressOptions {
-        interface: Some("lo0".into()),
-        ..Default::default()
-    });
-    let target = StreamSession {
-        inbound: InboundKind::Tun,
-        source: "198.18.0.2:31000".parse().unwrap(),
-        destination: Destination::Ip("192.0.2.20:443".parse().unwrap()),
-        metadata: crate::session::InboundMetadata::new(443),
-        sniffed_domain: None,
-    };
+    let dialer = apple_bound_dialer();
+    let target = tun_http_target();
     let plan = |raw| {
         let outbound = Arc::new(node(raw, path(dialer.clone())));
         assert!(!capable(&outbound));
@@ -421,24 +431,13 @@ async fn apple_bound_exclusive_streams_require_static_security() {
 #[cfg(all(target_vendor = "apple", feature = "tun"))]
 #[tokio::test]
 async fn apple_bound_plain_h1_pair_proves_each_download_and_upload_leg() {
-    use crate::{
-        dispatch::HttpTcpReuseKey, outbound::connector::ConnectorDispatcher, session::InboundKind,
-    };
+    use crate::outbound::connector::ConnectorDispatcher;
 
-    let dialer = Dialer::default().with_egress(&crate::config::EgressOptions {
-        interface: Some("lo0".into()),
-        ..Default::default()
-    });
+    let dialer = apple_bound_dialer();
     let bound = UpstreamPath::LazyDirect {
         dialer: dialer.clone(),
     };
-    let target = StreamSession {
-        inbound: InboundKind::Tun,
-        source: "198.18.0.2:31000".parse().unwrap(),
-        destination: Destination::Ip("192.0.2.20:443".parse().unwrap()),
-        metadata: crate::session::InboundMetadata::new(443),
-        sniffed_domain: None,
-    };
+    let target = tun_http_target();
     let route = |config, download_path| {
         Arc::new(
             VlessOutbound::new_with_paths(&config, bound.clone(), Some(download_path)).unwrap(),
@@ -458,24 +457,7 @@ async fn apple_bound_plain_h1_pair_proves_each_download_and_upload_leg() {
     split["xhttp-opts"]["download-settings"] = json!({"server":"192.0.2.11","port":8443});
     let outbound = route(config(split.clone()), bound.clone());
     let pair = ConnectorDispatcher::new(outbound.clone());
-    let plan = pair
-        .prepare_http_tcp(target.clone())
-        .await
-        .unwrap()
-        .unwrap();
-    let upload = "192.0.2.10:443".parse().unwrap();
-    let download: std::net::SocketAddr = "192.0.2.11:8443".parse().unwrap();
-    let index = dialer.prepare_bound_http_direct(upload).unwrap().1;
-    let key = plan.reuse_key().unwrap();
-    assert!(key.same(&HttpTcpReuseKey::new(((upload, index), (download, index)))));
-    assert!(!key.same(&HttpTcpReuseKey::new(((download, index), (upload, index)))));
-    outbound.download.as_ref().unwrap().xhttp.begin_stop();
-    assert!(
-        pair.prepare_http_tcp(target.clone())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert_split_xhttp_reuse(&pair, &outbound, &dialer, &target).await;
 
     for download_path in [
         UpstreamPath::LazyDirect {
@@ -512,21 +494,12 @@ async fn apple_bound_plain_h1_pair_proves_each_download_and_upload_leg() {
 #[cfg(all(target_vendor = "apple", feature = "tun"))]
 #[tokio::test]
 async fn apple_bound_xhttp_tcp_reuse_accepts_exclusive_modes_and_static_security() {
-    use crate::{outbound::connector::ConnectorDispatcher, session::InboundKind};
+    use crate::outbound::connector::ConnectorDispatcher;
 
     let bound = UpstreamPath::LazyDirect {
-        dialer: Dialer::default().with_egress(&crate::config::EgressOptions {
-            interface: Some("lo0".into()),
-            ..Default::default()
-        }),
+        dialer: apple_bound_dialer(),
     };
-    let target = StreamSession {
-        inbound: InboundKind::Tun,
-        source: "198.18.0.2:31000".parse().unwrap(),
-        destination: Destination::Ip("192.0.2.20:443".parse().unwrap()),
-        metadata: crate::session::InboundMetadata::new(443),
-        sniffed_domain: None,
-    };
+    let target = tun_http_target();
     let plan = |outbound: VlessOutbound| {
         let target = target.clone();
         async move {
