@@ -72,7 +72,8 @@ entitlement、系统路由、设备生命周期及物理内存须独立验收。
   缓冲，也不重发已经成功写出的包。其他错误和部分写入仍失败关闭；
 - Apple PI 头不进入 netstack，也不计入流量。
 
-所有平台的公共 TUN 循环按最多 8 包的有界批次推进：等到首包后只收取已经就绪的包，
+公共 TUN 循环等到首包后只收取已经就绪的包。Android reader 一批最多处理 32 包，
+Android writer 上限也是 32 包，其他平台 reader 和 writer 一批最多处理 8 包，
 不等待计时器或未来数据。Unix 在同一次 readiness guard 下逐包读写；每次系统调用仍
 对应一个独立 IP 包，不使用 `readv/writev` 拼接多个包。Windows 的包适配器在同一队列临界区内
 批量交接，保留非阻塞丢当前包与空到非空唤醒语义；Wintun reader 保留逐包边界。
@@ -89,18 +90,19 @@ Unix 读缓冲区和公共批次容器复用；非法包只丢该槽位，不丢
 
 唯一 writer 公平轮转 TCP/ICMP raw、普通 UDP 响应和 DNS 响应；Linux 真实 Echo 另有独立有界通道。
 UDP 直接在复用的 MTU frame 中构包，不再经过 response writer 和 raw output
-的二次交接；每批最多处理 8 个已就绪项目，非法响应也消耗工作预算。DNS permit
+的二次交接；每批最多处理 32 个 Android 或 8 个其他平台的已就绪项目，非法响应也消耗工作预算。DNS permit
 保留到对应包被平台接受、最终丢弃或取消，ENOBUFS 待重试时不释放；Windows
 WinRT Adapter 成功处理仍不承诺 Windows 框架最终交付。
 
-平台无关的 netstack 驱动同样最多连续消费 8 个已就绪入站包，再执行全量 TCP
+netstack 驱动最多连续消费 8 个已就绪入站包，Android 的服务端 raw-IP 路径最多
+连续消费 32 包。每批完成后执行全量 TCP
 socket / 应用缓冲维护及 egress polling。TCP 协议 ingress 仍逐包推进，保证相邻
 SYN 的连接归属，不让未推进的 TCP 包误抑制相邻 ICMP；不把 ingress 延迟到凑满批次。
 TCP egress 可延后到批次后的维护，不承诺 TCP 与即时 ICMP 响应之间的输出顺序不变。
 每次取下一包前检查取消与输出容量，输出满时后缀留在原 raw 入站队列；
 不预取额外后缀、不新建积压队列，输入关闭时已消费前缀仍经过维护后退出。
 合作调度预算按实际消费包数记账，避免 `try_recv()` 绕过逐包扣账；最多先处理
-当前 8 包，再按已消费数量扣账和退让。
+当前有界批次，再按已消费数量扣账和退让。
 
 Device 仅保留一个尚未消费的 ingress 包，不再保留 RX/TX 双 deque。smoltcp
 TxToken 在消费 RX 前预留现有 raw egress 的槽位，生成包后直接提交；未使用的
@@ -109,8 +111,10 @@ token 归还容量。满输出保留尚未处理的 TCP 包和协议状态，低
 输出端关闭则停止 Driver、释放 socket 并唤醒全部等待者。
 
 netstack 的 TCP 接收与发送缓冲可独立配置，各方向的容量包含 smoltcp 缓冲与应用
-队列，两层上限各占一半。所有平台的生产 TUN 默认接收总预算为 32 KiB（每层 16 KiB），
-发送总预算为 128 KiB（每层 64 KiB），合计每流 160 KiB。Rust `ResourceLimits` 的
+队列，两层上限各占一半。Android TUN 的被动 TCP 套接字延迟 ACK 上限为 2 ms。
+生产 TUN 的默认接收总预算在 Android 为 64 KiB（每层 32 KiB），
+其他平台为 32 KiB（每层 16 KiB），
+发送总预算为 128 KiB（每层 64 KiB），合计每流 Android 192 KiB、其他平台 160 KiB。Rust `ResourceLimits` 的
 `tcp_buffer_per_direction` 与独立的 `tun_tcp_send_buffer` 分别映射到 TUN 接收与发送，
 保留调用者显式容量，不倍乘或钳制；通用 netstack 默认收发仍各 32 KiB，不新增 YAML 或
 Invoke 字段。资源入口拒绝零值，netstack 启动时继续要求每方向总预算为至少 4 KiB 的偶数。

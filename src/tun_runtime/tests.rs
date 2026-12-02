@@ -2982,6 +2982,105 @@ async fn enabled_dns_fast_path_replies_without_opening_a_tun_udp_association() {
 }
 
 #[tokio::test]
+async fn android_tun_dns_copies_share_the_original_until_delivery() {
+    let dns = test_runtime_dns(Arc::new(DnsReplyDispatcher::default()));
+    let (mut ingress, _ordinary, mut responses) = UdpIngress::new(
+        UdpIngressContext {
+            dispatcher: Arc::new(MockDispatcher::default()),
+            dns: Some(dns),
+            resources: None,
+            sniffer: None,
+            limits: ResourceLimits::default(),
+            config: test_tun_config(),
+            resource_stats: RuntimeResourceStats::new("tun_runtime_test"),
+        },
+        CancellationToken::new(),
+    );
+    let query = build_query(0x2100, "duplicate.example", QueryType::A).unwrap();
+    let datagram = UdpPacketView {
+        source: "192.0.2.10:12000".parse().unwrap(),
+        destination: "198.51.100.20:53".parse().unwrap(),
+        payload: &query,
+    };
+    ingress.offer(datagram);
+    ingress.offer(datagram);
+    assert_eq!(ingress.dns_tasks.len(), 1);
+    let response = timeout(Duration::from_secs(2), responses.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    ingress.offer(datagram);
+    assert_eq!(ingress.dns_tasks.len(), 1);
+    drop(response);
+
+    ingress.offer(datagram);
+    assert_eq!(ingress.dns_tasks.len(), 2);
+    let response = timeout(Duration::from_secs(2), responses.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.source, datagram.destination);
+    assert_eq!(response.destination, datagram.source);
+    ingress.stop().await;
+}
+
+#[test]
+fn android_tun_dns_tracking_preserves_untracked_or_different_queries() {
+    let dns = test_runtime_dns(Arc::new(DnsReplyDispatcher::default()));
+    let flights = DnsFlights::new(1);
+    let query = build_query(0x2100, "duplicate.example", QueryType::A).unwrap();
+    let different = build_query(0x2101, "duplicate.example", QueryType::A).unwrap();
+    let other_question = build_query(0x2100, "other.example", QueryType::A).unwrap();
+    let datagram = UdpPacketView {
+        source: "192.0.2.10:12000".parse().unwrap(),
+        destination: "198.51.100.20:53".parse().unwrap(),
+        payload: &query,
+    };
+    let (wire, flight) = flights.admit(datagram, &dns, Some(0)).unwrap();
+    assert_eq!(wire.as_ref(), query.as_slice());
+    assert!(flight.is_some());
+    assert!(flights.admit(datagram, &dns, Some(0)).is_none());
+    for (other, epoch) in [
+        (
+            UdpPacketView {
+                payload: &other_question,
+                ..datagram
+            },
+            Some(0),
+        ),
+        (
+            UdpPacketView {
+                payload: &different,
+                ..datagram
+            },
+            Some(0),
+        ),
+        (
+            UdpPacketView {
+                source: "192.0.2.10:12001".parse().unwrap(),
+                ..datagram
+            },
+            Some(0),
+        ),
+        (
+            UdpPacketView {
+                destination: "198.51.100.21:53".parse().unwrap(),
+                ..datagram
+            },
+            Some(0),
+        ),
+        (datagram, Some(1)),
+        (datagram, None),
+    ] {
+        let (wire, flight) = flights.admit(other, &dns, epoch).unwrap();
+        assert_eq!(wire.as_ref(), other.payload);
+        assert!(flight.is_none());
+    }
+    drop(flight);
+    assert!(flights.admit(datagram, &dns, Some(0)).unwrap().1.is_some());
+}
+
+#[tokio::test]
 async fn queued_dns_response_is_bounded_and_a_full_queue_drops_the_new_response() {
     let dns = test_runtime_dns(Arc::new(DnsReplyDispatcher::default()));
     let source: SocketAddr = "192.0.2.10:12000".parse().unwrap();
@@ -2994,7 +3093,10 @@ async fn queued_dns_response_is_bounded_and_a_full_queue_drops_the_new_response(
     let (responses, mut queued) = mpsc::channel(1);
     let resource_stats = RuntimeResourceStats::new("tun_runtime_test");
 
-    let permit = dns.begin_query();
+    let permit = TunDnsQueryPermit {
+        dns: dns.begin_query(),
+        _flight: None,
+    };
     run_tun_dns_query(
         dns.clone(),
         permit,
@@ -3018,12 +3120,19 @@ async fn queued_dns_response_is_bounded_and_a_full_queue_drops_the_new_response(
         )))
         .await
         .unwrap();
-    let request = UdpDatagram::new(
+    let flights = DnsFlights::new(1);
+    let query = build_query(0x2101, "full.example", QueryType::A).unwrap();
+    let datagram = UdpPacketView {
         source,
-        requested_server,
-        build_query(0x2101, "full.example", QueryType::A).unwrap(),
-    );
-    let permit = dns.begin_query();
+        destination: requested_server,
+        payload: &query,
+    };
+    let (wire, flight) = flights.admit(datagram, &dns, Some(0)).unwrap();
+    let request = UdpDatagram::new(source, requested_server, wire);
+    let permit = TunDnsQueryPermit {
+        dns: dns.begin_query(),
+        _flight: flight,
+    };
     run_tun_dns_query(
         dns.clone(),
         permit,
@@ -3035,6 +3144,7 @@ async fn queued_dns_response_is_bounded_and_a_full_queue_drops_the_new_response(
     )
     .await;
     assert_eq!(resource_stats.snapshot().dns_queue_drops, 1);
+    assert!(flights.admit(datagram, &dns, Some(0)).unwrap().1.is_some());
     assert_eq!(&queued.recv().await.unwrap().payload[..], b"occupied");
 }
 
@@ -3055,7 +3165,10 @@ async fn ordinary_and_dns_responses_have_independent_queue_capacity() {
         )))
         .await
         .unwrap();
-    let permit = dns.begin_query();
+    let permit = TunDnsQueryPermit {
+        dns: dns.begin_query(),
+        _flight: None,
+    };
     try_queue_tun_dns_response(
         &dns_tx,
         UdpDatagram::new(server, source, b"dns-independent".as_slice()),
@@ -3994,7 +4107,10 @@ async fn tun_writer_retains_dns_permit_until_platform_completion_or_cancelled_se
         dns_tx
             .try_send(QueuedUdpResponse::dns(
                 UdpDatagram::new(server, source, &b"response"[..]),
-                permit,
+                TunDnsQueryPermit {
+                    dns: permit,
+                    _flight: None,
+                },
             ))
             .unwrap();
         let cancellation = CancellationToken::new();

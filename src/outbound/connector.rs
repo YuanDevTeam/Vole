@@ -543,6 +543,7 @@ impl DatagramRequest {
     /// Best-effort hint for a locally owned physical UDP socket.
     /// This is independent of logical payload and receive credit limits.
     #[cfg(any(
+        target_os = "android",
         feature = "outbound-mieru",
         feature = "outbound-hysteria2",
         feature = "outbound-tuic",
@@ -558,6 +559,8 @@ impl DatagramRequest {
     pub(crate) fn udp_socket_options(&self) -> crate::dialer::UdpSocketOptions {
         crate::dialer::UdpSocketOptions {
             receive_buffer: self.udp_receive_buffer_size,
+            #[cfg(target_vendor = "apple")]
+            min_receive_buffer: None,
         }
     }
     /// Budget the wire envelope independently in each direction. A larger

@@ -220,6 +220,10 @@ H1 上游协商 HTTP/1.1，H2 下游对接实际协商的 H2 或 H1。普通 H2 
 
 固定连接器资格由实际出站图提供。动态策略组、未知上游路径、会改变安全身份的外部资源以及已停止的节点走单次路径。VLESS 的上传、下载腿分别校验其真实 TCP 或 UDP 载体；在 Apple 平台上，`mptcp: true` 沿用普通 TCP 路径。各协议的静态端点、安全身份和封装限制见 [出站契约](outbounds.md)、[VLESS](vless.md) 和 [XHTTP](xhttp.md)。保留的业务连接继续拥有其协议逻辑流和租约，直到退役、下游结束或 Stop。
 
+Android 宿主用[固定物理 Network 注册](invoke-api.md#android-protect)时，实际保护
+并绑定的 DIRECT TCP 可复用。会话停止时关闭其上游的复用和后续 I/O，物理网络注册失效
+时关闭所有依赖该注册的 DIRECT TCP。普通 protect 回调继续采用单次路径。
+
 Linux 上直接连接字面 IP 的明文 VLESS TCP 叶节点可以保留通过 `mptcp: true` 建立的业务上游。该资格要求固定物理出口、无 TFO、无 Vision 或 Encryption，且仅用于该节点自身的业务 HTTP 连接。新连接仍按现有物理拨号策略尝试 MPTCP。
 
 ## 会话边界

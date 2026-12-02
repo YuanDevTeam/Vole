@@ -500,6 +500,7 @@ pub struct DnsNameserverOptions {
     pub skip_cert_verify: bool,
     pub verification_name: Option<String>,
     pub disable_reuse: bool,
+    pub udp_reuse: bool,
     pub force_h3: bool,
 }
 
@@ -513,6 +514,7 @@ impl std::fmt::Debug for DnsNameserverOptions {
             .field("skip_cert_verify", &self.skip_cert_verify)
             .field("explicit_name", &self.verification_name.is_some())
             .field("disable_reuse", &self.disable_reuse)
+            .field("udp_reuse", &self.udp_reuse)
             .field("force_h3", &self.force_h3)
             .finish()
     }

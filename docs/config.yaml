@@ -902,6 +902,8 @@ hosts:
 # ECS/过滤适用于 system、DHCP、RCODE 及各 resolver 角色，DHCP 接口名不含 fragment。
 # skip-cert-verify=true、name-cert-verify 用于 DoT/DoH/DoQ；显式名称验证优先且不改变 SNI。
 # disable-reuse=true 仅禁用指定 DoT 复用；HTTPS 仍可复用，未知键值参数拒绝。
+# Linux 可对可信直连 UDP DNS 显式启用单 socket 复用，例如
+# "udp://192.168.1.53:53#DIRECT&udp-reuse=true"。仅接受私网或环回 IPv4 字面量；默认 false。
 # proxy-server-nameserver 专门解析节点，direct-nameserver
 # 专门解析 DIRECT 业务目标；未配置时复用 nameserver。两者不隐式开启 respect-rules。
 # direct-nameserver-follow-policy 默认 false；true 让直连解析遵循 nameserver-policy。

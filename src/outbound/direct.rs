@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 use crate::{
-    dialer::Dialer,
+    dialer::{Dialer, UdpSocketOptions},
     dispatch::{BoxStream, DatagramTransport, DispatchError, Dispatcher},
     session::{Datagram, DatagramSession, Destination, StreamSession},
 };
@@ -42,7 +42,24 @@ pub struct DirectOutbound {
 impl DirectOutbound {
     #[must_use]
     pub const fn new(dialer: Dialer) -> Self {
+        #[cfg(target_os = "android")]
+        let dialer = dialer.with_bound_direct_tcp();
         Self { dialer }
+    }
+
+    fn unconnected_datagram(
+        &self,
+        request: &DatagramRequest,
+        options: UdpSocketOptions,
+    ) -> Box<dyn DatagramTransport> {
+        crate::dispatch::bound_datagram(
+            Box::new(DirectDatagramTransport::new(
+                self.dialer.clone(),
+                usize::from(request.max_response_payload_size()),
+                options,
+            )),
+            request.budget(),
+        )
     }
 
     /// Prepare one dedicated fixed-peer UDP path, without opening a socket.
@@ -76,7 +93,7 @@ impl DirectOutbound {
 impl Dispatcher for DirectOutbound {
     #[cfg(feature = "inbound-http")]
     fn permits_http_tcp_reuse(&self) -> bool {
-        self.dialer.permits_static_http_reuse() && !self.dialer.http_reuse_cancelled()
+        self.dialer.permits_static_direct_http_reuse() && !self.dialer.http_reuse_cancelled()
     }
     async fn connect_tcp(&self, session: StreamSession) -> Result<BoxStream, DispatchError> {
         OutboundConnector::connect_stream(self, session, &EstablishContext::default())
@@ -88,12 +105,23 @@ impl Dispatcher for DirectOutbound {
         &self,
         session: DatagramSession,
     ) -> Result<Box<dyn DatagramTransport>, DispatchError> {
-        OutboundConnector::open_datagram(
-            self,
-            DatagramRequest::new(session),
-            &EstablishContext::default(),
-        )
-        .await
+        let request = DatagramRequest::new(session);
+        #[cfg(target_os = "android")]
+        let request = if request.session.inbound == crate::session::InboundKind::Tun {
+            request.with_udp_receive_buffer_size(512 * 1024)
+        } else {
+            request
+        };
+        let options = request.udp_socket_options();
+        // Scope the hint to routed DIRECT business and keep protocol carriers
+        // on OutboundConnector::open_datagram and open_fixed_datagram unchanged.
+        #[cfg(target_vendor = "apple")]
+        let options = UdpSocketOptions {
+            min_receive_buffer: (request.session.inbound == crate::session::InboundKind::Tun)
+                .then_some(512 * 1024),
+            ..options
+        };
+        Ok(self.unconnected_datagram(&request, options))
     }
 }
 
@@ -111,10 +139,16 @@ impl OutboundConnector for DirectOutbound {
             .run_io("direct TCP connect", self.dialer.connect_address(address))
             .await?;
         let effective_peer = Destination::Ip(stream.peer_addr().map_err(DispatchError::from)?);
-        Ok(ConnectedStream {
-            io: Box::new(stream),
-            effective_peer,
-        })
+        let io: BoxStream = Box::new(stream);
+        #[cfg(target_os = "android")]
+        let io: BoxStream = match self.dialer.bound_android_network() {
+            Some((_, revoked)) => Box::new(super::owned_stream::OwnedStream::new(
+                io,
+                revoked.child_token(),
+            )),
+            None => io,
+        };
+        Ok(ConnectedStream { io, effective_peer })
     }
 
     async fn open_datagram(
@@ -122,14 +156,7 @@ impl OutboundConnector for DirectOutbound {
         request: DatagramRequest,
         _context: &EstablishContext,
     ) -> Result<Box<dyn DatagramTransport>, DispatchError> {
-        Ok(crate::dispatch::bound_datagram(
-            Box::new(DirectDatagramTransport::new(
-                self.dialer.clone(),
-                usize::from(request.max_response_payload_size()),
-                request.udp_socket_options(),
-            )),
-            request.budget(),
-        ))
+        Ok(self.unconnected_datagram(&request, request.udp_socket_options()))
     }
 }
 

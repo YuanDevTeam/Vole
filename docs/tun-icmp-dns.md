@@ -184,6 +184,13 @@ DoT/DoH/DoQ 的 `skip-cert-verify=true` 和 `name-cert-verify` 接共享 TLS 安
 先于跳过验证且不改变 SNI。`disable-reuse=true` 仅使指定 DoT 上游每次新建并关闭连接，
 不改变 HTTPS 或其他上游的复用。不同参数的上游保持池身份隔离。
 
+`udp-reuse=true` 仅限 Linux，要求显式 `#DIRECT`、UDP 和 RFC 1918 私网或环回 IPv4 字面量。
+例如 `"udp://192.168.1.53:53#DIRECT&udp-reuse=true"`。该选项在同一解析角色的固定上游复用
+一个物理 socket，会减少 UDP 源端口的随机性，仅可用于可信网络中的上游。
+默认 `udp-reuse=false`，公网 DNS 及未启用复用的上游沿用每次尝试独立的 UDP socket。
+拨号器需要自动探测或绑定出站接口时，也沿用独立 socket。共享 socket 内每个事务 ID
+只分配一次。ID 用完或 DNS 网络代际变化时，新查询切到新 socket，旧 socket 处理完在途查询后释放。
+
 ### DoH 请求
 
 URL 只保留协议、带默认端口的主机、路径和 userinfo；丢弃原 query/fragment。
@@ -368,7 +375,7 @@ wire/RCODE 语义，不使用这段地址合并等待。
 
 - 查询总期限 5 秒；单 nameserver 尝试最多 3 秒，并受剩余时间限制。
 - UDP 尝试只打开一个传输；首次发送后 1 秒无合法响应时，在同一传输和 ID 上最多重发一次。
-- 前两次 peer/ID/question 不匹配只丢当前响应，第三次使当前尝试失败。
+- 在独立 UDP 传输上，前两次 peer/ID/question 不匹配只丢当前响应，第三次使当前尝试失败。
 - 同一上游策略最多同时发起 4 个实际 endpoint 尝试，字面上游和显式来源展开的 endpoint 共用许可；bootstrap/fallback 是独立子查询，不是全链或全局 socket 额度。优先返回有效响应并取消其余尝试。超时、I/O、格式错误、SERVFAIL、REFUSED 或 REJECT 不作为成功结果。
 - 未启用 fallback 或命中 nameserver-policy 时，NXDOMAIN 和 NODATA 是终态。
 - 验证来源、ID 和 question 后，UDP TC 在原期限内改用同一 endpoint 的 TCP。TCP TC 仍是失败响应。
@@ -409,6 +416,11 @@ Controller 切换代理组后，只在后续需要创建新 DNS transport 时使
 reader 在进入 TCP netstack 前分流 UDP，拥有按源地址建立的关联表，没有共享 UDP 入站接收器或独立 DNS 请求准入数。每普通 UDP 关联有独立请求队列；DNS 查询继续提交受跟踪的任务，不等待上游。入站或 DNS 响应队列满时只丢当前数据报，不阻塞 reader。普通响应队列满时，每源关联最多暂持一个已接收响应并暂停继续接收，等待容量期间仍可发送请求或取消，不增加任务；取消或错误时丢弃未提交响应。TCP accept 仍为 128 项。TUN UDP 响应按有效 MTU 减去 48 字节保守限制；默认 9000 MTU 时为 8,952 字节；显式 1500 为 1,452 字节，Windows UWP 使用 1400 时为 1,352 字节。
 
 唯一受跟踪的 TUN writer 公平读取普通 UDP、DNS 和 TCP/ICMP raw 通道，Linux 的真实 Echo 使用第四个有界通道；任一通道关闭不丢弃其他通道的待写响应。UDP 构包后直接写平台，不再转发到共享 raw output。DNS 查询观测 permit 保留至该包被平台接受、最终丢弃或取消，写回阻塞和 ENOBUFS 重试不提前释放；WinRT Adapter 成功处理不等于框架最终交付。MTU/地址族错误只丢当前响应。
+
+Android TUN 在原查询仍负责写回时合并完全相同的 DNS 数据报。源和目的
+地址及端口、完整 DNS 报文、解析器与 DNS 网络代际必须一致。最多跟踪 DNS
+响应队列容量且不超过 128 项。跟踪表用尽时，其他查询照常处理。原报文的
+响应一经平台接受、最终失败或取消，后续重传就可重新处理。
 
 运行时停止会取消 open、send、receive、retry 和 response-send，释放全部传输并等待已跟踪任务结束。停止返回后不得再向 TUN 回包。
 

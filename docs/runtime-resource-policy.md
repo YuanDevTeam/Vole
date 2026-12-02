@@ -15,6 +15,7 @@
 Tokio `new_multi_thread()`，不按 TUN 分叉，不自行读取 CPU 数或设置 worker 数。
 worker 数遵循 Tokio 默认行为（包括其 `TOKIO_WORKER_THREADS` 环境覆盖）；
 线程栈使用 Tokio / Rust 默认值，不固定为 1 MiB。
+Apple 和 Android 的运行时每 16 次任务轮询检查 I/O 与定时器事件。 Android 每 8 次任务轮询检查全局任务队列。
 Apple 引擎在自建 owner 及 Tokio 新线程入口尽力请求 USER_INITIATED QoS。
 宿主调用线程保持自身策略。该观测记录公开的请求等级，线程释放按实际 join 确认。
 
@@ -29,7 +30,7 @@ Apple 引擎在自建 owner 及 Tokio 新线程入口尽力请求 USER_INITIATED
 普通 UDP 响应                   256
 DNS 响应                        128
 TUN TCP 转发复制缓冲（每方向）   4 KiB
-TUN TCP 接收总预算（每流）       32 KiB
+TUN TCP 接收总预算（每流）       Android 64 KiB，其他平台 32 KiB
 TUN TCP 发送总预算（每流）       128 KiB
 TLS / 流式 XHTTP 缓冲区         64 KiB
 XHTTP packet-up 单批             H1/H2 64 KiB；H3 128 KiB
@@ -46,7 +47,8 @@ MTU 由 `tun.mtu` 配置，默认值和平台限制统一见 [TUN 平台层](tun
 - TUN 域名提示只在 TUN 配置实际包含域名规则时创建，并从空容量按需增长。
 - 域名提示的读写使用短同步锁，临界区内不等待 IO 或执行异步操作；新 TUN IP 流读取当前提示，活动 UDP 五元组保持既定 action。
 - ICMP 响应复用原始包出站队列，不创建独立任务或长期状态。
-- TUN 读写每批最多处理 8 个已就绪包，不等待凑批。按配置 MTU 复用至多 8 个读缓冲区；
+- TUN reader 按配置 MTU 复用读缓冲区，Android 每批最多处理 32 个已就绪包，
+  其他平台最多处理 8 个。各平台写出批次保持最多 8 包，不等待凑批。
   唯一 writer 公平轮转 TCP/ICMP raw、普通 UDP/DNS 响应三通道，至多暂持 8 包，
   UDP 在复用 MTU frame 中构包，不增加中转队列。非法输出也计入工作预算。批次中途取消或
   失败仍按已完成结果逐包统计；非法包局部隔离，Unix 系统调用保持单包边界。
@@ -55,7 +57,10 @@ MTU 由 `tun.mtu` 配置，默认值和平台限制统一见 [TUN 平台层](tun
 ## TCP 与握手
 
 - TCP 流按需创建任务；TUN 转发每方向缓冲区为 4 KiB。
-- 生产 TUN 的 TCP 接收总预算默认 32 KiB，smoltcp RX 与应用接收队列各 16 KiB；发送总预算默认 128 KiB，smoltcp TX 与应用发送队列各 64 KiB。Rust `ResourceLimits::tun_tcp_send_buffer` 独立于原 `tcp_buffer_per_direction`，后者仍为 32 KiB 并用于 TUN 接收及原共享流缓冲；显式容量原样传递，不倍乘或钳制，不新增 YAML/Invoke 字段。所有平台 TUN 共用该策略。
+- 生产 TUN 的 TCP 接收总预算默认在 Android 为 64 KiB，其他平台为 32 KiB，
+  smoltcp RX 和应用接收队列各占一半。发送总预算默认 128 KiB，smoltcp TX 与应用发送队列各 64 KiB。
+  Rust `ResourceLimits::tun_tcp_send_buffer` 独立于共享流缓冲和 TUN 接收使用的 `tcp_buffer_per_direction`。
+  显式容量原样传递，不倍乘或钳制，不新增 YAML/Invoke 字段。
 - 应用队列按需增长并保持原容量。Unix 发送队列达到 64 KiB 时可使用匿名映射 ring；显式 `NetStackConfig::map_tcp_recv_buffer` 可为接收队列启用独立映射，默认关闭。映射不可用或 owner 已停止时使用有界 VecDeque。
 - 每个 Driver 按方向最多缓存四个已排空的映射，缓存请求长度合计受方向预算约束，只复用相同长度。Stop 清空缓存，未读数据和活动切片继续由实际 owner 持有至释放。Apple 平台的 WireGuard 和 MASQUE H3/IP 私有栈启用接收映射。逻辑容量、映射末页和进程内存采用各自口径。
 - WireGuard 私有主动栈的 TCP 接收总预算为 128 KiB：smoltcp 数组与按需应用队列
@@ -81,7 +86,9 @@ TCP/UDP 共用 Dialer。Linux 普通 socket 的创建、原生选项和 bind 在
 完成或被丢弃，调用方提前取消不会释放已开始阻塞工作的许可。它不限制已建立连接，
 不增加独立线程池或公开配置；也不把等待调用的数量或整进程内存变成有界保证。
 
-WireGuard 物理 UDP 路径通过原上游请求和共享 Dialer，尽力申请 512 KiB 接收缓冲。
+WireGuard 物理 UDP 和 Android 内置 DIRECT 的 TUN 业务 UDP 通过共享 Dialer，
+尽力申请 512 KiB 接收缓冲。Android 的提示在 DIRECT dispatcher 入口设置，
+因此不用于内部 DNS 或协议自身发起的上游请求。
 系统可以拒绝、放大或限制该提示；继续使用同一受保护 socket，不改变逻辑包预算、
 队列、初始化或停止契约。Linux 内核 socket 缓冲通常不计入进程 RSS，增加提示并不
 等于没有内存成本，也不能替代 Apple physical footprint 或真机验证。
@@ -169,6 +176,8 @@ mux驱动，再等待底层协议。provider代际与node-only测速复用此屏
 - 共享已发布代际的不可变节点和策略组注册表，不为每个关联复制指针数组；旧会话保留原代际直到释放；
 - 关联表不设固定项数；
 - 每个关联的入站队列最多 64 项，满时只丢当前数据报，不等待慢关联并阻塞其他来源；
+- Apple TUN 业务走内置 DIRECT 时，自有 UDP socket 尽力将系统接收缓冲提高到至少 512 KiB。
+  大于该值的系统缓冲和已有显式设置优先。此设置不改变 TUN 队列、socket 所有权或出站绑定。
 - 普通响应队列最多 256 项；满时每源关联最多暂持一个已接收响应，暂停该关联继续接收，
   同时等待写回容量、处理请求和取消，不增加队列或任务。取消或错误时丢弃未提交响应；
   没有共享 UDP 入站中转队列；
@@ -293,7 +302,10 @@ native 接收循环每处理最多 512 个就绪事件主动让出执行权，qu
 - `ResourceLimits::dns_address_cache_entries`默认256，只是显式低层构造可传入的容量，生产启动不会用它覆盖`dns.cache-max-size`。WireGuard/MASQUE的私有节点resolver通过独立`DnsConfig::default()`构造，当前默认同为4,096项，不继承用户全局缓存容量覆盖；DNS关闭时的系统ECH metadata resolver另固定64项。这些局部容量不构成进程RSS上限。
 - 不设置固定的活动请求或活动传输总许可数。
 - 相同 key 的 cache miss 使用 singleflight；leader 取消后 follower 重新选举。
-- UDP 传输属于单次请求，同一尝试的重发复用当前传输。
+- Android TUN 对同解析器及网络代际的同源、同目标、全报文相同的在途 DNS 查询合并写回。
+  跟踪最多 128 项，受 DNS 响应队列容量约束。未跟踪的查询仍按原路径准入。
+- UDP 默认每次尝试独立打开传输，同一尝试的重发复用当前传输。Linux 上显式启用
+  `udp-reuse=true` 的可信固定 DIRECT 上游使用共享 socket，并记录并发查询各自的事务 ID。
 - 上游尝试仅在选择 TCP/TLS 或 DoQ 后分配对应的异步状态；普通 UDP 不内嵌未使用的握手状态。装箱不创建额外任务，取消仍直接丢弃该尝试及其拥有的状态。
 - TCP、DoT、DoH 按上游身份、endpoint 和 route target 复用；TCP、DoT、HTTP/1.1 一条连接同时只处理一个查询，HTTP/2 和 HTTP/3 每连接最多 32 个并发查询。DNS TLS 不保留恢复票据，复用已认证连接。
 - 活动 TCP 不设固定数量上限；空闲连接总数最多 4，同 key 最多 2，空闲超时 30 秒。

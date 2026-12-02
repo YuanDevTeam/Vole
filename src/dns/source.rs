@@ -206,6 +206,13 @@ impl NetworkSources {
     pub(crate) fn epoch(&self) -> Arc<RwLock<u64>> {
         self.epoch.clone()
     }
+    #[cfg(target_os = "linux")]
+    pub(super) fn generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
+    }
     pub(crate) fn register(&self, root: &Arc<super::runtime::RuntimeDns>) {
         let mut roots = self
             .roots

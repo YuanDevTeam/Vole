@@ -71,6 +71,7 @@ struct RegistryInner {
 #[derive(Default)]
 struct PlatformState {
     tun_owner: Option<u64>,
+    // The host registration can be reused by subsequent TUN leases.
     #[cfg(target_os = "android")]
     android_protector: Option<Arc<dyn SocketProtector>>,
 }
@@ -269,19 +270,25 @@ thread_local! {
 pub(crate) fn engine_runtime_builder() -> tokio::runtime::Builder {
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let mut builder = tokio::runtime::Builder::new_multi_thread();
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", target_os = "android"))]
     builder.event_interval(16);
+    #[cfg(target_os = "android")]
+    builder.global_queue_interval(8);
     builder
         .on_thread_start(move || {
             RUNTIME_WORKER_SCOPE.with(|scope| {
                 *scope.borrow_mut() = Some(RuntimeWorkerScope::enter(&dispatch));
             });
+            #[cfg(all(target_os = "android", feature = "ffi"))]
+            crate::ffi::android::enter_runtime_worker();
             #[cfg(target_vendor = "apple")]
             crate::platform::apple_runtime_qos::request(
                 crate::platform::apple_runtime_qos::Role::Tokio,
             );
         })
         .on_thread_stop(|| {
+            #[cfg(all(target_os = "android", feature = "ffi"))]
+            crate::ffi::android::exit_runtime_worker();
             let scope = RUNTIME_WORKER_SCOPE.with(|scope| scope.borrow_mut().take());
             drop(scope);
         });
@@ -623,8 +630,24 @@ impl RuntimeRegistry {
     ) -> Result<(), String> {
         let mut platform = lock(&self.platform);
         ensure_android_protector_replaceable(platform.tun_owner)?;
+        if let Some((_, revoked)) = platform
+            .android_protector
+            .as_ref()
+            .and_then(|protector| protector.bound_android_network())
+        {
+            revoked.cancel();
+        }
         platform.android_protector = protector;
         Ok(())
+    }
+
+    #[cfg(target_os = "android")]
+    fn invalidate_bound_android_socket_protector(&self, registration_id: i64) -> bool {
+        let platform = lock(&self.platform);
+        platform
+            .android_protector
+            .as_ref()
+            .is_some_and(|protector| protector.invalidate_bound_android_network(registration_id))
     }
 }
 
@@ -646,6 +669,15 @@ fn select_android_protector(
 ) -> Result<Option<Arc<dyn SocketProtector>>, InvokeFailure> {
     if !has_tun {
         return Ok(None);
+    }
+    #[cfg(target_os = "android")]
+    if registered
+        .and_then(|protector| protector.bound_android_network())
+        .is_some_and(|(_, revoked)| revoked.is_cancelled())
+    {
+        return Err(InvokeFailure::new(
+            "platform operation failed: Android network binding is revoked",
+        ));
     }
     registered.cloned().map(Some).ok_or_else(|| {
         InvokeFailure::new(
@@ -1768,6 +1800,11 @@ pub(crate) fn replace_android_socket_protector(
     protector: Option<Arc<dyn SocketProtector>>,
 ) -> Result<(), String> {
     registry().replace_android_socket_protector(protector)
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn invalidate_bound_android_socket_protector(registration_id: i64) -> bool {
+    registry().invalidate_bound_android_socket_protector(registration_id)
 }
 
 fn parse_config_yaml(config_yaml: &str) -> Result<Config, InvokeFailure> {
@@ -3204,6 +3241,70 @@ rules:
 
         assert!(ensure_android_protector_replaceable(None).is_ok());
         assert!(ensure_android_protector_replaceable(Some(7)).is_err());
+    }
+
+    #[cfg(target_os = "android")]
+    #[test]
+    fn android_bound_registration_survives_tun_lease_turnover() {
+        use tokio_util::sync::CancellationToken;
+
+        struct BoundProtector(CancellationToken);
+        impl SocketProtector for BoundProtector {
+            fn protect(&self, _: i32) -> io::Result<()> {
+                unreachable!("memory-only test");
+            }
+
+            fn bound_android_network(&self) -> Option<(u64, &CancellationToken)> {
+                Some((7, &self.0))
+            }
+
+            fn invalidate_bound_android_network(&self, registration_id: i64) -> bool {
+                if registration_id != 1 {
+                    return false;
+                }
+                self.0.cancel();
+                true
+            }
+        }
+
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_registry();
+        let registry = registry();
+        let registration = Arc::new(BoundProtector(CancellationToken::new()));
+        registry
+            .replace_android_socket_protector(Some(registration.clone()))
+            .unwrap();
+        let first = registry.acquire_platform_resources(1, true).unwrap();
+        let base = Dialer::default()
+            .with_protector(first.protector.unwrap())
+            .with_bound_direct_tcp();
+        let graph = base.clone().with_fresh_initialization();
+        let generation = base.with_fresh_initialization();
+        let first_flow = graph.bound_android_network().unwrap().1.child_token();
+        let other_flow = generation.bound_android_network().unwrap().1.child_token();
+        graph.begin_shutdown();
+        assert!(first_flow.is_cancelled());
+        assert!(!other_flow.is_cancelled());
+        generation.begin_shutdown();
+        drop(first.tun_lease);
+        assert!(other_flow.is_cancelled());
+        assert!(!registration.0.is_cancelled());
+
+        let next = registry.acquire_platform_resources(1, true).unwrap();
+        let dialer = Dialer::default()
+            .with_protector(next.protector.unwrap())
+            .with_fresh_initialization()
+            .with_bound_direct_tcp();
+        let (handle, revoked) = dialer.bound_android_network().unwrap();
+        assert_eq!(handle, 7);
+        assert!(!revoked.is_cancelled());
+        assert!(!registry.invalidate_bound_android_socket_protector(2));
+        assert!(!revoked.is_cancelled());
+        assert!(registry.invalidate_bound_android_socket_protector(1));
+        assert!(revoked.is_cancelled());
+        drop(next.tun_lease);
+        assert!(registry.acquire_platform_resources(1, true).is_err());
+        registry.replace_android_socket_protector(None).unwrap();
     }
 
     #[test]

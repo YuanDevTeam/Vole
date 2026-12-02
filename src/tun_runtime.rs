@@ -33,7 +33,7 @@ use crate::{
         runtime::{DnsQueryPermit, RuntimeDns},
     },
     http_processing::diagnostics::{Counter, increment, record_tun_ingress_header},
-    platform::{TUN_PACKET_BATCH_SIZE, TunIo},
+    platform::{TUN_INGRESS_PACKET_BATCH_SIZE, TUN_PACKET_BATCH_SIZE, TunIo},
     quic_sniffer::QuicSniffer,
     resources::{
         ResourceActivity, ResourceActivityGuard, ResourceQueue, RuntimeResourceStats, observation,
@@ -41,6 +41,12 @@ use crate::{
     session::{Datagram, DatagramSession, Destination, InboundKind, StreamSession},
     traffic::TunTrafficStats,
 };
+
+#[cfg(any(target_os = "android", all(unix, test)))]
+#[path = "tun_dns_flights.rs"]
+mod dns_flights;
+#[cfg(any(target_os = "android", all(unix, test)))]
+use dns_flights::{DnsFlight, DnsFlights};
 
 #[cfg(target_os = "linux")]
 #[path = "tun_echo.rs"]
@@ -468,9 +474,9 @@ async fn tun_read_inner(
     cancellation: CancellationToken,
 ) -> io::Result<()> {
     let mtu = effective_tun_mtu(udp.context.limits);
-    let mut packets: [Vec<u8>; TUN_PACKET_BATCH_SIZE] =
+    let mut packets: [Vec<u8>; TUN_INGRESS_PACKET_BATCH_SIZE] =
         std::array::from_fn(|_| Vec::with_capacity(mtu));
-    let mut outcomes = Vec::with_capacity(TUN_PACKET_BATCH_SIZE);
+    let mut outcomes = Vec::with_capacity(TUN_INGRESS_PACKET_BATCH_SIZE);
     let cleanup_interval = UDP_CLEANUP_INTERVAL.min(udp.context.config.udp_timeout);
     let mut cleanup = interval_at(TokioInstant::now() + cleanup_interval, cleanup_interval);
     cleanup.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -607,7 +613,7 @@ async fn tun_read_inner(
         }
         result.map_err(vole_to_io)?;
         // Fast-path packet and borrowed UDP offers have no channel await.
-        // Charge every packet, including drops, after each <=8 batch.
+        // Charge every packet, including drops, after each bounded batch.
         for _ in 0..processed {
             tokio::task::consume_budget().await;
         }
@@ -764,7 +770,7 @@ async fn tun_write_loop_with_echo(
     let mut frames: [Vec<u8>; TUN_PACKET_BATCH_SIZE] =
         std::array::from_fn(|_| Vec::with_capacity(mtu));
     let mut raw: [Option<Packet>; TUN_PACKET_BATCH_SIZE] = std::array::from_fn(|_| None);
-    let mut permits: [Option<DnsQueryPermit>; TUN_PACKET_BATCH_SIZE] =
+    let mut permits: [Option<TunDnsQueryPermit>; TUN_PACKET_BATCH_SIZE] =
         std::array::from_fn(|_| None);
     let mut echo_permits: [Option<tokio::sync::OwnedSemaphorePermit>; TUN_PACKET_BATCH_SIZE] =
         std::array::from_fn(|_| None);
@@ -818,15 +824,33 @@ async fn tun_write_loop_with_echo(
                     .as_ref()
                     .map_or(frames[index].as_slice(), Packet::data)
             });
+            #[cfg(feature = "http-diagnostics")]
+            let dns_responses: [bool; TUN_PACKET_BATCH_SIZE] =
+                std::array::from_fn(|index| permits[index].is_some());
+            #[cfg(any(target_os = "android", all(unix, test)))]
+            let write =
+                tun.write_packets_with_completion(&slices[..count], &mut outcomes, |index| {
+                    drop(permits[index].take())
+                });
+            #[cfg(not(any(target_os = "android", all(unix, test))))]
+            let write = tun.write_packets(&slices[..count], &mut outcomes);
             let result = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => None,
-                result = tun.write_packets(&slices[..count], &mut outcomes) => Some(result),
+                result = write => Some(result),
             };
             // Platform completion is the ownership boundary for each DNS
             // permit. Unaccepted suffixes stay owned until error/cancel/drop.
             let mut down_bytes = 0usize;
             for (index, outcome) in outcomes.drain(..).enumerate() {
+                #[cfg(feature = "http-diagnostics")]
+                if outcome.is_ok() && raw[index].is_none() {
+                    increment(if dns_responses[index] {
+                        Counter::TunDnsWriteAccepted
+                    } else {
+                        Counter::TunUdpWriteAccepted
+                    });
+                }
                 permits[index].take();
                 echo_permits[index].take();
                 match outcome {
@@ -1206,10 +1230,12 @@ fn try_queue_association_input(
                 datagram.destination,
                 Bytes::copy_from_slice(datagram.payload),
             ));
+            increment(Counter::TunUdpAssociationQueued);
             association.touch(now);
             AssociationInputResult::Queued
         }
         Err(mpsc::error::TrySendError::Full(())) => {
+            increment(Counter::TunUdpAssociationFullDrops);
             resource_stats.queue_drop(ResourceQueue::UdpAssociation, association_queue);
             AssociationInputResult::Full
         }
@@ -1235,6 +1261,8 @@ struct UdpIngress {
     associations: HashMap<SocketAddr, UdpAssociation>,
     tasks: JoinSet<UdpAssociationCompletion>,
     dns_tasks: JoinSet<()>,
+    #[cfg(any(target_os = "android", all(unix, test)))]
+    dns_flights: DnsFlights,
     responses: mpsc::Sender<QueuedUdpResponse>,
     dns_responses: mpsc::Sender<QueuedUdpResponse>,
     cancellation: CancellationToken,
@@ -1253,12 +1281,16 @@ impl UdpIngress {
         let (responses, response_rx) =
             mpsc::channel(context.limits.tun_udp_response_queue_capacity);
         let (dns_responses, dns_rx) = mpsc::channel(context.limits.tun_dns_response_queue_capacity);
+        #[cfg(any(target_os = "android", all(unix, test)))]
+        let dns_flights = DnsFlights::new(context.limits.tun_dns_response_queue_capacity);
         (
             Self {
                 context,
                 associations: HashMap::new(),
                 tasks: JoinSet::new(),
                 dns_tasks: JoinSet::new(),
+                #[cfg(any(target_os = "android", all(unix, test)))]
+                dns_flights,
                 responses,
                 dns_responses,
                 cancellation: cancellation.child_token(),
@@ -1290,19 +1322,33 @@ impl UdpIngress {
                 })
             && snapshot.dns.is_enabled()
         {
-            let dns = snapshot.dns.clone();
+            increment(Counter::TunDnsIngressPackets);
             if let Err(error) = classify_query(datagram.payload) {
                 tracing::debug!(%error, "dropping invalid TUN DNS datagram");
                 return;
             }
-            let permit = dns
-                .begin_query()
-                .with_cancellation(self.cancellation.clone());
-            let request = UdpDatagram::new(
-                datagram.source,
-                datagram.destination,
-                Bytes::copy_from_slice(datagram.payload),
-            );
+            #[cfg(any(target_os = "android", all(unix, test)))]
+            let (payload, flight) = {
+                let epoch = snapshot.dns.try_tun_query_epoch();
+                let Some(admitted) =
+                    self.dns_flights
+                        .admit(datagram, &snapshot.dns, epoch.as_deref().copied())
+                else {
+                    return;
+                };
+                admitted
+            };
+            #[cfg(not(any(target_os = "android", all(unix, test))))]
+            let payload = Bytes::copy_from_slice(datagram.payload);
+            let permit = TunDnsQueryPermit {
+                dns: snapshot
+                    .dns
+                    .begin_query()
+                    .with_cancellation(self.cancellation.clone()),
+                #[cfg(any(target_os = "android", all(unix, test)))]
+                _flight: flight,
+            };
+            let request = UdpDatagram::new(datagram.source, datagram.destination, payload);
             self.dns_tasks.spawn(observation::task(run_tun_dns_snapshot(
                 snapshot,
                 permit,
@@ -1314,6 +1360,7 @@ impl UdpIngress {
             )));
             return;
         }
+        increment(Counter::TunUdpIngressPackets);
         let source = datagram.source;
         if let Entry::Vacant(entry) = self.associations.entry(source) {
             let association_id = next_diagnostic_session_id();
@@ -1425,9 +1472,15 @@ impl Drop for UdpIngress {
     }
 }
 
+struct TunDnsQueryPermit {
+    dns: DnsQueryPermit,
+    #[cfg(any(target_os = "android", all(unix, test)))]
+    _flight: Option<DnsFlight>,
+}
+
 struct QueuedUdpResponse {
     datagram: UdpDatagram,
-    dns_permit: Option<DnsQueryPermit>,
+    dns_permit: Option<TunDnsQueryPermit>,
 }
 
 impl QueuedUdpResponse {
@@ -1438,7 +1491,7 @@ impl QueuedUdpResponse {
         }
     }
 
-    fn dns(datagram: UdpDatagram, permit: DnsQueryPermit) -> Self {
+    fn dns(datagram: UdpDatagram, permit: TunDnsQueryPermit) -> Self {
         Self {
             datagram,
             dns_permit: Some(permit),
@@ -1456,7 +1509,7 @@ impl Deref for QueuedUdpResponse {
 
 async fn run_tun_dns_snapshot(
     snapshot: crate::resource::control::DnsSnapshot,
-    permit: DnsQueryPermit,
+    permit: TunDnsQueryPermit,
     request: UdpDatagram,
     responses: mpsc::Sender<QueuedUdpResponse>,
     tun_mtu: usize,
@@ -1478,7 +1531,7 @@ async fn run_tun_dns_snapshot(
 
 async fn run_tun_dns_query(
     dns: Arc<RuntimeDns>,
-    permit: DnsQueryPermit,
+    permit: TunDnsQueryPermit,
     request: UdpDatagram,
     responses: mpsc::Sender<QueuedUdpResponse>,
     tun_mtu: usize,
@@ -1488,7 +1541,7 @@ async fn run_tun_dns_query(
     let response = tokio::select! {
         biased;
         () = cancellation.cancelled() => return,
-        response = dns.exchange_admitted(&request.payload, &permit) => match response {
+        response = dns.exchange_admitted(&request.payload, &permit.dns) => match response {
             Ok(response) => response,
             Err(error) => {
                 tracing::debug!(%error, "dropping invalid TUN DNS datagram");
@@ -1504,7 +1557,7 @@ async fn run_tun_dns_query(
 fn try_queue_tun_dns_response(
     responses: &mpsc::Sender<QueuedUdpResponse>,
     response: UdpDatagram,
-    permit: Option<DnsQueryPermit>,
+    permit: Option<TunDnsQueryPermit>,
     resource_stats: &RuntimeResourceStats,
 ) {
     let response = match permit {
@@ -1512,8 +1565,9 @@ fn try_queue_tun_dns_response(
         None => QueuedUdpResponse::ordinary(response),
     };
     match responses.try_send(response) {
-        Ok(()) => {}
+        Ok(()) => increment(Counter::TunDnsResponseQueued),
         Err(mpsc::error::TrySendError::Full(_)) => {
+            increment(Counter::TunDnsResponseQueueFull);
             resource_stats.queue_drop(ResourceQueue::Dns, responses.max_capacity());
         }
         Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -1540,6 +1594,7 @@ fn try_queue_tun_udp_response(
             ResponseQueueResult::Queued
         }
         Err(mpsc::error::TrySendError::Full(response)) => {
+            increment(Counter::TunUdpResponseQueueFull);
             ResponseQueueResult::Pending(response.datagram)
         }
         Err(mpsc::error::TrySendError::Closed(_)) => ResponseQueueResult::Closed,
@@ -1716,7 +1771,10 @@ async fn send_prepared_tun_udp_datagram(
         result = timeout(OUTBOUND_SEND_TIMEOUT, send_datagram) => result,
     };
     match send {
-        Ok(Ok(())) => Ok(true),
+        Ok(Ok(())) => {
+            increment(Counter::TunUdpOutboundSendAccepted);
+            Ok(true)
+        }
         Ok(Err(error)) => Err(dispatch_to_io(error)),
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -1932,6 +1990,10 @@ where
             }
             #[cfg(target_vendor = "apple")]
             AssociationEvent::SendFinished(outcome) => {
+                #[cfg(feature = "http-diagnostics")]
+                if matches!(&outcome, crate::dispatch::TunSendOutcome::Completed(Ok(()))) {
+                    increment(Counter::TunUdpOutboundSendAccepted);
+                }
                 let pending = owned_send.take().expect("one pending TUN send");
                 complete_tun_send(transport.as_mut(), pending, outcome).await?;
             }
@@ -1976,6 +2038,7 @@ where
                 return Err(dispatch_to_io(error));
             }
             AssociationEvent::Outbound(Ok(datagram)) => {
+                increment(Counter::TunUdpOutboundReceiveSucceeded);
                 if !first_response_logged {
                     tracing::debug!(association_id, "TUN UDP received first outbound response");
                     first_response_logged = true;
