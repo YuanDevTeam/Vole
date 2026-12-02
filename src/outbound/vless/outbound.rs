@@ -101,9 +101,27 @@ fn static_h2_security(config: &crate::config::SecurityConfig) -> bool {
 }
 
 impl VlessTransportLeg {
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn bind_for_http_reuse(&self) -> Option<(Self, (std::net::SocketAddr, u32))> {
+        let crate::session::Destination::Ip(peer) = self.server else {
+            return None;
+        };
+        let dialer = self.upstream.literal_direct_dialer(&peer)?;
+        let (dialer, index) = dialer.prepare_bound_http_direct(peer)?;
+        let mut leg = self.clone();
+        match &mut leg.upstream {
+            UpstreamPath::Direct {
+                dialer: physical, ..
+            }
+            | UpstreamPath::LazyDirect { dialer: physical } => *physical = dialer,
+            _ => return None,
+        }
+        Some((leg, (peer, index)))
+    }
+
     #[cfg(feature = "inbound-http")]
-    fn permits_static_http_reuse(&self, datagram_carrier: bool) -> bool {
-        let security = match self.http_reuse_security {
+    fn permits_http_security_reuse(&self, datagram_carrier: bool) -> bool {
+        match self.http_reuse_security {
             HttpReuseSecurity::Plain => {
                 !datagram_carrier && self.security.permits_static_http_reuse()
             }
@@ -111,8 +129,17 @@ impl VlessTransportLeg {
             HttpReuseSecurity::Reality => !datagram_carrier,
             HttpReuseSecurity::Jls => !datagram_carrier && self.security.has_fixed_jls_identity(),
             HttpReuseSecurity::Unproven => false,
-        };
-        security
+        }
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn permits_bound_xhttp_reuse(&self, carrier: &XHttpClient) -> bool {
+        carrier.permits_bound_tcp_http_reuse() && self.permits_http_security_reuse(false)
+    }
+
+    #[cfg(feature = "inbound-http")]
+    fn permits_static_http_reuse(&self, datagram_carrier: bool) -> bool {
+        self.permits_http_security_reuse(datagram_carrier)
             && if datagram_carrier {
                 self.upstream.permits_static_direct_http_reuse(&self.server)
             } else {
@@ -737,6 +764,7 @@ impl VlessOutbound {
     fn connect_transport<'a>(
         &'a self,
         upload_leg: &'a VlessTransportLeg,
+        download: Option<&'a VlessDownloadLeg>,
         session: StreamSession,
         context: &'a EstablishContext,
     ) -> futures_util::future::BoxFuture<'a, Result<BoxStream, DispatchError>> {
@@ -746,7 +774,7 @@ impl VlessOutbound {
             };
             let (upload_client, upload_scope) = upload_leg.h2_lease(xhttp, context).await?;
             let xhttp = upload_client.as_ref();
-            let (download_client, download_scope) = match &self.download {
+            let (download_client, download_scope) = match download {
                 Some(download) => {
                     let (client, scope) = download
                         .transport
@@ -765,7 +793,7 @@ impl VlessOutbound {
                             .map_err(io::Error::other)
                     }
                 };
-                let Some(download) = &self.download else {
+                let Some(download) = download else {
                     let connected = context
                         .run_io("VLESS XHTTP handshake", async {
                             #[cfg(feature = "sing-mux")]
@@ -819,6 +847,7 @@ impl VlessOutbound {
     async fn prepare(
         &self,
         upload: &VlessTransportLeg,
+        download: Option<&VlessDownloadLeg>,
         session: StreamSession,
         context: &EstablishContext,
     ) -> Result<PreparedStream, DispatchError> {
@@ -836,10 +865,10 @@ impl VlessOutbound {
                     (raw,StreamTransport::Tcp)
                 } else if let StreamTransport::Grpc{uri,..}=&self.transport {
                     let io=self.grpc_pool.as_ref().expect("gRPC pool").open(uri,context.deadline(),||async {
-                        self.connect_transport(upload,session,context).await.map_err(io::Error::other)
+                        self.connect_transport(upload,download,session,context).await.map_err(io::Error::other)
                     }).await?;
                     (io,StreamTransport::Tcp)
-                } else {(self.connect_transport(upload,session,context).await?,self.transport.clone())};
+                } else {(self.connect_transport(upload,download,session,context).await?,self.transport.clone())};
                 if self.vision && self.encryption.is_some() {
                     vision_control=Some(crate::security::vision::SpliceControl::default());
                 }
@@ -1057,6 +1086,7 @@ impl PreparedStream {
 struct BoundVlessHttpPlan {
     owner: Arc<VlessOutbound>,
     upload: VlessTransportLeg,
+    download: Option<VlessDownloadLeg>,
     session: StreamSession,
     context: EstablishContext,
     key: crate::dispatch::HttpTcpReuseKey,
@@ -1073,12 +1103,13 @@ impl crate::dispatch::HttpTcpPlan for BoundVlessHttpPlan {
         let Self {
             owner,
             upload,
+            download,
             session,
             context,
             ..
         } = *self;
         owner
-            .connect_on(&upload, session, &context)
+            .connect_on(&upload, download.as_ref(), session, &context)
             .await
             .map(|connected| connected.io)
     }
@@ -1088,11 +1119,12 @@ impl VlessOutbound {
     async fn connect_on(
         &self,
         upload: &VlessTransportLeg,
+        download: Option<&VlessDownloadLeg>,
         session: StreamSession,
         context: &EstablishContext,
     ) -> Result<ConnectedStream, DispatchError> {
         let effective_peer = session.destination.clone();
-        let prepared = self.prepare(upload, session, context).await?;
+        let prepared = self.prepare(upload, download, session, context).await?;
         let io = prepared
             .finish(VlessCommand::Tcp, Some(&effective_peer))
             .await?;
@@ -1159,7 +1191,6 @@ impl OutboundConnector for VlessOutbound {
             || self.cancellation.is_cancelled()
             || self.vision
             || self.encryption.is_some()
-            || self.download.is_some()
         {
             return None;
         }
@@ -1168,33 +1199,42 @@ impl OutboundConnector for VlessOutbound {
             &self.transport,
             &self.xhttp,
             self.upload.http_reuse_security,
+            &self.download,
         ) {
-            (StreamTransport::Tcp, None, HttpReuseSecurity::Plain) => {}
-            (StreamTransport::Http { uris, headers, .. }, None, HttpReuseSecurity::Plain)
+            (StreamTransport::Tcp, None, HttpReuseSecurity::Plain, None) => {}
+            (StreamTransport::Http { uris, headers, .. }, None, HttpReuseSecurity::Plain, None)
                 if uris.len() == 1 && headers.values().all(|values| values.len() == 1) => {}
-            (StreamTransport::Tcp, Some(carrier), HttpReuseSecurity::Reality)
-                if carrier.permits_bound_http_reuse() => {}
+            (StreamTransport::Tcp, Some(carrier), _, download)
+                if self.upload.permits_bound_xhttp_reuse(carrier)
+                    && download.as_ref().is_none_or(|download| {
+                        download
+                            .transport
+                            .permits_bound_xhttp_reuse(&download.xhttp)
+                    }) => {}
             _ => return None,
         }
-        let crate::session::Destination::Ip(peer) = self.upload.server else {
-            return None;
-        };
-        let dialer = self.upload.upstream.literal_direct_dialer(&peer)?;
-        let (dialer, index) = dialer.prepare_bound_http_direct(peer)?;
-        let mut upload = self.upload.clone();
-        match &mut upload.upstream {
-            UpstreamPath::Direct {
-                dialer: physical, ..
+        let (upload, upload_binding) = self.upload.bind_for_http_reuse()?;
+        let (download, key) = match &self.download {
+            Some(download) => {
+                let (transport, download_binding) = download.transport.bind_for_http_reuse()?;
+                let download = VlessDownloadLeg {
+                    transport,
+                    xhttp: download.xhttp.clone(),
+                };
+                (
+                    Some(download),
+                    crate::dispatch::HttpTcpReuseKey::new((upload_binding, download_binding)),
+                )
             }
-            | UpstreamPath::LazyDirect { dialer: physical } => *physical = dialer,
-            _ => return None,
-        }
+            None => (None, crate::dispatch::HttpTcpReuseKey::new(upload_binding)),
+        };
         Some(Box::new(BoundVlessHttpPlan {
             owner: self,
             upload,
+            download,
             session,
             context,
-            key: crate::dispatch::HttpTcpReuseKey::new((peer, index)),
+            key,
         }))
     }
 
@@ -1203,7 +1243,8 @@ impl OutboundConnector for VlessOutbound {
         session: StreamSession,
         context: &EstablishContext,
     ) -> Result<ConnectedStream, DispatchError> {
-        self.connect_on(&self.upload, session, context).await
+        self.connect_on(&self.upload, self.download.as_ref(), session, context)
+            .await
     }
     async fn open_datagram(
         &self,
@@ -1213,6 +1254,7 @@ impl OutboundConnector for VlessOutbound {
         let prepared = self
             .prepare(
                 &self.upload,
+                self.download.as_ref(),
                 StreamSession {
                     metadata: request.session.metadata.clone(),
                     inbound: request.session.inbound,

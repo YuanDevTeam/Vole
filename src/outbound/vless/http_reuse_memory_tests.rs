@@ -51,6 +51,15 @@ fn xhttp(reality_security: bool, version: &str, mode: &str) -> Value {
     node
 }
 
+#[cfg(all(target_vendor = "apple", feature = "tun"))]
+fn plain_xhttp(version: &str, mode: &str) -> Value {
+    let mut node = xhttp(false, version, mode);
+    let fields = node.as_object_mut().unwrap();
+    fields.remove("tls");
+    fields.remove("servername");
+    node
+}
+
 fn config(node: Value) -> VlessOutboundConfig {
     let config = Config::parse_yaml(json!({"proxies":[node]}).to_string().as_bytes()).unwrap();
     let ProxyProtocol::Vless(config) = &config.proxies[0].protocol else {
@@ -225,13 +234,34 @@ async fn apple_bound_vless_reuse_stays_at_the_routed_leaf() {
     let mut multiple_cover_hosts = cover;
     multiple_cover_hosts["http-opts"]["headers"]["Host"] =
         json!(["cover.invalid", "other.invalid"]);
+    let packet_up = plain_xhttp("http/1.1", "packet-up");
+    let h1_leaf = Arc::new(node(packet_up.clone(), lazy_path.clone()));
+    assert!(!capable(&h1_leaf));
+    let h1_route = dispatcher(h1_leaf, IpVersion::Dual);
+    let first = h1_route
+        .prepare_http_tcp(target.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = h1_route
+        .prepare_http_tcp(target.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.reuse_key().unwrap().same(second.reuse_key().unwrap()));
+
+    let mut h1_reuse = packet_up.clone();
+    h1_reuse["xhttp-opts"]["reuse-settings"] = json!({});
     let mut explicit_pool = raw.clone();
     explicit_pool["xhttp-opts"]["reuse-settings"] = json!({"max-concurrency":"4"});
     let mut named_peer = raw.clone();
     named_peer["server"] = json!("proxy.invalid");
+    let mut dynamic_tls = xhttp(false, "h2", "packet-up");
+    dynamic_tls["ech-opts"] = json!({"enable":true});
     for (config, upstream) in [
-        (xhttp(false, "h2", "stream-one"), lazy_path.clone()),
-        (xhttp(true, "h2", "packet-up"), lazy_path.clone()),
+        (xhttp(false, "h3", "packet-up"), lazy_path.clone()),
+        (dynamic_tls, lazy_path.clone()),
+        (h1_reuse, lazy_path.clone()),
         (explicit_pool, lazy_path.clone()),
         (multiple_cover_paths, lazy_path.clone()),
         (multiple_cover_hosts, lazy_path.clone()),
@@ -248,6 +278,169 @@ async fn apple_bound_vless_reuse_stays_at_the_routed_leaf() {
     }
     leaf.begin_shutdown();
     assert!(dual.prepare_http_tcp(target).await.unwrap().is_none());
+}
+
+#[cfg(all(target_vendor = "apple", feature = "tun"))]
+#[tokio::test]
+async fn apple_bound_plain_h1_pair_proves_each_download_and_upload_leg() {
+    use crate::{
+        dispatch::HttpTcpReuseKey, outbound::connector::ConnectorDispatcher, session::InboundKind,
+    };
+
+    let dialer = Dialer::default().with_egress(&crate::config::EgressOptions {
+        interface: Some("lo0".into()),
+        ..Default::default()
+    });
+    let bound = UpstreamPath::LazyDirect {
+        dialer: dialer.clone(),
+    };
+    let target = StreamSession {
+        inbound: InboundKind::Tun,
+        source: "198.18.0.2:31000".parse().unwrap(),
+        destination: Destination::Ip("192.0.2.20:443".parse().unwrap()),
+        metadata: crate::session::InboundMetadata::new(443),
+        sniffed_domain: None,
+    };
+    let route = |config, download_path| {
+        Arc::new(
+            VlessOutbound::new_with_paths(&config, bound.clone(), Some(download_path)).unwrap(),
+        )
+    };
+    let mut split = plain_xhttp("http/1.1", "packet-up");
+    split["xhttp-opts"]["download-settings"] = json!({});
+    let inherited = ConnectorDispatcher::new(route(config(split.clone()), bound.clone()));
+    assert!(
+        inherited
+            .prepare_http_tcp(target.clone())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    split["xhttp-opts"]["download-settings"] = json!({"server":"192.0.2.11","port":8443});
+    let outbound = route(config(split.clone()), bound.clone());
+    let pair = ConnectorDispatcher::new(outbound.clone());
+    let plan = pair
+        .prepare_http_tcp(target.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let upload = "192.0.2.10:443".parse().unwrap();
+    let download: std::net::SocketAddr = "192.0.2.11:8443".parse().unwrap();
+    let index = dialer.prepare_bound_http_direct(upload).unwrap().1;
+    let key = plan.reuse_key().unwrap();
+    assert!(key.same(&HttpTcpReuseKey::new(((upload, index), (download, index)))));
+    assert!(!key.same(&HttpTcpReuseKey::new(((download, index), (upload, index)))));
+    outbound.download.as_ref().unwrap().xhttp.begin_stop();
+    assert!(
+        pair.prepare_http_tcp(target.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    for download_path in [
+        UpstreamPath::LazyDirect {
+            dialer: Dialer::default(),
+        },
+        UpstreamPath::proxy(Arc::new(Unknown)),
+        path(dialer.clone()),
+    ] {
+        let pair = ConnectorDispatcher::new(route(config(split.clone()), download_path));
+        assert!(
+            pair.prepare_http_tcp(target.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    for settings in [
+        json!({"server":"download.invalid"}),
+        json!({"reuse-settings":{}}),
+        json!({"tls":true,"servername":"download.invalid","ech-opts":{"enable":true}}),
+        json!({"tls":true,"servername":"download.invalid","alpn":["h3"]}),
+    ] {
+        split["xhttp-opts"]["download-settings"] = settings;
+        let pair = ConnectorDispatcher::new(route(config(split.clone()), bound.clone()));
+        assert!(
+            pair.prepare_http_tcp(target.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "tun"))]
+#[tokio::test]
+async fn apple_bound_xhttp_tcp_reuse_accepts_exclusive_modes_and_static_security() {
+    use crate::{outbound::connector::ConnectorDispatcher, session::InboundKind};
+
+    let bound = UpstreamPath::LazyDirect {
+        dialer: Dialer::default().with_egress(&crate::config::EgressOptions {
+            interface: Some("lo0".into()),
+            ..Default::default()
+        }),
+    };
+    let target = StreamSession {
+        inbound: InboundKind::Tun,
+        source: "198.18.0.2:31000".parse().unwrap(),
+        destination: Destination::Ip("192.0.2.20:443".parse().unwrap()),
+        metadata: crate::session::InboundMetadata::new(443),
+        sniffed_domain: None,
+    };
+    let plan = |outbound: VlessOutbound| {
+        let target = target.clone();
+        async move {
+            ConnectorDispatcher::new(Arc::new(outbound))
+                .prepare_http_tcp(target)
+                .await
+                .unwrap()
+        }
+    };
+
+    for version in ["http/1.1", "h2"] {
+        for mode in ["packet-up", "stream-up", "stream-one"] {
+            for (security, mut raw) in [
+                ("plain", plain_xhttp(version, mode)),
+                ("TLS", xhttp(false, version, mode)),
+                ("REALITY", xhttp(true, version, mode)),
+                ("JLS", jls(xhttp(false, version, mode))),
+            ] {
+                assert!(
+                    plan(node(raw.clone(), bound.clone())).await.is_some(),
+                    "{version} {mode} {security}"
+                );
+                if mode != "stream-one" {
+                    raw["xhttp-opts"]["download-settings"] = json!({});
+                    assert!(
+                        plan(node(raw, bound.clone())).await.is_some(),
+                        "{version} {mode} {security} with a separate download leg"
+                    );
+                }
+            }
+        }
+    }
+    let mut mixed = plain_xhttp("http/1.1", "packet-up");
+    mixed["xhttp-opts"]["uplink-data-placement"] = json!("header");
+    mixed["xhttp-opts"]["uplink-data-key"] = json!("upload-body");
+    mixed["xhttp-opts"]["download-settings"] =
+        json!({"tls":true,"servername":"download.invalid","alpn":["h2"]});
+    assert!(plan(node(mixed, bound.clone())).await.is_some());
+
+    let mut raw = xhttp(false, "h2", "packet-up");
+    raw["xhttp-opts"]["download-settings"] = json!({});
+    for pool_on_download in [false, true] {
+        let mut outbound = node(raw.clone(), bound.clone());
+        let carrier = if pool_on_download {
+            &mut outbound.download.as_mut().unwrap().xhttp
+        } else {
+            outbound.xhttp.as_mut().unwrap()
+        };
+        carrier.enable_active_h2_reuse();
+        assert!(carrier.uses_active_h2_reuse());
+        assert!(plan(outbound).await.is_none());
+    }
 }
 
 struct Unknown;

@@ -4,7 +4,12 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream,
+    ReadBuf,
+};
+
+use super::super::{XHttpClient, XHttpConfig, XHttpMode};
 
 struct BodyIo {
     inner: tokio::io::DuplexStream,
@@ -127,4 +132,76 @@ async fn http1_body_reaches_scalar_io_in_bounded_slices_without_copying() {
         "HTTP/1 presented {} plaintext bytes to one scalar write",
         largest_body_write.load(Ordering::Relaxed),
     );
+}
+
+async fn request_line(peer: &mut BufReader<DuplexStream>) -> String {
+    let mut first = String::new();
+    assert!(peer.read_line(&mut first).await.unwrap() > 0);
+    let mut header = String::new();
+    loop {
+        header.clear();
+        assert!(peer.read_line(&mut header).await.unwrap() > 0);
+        if header == "\r\n" {
+            return first;
+        }
+    }
+}
+
+#[tokio::test]
+async fn unpooled_h1_packet_up_opens_and_closes_both_connections() {
+    let mut config = XHttpConfig::new("example.com", "/x", XHttpMode::PacketUp).unwrap();
+    config.http_version = crate::config::XHttpVersion::Http1;
+    let client = XHttpClient::new(config);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    tokio::time::timeout_at(deadline, async {
+        for _ in 0..2 {
+            let (upload, upload_peer) = tokio::io::duplex(4096);
+            let (download, download_peer) = tokio::io::duplex(4096);
+            let mut sockets = [upload, download].into_iter();
+            let mut stream = client
+                .open(deadline, || {
+                    let socket = sockets.next().expect("exactly two connections");
+                    std::future::ready(Ok(Box::new(socket) as BoxStream))
+                })
+                .await
+                .unwrap();
+            assert!(sockets.next().is_none());
+
+            let mut upload_peer = BufReader::new(upload_peer);
+            let mut download_peer = BufReader::new(download_peer);
+            let get = request_line(&mut download_peer).await;
+            let session = get
+                .strip_prefix("GET /x/")
+                .unwrap()
+                .strip_suffix(" HTTP/1.1\r\n")
+                .unwrap();
+            stream.write_all(b"uplink").await.unwrap();
+            assert_eq!(
+                request_line(&mut upload_peer).await,
+                format!("POST /x/{session}/0 HTTP/1.1\r\n")
+            );
+            let encoded = b"6\r\nuplink\r\n0\r\n\r\n";
+            let mut body = [0; 16];
+            upload_peer.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, encoded);
+            upload_peer
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            download_peer
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndown")
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+            let mut reply = [0; 4];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"down");
+            stream.shutdown().await.unwrap();
+            assert_eq!(upload_peer.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(download_peer.read(&mut [0]).await.unwrap(), 0);
+        }
+        client.stop().await;
+    })
+    .await
+    .expect("unpooled H1 packet-up did not finish");
 }
