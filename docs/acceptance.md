@@ -24,13 +24,13 @@ Linux RSS 不等于 Apple Network Extension physical footprint。
 
 ### 内存与环境
 
-- macOS 模拟记录独立 Core worker 的 `phys_footprint`。iOS 和 tvOS 真机记录整个 Network Extension 的 `phys_footprint`，包括 Core、宿主桥接和扩展运行时。Apple 验收预算统一为 **≤45 MiB（47,185,920 字节）**。
+- macOS、iOS 和 tvOS 的真实 Network Extension 窗口记录整个扩展进程的 `phys_footprint` 峰值，包括 Core、宿主桥接和扩展运行时。Apple 验收预算统一为 **≤45 MiB（47,185,920 字节）**。历史 macOS socketpair 模拟按原记录标明所测 Core 进程。
 - Linux 记录 RSS，Android、Windows 记录各自可取得的进程内存指标，均用作参考。记录测量进程、指标、启动、活动窗口、排空及停止覆盖范围。跨平台结果须按实际指标解释。
 - 真机、真实 TUN 和 Mac socketpair 模拟分别报告。物理设备的最终验收使用实际设备、权限和连接条件。
 
 ### 压力与性能
 
-Mac 综合模拟分别执行 JS 和原生规则加 JS 的窗口，覆盖明文 HTTP、HTTPS H1/H2、适用的 UDP 和 DNS。HTTP 准入按完整送入的请求正文确认，已准入业务的最终改写、内容归属、DNS、活动及排空窗口和资源清理分别核对。
+MITM＋JS 综合压力分别执行纯 JS 和 JS 加内置规则两窗，覆盖明文 HTTP、HTTPS H1/H2、适用的 UDP 和 DNS。HTTP 准入按完整送入的请求正文确认，已准入业务的最终改写、内容归属、DNS、活动及排空窗口和资源清理分别核对。
 
 Linux 真实 TUN 压力按协议覆盖 TCP、UDP 和混合业务。Vole TCP 验证交付与内容，UDP 丢包按实际发送和唯一有效接收计量。吞吐按活动窗口计量，交付丢包在固定排空后计算，保留上下行原始计数。
 
