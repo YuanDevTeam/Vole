@@ -643,54 +643,51 @@ fn evaluate_acquired(
     lane: &InvocationLane,
 ) -> io::Result<serde_json::Value> {
     let deadline = lane.deadline;
-    let mut operation = || {
-        let program = match backend {
-            Backend::Engine(program) => program,
+    let mut operation = || match backend {
+        Backend::Engine(program) => {
             #[cfg(all(
                 feature = "http-js-quickjs",
-                any(target_os = "android", target_os = "linux")
+                any(target_os = "android", target_os = "linux", windows)
             ))]
-            Backend::Plan(plan) => {
-                return evaluate_selected_plan(
-                    plan,
-                    metadata,
-                    input_body.witness(),
-                    output_body,
-                    cancellation,
-                    deadline,
-                );
-            }
-        };
+            let (name, evaluate) = ("quickjs-ng", quickjs_engine::evaluate);
+            #[cfg(not(all(
+                feature = "http-js-quickjs",
+                any(target_os = "android", target_os = "linux", windows)
+            )))]
+            let (name, evaluate) = ("unavailable", no_engine);
+            use super::diagnostics::{Counter, increment};
+            increment(Counter::EvaluationEntered);
+            let result = evaluate(
+                program,
+                metadata,
+                input_body.bytes(),
+                output_body,
+                bridge_workspace,
+                cancellation,
+                deadline,
+            );
+            let status = result.as_ref().map(|_| ()).map_err(io::Error::kind);
+            increment(match status {
+                Ok(()) => Counter::EvaluationSucceeded,
+                Err(io::ErrorKind::TimedOut) => Counter::EvaluationTimedOut,
+                Err(io::ErrorKind::Interrupted) => Counter::EvaluationCancelled,
+                Err(_) => Counter::EvaluationFailed,
+            });
+            tracing::trace!(target: "vole::http_processing::script", backend = name, result = ?status, "HTTP script backend completed");
+            result
+        }
         #[cfg(all(
             feature = "http-js-quickjs",
-            any(target_os = "android", target_os = "linux", windows)
+            any(target_os = "android", target_os = "linux")
         ))]
-        let (name, evaluate) = ("quickjs-ng", quickjs_engine::evaluate);
-        #[cfg(not(all(
-            feature = "http-js-quickjs",
-            any(target_os = "android", target_os = "linux", windows)
-        )))]
-        let (name, evaluate) = ("unavailable", no_engine);
-        use super::diagnostics::{Counter, increment};
-        increment(Counter::EvaluationEntered);
-        let result = evaluate(
-            program,
+        Backend::Plan(plan) => evaluate_selected_plan(
+            plan,
             metadata,
-            input_body.bytes(),
+            input_body.witness(),
             output_body,
-            bridge_workspace,
             cancellation,
             deadline,
-        );
-        let status = result.as_ref().map(|_| ()).map_err(io::Error::kind);
-        increment(match status {
-            Ok(()) => Counter::EvaluationSucceeded,
-            Err(io::ErrorKind::TimedOut) => Counter::EvaluationTimedOut,
-            Err(io::ErrorKind::Interrupted) => Counter::EvaluationCancelled,
-            Err(_) => Counter::EvaluationFailed,
-        });
-        tracing::trace!(target: "vole::http_processing::script", backend = name, result = ?status, "HTTP script backend completed");
-        result
+        ),
     };
     // The bounded static plan can finish on this worker while other workers
     // poll I/O. Avoid handing off the worker on each short execution.
