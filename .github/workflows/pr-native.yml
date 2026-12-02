@@ -38,7 +38,7 @@ jobs:
           shared=(
             Cargo.toml Cargo.lock build.rs .cargo .github/workflows
             include scripts crates/vole-blake3-raw
-            src/lib.rs src/ffi src/invoke src/platform
+            src/lib.rs src/ffi src/http_processing src/invoke src/platform
           )
           changed() {
             if git diff --quiet HEAD^1 HEAD -- "$@"; then
@@ -52,7 +52,7 @@ jobs:
 
           git rev-parse --verify HEAD >/dev/null
           if git rev-parse --verify --quiet 'HEAD^1^{commit}' >/dev/null; then
-            apple_mobile="$(changed "${shared[@]}" src/http_processing)"
+            apple_mobile="$(changed "${shared[@]}")"
             android="$(changed "${shared[@]}")"
           else
             status=$?
