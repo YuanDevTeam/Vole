@@ -645,6 +645,21 @@ pub trait OutboundConnector: Send + Sync {
         None
     }
 
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "inbound-http",
+        feature = "tun",
+        feature = "outbound-vless",
+        feature = "sing-mux"
+    ))]
+    #[doc(hidden)]
+    fn bound_sing_mux_http_peer(
+        &self,
+        _protocol: crate::config::SingMuxProtocol,
+    ) -> Option<(SocketAddr, u32)> {
+        None
+    }
+
     async fn connect_stream(
         &self,
         session: StreamSession,

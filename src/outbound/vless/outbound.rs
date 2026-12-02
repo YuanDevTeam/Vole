@@ -1033,6 +1033,26 @@ impl VlessOutbound {
                     .await
                     .map(TransportIo::Stream);
             }
+            #[cfg(all(
+                target_vendor = "apple",
+                feature = "inbound-http",
+                feature = "tun",
+                feature = "sing-mux"
+            ))]
+            let bound = context
+                .h3_udp_capture()
+                .and_then(|capture| capture.bound_smux_peer())
+                .and_then(|expected| {
+                    leg.bind_for_http_reuse(false)
+                        .filter(|(_, peer)| *peer == expected)
+                });
+            #[cfg(all(
+                target_vendor = "apple",
+                feature = "inbound-http",
+                feature = "tun",
+                feature = "sing-mux"
+            ))]
+            let leg = bound.as_ref().map_or(leg, |(bound_leg, _)| bound_leg);
             let (tls, server_name) = leg.security.quic_config_with_context(context).await?;
             let server = leg.upstream.datagram_server(&leg.server, context).await?;
             let peer = context.resolve_ip(&server).await?;
@@ -1047,6 +1067,13 @@ impl VlessOutbound {
                 budget,
                 tls,
                 server_name,
+                #[cfg(all(
+                    target_vendor = "apple",
+                    feature = "inbound-http",
+                    feature = "tun",
+                    feature = "sing-mux"
+                ))]
+                bound_smux_peer: bound.map(|(_, binding)| binding),
             })))
         })
     }
@@ -1235,6 +1262,42 @@ impl OutboundConnector for VlessOutbound {
                     .upload
                     .upstream
                     .permits_static_mptcp_http_reuse(&self.upload.server))
+    }
+
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "inbound-http",
+        feature = "tun",
+        feature = "sing-mux"
+    ))]
+    fn bound_sing_mux_http_peer(
+        &self,
+        protocol: crate::config::SingMuxProtocol,
+    ) -> Option<(std::net::SocketAddr, u32)> {
+        use crate::config::SingMuxProtocol;
+        if self.cancellation.is_cancelled()
+            || !self.sing_mux_enabled
+            || self.vision
+            || self.encryption.is_some()
+            || self.download.is_some()
+            || !matches!(self.upload.http_reuse_security, HttpReuseSecurity::Standard)
+        {
+            return None;
+        }
+        match protocol {
+            SingMuxProtocol::Smux
+                if self.upload.permits_http_security_reuse(true)
+                    && self.xhttp.as_ref()?.permits_bound_smux_h3() => {}
+            SingMuxProtocol::H2Mux
+                if matches!(self.transport, StreamTransport::Tcp)
+                    && self.xhttp.is_none()
+                    && self.upload.permits_http_security_reuse(false) => {}
+            _ => return None,
+        }
+        self.upload
+            .upstream
+            .bind_for_http_reuse(&self.upload.server)
+            .map(|(_, binding)| binding)
     }
 
     #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]

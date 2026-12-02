@@ -23,6 +23,13 @@ use tokio::{
 use crate::dispatch::BoxStream;
 mod h2_driver;
 mod h3_driver;
+#[cfg(all(
+    target_vendor = "apple",
+    feature = "inbound-http",
+    feature = "tun",
+    feature = "sing-mux"
+))]
+pub(crate) use h3_driver::BoundH3Path;
 pub(crate) use h3_driver::QuicTransport;
 mod http_io;
 mod packet_up;
@@ -103,9 +110,45 @@ pub(crate) struct UdpAssociationCapture {
     slot: Arc<Mutex<Option<Option<Weak<UdpAssociationControl>>>>>,
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     short_tun_packet_up_delay: bool,
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    smux: Option<BoundSmuxCapture>,
 }
+
+#[cfg(all(
+    target_vendor = "apple",
+    feature = "inbound-http",
+    feature = "tun",
+    feature = "sing-mux"
+))]
+#[derive(Clone, Debug)]
+struct BoundSmuxCapture {
+    peer: (std::net::SocketAddr, u32),
+    selected: Arc<Mutex<Option<Weak<BoundH3Path>>>>,
+}
+
 #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
 impl UdpAssociationCapture {
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    pub(crate) fn for_bound_smux(peer: (std::net::SocketAddr, u32)) -> Self {
+        Self {
+            smux: Some(BoundSmuxCapture {
+                peer,
+                selected: Arc::default(),
+            }),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    pub(crate) fn bound_smux_peer(&self) -> Option<(std::net::SocketAddr, u32)> {
+        self.smux.as_ref().map(|capture| capture.peer)
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    pub(crate) fn take_bound_smux(&self) -> Option<Weak<BoundH3Path>> {
+        self.smux.as_ref()?.selected.lock().unwrap().take()
+    }
+
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     pub(crate) fn with_short_tun_packet_up_delay(mut self) -> Self {
         self.short_tun_packet_up_delay = true;
@@ -544,7 +587,30 @@ impl XHttpClient {
                 feature = "sing-mux"
             ))]
             let delay = capture.map_or(delay, |capture| capture.packet_up_delay(control.is_some()));
+            #[cfg(all(
+                target_vendor = "apple",
+                feature = "inbound-http",
+                feature = "tun",
+                feature = "sing-mux"
+            ))]
+            let selected_smux = match (capture.and_then(|capture| capture.smux.as_ref()), &sender) {
+                (Some(capture), SendRequest::H3(sender)) => sender
+                    .bound_smux
+                    .as_ref()
+                    .filter(|bound| bound.is_open_on(capture.peer))
+                    .map(|bound| (capture, Arc::downgrade(bound))),
+                _ => None,
+            };
             let connected = self.connect_http(sender, driver, delay).await?;
+            #[cfg(all(
+                target_vendor = "apple",
+                feature = "inbound-http",
+                feature = "tun",
+                feature = "sing-mux"
+            ))]
+            if let Some((capture, path)) = selected_smux {
+                *capture.selected.lock().unwrap() = Some(path);
+            }
             #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
             if let Some(capture) = capture {
                 capture.report(control);
@@ -762,6 +828,29 @@ impl XHttpClient {
             && self.reuse.is_none()
             && !self.shared_packet_up
             && self.packet_up_response_overlap.is_none()
+            && !self.yamux_packet_up_send_retention
+            && matches!(
+                &self.request.options.data,
+                crate::config::xhttp::DataPlacement::Body
+            )
+            && self.is_http_reuse_owner_open()
+    }
+
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "inbound-http",
+        feature = "tun",
+        feature = "sing-mux"
+    ))]
+    pub(crate) fn permits_bound_smux_h3(&self) -> bool {
+        self.http_version == crate::config::XHttpVersion::Http3
+            && self.mode == XHttpMode::PacketUp
+            && self.reuse.is_none()
+            && !self.shared_packet_up
+            && matches!(
+                self.packet_up_response_overlap,
+                Some(PacketUpResponseOverlap::Shared)
+            )
             && !self.yamux_packet_up_send_retention
             && matches!(
                 &self.request.options.data,

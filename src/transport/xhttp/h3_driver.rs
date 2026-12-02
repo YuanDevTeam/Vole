@@ -17,6 +17,41 @@ pub(crate) struct QuicTransport {
     pub budget: DatagramBudget,
     pub tls: Arc<rustls::ClientConfig>,
     pub server_name: String,
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "inbound-http",
+        feature = "tun",
+        feature = "sing-mux"
+    ))]
+    pub bound_smux_peer: Option<(SocketAddr, u32)>,
+}
+
+#[cfg(all(
+    target_vendor = "apple",
+    feature = "inbound-http",
+    feature = "tun",
+    feature = "sing-mux"
+))]
+#[derive(Debug)]
+pub(crate) struct BoundH3Path {
+    peer: (SocketAddr, u32),
+    connection: quinn::Connection,
+    requests: std::sync::Mutex<quinn_h3::Client>,
+}
+
+#[cfg(all(
+    target_vendor = "apple",
+    feature = "inbound-http",
+    feature = "tun",
+    feature = "sing-mux"
+))]
+impl BoundH3Path {
+    pub(crate) fn is_open_on(&self, peer: (SocketAddr, u32)) -> bool {
+        self.peer == peer
+            && self.connection.remote_address() == peer.0
+            && self.connection.close_reason().is_none()
+            && self.requests.lock().unwrap().can_open_request()
+    }
 }
 
 #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
@@ -55,6 +90,13 @@ pub(super) struct Sender {
     pub runtime: Arc<OwnedRuntime>,
     #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
     pub udp_control: Option<Arc<UdpAssociationControl>>,
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "inbound-http",
+        feature = "tun",
+        feature = "sing-mux"
+    ))]
+    pub bound_smux: Option<Arc<BoundH3Path>>,
     #[cfg(feature = "interop-test")]
     pub observation: quinn::Connection,
 }
@@ -80,6 +122,13 @@ pub(super) async fn connect(
                 budget,
                 tls,
                 server_name,
+                #[cfg(all(
+                    target_vendor = "apple",
+                    feature = "inbound-http",
+                    feature = "tun",
+                    feature = "sing-mux"
+                ))]
+                bound_smux_peer,
             } = raw;
             let mut upstream = Some(transport);
             let mut ready = Some(ready);
@@ -170,6 +219,19 @@ pub(super) async fn connect(
                     // h3 closes native QUIC when its last sender is dropped.
                     // Keep a sender until retirement IO has finished.
                     let keep_requests = requests.clone();
+                    #[cfg(all(
+                        target_vendor = "apple",
+                        feature = "inbound-http",
+                        feature = "tun",
+                        feature = "sing-mux"
+                    ))]
+                    let bound_smux = bound_smux_peer.map(|peer| {
+                        Arc::new(BoundH3Path {
+                            peer,
+                            connection: connection.clone(),
+                            requests: std::sync::Mutex::new(requests.clone()),
+                        })
+                    });
                     let published = ready
                         .take()
                         .unwrap()
@@ -186,6 +248,13 @@ pub(super) async fn connect(
                             }),
                             #[cfg(feature = "interop-test")]
                             observation: connection.clone(),
+                            #[cfg(all(
+                                target_vendor = "apple",
+                                feature = "inbound-http",
+                                feature = "tun",
+                                feature = "sing-mux"
+                            ))]
+                            bound_smux,
                         }))
                         .is_ok();
                     if published {

@@ -170,6 +170,13 @@ impl Fixture {
                 budget: DatagramBudget::new(1400, 1400),
                 tls: Arc::new(client_tls),
                 server_name: "localhost".into(),
+                #[cfg(all(
+                    target_vendor = "apple",
+                    feature = "inbound-http",
+                    feature = "tun",
+                    feature = "sing-mux"
+                ))]
+                bound_smux_peer: None,
             }),
             sender: None,
             lease: None,

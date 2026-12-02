@@ -193,6 +193,12 @@ yamux 的内部资源边界是单物理连接累计分配 64 个流后退役；�
 
 业务 HTTP 可在完整内层静态身份有效且包装器仍存活时保留已建立的 mux 逻辑 TCP，继续持有原 lease。空闲 HTTP 缓存仍属于活动流，可能延后 Brutal／yamux 退役等待；原期限、单会话限制和 Stop 屏障保持，详见 [HTTP 处理](http-processing.md)。
 
+Apple TUN 的单连接 h2mux 可复用已有载体上的同源业务 HTTP 逻辑 TCP。此路径要求普通
+VLESS/TCP/TLS、固定 TLS 身份、直连字面 IPv4、显式物理接口绑定、无 VLESS Encryption
+或 Vision、无 padding，并且允许 UDP。只有实际设置并读回物理接口绑定的载体才可复用。
+每次尝试均检查当前对端、接口索引与连接代次。复用计划不会新建物理载体，原 Brutal 协商、
+流控、队列和 Stop 边界继续适用。
+
 同一 UDP 来源、相同具体节点且目标 IP 无需还原时，多个目标共享一条逐包地址 mux 流；
 Controller 仍逐目标记录与关闭业务连接。域名、fake-IP 和 QUIC 目标覆盖继续使用独立流，
 避免响应地址歧义。发送至多保留一个受报文预算约束的帧及其写入进度，取消不会丢失
