@@ -840,14 +840,11 @@ targets:
 
     #[test]
     fn offline_marks_unexecuted_scripts_and_evaluates_native_actions() {
-        let input = json!({"httpConfigYamls":[REWRITE,SCRIPT], "url":"http://old.example/a", "request":{"method":"POST"}});
-        assert_eq!(
-            run(input.clone())["stages"][0]["scripts"][0]["outcome"],
-            "not-run"
+        let result = run(
+            json!({"httpConfigYamls":[REWRITE,SCRIPT], "url":"http://old.example/a", "request":{"method":"POST"}}),
         );
-        let mut disabled = input;
-        disabled["httpContext"] = json!({"jsEnabled":false});
-        assert_eq!(run(disabled)["targetUrl"], "http://new.example/b");
+        assert_eq!(result["stages"][0]["scripts"][0]["outcome"], "not-run");
+        assert_eq!(result["targetUrl"], "http://new.example/b");
     }
 
     #[test]

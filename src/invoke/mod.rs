@@ -3483,7 +3483,7 @@ rules:
         let id = create_instance();
         let routing = "rules: ['MATCH,DIRECT']";
         let plugin = "targets: [{origins: ['http://example.com'], rules: [{request: {url: {reject: true}}}]}]";
-        let context = json!({"jsEnabled": false});
+        let context = json!({"excludeDomains": ["internal.example"]});
         let configured =
             json!({"configYaml":routing,"httpConfigYaml":plugin,"httpContext":context});
         assert_eq!(
@@ -3502,7 +3502,7 @@ rules:
             apply.recovery_snapshot().unwrap().config.http_policy()
         };
         let original = active().unwrap();
-        assert!(!original.settings().js_enabled);
+        assert_eq!(original.settings().exclude_domains, ["internal.example"]);
         assert_eq!(
             request("updateConfig", Some(&id), configured)["success"],
             true
@@ -3575,6 +3575,15 @@ rules:
             result["data"]["httpTargets"][0]["rules"][0]["request"]["respond"],
             true
         );
+        let mut obsolete = payload.clone();
+        obsolete["httpContext"] = json!({"jsEnabled":false});
+        assert_failure(&request("validateConfig", None, obsolete));
+        let mut obsolete = payload.clone();
+        obsolete["httpPlugins"][0]["permissions"]["js"] = true.into();
+        assert_failure(&request("validateConfig", None, obsolete));
+        let mut obsolete = payload.clone();
+        obsolete["httpPlugins"][0]["enabled"] = false.into();
+        assert_failure(&request("validateConfig", None, obsolete));
         payload["httpPlugins"][0]["yaml"] = json!(format!("{yaml}# changed\n"));
         assert_failure(&request("validateConfig", None, payload));
     }

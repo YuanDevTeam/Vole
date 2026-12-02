@@ -64,7 +64,7 @@ targets:
 
 #[tokio::test]
 async fn staged_response_scripts_read_frozen_typed_parameters() {
-    use super::config::{Document, ParameterValue, PluginInput, PluginPermissions};
+    use super::config::{Document, ParameterValue, PluginInput};
     use sha2::{Digest as _, Sha256};
 
     let yaml = r#"
@@ -135,10 +135,7 @@ targets:
             .collect(),
         yaml: yaml.into(),
         parameters: [("profile".into(), ParameterValue::String("beta".into()))].into(),
-        permissions: PluginPermissions {
-            js: true,
-            ..Default::default()
-        },
+        permissions: Default::default(),
     }])
     .unwrap()
     .static_policy()

@@ -549,7 +549,7 @@ mod tests {
             "targets: [{origins: ['http://a.example.com'], rules: [{request: {url: {reject: true}}}]}]".into(),
         ];
         let settings = HttpSettings {
-            js_enabled: false,
+            rewrite_enabled: false,
             ..Default::default()
         };
         let snapshot = SessionSnapshot {

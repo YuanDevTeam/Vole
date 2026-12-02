@@ -81,40 +81,45 @@ impl CaMaterial {
     /// Reads the foreground host's explicit private input, without resolving
     /// defaults or environment variables. The caller owns the file lifetime.
     pub(crate) fn read_file(path: &Path) -> io::Result<Self> {
-        if path.as_os_str().is_empty() || path == Path::new("-") {
-            return Err(invalid());
-        }
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            // Avoid a path check/open race and reject symlinks, FIFOs and devices
-            // without blocking on an attacker-controlled special file.
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-        }
-        let mut file = options.open(path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_CA_INPUT as u64 {
-            return Err(invalid());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            // Unix permissions are checked on the opened inode, not the path.
-            if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "private HTTP CA file permissions are not restricted",
-                ));
-            }
-        }
-        let mut bytes = Zeroizing::new(Vec::with_capacity(metadata.len() as usize));
-        Read::by_ref(&mut file)
-            .take((MAX_CA_INPUT + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        Self::from_json_bytes(&bytes)
+        Self::from_json_bytes(&read_private_file(path, MAX_CA_INPUT)?)
     }
+}
+
+pub(crate) fn read_private_file(path: &Path, limit: usize) -> io::Result<Zeroizing<Vec<u8>>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid private HTTP file");
+    if path.as_os_str().is_empty() || path == Path::new("-") {
+        return Err(invalid());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Reject symlinks, FIFOs and devices without blocking on special files.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > limit as u64 {
+        return Err(invalid());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Check permissions on the opened inode, not the path.
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private HTTP file permissions are not restricted",
+            ));
+        }
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(metadata.len() as usize));
+    file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > limit || bytes.is_empty() {
+        return Err(invalid());
+    }
+    Ok(bytes)
 }
 
 #[cfg(all(test, feature = "inbound-http"))]

@@ -198,7 +198,12 @@ fn plugin_conflict() -> InvokeFailure {
     InvokeFailure::invalid_request("httpPlugins is mutually exclusive with raw HTTP YAML fields")
 }
 
-fn check_managed_values(raw: &serde_json::value::RawValue) -> Result<(), InvokeFailure> {
+pub(super) const MAX_MANAGED_INPUT_BYTES: usize = 6
+    * (crate::http_processing::MAX_ADDENDUM
+        + crate::http_processing::config::MAX_PARAMETER_OVERRIDES)
+    + 256 * 1024;
+
+pub(super) fn check_managed_values(raw: &serde_json::value::RawValue) -> Result<(), InvokeFailure> {
     use crate::http_processing::config::{MAX_ADDENDUM, MAX_DOCUMENTS, MAX_PARAMETER_OVERRIDES};
     use serde_json::value::RawValue;
 
@@ -253,7 +258,7 @@ fn check_managed_values(raw: &serde_json::value::RawValue) -> Result<(), InvokeF
         }
     }
 
-    if raw.get().len() > 6 * (MAX_ADDENDUM + MAX_PARAMETER_OVERRIDES) + 256 * 1024 {
+    if raw.get().len() > MAX_MANAGED_INPUT_BYTES {
         return Err(InvokeFailure::invalid_request(
             "HTTP plugin input limit exceeded",
         ));
@@ -326,7 +331,6 @@ pub(crate) struct HttpContextInput {
     mitm_enabled: bool,
     exclude_domains: Vec<String>,
     rewrite_enabled: bool,
-    js_enabled: bool,
     allow_intercept_only: bool,
     pub(crate) ca: Option<CaMaterial>,
 }
@@ -341,7 +345,6 @@ impl HttpContextInput {
             mitm_enabled: settings.mitm_enabled,
             exclude_domains: settings.exclude_domains,
             rewrite_enabled: settings.rewrite_enabled,
-            js_enabled: settings.js_enabled,
             allow_intercept_only: settings.allow_intercept_only,
             ca,
         }
@@ -353,7 +356,6 @@ impl HttpContextInput {
                 mitm_enabled: self.mitm_enabled,
                 exclude_domains: self.exclude_domains,
                 rewrite_enabled: self.rewrite_enabled,
-                js_enabled: self.js_enabled,
                 allow_intercept_only: self.allow_intercept_only,
             },
             self.ca,

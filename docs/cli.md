@@ -30,11 +30,11 @@ vole -t -config "$(base64 < config.yaml)"
 | `-secret <token>` | 非空时覆盖 Controller 认证密钥 |
 | `-dns-network <file>` | 读取 Linux 启动时的物理 DNS 快照 |
 | `-http-param <index:key=JSON>` | 指定插件实例的本机参数，可重复传入。文件序号从 1 开始 |
+| `-http-plugins-file <file>` | 从私密 JSON 文件读取有序的托管 HTTP 插件和本机设置 |
 | `-http-config <file>` | HTTP 插件原文文件，可重复传入，按参数顺序执行 |
 | `-http-mitm` | 开启本机 MITM，默认关闭 |
 | `-http-mitm-exclude <domain>` | 全局 MITM 排除，支持精确域名及 `*.suffix`，可重复传入 |
 | `-http-rewrite=false` | 关闭内置 rewrite，默认开启 |
-| `-http-js=false` | 关闭 JS，默认开启 |
 | `-http-intercept-only` | 允许插件中明确声明的仅解密目标，默认关闭 |
 | `-http-ca <file>` | 独立私密 CA JSON 路径，交给 Invoke 读取；`-t` 不读取它 |
 | `-t` | 校验配置后退出，不初始化数据、联网或启动 TUN |
@@ -77,12 +77,16 @@ Linux 可用 `-dns-network` 提交物理 DNS 快照。文件使用
 
 插件文件按 `-http-config <file>` 或 `--http-config=<file>` 的顺序读取，原文合计最多 1 MiB。省略参数时不探测文件。空路径和 `-` 拒绝。`-t` 校验主配置、插件 YAML 和脚本语法，不读取私密 CA、不初始化脚本后端。`-v/-h` 不读取插件文件。详细输入见 [HTTP 处理](http-processing.md)。
 
+启动参数只列出本次启用的插件文件。规则命中时，Core 执行该规则的内联脚本。
+
 ```sh
 vole -f ./config.yaml -http-config ./api.yaml -http-config ./other.yaml \
   -http-mitm -http-mitm-exclude '*.private.example' -http-ca /private/ca.json
 ```
 
 用 `-http-param '1:profile="beta"'` 为第一份插件传入字符串参数。布尔、整数和字符串需要是相应的 JSON 字面量，Core 校验声明与选项。使用同一文件两次时，两个序号的参数互相独立。
+
+`-http-plugins-file` 读取 `httpPlugins` 和可选 `httpContext`，保留已批准的原文、实例参数和许可范围。它与 `-http-config`、`-http-param` 以及单独的 HTTP 设置开关互斥，可配合 `-http-ca`。`-t` 读取和校验此文件，`-h` 和 `-v` 不读取。 [格式和权限要求](invoke-api.md#foreground-私密文件)
 
 MITM 开启且仍有可拦截的 HTTPS origin 时需要 `-http-ca`，其文件格式为 `{"certificate":"...PEM...","privateKey":"...PEM..."}`。Unix 文件须属于当前用户、关闭 group／other 权限（如 0600），且不能是符号链接。宿主管理客户端证书信任。
 

@@ -31,6 +31,7 @@ struct Options {
     secret: Option<Zeroizing<String>>,
     http_config_files: Vec<PathBuf>,
     http_parameter_overrides: BTreeMap<usize, BTreeMap<String, Value>>,
+    http_plugins_file: Option<PathBuf>,
     http_settings: HttpOptions,
     http_ca_file: Option<PathBuf>,
     dns_network_file: Option<PathBuf>,
@@ -41,7 +42,6 @@ struct HttpOptions {
     mitm_enabled: Option<bool>,
     exclude_domains: Vec<String>,
     rewrite_enabled: Option<bool>,
-    js_enabled: Option<bool>,
     allow_intercept_only: Option<bool>,
 }
 impl HttpOptions {
@@ -50,7 +50,6 @@ impl HttpOptions {
         for (key, value) in [
             ("mitmEnabled", self.mitm_enabled),
             ("rewriteEnabled", self.rewrite_enabled),
-            ("jsEnabled", self.js_enabled),
             ("allowInterceptOnly", self.allow_intercept_only),
         ] {
             if let Some(value) = value {
@@ -91,6 +90,7 @@ impl Options {
         let mut secret = None;
         let mut http_config_files = Vec::new();
         let mut http_parameter_overrides = BTreeMap::new();
+        let mut http_plugins_file = None;
         let mut http_settings = HttpOptions::default();
         let mut http_ca_file = None;
         let mut dns_network_file = None;
@@ -116,6 +116,7 @@ impl Options {
                         secret,
                         http_config_files,
                         http_parameter_overrides,
+                        http_plugins_file,
                         http_settings,
                         http_ca_file,
                         dns_network_file,
@@ -165,12 +166,11 @@ impl Options {
                     }
                     drop(Zeroizing::new(argument.into_encoded_bytes()));
                 }
-                b"http-mitm" | b"http-rewrite" | b"http-js" | b"http-intercept-only" => {
+                b"http-mitm" | b"http-rewrite" | b"http-intercept-only" => {
                     let value = Some(inline.map_or(Ok(true), parse_bool)?);
                     match flag {
                         b"http-mitm" => http_settings.mitm_enabled = value,
                         b"http-rewrite" => http_settings.rewrite_enabled = value,
-                        b"http-js" => http_settings.js_enabled = value,
                         _ => http_settings.allow_intercept_only = value,
                     }
                 }
@@ -215,6 +215,15 @@ impl Options {
                         http_config_files.push(PathBuf::from(value));
                     }
                 }
+                b"http-plugins-file" => {
+                    let value = inline
+                        .map(OsStr::to_owned)
+                        .or_else(|| arguments.next())
+                        .ok_or(CliError::argument("missing value for -http-plugins-file"))?;
+                    if http_plugins_file.replace(PathBuf::from(value)).is_some() {
+                        return Err(CliError::argument("duplicate -http-plugins-file"));
+                    }
+                }
                 b"dns-network" => {
                     let value = inline
                         .map(OsStr::to_owned)
@@ -240,6 +249,15 @@ impl Options {
                 _ => return Err(CliError::argument("unknown option")),
             }
         }
+        if http_plugins_file.is_some()
+            && (!http_config_files.is_empty()
+                || !http_parameter_overrides.is_empty()
+                || http_settings != HttpOptions::default())
+        {
+            return Err(CliError::argument(
+                "-http-plugins-file conflicts with raw plugin and HTTP settings options",
+            ));
+        }
         Ok(Self {
             mode: if version {
                 Mode::Version
@@ -259,6 +277,7 @@ impl Options {
             secret,
             http_config_files,
             http_parameter_overrides,
+            http_plugins_file,
             http_settings,
             http_ca_file,
             dns_network_file,
@@ -451,6 +470,10 @@ fn request(options: Options) -> Value {
     if !options.http_parameter_overrides.is_empty() {
         payload["httpParameterOverrides"] = json!(options.http_parameter_overrides);
     }
+    if let Some(path) = options.http_plugins_file {
+        payload["httpPluginsPath"] =
+            serde_json::to_value(InvokePath::from(path)).expect("native path serialization");
+    }
     if let Some(path) = options.http_ca_file {
         payload["httpCaPath"] =
             serde_json::to_value(InvokePath::from(path)).expect("native path serialization");
@@ -527,6 +550,24 @@ mod tests {
     use super::*;
     fn parse(args: &[&str]) -> Result<Options, CliError> {
         Options::parse(args.iter().map(OsString::from), None, None)
+    }
+    #[test]
+    fn managed_http_file_is_passed_as_path_and_conflicts_with_raw_flags() {
+        let options = parse(&[
+            "-t",
+            "-http-plugins-file",
+            "private.json",
+            "-http-ca",
+            "ca.json",
+        ])
+        .unwrap();
+        let request = request(options);
+        assert_eq!(request["payload"]["httpPluginsPath"], "private.json");
+        assert_eq!(request["payload"]["httpCaPath"], "ca.json");
+        for extra in ["-http-config=raw.yaml", "-http-param=1:tag=1", "-http-mitm"] {
+            assert!(parse(&["-http-plugins-file=private.json", extra]).is_err());
+        }
+        assert!(parse(&["-http-plugins-file=one", "-http-plugins-file=two"]).is_err());
     }
     #[test]
     fn controller_mark_flag_uses_go_integer_syntax_and_numeric_invoke_metadata() {
@@ -743,7 +784,6 @@ mod tests {
                 "-http-mitm-exclude",
                 "*.private.example",
                 "-http-rewrite=false",
-                "-http-js=false",
                 "-http-intercept-only",
                 "-http-ca",
                 "private.json",
@@ -760,9 +800,10 @@ mod tests {
             value["payload"]["httpContext"],
             json!({
                 "mitmEnabled": true, "excludeDomains": ["*.private.example"],
-                "rewriteEnabled": false, "jsEnabled": false, "allowInterceptOnly": true
+                "rewriteEnabled": false, "allowInterceptOnly": true
             })
         );
+        assert!(parse(&["-http-js=false", "-t"]).is_err());
         assert_eq!(
             request(parse(&["-http-config", "extra.yaml", "-v"]).unwrap()),
             json!({"method":"version","payload":{}})

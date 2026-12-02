@@ -395,7 +395,6 @@ struct Input<'a> {
 
 struct Grants {
     https: BTreeSet<Origin>,
-    js: bool,
     intercept_only: bool,
     upstream: BTreeSet<Origin>,
 }
@@ -420,7 +419,6 @@ impl Grants {
         }
         Ok(Self {
             https: origins(&input.https_origins, Origin::is_https)?,
-            js: input.js,
             intercept_only: input.intercept_only,
             upstream: origins(&input.upstream_origins, |origin| !origin.is_wildcard())?,
         })
@@ -587,7 +585,6 @@ impl Document {
             let normalized_grants = grants.as_ref().map(|grants| {
                 (
                     grants.https.iter().map(origin_label).collect::<Vec<_>>(),
-                    grants.js,
                     grants.intercept_only,
                     grants.upstream.iter().map(origin_label).collect::<Vec<_>>(),
                 )
@@ -618,7 +615,6 @@ impl Document {
                 let groups = &compiler.groups[first_group..];
                 if !grants.https.is_subset(&source.https_origins)
                     || !grants.upstream.is_subset(&source.upstream_origins)
-                    || (grants.js && !groups.iter().any(Group::declares_script))
                     || (grants.intercept_only
                         && !groups.iter().any(|group| group.declared_intercept_only))
                 {
@@ -1070,7 +1066,7 @@ impl Compiler {
                     compiled
                 }
             };
-            if active && source.grants.as_ref().is_none_or(|grants| grants.js) {
+            if active {
                 let script_name = name.clone().unwrap_or_else(|| {
                     format!("{}/{}/{}", location.source, location.target, location.index)
                 });

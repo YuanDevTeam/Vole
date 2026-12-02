@@ -106,7 +106,7 @@ mod tests {
     }
 
     #[test]
-    fn disabled_https_scripts_still_receive_frontend_validation() {
+    fn https_script_syntax_is_validated_without_mitm() {
         assert!(
             candidate(
                 "https://example.test",
@@ -141,17 +141,19 @@ mod tests {
             .unwrap()
             .prepare_platform(&default, &cancellation)
             .unwrap();
-        let active = candidate("http://example.test", &[closed, response_guard]).unwrap();
-        active
+        candidate("https://example.test", &[response_guard])
+            .unwrap()
             .prepare_platform(
                 &HttpSettings {
-                    js_enabled: false,
+                    mitm_enabled: true,
+                    exclude_domains: vec!["example.test".into()],
                     ..default.clone()
                 },
                 &cancellation,
             )
             .unwrap();
         assert_eq!(count(), requested);
+        let active = candidate("http://example.test", &[closed, response_guard]).unwrap();
         active.prepare_platform(&default, &cancellation).unwrap();
         assert_eq!(count(), requested + 1);
     }

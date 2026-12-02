@@ -605,6 +605,8 @@ Android 发行工具默认启用 `http-js-quickjs`，HTTP 脚本复用 Core 进�
 
 `validateConfig`、`start`、`reconnect` 可接收单份 `httpConfigYaml` 或有序的 `httpConfigYamls` 数组，也可以传入本机托管的 `httpPlugins`。三种输入互斥，YAML 统一按原始字符串交付。插件格式见 [HTTP 处理](http-processing.md)。
 
+宿主通过有序输入选择本次参与运行的插件，停用时从输入中移除对应插件。Core 按输入顺序采用插件，在业务请求或响应命中规则时执行相应的内联脚本。
+
 ```json
 {
   "method": "start",
@@ -628,7 +630,6 @@ Android 发行工具默认启用 `http-js-quickjs`，HTTP 脚本复用 Core 进�
 | `mitmEnabled` | false | 允许从已启用插件的 HTTPS origins 选择性解密 |
 | `excludeDomains` | [] | 按域名排除所有插件的各个 HTTPS 端口 |
 | `rewriteEnabled` | true | 执行内置动作 |
-| `jsEnabled` | true | 执行内联脚本 |
 | `allowInterceptOnly` | false | 允许显式标为 `intercept-only: true` 的目标 |
 | `ca` | 省略 | 私密 CA 与私钥，MITM 开启且存在有效 HTTPS 目标时必需 |
 
@@ -639,11 +640,10 @@ Android 发行工具默认启用 `http-js-quickjs`，HTTP 脚本复用 Core 进�
 | `permissions` 字段 | 用途 |
 | --- | --- |
 | `httpsOrigins` | 批准该插件声明的 HTTPS origin。采用 `httpTargets.origins[].origin` 中的完整字符串 |
-| `js` | 允许该实例执行 JS，默认 false |
 | `interceptOnly` | 允许该实例的仅解密目标，默认 false |
 | `upstreamOrigins` | 批准插件声明的固定跨源上游，采用插件返回的规范化目标列表 |
 
-Core 验证原文摘要、已有参数声明及权限范围。HTTPS 及脚本即使获批也受本机总开关和排除约束。其他实例的权限无法覆盖当前实例。托管 JS 在运行中校验其目的 origin。
+Core 验证原文摘要、已有参数声明及权限范围，并逐实例应用权限。HTTPS 目标受本机解密开关和排除项约束。托管脚本改写上游 URL 时限于同 origin。原生规则的固定跨源上游需由当前实例获准。
 
 `validateConfig` 的 `httpPlugins` 输出每份文档的名称、说明、类型化参数声明及固定的跨源上游。`httpTargets` 输出规则路径、ID、内容摘要、请求／响应阶段的原生动作、正文及 JS 正文模式，以及可静态确定的客户端重定向目标。规则摘要用于比较版本，授权校验使用整个插件原文的摘要。原文未获准执行时仍可校验并预览。
 
@@ -671,10 +671,14 @@ Core 验证原文摘要、已有参数声明及权限范围。HTTPS 及脚本即
 
 method 默认 GET，response.status 必填。headers 保留顺序与重复项。bodyBase64 表示原始编码实体，空字符串明确提供零字节实体，省略表示正文未知。没有样本时报告可能匹配的规则和 `sampleRequired`，由请求和响应样本提供头及状态条件。
 
-`executeScripts` 默认 false，使用样本演算原生动作，命中的脚本报告 `not-run`。显式传 true 时按已启用许可使用本机脚本后端。命中脚本需提供 request，未终止且需要执行响应阶段时还需提供 response。响应 JS 可读取请求阶段提交后的当前视图。请求本地回包、重定向、拒绝或终止会跳过后续阶段。每个脚本结果报告规则位置、可用的 ID、执行、跳过或回退原因。终止、阶段超时和后端失败通过 `terminal` 报告。样本和 Base64 输出受共享正文预算约束，并行演算最多两个。静态 `validateConfig` 只校验脚本源码。
+`executeScripts` 只控制本次离线演算。默认 false 时使用样本演算原生动作，命中的脚本报告 `not-run`。显式传 true 时使用本机脚本后端执行命中的脚本。命中脚本需提供 request，未终止且需要执行响应阶段时还需提供 response。响应 JS 可读取请求阶段提交后的当前视图。请求本地回包、重定向、拒绝或终止会跳过后续阶段。每个脚本结果报告规则位置、可用的 ID、执行、跳过或回退原因。终止、阶段超时和后端失败通过 `terminal` 报告。样本和 Base64 输出受共享正文预算约束，并行演算最多两个。静态 `validateConfig` 只校验脚本源码。
 
 结果包含原始 URL、最终 URL、原生 URL 动作和各阶段的变换结果。`httpsReady` 始终为 false，真实 TLS 信任取决于运行环境。Core 不持久化样本。
 
 ### foreground 私密文件
 
-`httpConfigPaths` 是有序的插件文件路径数组，`httpCaPath` 是可选私密 CA 路径。只有显式传入才读取。HTTP 插件合计最多 1 MiB。私密文件格式为 `{"certificate":"...PEM...","privateKey":"...PEM..."}`，Unix 要求当前用户所有、group／other 权限全关闭，并拒绝符号链接。foreground 通过非私密 `httpContext` 接收本机开关和排除项。CLI 只提交路径及本机选项，Invoke 读取原文。`httpParameterOverrides` 使用从 0 开始的文件序号绑定参数覆盖。空路径和 `-` 拒绝。
+`httpConfigPaths` 是有序的原始插件文件路径数组，合计最多 1 MiB。`httpParameterOverrides` 使用从 0 开始的文件序号绑定原始输入的参数覆盖，`httpContext` 提供本机开关和排除项。
+
+`httpPluginsPath` 读取私密 JSON 对象，包含非空 `httpPlugins` 数组及可选 `httpContext`。数组沿用托管启动输入的原文、摘要、参数和权限格式及边界。文件内 `httpContext` 仅含设置，编码上限 64 KiB。指定该路径时，省略独立的 `httpConfigPaths`、`httpParameterOverrides` 和 `httpContext`。`validate` 读取并静态验证插件文件。
+
+`httpCaPath` 是可选私密 CA 路径，格式为 `{"certificate":"...PEM...","privateKey":"...PEM..."}`。`run` 在实际需要 HTTPS 解密时读取。两个私密文件均拒绝空路径和 `-`，按启动工作目录解析相对路径。Unix 要求当前有效用户所有、group／other 权限全关闭，并拒绝符号链接。

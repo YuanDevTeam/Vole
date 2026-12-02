@@ -353,7 +353,6 @@ fn p0_managed_documents_verify_digest_and_do_not_borrow_permissions() {
         parameters: Default::default(),
         permissions: PluginPermissions {
             https_origins: vec!["https://*.cdn.example.com:8080".into()],
-            js: true,
             ..Default::default()
         },
     };
@@ -408,12 +407,9 @@ fn p0_unapproved_fixed_upstream_does_not_shadow_a_local_decision() {
             .evaluate(original.clone(), "GET"),
         Ok(Action::Respond(_))
     ));
-    for (js, intercept_only) in [(true, false), (false, true)] {
-        let mut overbroad = input.clone();
-        overbroad.permissions.js = js;
-        overbroad.permissions.intercept_only = intercept_only;
-        assert!(Document::parse_managed(&[overbroad]).is_err());
-    }
+    let mut overbroad = input.clone();
+    overbroad.permissions.intercept_only = true;
+    assert!(Document::parse_managed(&[overbroad]).is_err());
     input
         .permissions
         .upstream_origins
@@ -535,10 +531,16 @@ const SCRIPT: &str = r#"targets:
 
 #[cfg(feature = "inbound-http")]
 #[test]
-fn script_only_target_has_an_independent_local_switch() {
+fn included_managed_plugin_exposes_its_matching_script() {
     use crate::http_processing::{rules::Phase, script_config::BodyMode};
-    let document = Document::parse(SCRIPT).unwrap();
-    let candidate = document.compile().unwrap();
+    let document = Document::parse_managed(&[PluginInput {
+        id: "script-only".into(),
+        yaml: SCRIPT.into(),
+        digest: super::document::sha256_hex(SCRIPT),
+        parameters: Default::default(),
+        permissions: Default::default(),
+    }])
+    .unwrap();
     let policy = document.static_policy().unwrap();
     assert!(policy.rules().is_empty());
     assert!(policy.plain_port(80));
@@ -553,36 +555,21 @@ fn script_only_target_has_an_independent_local_switch() {
     let original = Url::parse("http://example.test/api/item").unwrap();
     assert!(script.matches((&original, "POST")));
     assert!(!script.matches((&original, "GET")));
-    let disabled = candidate
-        .bind_settings(
-            &HttpSettings {
-                js_enabled: false,
-                ..Default::default()
-            },
-            None,
-        )
-        .unwrap();
-    assert!(disabled.scripts().is_empty());
-    assert!(!disabled.plain_port(80));
-
     let tls_candidate = Document::parse(&SCRIPT.replace("http://", "https://"))
         .unwrap()
         .compile()
         .unwrap();
-    let mitm_only_if_js_is_enabled = HttpSettings {
+    let mitm = HttpSettings {
         mitm_enabled: true,
         ..Default::default()
     };
-    assert!(
-        tls_candidate
-            .requires_ca(&mitm_only_if_js_is_enabled)
-            .unwrap()
-    );
+    assert!(tls_candidate.requires_ca(&mitm).unwrap());
+    assert!(!tls_candidate.requires_ca(&HttpSettings::default()).unwrap());
     assert!(
         !tls_candidate
             .requires_ca(&HttpSettings {
-                js_enabled: false,
-                ..mitm_only_if_js_is_enabled
+                exclude_domains: vec!["example.test".into()],
+                ..mitm
             })
             .unwrap()
     );

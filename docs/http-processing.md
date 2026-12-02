@@ -15,7 +15,7 @@ SOCKS5 CONNECT、普通 HTTP 代理请求、HTTP CONNECT 和 TUN TCP 使用同�
 
 ## 插件 YAML
 
-CLI 与 App 提交同一份插件原文。单份用 `httpConfigYaml`，多份用有序的 `httpConfigYamls`，CLI 可重复传 `-http-config`。Core 按文档、目标组、规则顺序执行。订阅下载、授权、启停、原文缓存和导出由宿主管理。插件 YAML 只定义自身的目标和操作，运行开关与 CA 由本机提供。
+CLI 与 App 提交同一份插件原文。单份用 `httpConfigYaml`，多份用有序的 `httpConfigYamls`，CLI 可重复传 `-http-config`。宿主只提交本次启用的插件，Core 按文档、目标组、规则顺序执行。订阅下载、授权、启停、原文缓存和导出由宿主管理。插件 YAML 定义自身的目标和操作，本机设置与私密 CA 通过独立上下文提供。
 
 ```yaml
 name: Example API Rewrite
@@ -96,7 +96,7 @@ targets:
 
 ## 内联 HTTP 脚本
 
-`request.js` 或 `response.js` 使用内联 `source` 和可选的 `body`（默认 `none`，可选 `text`、`bytes`）。作用阶段由所在字段决定，命中条件与原生动作相同。静态校验始终检查选择器与脚本 AST。运行时依据本机开关和有效目标决定是否准备脚本后端。用户脚本在命中业务请求或响应时执行。
+`request.js` 或 `response.js` 使用内联 `source` 和可选的 `body`（默认 `none`，可选 `text`、`bytes`）。作用阶段由所在字段决定，命中条件与原生动作相同。静态校验始终检查选择器与脚本 AST。已启用插件的有效目标包含脚本时，Core 为会话准备脚本后端。业务请求或响应命中相应规则时执行脚本。
 
 源码必须定义唯一同步入口 `function rewrite(input) { ... }`。当前语法支持 let/const、if/else、return、普通 for/while/do-while、无标签 break/continue、普通对象和稠密数组、成员读取/简单赋值、局部变量自增减及赋值运算、条件/逻辑表达式与原始值的有限算术比较。对象不会被隐式转换成字符串或数字。静态 AST 检查遍历最多 16,384 项、递归深度 128；未知语法明确拒绝，不用字符串过滤代替语法解析。
 
@@ -198,7 +198,7 @@ HEAD、无正文状态、206/Content-Range、CONNECT、Upgrade、SSE、gRPC、mu
 
 HTTPS origins 同时声明目标组的 MITM 范围。Core 只考虑启用且含有效操作的目标。诊断用的 `intercept-only: true` 需要本机明确允许。`httpContext.mitmEnabled` 默认 false，`httpContext.excludeDomains` 默认空，按精确域名或 `*.suffix` 排除所有插件及端口。通配符覆盖多层子域，根域需单独排除。排除只作用于 MITM。启用后若仍有可拦截的 HTTPS origin，宿主通过独立私密入口提供有效的 CA 与匹配私钥，客户端需要信任该 CA。明文规则可以独立运行。
 
-MITM 在 TCP 上按 ALPN 优先协商 HTTP/2，再接受 HTTP/1.1。开启本机 `mitmEnabled` 和 `rewriteEnabled` 后，有生效原生规则或已启用 JS 的 HTTPS origins 自动启用 H3 回退。全局排除和每个插件的授权范围优先，仅解密目标继续透传 QUIC。
+MITM 在 TCP 上按 ALPN 优先协商 HTTP/2，再接受 HTTP/1.1。开启本机 `mitmEnabled` 和 `rewriteEnabled` 后，有生效原生规则或内联脚本的 HTTPS origins 自动启用 H3 回退。全局排除和每个插件的授权范围优先，仅解密目标继续透传 QUIC。
 
 TUN 和 SOCKS5 UDP 对候选端口使用有界的 QUIC v1/v2 Initial 检查。仅在可见 SNI 和实际目的端口命中该 HTTPS origin，且 ClientHello 的 ALPN 均为 HTTP/3 时抑制这次 Initial 握手及其重传。支持 TCP 回退的客户端可重连，再由 TLS 协商共同支持的 HTTP 版本。普通 UDP、其他 QUIC、ECH、无法确认的 Initial，以及尚未识别的已建立连接继续转发。使用缓存中的其他 UDP 端口时，仍按实际目的端口匹配。仅支持 H3 的客户端无法使用 TCP 回退。 [RFC 9114 §3.1](https://www.rfc-editor.org/rfc/rfc9114.html#section-3.1)
 

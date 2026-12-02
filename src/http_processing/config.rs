@@ -54,7 +54,6 @@ pub(crate) struct HttpSettings {
     pub(crate) mitm_enabled: bool,
     pub(crate) exclude_domains: Vec<String>,
     pub(crate) rewrite_enabled: bool,
-    pub(crate) js_enabled: bool,
     pub(crate) allow_intercept_only: bool,
 }
 
@@ -64,7 +63,6 @@ impl Default for HttpSettings {
             mitm_enabled: false,
             exclude_domains: Vec::new(),
             rewrite_enabled: true,
-            js_enabled: true,
             allow_intercept_only: false,
         }
     }
@@ -87,7 +85,6 @@ pub(crate) struct PluginInput {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct PluginPermissions {
     pub(crate) https_origins: Vec<String>,
-    pub(crate) js: bool,
     pub(crate) intercept_only: bool,
     pub(crate) upstream_origins: Vec<String>,
 }
@@ -134,8 +131,7 @@ impl PolicyCandidate {
         #[cfg(feature = "inbound-http")]
         let mut h3_fallback = BTreeSet::new();
         for group in self.document.groups.iter() {
-            let rewrites = (settings.rewrite_enabled && group.rewrite)
-                || (settings.js_enabled && group.scripts);
+            let rewrites = (settings.rewrite_enabled && group.rewrite) || group.scripts;
             if !(rewrites || (settings.allow_intercept_only && group.intercept_only)) {
                 continue;
             }
@@ -161,17 +157,14 @@ impl PolicyCandidate {
 
     fn active_scripts<'a>(
         &'a self,
-        settings: &HttpSettings,
         effective: &'a Effective,
     ) -> impl Iterator<Item = &'a CompiledScript> {
-        let enabled = settings.js_enabled;
         self.scripts.iter().filter(move |script| {
-            enabled
-                && script
-                    .selector
-                    .scope()
-                    .iter()
-                    .any(|origin| effective.origins.contains(origin))
+            script
+                .selector
+                .scope()
+                .iter()
+                .any(|origin| effective.origins.contains(origin))
         })
     }
 
@@ -185,7 +178,7 @@ impl PolicyCandidate {
         cancellation: &CancellationToken,
     ) -> io::Result<()> {
         let effective = self.effective(settings)?;
-        let mut scripts = self.active_scripts(settings, &effective).peekable();
+        let mut scripts = self.active_scripts(&effective).peekable();
         if scripts.peek().is_some() {
             super::scripts::ensure_available()?;
             if cancellation.is_cancelled() {
@@ -205,7 +198,7 @@ impl PolicyCandidate {
     ) -> io::Result<Arc<Policy>> {
         require_http_adapter()?;
         let effective = self.effective(settings)?;
-        if self.active_scripts(settings, &effective).next().is_some() {
+        if self.active_scripts(&effective).next().is_some() {
             super::scripts::ensure_available()?;
         }
         #[cfg(feature = "inbound-http")]
@@ -281,7 +274,7 @@ impl fmt::Debug for Policy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpPolicy")
             .field("rules", &self.all_rules().len())
-            .field("scripts", &self.all_scripts().len())
+            .field("scripts", &self.scripts().len())
             .field("prepared", &self.is_prepared())
             .finish_non_exhaustive()
     }
@@ -306,11 +299,8 @@ impl Policy {
         settings: &HttpSettings,
     ) -> io::Result<Arc<Self>> {
         let effective = candidate.effective(settings)?;
-        let prepared = !effective.requires_ca()
-            && candidate
-                .active_scripts(settings, &effective)
-                .next()
-                .is_none();
+        let prepared =
+            !effective.requires_ca() && candidate.active_scripts(&effective).next().is_none();
         Ok(Arc::new(Self {
             identity: policy_hash(candidate.identity(), settings)?
                 .finalize()
@@ -388,13 +378,6 @@ impl Policy {
         &self.candidate.rules
     }
     pub(crate) fn scripts(&self) -> &[CompiledScript] {
-        if self.settings.js_enabled {
-            self.all_scripts()
-        } else {
-            &[]
-        }
-    }
-    pub(crate) fn all_scripts(&self) -> &[CompiledScript] {
         &self.candidate.scripts
     }
     #[cfg(feature = "inbound-http")]
