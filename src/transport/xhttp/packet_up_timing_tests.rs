@@ -617,6 +617,13 @@ async fn ordinary_h3_batch_boundary_keeps_eager_progress_receipts_and_owner_stop
             runtime: pair.client_runtime.clone(),
             #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
             udp_control: None,
+            #[cfg(all(
+                target_vendor = "apple",
+                feature = "inbound-http",
+                feature = "tun",
+                feature = "sing-mux"
+            ))]
+            bound_smux: None,
             #[cfg(feature = "interop-test")]
             observation: pair.client.clone(),
         });

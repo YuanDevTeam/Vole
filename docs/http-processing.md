@@ -224,9 +224,9 @@ Apple TUN 上显式绑定物理接口的 DIRECT IPv4 路径，以及直连固定
 
 Apple TUN 上的 VLESS XHTTP/H3 `packet-up` Body 使用固定标准 TLS 身份时，可复用通过独占 QUIC 连接建立的业务流。配置独立下载时，两腿分别校验对端、接口和身份，并行建立各自的 QUIC 连接。每个物理 UDP socket 都按计划设置并读回 `IP_BOUND_IF`。适用条件见 [XHTTP](xhttp.md)。
 
-Trojan TCP 在使用固定标准 TLS 身份时，也可通过 Apple TUN 的固定 IPv4 接口绑定证明复用业务流。
+Trojan 的 TCP、WebSocket 和 HTTPUpgrade 在使用固定标准 TLS 身份时，也可通过 Apple TUN 的固定 IPv4 接口绑定证明复用业务流。
 
-SS2022 的无插件、固定 obfs 与固定 ShadowTLS v3 传输也可通过 Apple TUN 的固定 IPv4 接口绑定证明复用业务流。SS2022 插件流同时受各自的 Stop 所有者约束。
+SS2022 的无插件、固定 obfs、固定 ShadowTLS v3 和符合[出站契约](outbounds.md)的明文 WebSocket 单通道 V2Ray mux 传输，也可通过 Apple TUN 的固定 IPv4 接口绑定证明复用业务流。SS2022 插件流同时受各自的 Stop 所有者约束。
 
 Android 宿主用[固定物理 Network 注册](invoke-api.md#android-protect)时，实际保护
 并绑定的 DIRECT TCP 可复用。会话停止时关闭其上游的复用和后续 I/O，物理网络注册失效

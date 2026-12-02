@@ -20,8 +20,8 @@ fn config(cipher: ShadowsocksCipher) -> ShadowsocksOutboundConfig {
 }
 
 #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-#[test]
-fn apple_bound_plan_requires_exclusive_shadowsocks_tcp() {
+#[tokio::test]
+async fn apple_bound_plan_requires_exclusive_shadowsocks_tcp() {
     use crate::config::{EgressOptions, ShadowsocksPlugin, StreamTransport, WebSocketHandshake};
 
     let dialer = Dialer::default().with_egress(&EgressOptions {
@@ -65,21 +65,57 @@ fn apple_bound_plan_requires_exclusive_shadowsocks_tcp() {
     obfs.begin_shutdown();
     assert!(plan(&obfs).is_none());
 
-    let mut mux = bare.clone();
-    mux.plugin = Some(ShadowsocksPlugin::WebSocket {
-        gost: false,
-        mux: true,
-        tls: None,
-        transport: StreamTransport::WebSocket {
-            uri: "ws://cover.invalid/".into(),
-            headers: Default::default(),
-            max_early_data: 0,
-            early_data_header_name: String::new(),
-            handshake: WebSocketHandshake::WebSocket,
-        },
-    });
-    assert!(plan(&outbound(mux, dialer.clone())).is_none());
+    let websocket = |gost, mux, max_early_data, handshake| {
+        let mut config = bare.clone();
+        config.plugin = Some(ShadowsocksPlugin::WebSocket {
+            gost,
+            mux,
+            tls: None,
+            transport: StreamTransport::WebSocket {
+                uri: "ws://cover.invalid/".into(),
+                headers: Default::default(),
+                max_early_data,
+                early_data_header_name: if max_early_data == 0 {
+                    String::new()
+                } else {
+                    "Sec-WebSocket-Protocol".into()
+                },
+                handshake,
+            },
+        });
+        config
+    };
+    let fixed = websocket(false, true, 0, WebSocketHandshake::WebSocket);
+    let mux = outbound(fixed.clone(), dialer.clone());
+    let first = plan(&mux).unwrap();
+    let second = plan(&mux).unwrap();
+    assert!(first.reuse_key().unwrap().same(second.reuse_key().unwrap()));
+    mux.begin_shutdown();
+    assert!(plan(&mux).is_none());
+    assert!(matches!(
+        first.connect().await,
+        Err(DispatchError::NotAllowed)
+    ));
+
+    let mut dynamic = fixed.clone();
+    dynamic.address = "proxy.invalid".into();
+    for excluded in [
+        dynamic,
+        websocket(false, false, 0, WebSocketHandshake::WebSocket),
+        websocket(true, true, 0, WebSocketHandshake::WebSocket),
+        websocket(false, true, 128, WebSocketHandshake::WebSocket),
+        websocket(
+            false,
+            true,
+            0,
+            WebSocketHandshake::HttpUpgrade { fast_open: false },
+        ),
+    ] {
+        assert!(plan(&outbound(excluded, dialer.clone())).is_none());
+    }
+    let mux = outbound(fixed, dialer.clone());
     dialer.begin_shutdown();
+    assert!(plan(&mux).is_none());
     assert!(plan(&outbound(bare, dialer)).is_none());
 }
 

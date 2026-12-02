@@ -174,7 +174,7 @@ impl OutboundConnector for TrojanOutbound {
     ) -> Option<Box<dyn HttpTcpPlan>> {
         if session.inbound != InboundKind::Tun
             || self.cancellation.is_cancelled()
-            || !matches!(self.transport, Transport::Tcp)
+            || !matches!(self.transport, Transport::Tcp | Transport::WebSocket(_))
             || !self.security.permits_static_tls_http_reuse()
         {
             return None;
@@ -260,7 +260,7 @@ mod bound_http_tests {
     };
 
     #[test]
-    fn apple_bound_plan_requires_live_trojan_tcp_tls() {
+    fn apple_bound_plan_requires_live_trojan_tcp_or_websocket_tls() {
         let dialer = Dialer::default().with_egress(&EgressOptions {
             interface: Some("lo0".into()),
             ..Default::default()
@@ -303,16 +303,22 @@ mod bound_http_tests {
                 .prepare_bound_http_tcp(session.clone(), EstablishContext::default())
         };
 
-        let tcp = outbound(config("tcp"));
-        let first = plan(&tcp).unwrap();
-        let second = plan(&tcp).unwrap();
-        assert!(first.reuse_key().unwrap().same(second.reuse_key().unwrap()));
-        assert!(plan(&outbound(config("ws"))).is_none());
+        for network in [
+            "tcp",
+            "ws",
+            "ws, ws-opts: {v2ray-http-upgrade: true}",
+            "ws, ws-opts: {v2ray-http-upgrade: true, v2ray-http-upgrade-fast-open: true}",
+        ] {
+            let node = outbound(config(network));
+            let first = plan(&node).unwrap();
+            let second = plan(&node).unwrap();
+            assert!(first.reuse_key().unwrap().same(second.reuse_key().unwrap()));
+            node.begin_shutdown();
+            assert!(plan(&node).is_none());
+        }
         assert!(plan(&outbound(config("grpc"))).is_none());
         let mut plain = config("tcp");
         plain.security = SecurityConfig::None;
         assert!(plan(&outbound(plain)).is_none());
-        tcp.begin_shutdown();
-        assert!(plan(&tcp).is_none());
     }
 }
