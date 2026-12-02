@@ -824,9 +824,6 @@ async fn tun_write_loop_with_echo(
                     .as_ref()
                     .map_or(frames[index].as_slice(), Packet::data)
             });
-            #[cfg(feature = "http-diagnostics")]
-            let dns_responses: [bool; TUN_PACKET_BATCH_SIZE] =
-                std::array::from_fn(|index| permits[index].is_some());
             #[cfg(any(target_os = "android", all(unix, test)))]
             let write =
                 tun.write_packets_with_completion(&slices[..count], &mut outcomes, |index| {
@@ -843,14 +840,6 @@ async fn tun_write_loop_with_echo(
             // permit. Unaccepted suffixes stay owned until error/cancel/drop.
             let mut down_bytes = 0usize;
             for (index, outcome) in outcomes.drain(..).enumerate() {
-                #[cfg(feature = "http-diagnostics")]
-                if outcome.is_ok() && raw[index].is_none() {
-                    increment(if dns_responses[index] {
-                        Counter::TunDnsWriteAccepted
-                    } else {
-                        Counter::TunUdpWriteAccepted
-                    });
-                }
                 permits[index].take();
                 echo_permits[index].take();
                 match outcome {
@@ -1230,12 +1219,10 @@ fn try_queue_association_input(
                 datagram.destination,
                 Bytes::copy_from_slice(datagram.payload),
             ));
-            increment(Counter::TunUdpAssociationQueued);
             association.touch(now);
             AssociationInputResult::Queued
         }
         Err(mpsc::error::TrySendError::Full(())) => {
-            increment(Counter::TunUdpAssociationFullDrops);
             resource_stats.queue_drop(ResourceQueue::UdpAssociation, association_queue);
             AssociationInputResult::Full
         }
@@ -1322,7 +1309,6 @@ impl UdpIngress {
                 })
             && snapshot.dns.is_enabled()
         {
-            increment(Counter::TunDnsIngressPackets);
             if let Err(error) = classify_query(datagram.payload) {
                 tracing::debug!(%error, "dropping invalid TUN DNS datagram");
                 return;
@@ -1360,7 +1346,6 @@ impl UdpIngress {
             )));
             return;
         }
-        increment(Counter::TunUdpIngressPackets);
         let source = datagram.source;
         if let Entry::Vacant(entry) = self.associations.entry(source) {
             let association_id = next_diagnostic_session_id();
@@ -1565,9 +1550,8 @@ fn try_queue_tun_dns_response(
         None => QueuedUdpResponse::ordinary(response),
     };
     match responses.try_send(response) {
-        Ok(()) => increment(Counter::TunDnsResponseQueued),
+        Ok(()) => {}
         Err(mpsc::error::TrySendError::Full(_)) => {
-            increment(Counter::TunDnsResponseQueueFull);
             resource_stats.queue_drop(ResourceQueue::Dns, responses.max_capacity());
         }
         Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -1594,7 +1578,6 @@ fn try_queue_tun_udp_response(
             ResponseQueueResult::Queued
         }
         Err(mpsc::error::TrySendError::Full(response)) => {
-            increment(Counter::TunUdpResponseQueueFull);
             ResponseQueueResult::Pending(response.datagram)
         }
         Err(mpsc::error::TrySendError::Closed(_)) => ResponseQueueResult::Closed,
@@ -1771,10 +1754,7 @@ async fn send_prepared_tun_udp_datagram(
         result = timeout(OUTBOUND_SEND_TIMEOUT, send_datagram) => result,
     };
     match send {
-        Ok(Ok(())) => {
-            increment(Counter::TunUdpOutboundSendAccepted);
-            Ok(true)
-        }
+        Ok(Ok(())) => Ok(true),
         Ok(Err(error)) => Err(dispatch_to_io(error)),
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -1990,10 +1970,6 @@ where
             }
             #[cfg(target_vendor = "apple")]
             AssociationEvent::SendFinished(outcome) => {
-                #[cfg(feature = "http-diagnostics")]
-                if matches!(&outcome, crate::dispatch::TunSendOutcome::Completed(Ok(()))) {
-                    increment(Counter::TunUdpOutboundSendAccepted);
-                }
                 let pending = owned_send.take().expect("one pending TUN send");
                 complete_tun_send(transport.as_mut(), pending, outcome).await?;
             }
@@ -2038,7 +2014,6 @@ where
                 return Err(dispatch_to_io(error));
             }
             AssociationEvent::Outbound(Ok(datagram)) => {
-                increment(Counter::TunUdpOutboundReceiveSucceeded);
                 if !first_response_logged {
                     tracing::debug!(association_id, "TUN UDP received first outbound response");
                     first_response_logged = true;

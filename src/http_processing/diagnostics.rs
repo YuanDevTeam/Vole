@@ -149,32 +149,6 @@ pub(crate) enum Counter {
         allow(dead_code)
     )]
     QuickjsEngineEntered,
-    #[cfg_attr(not(feature = "tun"), allow(dead_code))]
-    TunUdpIngressPackets,
-    #[cfg_attr(not(feature = "tun"), allow(dead_code))]
-    TunUdpAssociationQueued,
-    #[cfg_attr(not(feature = "tun"), allow(dead_code))]
-    TunUdpAssociationFullDrops,
-    #[cfg_attr(not(feature = "tun"), allow(dead_code))]
-    TunUdpOutboundSendAccepted,
-    #[cfg_attr(not(feature = "tun"), allow(dead_code))]
-    TunUdpOutboundReceiveSucceeded,
-    #[cfg_attr(not(feature = "tun"), allow(dead_code))]
-    TunUdpResponseQueueFull,
-    #[cfg_attr(not(feature = "tun"), allow(dead_code))]
-    TunUdpWriteAccepted,
-    #[cfg_attr(not(feature = "tun"), allow(dead_code))]
-    TunDnsIngressPackets,
-    #[cfg_attr(not(feature = "tun"), allow(dead_code))]
-    TunDnsResponseQueued,
-    #[cfg_attr(not(feature = "tun"), allow(dead_code))]
-    TunDnsResponseQueueFull,
-    #[cfg_attr(not(feature = "tun"), allow(dead_code))]
-    TunDnsWriteAccepted,
-    TunDirectUdpRecvBufferBeforeSamples,
-    TunDirectUdpRecvBufferBeforeBytes,
-    TunDirectUdpRecvBufferAfterSamples,
-    TunDirectUdpRecvBufferAfterBytes,
 }
 
 #[derive(Clone, Copy)]
@@ -429,7 +403,7 @@ mod enabled {
     use serde_json::{Map, Value, json};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    const COUNTERS: [&str; 120] = [
+    const COUNTERS: [&str; 105] = [
         "scriptMatched",
         "skipAsteriskBody",
         "skipBodyUnavailable",
@@ -535,21 +509,6 @@ mod enabled {
         "tunNetstackDriverWaitNotify",
         "tunNetstackDriverWaitTimer",
         "quickjsEngineEntered",
-        "tunUdpIngressPackets",
-        "tunUdpAssociationQueued",
-        "tunUdpAssociationFullDrops",
-        "tunUdpOutboundSendAccepted",
-        "tunUdpOutboundReceiveSucceeded",
-        "tunUdpResponseQueueFull",
-        "tunUdpWriteAccepted",
-        "tunDnsIngressPackets",
-        "tunDnsResponseQueued",
-        "tunDnsResponseQueueFull",
-        "tunDnsWriteAccepted",
-        "tunDirectUdpRecvBufferBeforeSamples",
-        "tunDirectUdpRecvBufferBeforeBytes",
-        "tunDirectUdpRecvBufferAfterSamples",
-        "tunDirectUdpRecvBufferAfterBytes",
     ];
     const TIMINGS: [&str; 10] = [
         "queue",

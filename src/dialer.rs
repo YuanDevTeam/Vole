@@ -1228,16 +1228,6 @@ impl Dialer {
             if before < minimum {
                 let _ = socket.set_recv_buffer_size(minimum);
             }
-            #[cfg(feature = "http-diagnostics")]
-            {
-                use crate::http_processing::diagnostics::{Counter, add_counter, increment};
-                increment(Counter::TunDirectUdpRecvBufferBeforeSamples);
-                add_counter(Counter::TunDirectUdpRecvBufferBeforeBytes, before as u64);
-                if let Ok(after) = socket.recv_buffer_size() {
-                    increment(Counter::TunDirectUdpRecvBufferAfterSamples);
-                    add_counter(Counter::TunDirectUdpRecvBufferAfterBytes, after as u64);
-                }
-            }
         }
         socket.set_nonblocking(true)?;
         check()?;
