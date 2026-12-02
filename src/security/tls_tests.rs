@@ -852,7 +852,11 @@ async fn mutual_tls_identity_is_required_verified_and_not_shared_between_clients
                     "new identity must not inherit a node's tickets"
                 );
                 if expected {
-                    assert!(handshake(&client, server.clone()).await.1.resumed);
+                    let (ok, seen) = handshake(&client, server.clone()).await;
+                    let can_resume = profile != Some(crate::config::ClientFingerprint::Firefox148)
+                        || version == &TLS12;
+                    assert!(ok, "{profile:?}/{version:?}");
+                    assert_eq!(seen.resumed, can_resume, "{profile:?}/{version:?}");
                 }
             }
         }
