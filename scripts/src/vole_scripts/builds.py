@@ -214,8 +214,9 @@ def _windows_quickjs_variables(
     if backend != "uwp":
         return variables
 
-    # Match the APP partition in the engine objects and generated Rust bindings.
-    for name, define in (("CFLAGS", "/D"), ("BINDGEN_EXTRA_CLANG_ARGS", "-D")):
+    # The APP partition defines reach clang-cl, ring's GNU-mode Clang, and bindgen.
+    defines = "-DWINAPI_FAMILY=WINAPI_FAMILY_APP -D_WIN32_WINNT=0x0A00"
+    for name in ("CFLAGS", "BINDGEN_EXTRA_CLANG_ARGS"):
         target_name = f"{name}_{target}"
         underscored_name = f"{name}_{suffix}"
         output_name = target_name if target_name in env else underscored_name
@@ -228,15 +229,7 @@ def _windows_quickjs_variables(
             ),
             "",
         )
-        variables[output_name] = " ".join(
-            part
-            for part in (
-                flags,
-                f"{define}WINAPI_FAMILY=WINAPI_FAMILY_APP",
-                f"{define}_WIN32_WINNT=0x0A00",
-            )
-            if part
-        )
+        variables[output_name] = " ".join(part for part in (flags, defines) if part)
     return variables
 
 

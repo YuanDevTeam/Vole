@@ -123,6 +123,11 @@ class BuildTests(unittest.TestCase):
             self.assertNotIn("CFLAGS_aarch64_pc_windows_msvc", env)
             self.assertNotIn("BINDGEN_EXTRA_CLANG_ARGS_aarch64_pc_windows_msvc", env)
             self.assertNotIn("CARGO_ENCODED_RUSTFLAGS", env)
+        uwp_env = self.commands[-1][1]
+        self.assertEqual(
+            uwp_env["CFLAGS_aarch64_pc_windows_msvc"],
+            "-DWINAPI_FAMILY=WINAPI_FAMILY_APP -D_WIN32_WINNT=0x0A00",
+        )
 
     def test_linux_cli_and_ffi_select_production_features(self):
         target = "aarch64-unknown-linux-gnu"
@@ -266,7 +271,7 @@ class BuildTests(unittest.TestCase):
                 builds,
                 "_windows_msvc_environment",
                 return_value=dict(os.environ)
-                | {"CFLAGS_aarch64-pc-windows-msvc": "/DKEEP_FLAG=1"},
+                | {"CFLAGS_aarch64-pc-windows-msvc": "-DKEEP_FLAG=1"},
             ),
             patch.object(
                 builds.blake3, "environment", side_effect=dependency_environment
@@ -285,7 +290,7 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(exported["TARGET_CC"], str(self.llvm_bin / "clang-cl.exe"))
         self.assertEqual(
             exported["CFLAGS_aarch64-pc-windows-msvc"],
-            "/DKEEP_FLAG=1 /DWINAPI_FAMILY=WINAPI_FAMILY_APP /D_WIN32_WINNT=0x0A00",
+            "-DKEEP_FLAG=1 -DWINAPI_FAMILY=WINAPI_FAMILY_APP -D_WIN32_WINNT=0x0A00",
         )
         self.assertEqual(
             exported["BINDGEN_EXTRA_CLANG_ARGS_aarch64_pc_windows_msvc"],
