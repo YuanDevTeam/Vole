@@ -14,20 +14,30 @@ use crate::{
     session::{DatagramSession, Destination, StreamSession},
     transport::{GrpcPool, h3_connect, quiche_h3},
 };
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+use crate::{
+    dispatch::{HttpTcpPlan, HttpTcpReuseKey},
+    outbound::connector::BoundHttpTcpPlan,
+    session::InboundKind,
+};
 use async_trait::async_trait;
 use std::{
     io,
+    net::SocketAddr,
     sync::{Arc, Mutex, OnceLock},
 };
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+#[derive(Clone)]
 pub(super) struct ConnectionFactory {
     server: Destination,
     server_name: String,
     upstream: UpstreamPath,
     tls: MasqueTls,
     udp_receive_buffer_size: Option<usize>,
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    bound_peer: Option<SocketAddr>,
 }
 impl ConnectionFactory {
     /// This concrete factory owns parsed immutable SPKI/client ECDSA material.
@@ -101,6 +111,10 @@ impl ConnectionFactory {
             .resolve_ip(&server)
             .await
             .map_err(io::Error::other)?;
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        if self.bound_peer.is_some_and(|expected| expected != peer) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let budget = DatagramBudget::new(1400, 1400);
         let request = DatagramRequest::new(
             DatagramSession::new(session.inbound, session.source).with_metadata(session.metadata),
@@ -135,9 +149,26 @@ impl ConnectionFactory {
     }
 }
 
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+struct BoundL4Epoch {
+    binding: (SocketAddr, u32),
+    number: u64,
+    factory: Arc<ConnectionFactory>,
+    pool: Arc<h3_connect::Pool>,
+}
+
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[derive(Default)]
+struct BoundL4 {
+    current: Option<Arc<BoundL4Epoch>>,
+    last_epoch: u64,
+}
+
 pub struct MasqueOutbound {
     connection: Arc<ConnectionFactory>,
     pool: Arc<h3_connect::Pool>,
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    bound_l4: Mutex<BoundL4>,
     h2_pool: Arc<GrpcPool>,
     config: Arc<MasqueOutboundConfig>,
     security: SecurityContext,
@@ -175,8 +206,12 @@ impl MasqueOutbound {
                 tls,
                 udp_receive_buffer_size: (config.network == MasqueNetwork::Quic)
                     .then_some(512 * 1024),
+                #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+                bound_peer: None,
             }),
             pool: Arc::new(pool),
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            bound_l4: Mutex::default(),
             h2_pool: Arc::new(GrpcPool::masque_ip()),
             config: Arc::new(config.clone()),
             security: security.clone(),
@@ -187,6 +222,80 @@ impl MasqueOutbound {
             retired: TaskTracker::new(),
         })
     }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn bound_l4_epoch(&self, inbound: InboundKind) -> Option<Arc<BoundL4Epoch>> {
+        if inbound != InboundKind::Tun || self.config.network != MasqueNetwork::H3L4Proxy {
+            return None;
+        }
+        let _admission = self.admission.lock().unwrap();
+        if self.cancel.is_cancelled() {
+            return None;
+        }
+        let mut state = self.bound_l4.lock().unwrap();
+        let path = self
+            .connection
+            .upstream
+            .bind_for_http_reuse(&self.connection.server);
+        if let Some((_, binding)) = &path
+            && let Some(current) = &state.current
+            && current.binding == *binding
+        {
+            return Some(current.clone());
+        }
+        if let Some(old) = state.current.take() {
+            old.pool.begin_shutdown();
+            self.retired
+                .spawn(crate::resources::observation::task(async move {
+                    old.pool.shutdown().await
+                }));
+        }
+        let (upstream, binding) = path?;
+        // Bound both the current pool and any retirement during interface churn.
+        // While its previous pool joins, the node keeps the ordinary path.
+        if !self.retired.is_empty() {
+            return None;
+        }
+        let number = state.last_epoch.checked_add(1)?;
+        let current = Arc::new(BoundL4Epoch {
+            binding,
+            number,
+            factory: Arc::new(ConnectionFactory {
+                upstream,
+                bound_peer: Some(binding.0),
+                ..self.connection.as_ref().clone()
+            }),
+            pool: Arc::new(h3_connect::Pool::masque_l4(
+                quiche_h3::congestion_controller(&self.config.congestion_controller),
+            )),
+        });
+        state.last_epoch = number;
+        state.current = Some(current.clone());
+        Some(current)
+    }
+
+    async fn resolve_l4(
+        &self,
+        target: &Destination,
+        context: &EstablishContext,
+    ) -> Result<SocketAddr, DispatchError> {
+        let resolution = context.resolution();
+        resolver::resolve_l4(
+            resolver::L4DnsContext {
+                remote: &self.remote,
+                nameservers: &self.config.dns,
+                factory: &self.connection,
+                pool: &self.pool,
+                cancel: &self.cancel,
+                security: &self.security,
+                bootstrap: &resolution,
+            },
+            target,
+            context.deadline(),
+        )
+        .await
+    }
+
     async fn engine(
         &self,
         session: StreamSession,
@@ -289,6 +398,29 @@ impl OutboundConnector for MasqueOutbound {
                 .permits_static_http_reuse(self.config.network)
     }
 
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn prepare_bound_http_tcp(
+        self: Arc<Self>,
+        mut session: StreamSession,
+        context: EstablishContext,
+    ) -> Option<Box<dyn HttpTcpPlan>> {
+        // Only an effective IP bypasses the configured private resolver in resolve_l4.
+        if !self.config.dns.is_empty() && !matches!(&session.destination, Destination::Ip(_)) {
+            return None;
+        }
+        let epoch = self.bound_l4_epoch(session.inbound)?;
+        let key = HttpTcpReuseKey::new((epoch.binding, epoch.number));
+        Some(Box::new(BoundHttpTcpPlan::new(key, move || async move {
+            let remote = self.resolve_l4(&session.destination, &context).await?;
+            let current = self.bound_l4_epoch(session.inbound);
+            if !current.is_some_and(|current| Arc::ptr_eq(&current, &epoch)) {
+                return Err(DispatchError::NotAllowed);
+            }
+            session.destination = Destination::Ip(remote);
+            connect_l4_literal(epoch.factory.clone(), epoch.pool.clone(), session, &context).await
+        })))
+    }
+
     async fn connect_stream(
         &self,
         session: StreamSession,
@@ -315,21 +447,7 @@ impl OutboundConnector for MasqueOutbound {
                 effective_peer: Destination::Ip(remote),
             });
         }
-        let resolution = context.resolution();
-        let remote = resolver::resolve_l4(
-            resolver::L4DnsContext {
-                remote: &self.remote,
-                nameservers: &self.config.dns,
-                factory: &self.connection,
-                pool: &self.pool,
-                cancel: &self.cancel,
-                security: &self.security,
-                bootstrap: &resolution,
-            },
-            &session.destination,
-            context.deadline(),
-        )
-        .await?;
+        let remote = self.resolve_l4(&session.destination, context).await?;
         let target = Destination::Ip(remote);
         let mut session = session;
         session.destination = target.clone();
@@ -369,6 +487,10 @@ impl OutboundConnector for MasqueOutbound {
         self.cancel.cancel();
         self.retired.close();
         self.pool.begin_shutdown();
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        if let Some(epoch) = &self.bound_l4.lock().unwrap().current {
+            epoch.pool.begin_shutdown();
+        }
         self.h2_pool.begin_shutdown();
         if let Some(remote) = self.remote.get() {
             remote.begin_shutdown();
@@ -386,6 +508,14 @@ impl OutboundConnector for MasqueOutbound {
         }
         current.take();
         self.pool.shutdown().await;
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        {
+            let epoch = self.bound_l4.lock().unwrap().current.clone();
+            if let Some(epoch) = epoch {
+                epoch.pool.shutdown().await;
+                self.bound_l4.lock().unwrap().current.take();
+            }
+        }
         self.h2_pool.shutdown().await;
     }
 }
@@ -393,6 +523,10 @@ impl Drop for MasqueOutbound {
     fn drop(&mut self) {
         self.cancel.cancel();
         self.pool.begin_shutdown();
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        if let Some(epoch) = &self.bound_l4.get_mut().unwrap().current {
+            epoch.pool.begin_shutdown();
+        }
         self.h2_pool.begin_shutdown();
         if let Some(remote) = self.remote.get() {
             remote.begin_shutdown();

@@ -230,6 +230,8 @@ SS2022 的无插件、固定 obfs、固定 ShadowTLS v3 和符合[出站契约](
 
 Apple TUN 的 Mieru 固定 IPv4 单端口直连，在标准握手、LOW 复用模式下，可复用绑定在同一接口代际的同源 HTTP 流。适用的载体为 UDP，以及显式模式中启用控制帧分片且配置非零间隔的 TCP。UDP 载体的流量模式仍由同一节点固定。TCP 载体的 TCP CONNECT 仍只从空闲连接建立新逻辑流。
 
+Apple TUN 的 MASQUE H3/L4 可通过[固定 IPv4 对端和接口绑定](outbounds.md#masque)保留同原站的 CONNECT 流。复用身份包含接口索引和节点的池代际。观察到接口丢失或索引变化时，旧代际停止服务。
+
 Android 宿主用[固定物理 Network 注册](invoke-api.md#android-protect)时，实际保护
 并绑定的 DIRECT TCP 可复用。会话停止时关闭其上游的复用和后续 I/O，物理网络注册失效
 时关闭所有依赖该注册的 DIRECT TCP。普通 protect 回调继续采用单次路径。

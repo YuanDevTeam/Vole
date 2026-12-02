@@ -308,6 +308,11 @@ Apple 平台的 MASQUE H3/IP 与 H3/L4 的 Direct/LazyDirect 路径可在首次�
 `network: h3-l4proxy` 使用 Cloudflare L4 HTTP/3 CONNECT，每个 TCP 目标独占请求流，共享受控 QUIC 连接；
 等待 2xx 响应后才交付业务流，拒绝响应不取消其它流，节点 Stop 等待所有驱动退出。
 基础 UDP 始终关闭，`udp: true` 也不启用它。
+Apple TUN 的同原站业务 HTTP 可在直连固定 IPv4 对端且显式绑定接口时保留 L4 CONNECT。
+有节点私有 DNS 上游时，仅最终业务目标已是字面 IP 的请求可使用此复用路径。域名目标沿用节点私有解析。
+节点为该路径持有一个独立的有界 QUIC 池。新载体在固定 peer 的 UDP socket 上验证 `IP_BOUND_IF`，
+并在 QUIC 握手及身份校验后发布。接口消失或索引变化被观察到时停止旧池及其业务流，
+等待驱动回收期间使用普通出站路径。新池使用新的复用代际。节点 Stop 同时等待两类池。
 
 `remote-dns-resolve: true` 且 `dns` 非空时启用节点私有 DNS；否则忽略 dns 内容，
 业务域名沿原受控本地解析。IP 模式的 DNS 查询通过同一个内部栈，L4 仅支持经节点的
