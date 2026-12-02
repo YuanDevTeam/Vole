@@ -3,7 +3,7 @@ use super::{ConnectedStream, DatagramRequest, EstablishContext, OutboundConnecto
 use crate::{
     config::SingMuxConfig,
     dispatch::{DatagramTransport, DispatchError},
-    session::{Destination, StreamSession},
+    session::{Destination, InboundKind, StreamSession},
     transport::sing_mux::{Pool, SuppliedStream, datagram::DatagramIo},
 };
 use async_trait::async_trait;
@@ -97,10 +97,14 @@ impl SingMuxConnector {
         session.sniffed_domain = None;
         let source = session.source;
         #[cfg(feature = "outbound-vless")]
-        let h3_capture = self
-            .pool
-            .captures_h3_udp()
-            .then(crate::transport::xhttp::UdpAssociationCapture::default);
+        let h3_capture = self.pool.captures_h3_udp().then(|| {
+            let capture = crate::transport::xhttp::UdpAssociationCapture::default();
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if session.inbound == InboundKind::Tun && !self.pool.brutal_enabled() {
+                return capture.with_short_tun_packet_up_delay();
+            }
+            capture
+        });
         #[cfg(feature = "outbound-vless")]
         let h3_context = h3_capture
             .as_ref()
@@ -202,7 +206,7 @@ impl OutboundConnector for SingMuxConnector {
             return Err(DispatchError::TimedOut);
         }
         let effective_peer = session.destination.clone();
-        let io = self
+        let (io, _) = self
             .pool
             .open(&effective_peer, false, context.deadline(), || {
                 self.connect(session, context)
@@ -224,9 +228,17 @@ impl OutboundConnector for SingMuxConnector {
                 if self.pool.only_tcp() { return self.inner.open_datagram(request, context).await; }
                 let target = Destination::domain("sp.mux.sing-box.arpa", 444)?;
                 let session = StreamSession { metadata:request.session.metadata.clone(), inbound:request.session.inbound, source:request.session.source, destination:target.clone(), sniffed_domain:None };
-                let io=self.pool.open(&target, true, context.deadline(), || self.connect(session, context)).await?;
+                let (io, reusable_frame) = self
+                    .pool
+                    .open(&target, true, context.deadline(), || self.connect(session, context))
+                    .await?;
                 let transport = DatagramIo::new(io,request.budget(),context.resolution(),context.deadline(),self.cancellation.clone());
                 let transport = if self.pool.autonomous_writes() { transport.with_autonomous_writes() } else { transport };
+                let transport = if reusable_frame && request.session.inbound == InboundKind::Tun {
+                    transport.with_reusable_write_frame()
+                } else {
+                    transport
+                };
                 Ok(crate::dispatch::bound_datagram(Box::new(transport),request.budget()))
             }=>result,
         }

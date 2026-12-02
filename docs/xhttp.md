@@ -70,7 +70,9 @@ H1 编码保留正文 backing，不将整批正文再次拼入头部写缓冲；
 H1 请求命令队列以指针槽持有完整请求，避免底层分块队列为空槽预留整个请求对象；
 逻辑队列容量、请求顺序、正文共享及取消/Stop 所有权保持不变。
 
-省略或留空间隔时，普通路径的部分批次使用 10 ms 聚合；上述共享 H3 双响应路径使用 2 ms。
+省略或留空间隔时，普通路径的部分批次使用 10 ms 聚合，上述共享 H3 双响应路径使用 2 ms。
+Linux 或 macOS TUN 建立的 H2Mux 会话取得实际 VLESS H3 PacketUp Body 载体的 capture 且未启用 Brutal 时，
+部分批次使用 1 ms。该载体资格要求无独立下载腿、VLESS Encryption、padding 和 only-tcp。
 达到对应批次上限后立即提交，正文仍只使用一个有界工作区。
 显式配置的间隔与范围保持原值，满批仍遵守该间隔。
 未满批次及显式间隔以 POST 发起时间计时，前次交换和空闲时间计入间隔。
@@ -172,6 +174,10 @@ VLESS 的 PacketUp XHTTP、无 VLESS Encryption 且无 sing-mux padding 时，h2
 每个逻辑写端以固定确认状态合并进度，每次物理 flush 前至多登记一次；不按 DATA 分配
 oneshot，也不增加 payload 队列。显式 flush、元数据与首 UDP 帧仍等待真实底层 flush；
 后续 UDP 尾帧无需额外 write 即可推进。其它 h2mux 和普通 gRPC/legacy H2/CONNECT 保持原行为。
+Linux TUN UDP 使用实际建立的 VLESS H3 PacketUp Body h2mux 载体时，可复用容量不超过默认 TUN MTU
+（1500 字节）的已发送帧缓冲。此范围要求无独立下载腿、VLESS Encryption、padding、only-tcp 和 Brutal。
+较大的帧照常发送并释放缓冲。
+每条流仍只有一个待写帧，部分写入偏移、首帧实际 flush 和取消语义保持。
 该私有路径在底层实际写出字节、但强 flush 尚待完成时，主动再调度一次已有的 H2 驱动，
 使已排队 DATA 继续填充同一有界 PacketUp 批次。没有新写入进度便不重复唤醒，
 也不提前完成 flush 确认；显式 flush、FIN 与 Stop 仍遵守原屏障。
