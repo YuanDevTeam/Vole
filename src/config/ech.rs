@@ -142,15 +142,11 @@ fn supported(bytes: &[u8], named: bool) -> Result<bool> {
             false
         }
     };
-    Ok(compatible_key
-        && compatible_suite
-        && compatible_extensions
-        && valid_public_name(name, named))
+    Ok(compatible_key && compatible_suite && compatible_extensions && valid_public_name(name))
 }
 
-fn valid_public_name(name: &[u8], named: bool) -> bool {
-    // The reference requires a multi-label LDH name. The selected backend
-    // must also represent it; BoringSSL rejects hexadecimal IP lookalikes.
+fn valid_public_name(name: &[u8]) -> bool {
+    // Both TLS backends reject numeric and hexadecimal IP lookalike suffixes.
     if name.is_empty() || name.len() > 253 || !name.contains(&b'.') {
         return false;
     }
@@ -167,8 +163,7 @@ fn valid_public_name(name: &[u8], named: bool) -> bool {
     }
     let last = name.rsplit(|b| *b == b'.').next().unwrap_or_default();
     !last.iter().all(u8::is_ascii_digit)
-        && !(named
-            && last.len() >= 2
+        && !(last.len() >= 2
             && last[0] == b'0'
             && matches!(last[1], b'x' | b'X')
             && last[2..].iter().all(u8::is_ascii_hexdigit))

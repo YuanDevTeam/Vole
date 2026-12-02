@@ -75,21 +75,21 @@ fn ech_receiver_algorithms_encrypt_real_rustls_client_hello() {
         let hpke = SUITES[index];
         let (pk, sk) = hpke.generate_key_pair().unwrap();
         assert!(valid_public_key(u16::from(hpke.suite().kem), &pk.0));
-        let list = if index == 0 {
-            let ordinary = config_list_with_name(hpke.suite(), &pk.0, b"public.0x123");
-            assert!(
-                crate::config::StaticEchConfig::from_config_list_for_backend(&ordinary, true)
-                    .is_err()
-            );
+        if index == 0 {
+            let hexadecimal = config_list_with_name(hpke.suite(), &pk.0, b"public.0x123");
             let single_label = config_list_with_name(hpke.suite(), &pk.0, b"public");
-            assert!(
-                crate::config::StaticEchConfig::from_config_list_for_backend(&single_label, false)
-                    .is_err()
-            );
-            ordinary
-        } else {
-            config_list(hpke.suite(), &pk.0)
-        };
+            for named in [true, false] {
+                for invalid in [&hexadecimal, &single_label] {
+                    assert!(
+                        crate::config::StaticEchConfig::from_config_list_for_backend(
+                            invalid, named
+                        )
+                        .is_err()
+                    );
+                }
+            }
+        }
+        let list = config_list(hpke.suite(), &pk.0);
         let admitted =
             crate::config::StaticEchConfig::from_config_list_for_backend(&list, false).unwrap();
         let ech = rustls::client::EchConfig::new(admitted.as_bytes().into(), SUITES).unwrap();

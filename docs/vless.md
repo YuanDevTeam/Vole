@@ -95,8 +95,7 @@ ech-opts:
 - ECH 版本为 `0xfe0d`。按实际 [后端算法](tls-dependencies.md) 选取第一个兼容条目，
   保留其原始编码；下载腿切换后端时按完整来源重新选择。未知版本或不兼容条目可跳过，
   无兼容条目、畸形长度、非法 public_name 或不支持的必需扩展失败，不能依赖 BoringSSL 静默忽略。
-- public_name 要求多标签 LDH 名称；Rustls 的名称类型另限制每标签 63 字节并拒绝纯数值末段，
-  Boring 命名指纹还拒绝十六进制 IP lookalike。这里保留真实后端限制，不能宣称任意 Go DNS 名称均兼容。
+- public_name 要求多标签 LDH 名称，每标签至多 63 字节。Rustls 和 Boring 均拒绝纯数字末段和形似十六进制 IP 的末段。
 - `{}` / `{enable: false}` 清除 ECH。null、未知字段、错型均拒绝；诊断不回显配置或查询名。
 
 `xhttp-opts.download-settings.ech-opts` 缺省继承整个主腿对象；出现时整对象替换，
