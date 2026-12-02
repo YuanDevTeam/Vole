@@ -109,7 +109,7 @@ cargo test --locked --profile ci-release --features invoke,http-js-quickjs --lib
 cargo test --locked --profile ci-release --features invoke,http-js-quickjs --lib platform_fixture_rewrites_each_origin_through_test_http
 ```
 
-[Android 测试宿主](android-http-js/README.md) 加载同一份插件，通过同进程 QuickJS-NG 和静态执行计划验证离线 Invoke 与模拟器 TUN 流量。明文 HTTP、HTTPS/H1 和 HTTPS/H2 使用独立容器原站，原站校验请求改写，客户端校验响应及实际 HTTP 版本。
+独立 benchmark 的 Android HTTP JS 功能探针从指定的 Core 源码目录加载同一份插件。它通过 JNI 和真实 TUN 验证明文 HTTP、HTTPS/H1、HTTPS/H2、重连与 Stop。独立原站校验请求改写，探针校验响应及实际 HTTP 版本。
 
 ## Windows原生检查
 
