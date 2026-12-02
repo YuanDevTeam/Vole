@@ -30,6 +30,15 @@ pub(super) struct Pool {
 }
 
 impl Pool {
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn new(stop: CancellationToken) -> Self {
+        Self {
+            sockets: AsyncMutex::default(),
+            stop,
+            readers: TaskTracker::new(),
+        }
+    }
+
     pub(super) async fn exchange(
         &self,
         dialer: &Dialer,
@@ -78,6 +87,9 @@ impl Pool {
             }
         };
         let mut wire = result.map_err(|_| closed())?;
+        if self.stop.is_cancelled() {
+            return Err(closed().into());
+        }
         wire[..2].copy_from_slice(&header.id.to_be_bytes());
         Ok(wire)
     }
@@ -92,10 +104,14 @@ impl Pool {
         generation: u64,
         question: &WireQuestion,
     ) -> io::Result<(Arc<Socket>, Lease, oneshot::Receiver<Vec<u8>>)> {
+        #[cfg(target_os = "linux")]
+        let bind = dialer.bind_udp_for(peer);
+        #[cfg(target_os = "android")]
+        let bind = dialer.bind_dns_udp_for(peer);
         let io = tokio::select! {
             biased;
             () = self.stop.cancelled() => return Err(closed()),
-            io = dialer.bind_udp_for(peer) => Arc::new(io?),
+            io = bind => Arc::new(io?),
         };
         let state = Arc::new(Mutex::new(State::new()));
         let socket = Arc::new(Socket {
@@ -188,6 +204,9 @@ impl Socket {
                 packet = io.recv_from(&mut buffer) => packet,
             };
             let Ok((len, source)) = datagram else { break };
+            if stop.is_cancelled() {
+                break;
+            }
             if source == peer {
                 let wire = &buffer[..len];
                 let reply = state.lock().unwrap().accept(wire);
@@ -291,6 +310,35 @@ fn closed() -> io::Error {
 mod tests {
     use super::*;
     use crate::dns::build_wire_query;
+
+    #[tokio::test]
+    async fn shared_udp_revocation_stops_only_pools_owned_by_that_network() {
+        let network = CancellationToken::new();
+        let first_pool = Pool::new(network.child_token());
+        let second_pool = Pool::new(network.child_token());
+        let unrelated = Pool::default();
+
+        first_pool.shutdown().await;
+        assert!(first_pool.stop.is_cancelled());
+        assert!(!network.is_cancelled());
+        assert!(!second_pool.stop.is_cancelled());
+
+        network.cancel();
+        assert!(second_pool.stop.is_cancelled());
+        assert!(!unrelated.stop.is_cancelled());
+        let wire = build_wire_query(0, "shared.example", 1).unwrap();
+        let result = second_pool
+            .exchange(
+                &Dialer::default(),
+                &NetworkSources::default(),
+                "127.0.0.1:0".parse().unwrap(),
+                &wire,
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(second_pool.sockets.lock().await.is_empty());
+        second_pool.shutdown().await;
+    }
 
     #[test]
     fn shared_udp_demultiplexes_questions_and_retires_canceled_ids() {

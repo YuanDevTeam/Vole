@@ -3362,10 +3362,16 @@ rules: ['MATCH,selected']
         let (handle, revoked) = dialer.bound_android_network().unwrap();
         assert_eq!(handle, 7);
         assert!(!revoked.is_cancelled());
+        assert!(dialer.permits_dns_udp_reuse());
+        let dns_pool_stop = dialer.dns_udp_network_revocation().unwrap().child_token();
+        assert!(!dns_pool_stop.is_cancelled());
+        assert!(!Dialer::default().permits_dns_udp_reuse());
         assert!(!registry.invalidate_bound_android_socket_protector(2));
         assert!(!revoked.is_cancelled());
         assert!(registry.invalidate_bound_android_socket_protector(1));
         assert!(revoked.is_cancelled());
+        assert!(dns_pool_stop.is_cancelled());
+        assert!(dialer.permits_dns_udp_reuse());
         drop(next.tun_lease);
         assert!(registry.acquire_platform_resources(1, true).is_err());
         registry.replace_android_socket_protector(None).unwrap();

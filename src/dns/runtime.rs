@@ -17,7 +17,7 @@ mod ech_tests;
 #[path = "refresh.rs"]
 mod refresh;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[path = "udp.rs"]
 mod udp;
 
@@ -161,7 +161,7 @@ pub struct RuntimeDns {
     hints_writable: AtomicBool,
     singleflight: Arc<SingleflightRegistry>,
     tcp_pool: Arc<TcpConnectionPool>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     udp_pool: udp::Pool,
     next_id: AtomicU16,
     resource_stats: RuntimeResourceStats,
@@ -993,6 +993,10 @@ impl RuntimeDns {
         exclusions: super::source::SourceExclusions,
     ) -> Self {
         self.sources = dialer.dns_sources();
+        #[cfg(target_os = "android")]
+        if let Some(revoked) = dialer.dns_udp_network_revocation() {
+            self.udp_pool = udp::Pool::new(revoked.child_token());
+        }
         self.source_dialer = Some(dialer);
         self.source_exclusions = exclusions;
         self.share_cache_epoch(self.sources.epoch());
@@ -1289,7 +1293,7 @@ impl RuntimeDns {
             #[cfg(feature = "dns-quic")]
             resolver.tcp_pool.http_tcp_choices.lock().unwrap().clear();
             resolver.tcp_pool.reaper_cancel.cancel();
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             resolver.udp_pool.close();
             pending.extend(
                 [
@@ -1316,7 +1320,7 @@ impl RuntimeDns {
                 binding.owner.shutdown().await;
             }
             resolver.tcp_pool.http2.shutdown().await;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             resolver.udp_pool.shutdown().await;
             #[cfg(feature = "dns-quic")]
             resolver.tcp_pool.quic.shutdown().await;
@@ -1712,7 +1716,7 @@ impl RuntimeDns {
             hints_writable: AtomicBool::new(true),
             singleflight: SingleflightRegistry::new(resource_stats.clone()),
             tcp_pool: TcpConnectionPool::new(security),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             udp_pool: udp::Pool::default(),
             next_id: AtomicU16::new(1),
             resource_stats,
@@ -2988,10 +2992,11 @@ impl RuntimeDns {
         F: Fn(&[u8]) -> Result<bool, AttemptError>,
     {
         let endpoint = nameserver.endpoint();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if nameserver.options.udp_reuse
             && nameserver.route == DnsRoute::Direct
-            && matches!(nameserver.address, DnsAddress::Ip(IpAddr::V4(ip)) if ip.is_private() || ip.is_loopback())
+            && matches!(nameserver.address, DnsAddress::Ip(IpAddr::V4(ip))
+                if ip.is_private() || (cfg!(target_os = "linux") && ip.is_loopback()))
             && nameserver.physical.is_none()
             && matches!(self.egress, DnsEgress::Routed { .. })
             && let Some(dialer) = self.source_dialer.as_ref()

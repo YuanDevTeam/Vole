@@ -523,11 +523,14 @@ ProtectFd(fd) -> bool
 `Network`。传入已核验的非 VPN `Network.getNetworkHandle()` 和相同的 protect controller。
 注册成功返回正数，失败返回 0。Core 先保护每个 DIRECT TCP fd，再将同一未连接 fd 绑定到
 该 Network。保护、绑定或租约失效使对应拨号失败。现有 DIRECT HTTP 连接在同一下游、
-同一 origin 和同一连接器身份下获得复用资格。普通 UDP 和其他拨号器继续使用原保护流程。
+同一 origin 和同一连接器身份下获得复用资格。显式启用 `udp-reuse=true` 的
+[私网 DIRECT DNS](tun-icmp-dns.md#上游参数) 在创建共享 UDP socket 时也先保护再绑定。
+普通 UDP 和其他拨号器继续使用原保护流程。
 
 宿主负责监听物理 Network 丢失、路径变化及 VPN 撤销。发生变化时用本次注册 ID
 同步调用 `nativeInvalidateBoundProtectController`，随后执行正常 Stop。失效关闭新的
-DIRECT TCP 建链和已建立 DIRECT TCP 流的后续 I/O。失效后须重新注册才能启动 TUN。
+DIRECT TCP 建链和已建立 DIRECT TCP 流的后续 I/O，并取消该网络上的共享 DNS UDP 查询。
+失效后须重新注册才能启动 TUN。
 正常 Stop 只结束当前会话的绑定和连接复用。物理路径保持有效时，`reconnect`、恢复前一
 会话或再次启动 TUN 均可使用同一注册。替换或注销 controller 会使旧登记永久失效。
 宿主不再使用 controller 时，通过原注销接口释放。旧 ID 对后续注册无效。

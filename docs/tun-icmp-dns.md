@@ -185,12 +185,16 @@ DoT/DoH/DoQ 的 `skip-cert-verify=true` 和 `name-cert-verify` 接共享 TLS 安
 先于跳过验证且不改变 SNI。`disable-reuse=true` 仅使指定 DoT 上游每次新建并关闭连接，
 不改变 HTTPS 或其他上游的复用。不同参数的上游保持池身份隔离。
 
-`udp-reuse=true` 仅限 Linux，要求显式 `#DIRECT`、UDP 和 RFC 1918 私网或环回 IPv4 字面量。
+`udp-reuse=true` 在 Linux 和 Android 上支持显式 `#DIRECT` 的 RFC 1918 私网 IPv4 UDP 上游。Linux 也支持 IPv4 环回上游。
 例如 `"udp://192.168.1.53:53#DIRECT&udp-reuse=true"`。该选项在同一解析角色的固定上游复用
 一个物理 socket，会减少 UDP 源端口的随机性，仅可用于可信网络中的上游。
 默认 `udp-reuse=false`，公网 DNS 及未启用复用的上游沿用每次尝试独立的 UDP socket。
 拨号器需要自动探测或绑定出站接口时，也沿用独立 socket。共享 socket 内每个事务 ID
 只分配一次。ID 用完或 DNS 网络代际变化时，新查询切到新 socket，旧 socket 处理完在途查询后释放。
+
+Android 仅在宿主为当前 VPN 会话注册了固定物理网络时复用。每个新 socket 均先调用
+`VpnService.protect()`，再绑定到该网络。未注册固定网络的宿主仍为每次尝试创建独立 socket。
+宿主撤销网络注册后，旧池停止接收新请求，并取消在途查询和读取任务。对已撤销网络的查询失败关闭。
 
 ### DoH 请求
 

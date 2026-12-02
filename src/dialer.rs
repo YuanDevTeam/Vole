@@ -1037,14 +1037,23 @@ impl Dialer {
 
     #[cfg(target_os = "android")]
     pub(crate) fn bound_android_network(&self) -> Option<(u64, &CancellationToken)> {
-        if self.bind_direct_tcp {
-            self.initialization
-                .android_network
-                .as_ref()
-                .map(|(handle, revoked)| (*handle, revoked))
-        } else {
-            None
-        }
+        self.bind_direct_tcp
+            .then(|| self.registered_android_network())
+            .flatten()
+    }
+
+    #[cfg(target_os = "android")]
+    fn registered_android_network(&self) -> Option<(u64, &CancellationToken)> {
+        self.initialization
+            .android_network
+            .as_ref()
+            .map(|(handle, revoked)| (*handle, revoked))
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn dns_udp_network_revocation(&self) -> Option<&CancellationToken> {
+        self.registered_android_network()
+            .map(|(_, revoked)| revoked)
     }
 
     #[must_use]
@@ -1124,9 +1133,9 @@ impl Dialer {
         self.connect_one(address).await
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn permits_dns_udp_reuse(&self) -> bool {
-        #[cfg(feature = "tun")]
+        #[cfg(all(target_os = "linux", feature = "tun"))]
         if self
             .linux_policy
             .as_ref()
@@ -1134,7 +1143,13 @@ impl Dialer {
         {
             return false;
         }
-        self.protector.is_none()
+        #[cfg(target_os = "linux")]
+        let stable_egress = self.protector.is_none();
+        // A revoked registration still belongs to its old pool. The stopped
+        // pool rejects it instead of silently opening a new unbound socket.
+        #[cfg(target_os = "android")]
+        let stable_egress = self.registered_android_network().is_some();
+        stable_egress
             && self.source_binding.is_none()
             && self.dns_binding.is_none()
             && self.egress.interface.is_none()
@@ -1167,6 +1182,30 @@ impl Dialer {
         destination: SocketAddr,
         options: UdpSocketOptions,
     ) -> io::Result<PhysicalDatagram> {
+        self.bind_udp(
+            destination,
+            options,
+            #[cfg(target_os = "android")]
+            false,
+        )
+        .await
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) async fn bind_dns_udp_for(
+        &self,
+        destination: SocketAddr,
+    ) -> io::Result<PhysicalDatagram> {
+        self.bind_udp(destination, UdpSocketOptions::default(), true)
+            .await
+    }
+
+    async fn bind_udp(
+        &self,
+        destination: SocketAddr,
+        options: UdpSocketOptions,
+        #[cfg(target_os = "android")] bind_registered_dns_network: bool,
+    ) -> io::Result<PhysicalDatagram> {
         self.require_permitted(destination)?;
         self.validate_egress()?;
         let bind_address = self
@@ -1182,7 +1221,14 @@ impl Dialer {
         let (socket, guard) = self
             .initialization
             .run(move |check| {
-                dialer.configure_udp_socket(destination, bind_address, options, check)
+                dialer.configure_udp_socket(
+                    destination,
+                    bind_address,
+                    options,
+                    check,
+                    #[cfg(target_os = "android")]
+                    bind_registered_dns_network,
+                )
             })
             .await?;
         Ok(ObservedIo::with_guard(UdpSocket::from_std(socket)?, guard))
@@ -1194,6 +1240,7 @@ impl Dialer {
         bind_address: SocketAddr,
         options: UdpSocketOptions,
         check: &dyn Fn() -> io::Result<()>,
+        #[cfg(target_os = "android")] bind_registered_dns_network: bool,
     ) -> io::Result<(std::net::UdpSocket, crate::resources::observation::Guard)> {
         let socket = Socket::new(
             if destination.is_ipv6() {
@@ -1231,6 +1278,19 @@ impl Dialer {
         }
         socket.set_nonblocking(true)?;
         check()?;
+        #[cfg(target_os = "android")]
+        {
+            let network = if bind_registered_dns_network {
+                Some(
+                    self.registered_android_network()
+                        .ok_or_else(android_network_revoked)?,
+                )
+            } else {
+                None
+            };
+            self.protect_and_pin_android_socket(&socket, network)?;
+        }
+        #[cfg(not(target_os = "android"))]
         self.protect_socket(&socket)?;
         #[cfg(unix)]
         self.apply_socket_policy(&socket, destination)?;
@@ -1428,27 +1488,9 @@ impl Dialer {
         check()?;
         self.connections.apply(&socket2::SockRef::from(&socket))?;
         #[cfg(target_os = "android")]
-        if self
-            .bound_android_network()
-            .is_some_and(|(_, revoked)| revoked.is_cancelled())
-        {
-            return Err(android_network_revoked());
-        }
+        self.protect_and_pin_android_socket(&socket, self.bound_android_network())?;
+        #[cfg(not(target_os = "android"))]
         self.protect_socket(&socket)?;
-        #[cfg(target_os = "android")]
-        if let Some((handle, revoked)) = self.bound_android_network() {
-            if revoked.is_cancelled() {
-                return Err(android_network_revoked());
-            }
-            // SAFETY: the socket is live, protected and not yet connected.
-            // The host supplies the handle of its selected physical Network.
-            if unsafe { android_setsocknetwork(handle, socket.as_raw_fd()) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if revoked.is_cancelled() {
-                return Err(android_network_revoked());
-            }
-        }
         #[cfg(unix)]
         self.apply_socket_policy(&socket, address)?;
         check()?;
@@ -1461,6 +1503,32 @@ impl Dialer {
         }
         check()?;
         Ok((socket, guard))
+    }
+
+    #[cfg(target_os = "android")]
+    fn protect_and_pin_android_socket(
+        &self,
+        socket: &impl AsRawFd,
+        network: Option<(u64, &CancellationToken)>,
+    ) -> io::Result<()> {
+        if network.is_some_and(|(_, revoked)| revoked.is_cancelled()) {
+            return Err(android_network_revoked());
+        }
+        self.protect_socket(socket)?;
+        if let Some((handle, revoked)) = network {
+            if revoked.is_cancelled() {
+                return Err(android_network_revoked());
+            }
+            // SAFETY: the socket is live, protected and not yet connected.
+            // The host supplies the handle of its selected physical Network.
+            if unsafe { android_setsocknetwork(handle, socket.as_raw_fd()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if revoked.is_cancelled() {
+                return Err(android_network_revoked());
+            }
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
