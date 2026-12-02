@@ -282,6 +282,8 @@ Mieru UDP 向共享 Dialer 请求512 KiB物理接收缓冲；当前Linux接受�
 
 业务 HTTP 可在单物理端口和不可变 factory／凭据／编译 traffic-pattern 下保留同 origin TCP 流：TCP 载体递归证明完整静态 TCP 图，UDP 载体仅接受固定直接 UDP 路径；端口范围、域名、动态组、未知依赖及已停止 client／Dialer 保持单次路径。现有 logical stream 不因一个 HTTP 请求结束而归还载体，所有固定 mux／握手模式沿原语义；NO_WAIT 仍先发送合并的 SOCKS 请求与首段业务数据，再在首写成功返回前验证 SOCKS 回复。协议池、随机调度、信用、可靠性、计时器和 Stop 屏障保持，见[HTTP 处理](http-processing.md)。
 
+Apple TUN 的固定接口复用要求字面 IPv4 单端口直连、标准握手和 LOW 复用。支持 UDP 及启用控制帧分片并配置非零间隔的显式 TCP 模式。UDP 使用同一节点的固定流量模式，TCP CONNECT 仍只从空闲载体建立新逻辑流。复用限定在同一接口代际。
+
 ## MASQUE
 
 `type: masque` 由 `outbound-masque` 提供。缺省、空串及非 `h2`/`h3-l4proxy`

@@ -220,19 +220,9 @@ H1 上游协商 HTTP/1.1，H2 下游对接实际协商的 H2 或 H1。普通 H2 
 
 固定连接器资格由实际出站图提供。动态策略组、未知上游路径、会改变安全身份的外部资源以及已停止的节点走单次路径。VLESS 的上传、下载腿分别校验其真实 TCP 或 UDP 载体；在 Apple 平台上，`mptcp: true` 沿用普通 TCP 路径。各协议的静态端点、安全身份和封装限制见 [出站契约](outbounds.md)、[VLESS](vless.md) 和 [XHTTP](xhttp.md)。保留的业务连接继续拥有其协议逻辑流和租约，直到退役、下游结束或 Stop。
 
-Apple TUN 上显式绑定物理接口的 DIRECT IPv4 路径，以及直连固定 IPv4 对端并通过静态安全校验的 VLESS 路径，将当前接口索引纳入业务上游复用身份。HTTP cover 使用单一路径和固定请求头。Vision 和 Encryption 通过各自的静态身份检查后，在单腿原生 TCP 上复用已建立的同原站连接。配置独立下载腿时，将上传、下载各自的对端与接口索引按顺序纳入复用身份。每个请求重新选路并解析接口索引。新建上游按计划复核接口索引，设置并读回 `IP_BOUND_IF` 后才连接。接口消失或索引变化时，原连接停止接收新请求。
+Apple TUN 对显式绑接口的 DIRECT IPv4 和满足资格的固定出站，将当前物理接口索引纳入复用身份。每个请求重新选路并解析接口索引，新建上游复核索引，设置并读回 `IP_BOUND_IF` 后才连接。接口消失或索引变化时，原连接停止接收新请求。独立下载腿的对端及接口索引按上传、下载顺序纳入身份。
 
-Apple TUN 上的 VLESS XHTTP/H3 `packet-up` Body 使用固定标准 TLS 身份时，可复用通过独占 QUIC 连接建立的业务流。配置独立下载时，两腿分别校验对端、接口和身份，并行建立各自的 QUIC 连接。每个物理 UDP socket 都按计划设置并读回 `IP_BOUND_IF`。适用条件见 [XHTTP](xhttp.md)。
-
-Trojan 的 TCP、WebSocket 和 HTTPUpgrade 在使用固定标准 TLS 身份时，也可通过 Apple TUN 的固定 IPv4 接口绑定证明复用业务流。
-
-SS2022 的无插件、固定 obfs、固定 ShadowTLS v3 和符合[出站契约](outbounds.md)的明文 WebSocket 单通道 V2Ray mux 传输，也可通过 Apple TUN 的固定 IPv4 接口绑定证明复用业务流。SS2022 插件流同时受各自的 Stop 所有者约束。
-
-Apple TUN 的 Mieru 固定 IPv4 单端口直连，在标准握手、LOW 复用模式下，可复用绑定在同一接口代际的同源 HTTP 流。适用的载体为 UDP，以及显式模式中启用控制帧分片且配置非零间隔的 TCP。UDP 载体的流量模式仍由同一节点固定。TCP 载体的 TCP CONNECT 仍只从空闲连接建立新逻辑流。
-
-Apple TUN 的 MASQUE H3/L4 可通过[固定 IPv4 对端和接口绑定](outbounds.md#masque)保留同原站的 CONNECT 流。复用身份包含接口索引和节点的池代际。观察到接口丢失或索引变化时，旧代际停止服务。
-
-MASQUE H2/IP 和 H3/IP 在同样的绑定条件下，可使用已就绪的 CONNECT-IP 隧道保留同原站且最终目标为字面 IP 的 TCP 流。复用身份包含实际建立隧道的接口索引及其代际。
+各协议的固定身份、可复用载体和 Stop 所有权见 [VLESS](vless.md)、[XHTTP](xhttp.md#http-transport-复用)、[Trojan](outbounds.md#trojan)、[SS2022](outbounds.md#shadowsocks-2022)、[Mieru](outbounds.md#mieru) 和 [MASQUE](outbounds.md#masque)。VLESS HTTP 首包伪装须使用单一路径和固定请求头。
 
 Android 宿主用[固定物理 Network 注册](invoke-api.md#android-protect)时，实际保护
 并绑定的 DIRECT TCP 可复用。会话停止时关闭其上游的复用和后续 I/O，物理网络注册失效
