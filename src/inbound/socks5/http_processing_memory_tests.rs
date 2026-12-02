@@ -530,8 +530,7 @@ async fn socks_https_mitm_allowed_and_excluded_use_real_tls_and_correct_identity
 "#;
         let policy = Document::parse(yaml)
             .unwrap()
-            .compile()
-            .unwrap()
+            .candidate()
             .bind_settings(
                 &HttpSettings {
                     mitm_enabled: true,

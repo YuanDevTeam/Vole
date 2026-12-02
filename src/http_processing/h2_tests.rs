@@ -1067,7 +1067,7 @@ fn prepared_origin_rules(
         rules
     })
     .unwrap();
-    let candidate = document.compile().unwrap();
+    let candidate = document.candidate();
     let material = super::private_context::CaMaterial {
         certificate: cert_pem,
         private_key: zeroize::Zeroizing::new(key_pem),

@@ -250,8 +250,7 @@ mod tests {
             "targets: [{origins: ['https://api.example.com'], intercept-only: true}]",
         )
         .unwrap()
-        .compile()
-        .unwrap();
+        .candidate();
         let settings = HttpSettings {
             mitm_enabled: true,
             allow_intercept_only: true,
@@ -301,8 +300,7 @@ mod tests {
             "targets: [{origins: ['https://*.cdn.example.com:8443'], intercept-only: true}]",
         )
         .unwrap()
-        .compile()
-        .unwrap();
+        .candidate();
         let mut settings = HttpSettings {
             mitm_enabled: true,
             allow_intercept_only: true,
@@ -361,8 +359,7 @@ targets:
 "#,
         )
         .unwrap()
-        .compile()
-        .unwrap();
+        .candidate();
         let settings = HttpSettings {
             mitm_enabled: true,
             allow_intercept_only: true,

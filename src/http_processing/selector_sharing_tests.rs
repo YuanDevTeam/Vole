@@ -58,7 +58,7 @@ fn source_inputs() -> Arc<Document> {
 
 #[test]
 fn native_selectors_share_within_candidate_without_merging_sources_or_captures() {
-    let candidate = source_inputs().compile().unwrap();
+    let candidate = source_inputs().candidate();
     assert_eq!(candidate.rules.len(), 4);
     assert!(Arc::ptr_eq(
         selector(&candidate.rules[0]),
@@ -107,8 +107,8 @@ fn native_selectors_share_within_candidate_without_merging_sources_or_captures()
 
 #[test]
 fn native_selector_owners_are_generation_local_and_release_after_last_policy_owner() {
-    let first = source_inputs().compile().unwrap();
-    let second = source_inputs().compile().unwrap();
+    let first = source_inputs().candidate();
+    let second = source_inputs().candidate();
     assert_eq!(first.identity(), second.identity());
     assert!(!Arc::ptr_eq(
         selector(&first.rules[0]),
@@ -138,19 +138,14 @@ fn native_selector_sharing_preserves_limits_on_rule_count_and_text() {
     let full = document(json!({"targets": [
         {"origins": ["http://example.test"], "rules": vec![reject.clone(); MAX_RULES]}
     ]}))
-    .compile()
-    .unwrap();
+    .candidate();
     assert_eq!(full.rules.len(), MAX_RULES);
     assert!(
         full.rules
             .iter()
             .all(|rule| Arc::ptr_eq(selector(rule), selector(&full.rules[0])))
     );
-    assert!(
-        Document::parse_documents(&[source(MAX_RULES), source(1)])
-            .and_then(|document| document.compile())
-            .is_err()
-    );
+    assert!(Document::parse_documents(&[source(MAX_RULES), source(1)]).is_err());
 
     // The comment keeps the NFA small while charging exact raw pattern bytes.
     let pattern = format!("(?x)#{}", "a".repeat(MAX_PATTERN - 5));

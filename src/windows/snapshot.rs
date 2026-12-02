@@ -411,8 +411,8 @@ fn validate_http_snapshot(input: Option<&HttpSessionSnapshot>) -> Result<()> {
     if let Some(input) = input {
         serialized_size(&input.settings, MAX_HTTP_SETTINGS_SNAPSHOT_BYTES)?;
         let candidate = Document::parse_documents(&input.documents)
-            .and_then(|document| document.compile())
-            .map_err(|_| invalid_snapshot())?;
+            .map_err(|_| invalid_snapshot())?
+            .candidate();
         let requires_ca = candidate
             .requires_ca(&input.settings)
             .map_err(|_| invalid_snapshot())?;

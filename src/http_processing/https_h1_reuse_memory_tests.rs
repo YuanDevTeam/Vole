@@ -381,7 +381,7 @@ fn fixture(alpn: Option<&'static [u8]>, reply: Reply, rewrite_body: bool, extra:
     let source = format!(
         "targets:\n  - origins: [https://a.test, https://b.test]\n    rules:\n      - response:\n          headers:\n            - {{set: {{X-Native-Proof: memory-tls}}}}\n{body}{extra}"
     );
-    let candidate = Document::parse(&source).unwrap().compile().unwrap();
+    let candidate = Document::parse(&source).unwrap().candidate();
     let policy = candidate
         .bind_settings(
             &crate::http_processing::config::HttpSettings {

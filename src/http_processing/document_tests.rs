@@ -56,8 +56,7 @@ fn rewrite_matches_method_path_scheme_and_exact_effective_port() {
     ));
     let disabled = Document::parse(RULES)
         .unwrap()
-        .compile()
-        .unwrap()
+        .candidate()
         .bind_settings(
             &HttpSettings {
                 mitm_enabled: true,
@@ -138,8 +137,7 @@ fn local_exclusions_cover_every_https_port_but_leave_http_active() {
     let root = first.replace("child.example.test", "example.test");
     let candidate = Document::parse_documents(&[first, second, root])
         .unwrap()
-        .compile()
-        .unwrap();
+        .candidate();
     assert!(!candidate.requires_ca(&Default::default()).unwrap());
 
     let material = crate::http_processing::private_context::test_material();
@@ -246,7 +244,7 @@ fn p0_schema_filters_on_frozen_request_and_response_facts() {
         rules::{HeaderView, Phase, RequestMatch, UrlAction},
     };
     let document = Document::parse(P0_SOURCE).unwrap();
-    let compiled = document.compile().unwrap();
+    let compiled = document.candidate();
     let target = Url::parse("http://a.b.cdn.example.com:8080/test?query=1").unwrap();
     let original = document.request_conditions(HeaderView::Fields(&[
         ("X-MODE".into(), "wrong".into()),
@@ -325,7 +323,7 @@ fn p0_parameter_overrides_are_typed_and_keep_raw_identity_distinct() {
     let resolved = Document::parse_overrides(&documents, &overrides).unwrap();
     assert_eq!(resolved.raw_documents(), defaults.raw_documents());
     assert_ne!(resolved.identity(), defaults.identity());
-    let resolved = resolved.compile().unwrap();
+    let resolved = resolved.candidate();
     assert_eq!(resolved.rules.len(), 1);
     assert_eq!(
         resolved.scripts[0].parameters["profile"],
@@ -362,7 +360,7 @@ fn p0_managed_documents_verify_digest_and_do_not_borrow_permissions() {
         ..approved.clone()
     };
     let document = Document::parse_managed(&[denied.clone(), approved.clone()]).unwrap();
-    let compiled = document.compile().unwrap();
+    let compiled = document.candidate();
     assert_eq!(compiled.rules.len(), 2);
     assert_eq!(compiled.scripts.len(), 1);
     assert_eq!(compiled.origin(0).unwrap().source, 1);
@@ -557,8 +555,7 @@ fn included_managed_plugin_exposes_its_matching_script() {
     assert!(!script.matches((&original, "GET")));
     let tls_candidate = Document::parse(&SCRIPT.replace("http://", "https://"))
         .unwrap()
-        .compile()
-        .unwrap();
+        .candidate();
     let mitm = HttpSettings {
         mitm_enabled: true,
         ..Default::default()
@@ -578,13 +575,13 @@ fn included_managed_plugin_exposes_its_matching_script() {
 #[cfg(feature = "inbound-http")]
 #[test]
 fn inline_scripts_are_validated_and_change_candidate_identity() {
-    let candidate = Document::parse(SCRIPT).unwrap().compile().unwrap();
+    let candidate = Document::parse(SCRIPT).unwrap().candidate();
     for changed in [
         SCRIPT.replace("body: bytes", "body: text"),
         SCRIPT.replace("method: POST", "method: GET"),
         SCRIPT.replace("type: \"pass\"", "type: \"abort\""),
     ] {
-        let changed = Document::parse(&changed).unwrap().compile().unwrap();
+        let changed = Document::parse(&changed).unwrap().candidate();
         assert_ne!(candidate.identity(), changed.identity());
     }
     for invalid in [
@@ -609,7 +606,7 @@ fn inline_scripts_are_validated_and_change_candidate_identity() {
 ))]
 #[test]
 fn unsupported_script_backend_is_reported_during_preparation() {
-    let candidate = Document::parse(SCRIPT).unwrap().compile().unwrap();
+    let candidate = Document::parse(SCRIPT).unwrap().candidate();
     assert_eq!(
         candidate
             .bind_settings(&Default::default(), None)

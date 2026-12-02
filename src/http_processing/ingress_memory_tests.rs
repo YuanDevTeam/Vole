@@ -265,8 +265,7 @@ async fn ordinary_http_on_mitm_only_port_stays_plain_forwarding() {
     let yaml = format!("{REWRITE}  - origins: [https://first.invalid]\n    intercept-only: true\n");
     let policy = super::super::config::Document::parse(&yaml)
         .unwrap()
-        .compile()
-        .unwrap()
+        .candidate()
         .bind_settings(
             &crate::http_processing::config::HttpSettings {
                 mitm_enabled: true,

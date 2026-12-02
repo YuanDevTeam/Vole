@@ -254,7 +254,7 @@ async fn start_session(
     let policy = snapshot
         .http_snapshot()
         .map(|(documents, settings)| -> io::Result<_> {
-            let candidate = Document::parse_documents(documents)?.compile()?;
+            let candidate = Document::parse_documents(documents)?.candidate();
             candidate.prepare_platform(settings, &CancellationToken::new())?;
             candidate.bind_settings(settings, ca.as_ref())
         })

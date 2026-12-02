@@ -484,7 +484,7 @@ fn fixture_with_probe(
 "#
     ))
     .unwrap();
-    let candidate = document.compile().unwrap();
+    let candidate = document.candidate();
     let material = CaMaterial {
         certificate: cert_pem,
         private_key: zeroize::Zeroizing::new(key_pem),

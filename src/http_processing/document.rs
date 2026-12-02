@@ -734,15 +734,15 @@ impl Document {
         )
     ))]
     pub(crate) fn static_policy(self: &Arc<Self>) -> io::Result<Arc<Policy>> {
-        Policy::for_evaluation(self.compile()?, &super::HttpSettings::default())
+        Policy::for_evaluation(self.candidate(), &super::HttpSettings::default())
     }
 
-    pub(crate) fn compile(self: &Arc<Self>) -> io::Result<Arc<PolicyCandidate>> {
-        Ok(Arc::new(PolicyCandidate {
+    pub(crate) fn candidate(self: &Arc<Self>) -> Arc<PolicyCandidate> {
+        Arc::new(PolicyCandidate {
             document: self.clone(),
             rules: self.rules.clone(),
             scripts: self.scripts.clone(),
-        }))
+        })
     }
 }
 

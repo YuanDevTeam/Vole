@@ -74,8 +74,8 @@ mod tests {
             .collect();
         Document::parse(
             &serde_json::json!({"targets": [{"origins":[origin], "rules":rules}]}).to_string(),
-        )?
-        .compile()
+        )
+        .map(|document| document.candidate())
     }
 
     #[test]

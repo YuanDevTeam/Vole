@@ -11,7 +11,6 @@ use crate::{
 use serde::{Deserialize, Deserializer, de};
 use std::{collections::BTreeMap, io, sync::Arc};
 use tokio_util::sync::CancellationToken;
-#[path = "http_test.rs"]
 mod evaluation;
 pub(super) use evaluation::{TestPayload, TestResources, evaluate};
 
@@ -421,10 +420,7 @@ impl HttpInputs {
             Self::Managed(plugins) if plugins.is_empty() => return Ok(None),
             Self::Managed(plugins) => Document::parse_managed(plugins),
         };
-        document
-            .and_then(|document| document.compile())
-            .map(Some)
-            .map_err(|error| InvokeFailure::new(error.to_string()))
+        candidate_from_document(document)
     }
 }
 
@@ -455,14 +451,14 @@ pub(super) fn candidate_raw(
     if documents.is_empty() && overrides.is_empty() {
         return Ok(None);
     }
-    let document = if overrides.is_empty() {
-        Document::parse_documents(documents)
-    } else {
-        Document::parse_overrides(documents, overrides)
-    };
+    candidate_from_document(Document::parse_overrides(documents, overrides))
+}
+
+fn candidate_from_document(
+    document: io::Result<Arc<Document>>,
+) -> Result<Option<Arc<PolicyCandidate>>, InvokeFailure> {
     document
-        .and_then(|document| document.compile())
-        .map(Some)
+        .map(|document| Some(document.candidate()))
         .map_err(|error| InvokeFailure::new(error.to_string()))
 }
 

@@ -693,7 +693,7 @@ mod tests {
     ))]
     #[test]
     fn platform_fixture_rewrites_each_origin_through_test_http() {
-        let yaml = include_str!("../../tests/fixtures/http-js-platform.yaml");
+        let yaml = include_str!("../../../tests/fixtures/http-js-platform.yaml");
         for origin in [
             "http://js-rewrite.test:18080",
             "https://js-rewrite.test:18443",
