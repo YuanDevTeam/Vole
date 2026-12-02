@@ -419,7 +419,7 @@ dependencies = [
 [[package]]
 name = "boring"
 version = "5.6.0"
-source = "git+https://github.com/YuanDevTeam/boring?rev=3fd21428e5e6afea4723c6ad4a5049ea6b1e67a1#3fd21428e5e6afea4723c6ad4a5049ea6b1e67a1"
+source = "git+https://github.com/YuanDevTeam/boring?rev=b732ec6baadd45dc35228d2e47af1e0b9568fe62#b732ec6baadd45dc35228d2e47af1e0b9568fe62"
 dependencies = [
  "bitflags 2.13.2",
  "boring-sys",
@@ -434,7 +434,7 @@ dependencies = [
 [[package]]
 name = "boring-sys"
 version = "5.6.0"
-source = "git+https://github.com/YuanDevTeam/boring?rev=3fd21428e5e6afea4723c6ad4a5049ea6b1e67a1#3fd21428e5e6afea4723c6ad4a5049ea6b1e67a1"
+source = "git+https://github.com/YuanDevTeam/boring?rev=b732ec6baadd45dc35228d2e47af1e0b9568fe62#b732ec6baadd45dc35228d2e47af1e0b9568fe62"
 dependencies = [
  "bindgen",
  "cmake",
@@ -4202,7 +4202,7 @@ dependencies = [
 [[package]]
 name = "tokio-boring"
 version = "5.6.0"
-source = "git+https://github.com/YuanDevTeam/boring?rev=3fd21428e5e6afea4723c6ad4a5049ea6b1e67a1#3fd21428e5e6afea4723c6ad4a5049ea6b1e67a1"
+source = "git+https://github.com/YuanDevTeam/boring?rev=b732ec6baadd45dc35228d2e47af1e0b9568fe62#b732ec6baadd45dc35228d2e47af1e0b9568fe62"
 dependencies = [
  "antidote",
  "boring",
