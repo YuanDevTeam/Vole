@@ -136,6 +136,7 @@ fn static_plain_mptcp_reuse_stays_at_the_routed_vless_leaf() {
 #[tokio::test]
 async fn apple_bound_vless_reuse_stays_at_the_routed_leaf() {
     use crate::{
+        dispatch::HttpTcpReuseKey,
         outbound::connector::{ConnectorDispatcher, IpVersionConnector},
         session::InboundKind,
     };
@@ -252,6 +253,67 @@ async fn apple_bound_vless_reuse_stays_at_the_routed_leaf() {
 
     let mut h1_reuse = packet_up.clone();
     h1_reuse["xhttp-opts"]["reuse-settings"] = json!({});
+
+    let h3 = xhttp(false, "h3", "auto");
+    let mut packetaddr = xhttp(false, "h3", "packet-up");
+    packetaddr["packet-encoding"] = json!("packetaddr");
+    let mut h3_inherited_download = h3.clone();
+    h3_inherited_download["xhttp-opts"]["download-settings"] = json!({});
+    for config in [h3.clone(), packetaddr, h3_inherited_download] {
+        let h3_leaf = Arc::new(node(config, lazy_path.clone()));
+        assert!(!capable(&h3_leaf));
+        let route = dispatcher(h3_leaf.clone(), IpVersion::Dual);
+        assert!(
+            route
+                .prepare_http_tcp(target.clone())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        h3_leaf.begin_shutdown();
+        assert!(
+            route
+                .prepare_http_tcp(target.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let mut h3_split = xhttp(false, "h3", "packet-up");
+    h3_split["xhttp-opts"]["download-settings"] = json!({"server":"192.0.2.11","port":8443});
+    let split = Arc::new(node(h3_split, lazy_path.clone()));
+    let split_route = dispatcher(split.clone(), IpVersion::Dual);
+    let split_plan = split_route
+        .prepare_http_tcp(target.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let upload = "192.0.2.10:443".parse().unwrap();
+    let download: std::net::SocketAddr = "192.0.2.11:8443".parse().unwrap();
+    let index = dialer.prepare_bound_http_direct(upload).unwrap().1;
+    let key = split_plan.reuse_key().unwrap();
+    assert!(key.same(&HttpTcpReuseKey::new(((upload, index), (download, index)))));
+    assert!(!key.same(&HttpTcpReuseKey::new(((download, index), (upload, index)))));
+    split.download.as_ref().unwrap().xhttp.begin_stop();
+    assert!(
+        split_route
+            .prepare_http_tcp(target.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let mut h3_pool = h3.clone();
+    h3_pool["xhttp-opts"]["reuse-settings"] = json!({});
+    let mut h3_download_pool = h3.clone();
+    h3_download_pool["xhttp-opts"]["download-settings"] = json!({"reuse-settings":{}});
+    let mut h3_mixed_download = h3.clone();
+    h3_mixed_download["xhttp-opts"]["download-settings"] = json!({"alpn":["h2"]});
+    let mut dynamic_ech = h3.clone();
+    dynamic_ech["ech-opts"] = json!({"enable":true});
+    let mut h3_header = h3;
+    h3_header["xhttp-opts"]["uplink-data-placement"] = json!("header");
+    h3_header["xhttp-opts"]["uplink-data-key"] = json!("upload-body");
     let mut explicit_pool = raw.clone();
     explicit_pool["xhttp-opts"]["reuse-settings"] = json!({"max-concurrency":"4"});
     let mut named_peer = raw.clone();
@@ -259,9 +321,15 @@ async fn apple_bound_vless_reuse_stays_at_the_routed_leaf() {
     let mut dynamic_tls = xhttp(false, "h2", "packet-up");
     dynamic_tls["ech-opts"] = json!({"enable":true});
     for (config, upstream) in [
-        (xhttp(false, "h3", "packet-up"), lazy_path.clone()),
         (dynamic_tls, lazy_path.clone()),
         (h1_reuse, lazy_path.clone()),
+        (xhttp(false, "h3", "stream-one"), lazy_path.clone()),
+        (xhttp(false, "h3", "stream-up"), lazy_path.clone()),
+        (h3_pool, lazy_path.clone()),
+        (h3_download_pool, lazy_path.clone()),
+        (h3_mixed_download, lazy_path.clone()),
+        (dynamic_ech, lazy_path.clone()),
+        (h3_header, lazy_path.clone()),
         (explicit_pool, lazy_path.clone()),
         (multiple_cover_paths, lazy_path.clone()),
         (multiple_cover_hosts, lazy_path.clone()),

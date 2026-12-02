@@ -832,8 +832,9 @@ impl UpstreamPath {
         }
     }
 
-    /// Prepare the literal physical TCP hop. The returned path retains its
-    /// existing endpoint and resolution behavior when it opens a socket.
+    /// Prepare a literal peer and freeze its interface for an owned socket.
+    /// The path retains its existing resolution behavior and validates the
+    /// interface on TCP and UDP socket creation.
     #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
     pub(crate) fn bind_for_http_reuse(
         &self,

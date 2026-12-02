@@ -396,6 +396,72 @@ impl XHttpClient {
         )
         .await
     }
+
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "outbound-vless",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    pub(crate) async fn open_exclusive_bound_h3(
+        &self,
+        deadline: tokio::time::Instant,
+        transport: impl Future<Output = io::Result<TransportIo>>,
+    ) -> io::Result<BoxStream> {
+        let operation = async {
+            if !self.permits_bound_h3_http_reuse() {
+                return Err(request::invalid_request());
+            }
+            let (sender, lease) = self.acquire_exclusive_h3(transport).await?;
+            self.connect_http(sender, lease, packet_up::DEFAULT_OVERLAP_DELAY)
+                .await
+        };
+        tokio::select! { biased;
+            () = self.owner.cancellation.cancelled() => Err(connection_closed()),
+            result = tokio::time::timeout_at(deadline, operation) => result.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?,
+        }
+    }
+
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "outbound-vless",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    pub(crate) async fn open_exclusive_bound_h3_with_download(
+        &self,
+        deadline: tokio::time::Instant,
+        download_client: &Self,
+        upload: impl Future<Output = io::Result<TransportIo>>,
+        download: impl Future<Output = io::Result<TransportIo>>,
+    ) -> io::Result<BoxStream> {
+        if !self.permits_bound_h3_http_reuse() || !download_client.permits_bound_h3_http_reuse() {
+            return Err(request::invalid_request());
+        }
+        self.open_split_transports(
+            deadline,
+            download_client,
+            self.acquire_exclusive_h3(upload),
+            download_client.acquire_exclusive_h3(download),
+        )
+        .await
+    }
+
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "outbound-vless",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    async fn acquire_exclusive_h3(
+        &self,
+        transport: impl Future<Output = io::Result<TransportIo>>,
+    ) -> io::Result<(SendRequest, ConnectionLease)> {
+        // The ordinary H3 pool cannot prove which interface bound a candidate.
+        let (sender, driver) = self.handshake_transport(transport.await?).await?;
+        Ok((sender, driver.into()))
+    }
+
     #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
     pub(crate) async fn open_transport_captured<F, Fut>(
         &self,
@@ -496,14 +562,28 @@ impl XHttpClient {
         UF: Future<Output = io::Result<TransportIo>>,
         DF: Future<Output = io::Result<TransportIo>>,
     {
+        self.open_split_transports(
+            deadline,
+            download_client,
+            self.acquire(false, upload),
+            download_client.acquire(true, download),
+        )
+        .await
+    }
+
+    async fn open_split_transports(
+        &self,
+        deadline: tokio::time::Instant,
+        download_client: &Self,
+        upload: impl Future<Output = io::Result<(SendRequest, ConnectionLease)>>,
+        download: impl Future<Output = io::Result<(SendRequest, ConnectionLease)>>,
+    ) -> io::Result<BoxStream> {
         if self.mode == XHttpMode::StreamOne {
             return Err(request::invalid_request());
         }
         let operation = async {
-            let up = self.acquire(false, upload);
-            let down = download_client.acquire(true, download);
             let ((upload_sender, upload_connection), (download_sender, download_connection)) =
-                tokio::try_join!(up, down)?;
+                tokio::try_join!(upload, download)?;
             self.connect_split(
                 upload_sender,
                 download_client,
@@ -637,6 +717,26 @@ impl XHttpClient {
             crate::config::XHttpVersion::Http1 | crate::config::XHttpVersion::Http2
         ) && self.reuse.is_none()
             && !self.pool.shares_active()
+            && self.is_http_reuse_owner_open()
+    }
+
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "outbound-vless",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    pub(crate) fn permits_bound_h3_http_reuse(&self) -> bool {
+        self.http_version == crate::config::XHttpVersion::Http3
+            && self.mode == XHttpMode::PacketUp
+            && self.reuse.is_none()
+            && !self.shared_packet_up
+            && !self.packet_up_response_overlap
+            && !self.yamux_packet_up_send_retention
+            && matches!(
+                &self.request.options.data,
+                crate::config::xhttp::DataPlacement::Body
+            )
             && self.is_http_reuse_owner_open()
     }
 

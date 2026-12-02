@@ -222,6 +222,8 @@ H1 上游协商 HTTP/1.1，H2 下游对接实际协商的 H2 或 H1。普通 H2 
 
 Apple TUN 上显式绑定物理接口的 DIRECT IPv4 路径，以及直连固定 IPv4 对端的明文 VLESS TCP、明文 VLESS HTTP cover 和使用固定安全身份的独占 VLESS XHTTP/H1/H2 路径，将当前接口索引纳入业务上游复用身份。HTTP cover 使用单一路径和固定请求头，保留同一条已建立的 VLESS 流。VLESS 路径禁用 Vision 和 VLESS Encryption。配置独立下载腿时，将上传、下载各自的对端与接口索引按顺序纳入复用身份。每个请求重新选路并解析接口索引。新建上游按计划复核接口索引，设置并读回 `IP_BOUND_IF` 后才连接。接口消失或索引变化时，原连接停止接收新请求。
 
+Apple TUN 上的 VLESS XHTTP/H3 `packet-up` Body 使用固定标准 TLS 身份时，可复用通过独占 QUIC 连接建立的业务流。配置独立下载时，两腿分别校验对端、接口和身份，并行建立各自的 QUIC 连接。每个物理 UDP socket 都按计划设置并读回 `IP_BOUND_IF`。适用条件见 [XHTTP](xhttp.md)。
+
 Trojan TCP 在使用固定标准 TLS 身份时，也可通过 Apple TUN 的固定 IPv4 接口绑定证明复用业务流。
 
 SS2022 的无插件、固定 obfs 与固定 ShadowTLS v3 传输也可通过 Apple TUN 的固定 IPv4 接口绑定证明复用业务流。SS2022 插件流同时受各自的 Stop 所有者约束。

@@ -86,6 +86,9 @@ struct VlessTransportLeg {
     security: SecurityClient,
     #[cfg(feature = "inbound-http")]
     http_reuse_security: HttpReuseSecurity,
+    // Set only on legs owned by an eligible bound H3 HTTP plan.
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    exclusive_http_h3: bool,
 }
 
 fn static_h2_security(config: &crate::config::SecurityConfig) -> bool {
@@ -104,7 +107,10 @@ fn static_h2_security(config: &crate::config::SecurityConfig) -> bool {
 
 impl VlessTransportLeg {
     #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-    fn bind_for_http_reuse(&self) -> Option<(Self, (std::net::SocketAddr, u32))> {
+    fn bind_for_http_reuse(
+        &self,
+        exclusive_http_h3: bool,
+    ) -> Option<(Self, (std::net::SocketAddr, u32))> {
         let (upstream, binding) = self.upstream.bind_for_http_reuse(&self.server)?;
         Some((
             Self {
@@ -112,6 +118,7 @@ impl VlessTransportLeg {
                 upstream,
                 security: self.security.clone(),
                 http_reuse_security: self.http_reuse_security,
+                exclusive_http_h3,
             },
             binding,
         ))
@@ -133,6 +140,13 @@ impl VlessTransportLeg {
     #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
     fn permits_bound_xhttp_reuse(&self, carrier: &XHttpClient) -> bool {
         carrier.permits_bound_tcp_http_reuse() && self.permits_http_security_reuse(false)
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn permits_bound_h3_reuse(&self, carrier: &XHttpClient) -> bool {
+        matches!(self.http_reuse_security, HttpReuseSecurity::Standard)
+            && carrier.permits_bound_h3_http_reuse()
+            && self.permits_http_security_reuse(true)
     }
 
     #[cfg(feature = "inbound-http")]
@@ -684,6 +698,12 @@ impl VlessOutbound {
                     security,
                     #[cfg(feature = "inbound-http")]
                     http_reuse_security: HttpReuseSecurity::from_config(&config.security),
+                    #[cfg(all(
+                        target_vendor = "apple",
+                        feature = "inbound-http",
+                        feature = "tun"
+                    ))]
+                    exclusive_http_h3: false,
                 },
                 xhttp: {
                     let mut request =
@@ -711,6 +731,8 @@ impl VlessOutbound {
                 security: upload_security,
                 #[cfg(feature = "inbound-http")]
                 http_reuse_security: HttpReuseSecurity::from_config(&config.security),
+                #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+                exclusive_http_h3: false,
             },
             xhttp,
             download,
@@ -770,6 +792,42 @@ impl VlessOutbound {
             let Some(xhttp) = &self.xhttp else {
                 return Self::connect_transport_leg(upload_leg, session, context).await;
             };
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            if upload_leg.exclusive_http_h3 {
+                let deadline = context.deadline();
+                return context
+                    .run_io("VLESS XHTTP handshake", async {
+                        let connect = |leg: &'a VlessTransportLeg, version, session| async move {
+                            Self::connect_xhttp_leg(leg, version, session, context)
+                                .await
+                                .map_err(io::Error::other)
+                        };
+                        let Some(download) = download else {
+                            return xhttp
+                                .open_exclusive_bound_h3(
+                                    deadline,
+                                    connect(upload_leg, xhttp.http_version(), session),
+                                )
+                                .await;
+                        };
+                        if !download.transport.exclusive_http_h3 {
+                            return Err(io::ErrorKind::InvalidInput.into());
+                        }
+                        xhttp
+                            .open_exclusive_bound_h3_with_download(
+                                deadline,
+                                &download.xhttp,
+                                connect(upload_leg, xhttp.http_version(), session.clone()),
+                                connect(
+                                    &download.transport,
+                                    download.xhttp.http_version(),
+                                    session,
+                                ),
+                            )
+                            .await
+                    })
+                    .await;
+            }
             let (upload_client, upload_scope) = upload_leg.h2_lease(xhttp, context).await?;
             let xhttp = upload_client.as_ref();
             let (download_client, download_scope) = match download {
@@ -1160,29 +1218,47 @@ impl OutboundConnector for VlessOutbound {
             return None;
         }
 
-        match (
+        let exclusive_http_h3 = match (
             &self.transport,
             &self.xhttp,
             self.upload.http_reuse_security,
             &self.download,
         ) {
             (StreamTransport::Tcp | StreamTransport::WebSocket { .. }, None, _, None)
-                if self.upload.permits_http_security_reuse(false) => {}
+                if self.upload.permits_http_security_reuse(false) =>
+            {
+                false
+            }
             (StreamTransport::Http { uris, headers, .. }, None, HttpReuseSecurity::Plain, None)
-                if uris.len() == 1 && headers.values().all(|values| values.len() == 1) => {}
+                if uris.len() == 1 && headers.values().all(|values| values.len() == 1) =>
+            {
+                false
+            }
             (StreamTransport::Tcp, Some(carrier), _, download)
                 if self.upload.permits_bound_xhttp_reuse(carrier)
                     && download.as_ref().is_none_or(|download| {
                         download
                             .transport
                             .permits_bound_xhttp_reuse(&download.xhttp)
-                    }) => {}
+                    }) =>
+            {
+                false
+            }
+            (StreamTransport::Tcp, Some(carrier), _, download)
+                if self.upload.permits_bound_h3_reuse(carrier)
+                    && download.as_ref().is_none_or(|download| {
+                        download.transport.permits_bound_h3_reuse(&download.xhttp)
+                    }) =>
+            {
+                true
+            }
             _ => return None,
-        }
-        let (upload, upload_binding) = self.upload.bind_for_http_reuse()?;
+        };
+        let (upload, upload_binding) = self.upload.bind_for_http_reuse(exclusive_http_h3)?;
         let (download, key) = match &self.download {
             Some(download) => {
-                let (transport, download_binding) = download.transport.bind_for_http_reuse()?;
+                let (transport, download_binding) =
+                    download.transport.bind_for_http_reuse(exclusive_http_h3)?;
                 let download = VlessDownloadLeg {
                     transport,
                     xhttp: download.xhttp.clone(),

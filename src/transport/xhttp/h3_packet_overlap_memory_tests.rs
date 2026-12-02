@@ -255,6 +255,91 @@ impl Fixture {
     }
 }
 
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[tokio::test]
+async fn bound_http_h3_opens_its_own_carrier_beside_the_active_pool() {
+    let outbound = node(None, "body", false);
+    let (client, _) = outbound.test_xhttp_clients().unwrap();
+    assert!(client.permits_bound_h3_http_reuse());
+    let mut ordinary = Fixture::new(client.clone(), false, 8, BATCH as u32);
+    let ordinary_peer = ordinary.initialize().await;
+    let mut bound = Fixture::new(client, false, 8, BATCH as u32);
+    let raw = bound.raw.take().unwrap();
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    let (stream, bound_peer) = timeout(LIMIT, async {
+        tokio::join!(
+            bound
+                .client
+                .open_exclusive_bound_h3(deadline, async { Ok(TransportIo::Quic(Box::new(raw))) }),
+            async { bound.endpoint.accept().await.unwrap().await.unwrap() },
+        )
+    })
+    .await
+    .expect("bound HTTP must start a new QUIC connection");
+    let stream = stream.unwrap();
+    let (_, pooled_lease) = ordinary
+        .client
+        .acquire(false, || async {
+            panic!("ordinary H3 must reuse its active carrier")
+        })
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &ordinary.lease.as_ref().unwrap()._driver,
+        &pooled_lease._driver,
+    ));
+    drop(pooled_lease);
+    drop(stream);
+    drop(bound_peer);
+    drop(ordinary_peer);
+    bound.stop().await;
+    ordinary.stop().await;
+}
+
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[tokio::test]
+async fn bound_http_h3_split_opens_two_carriers_beside_the_active_pools() {
+    let outbound = node(None, "body", true);
+    let (upload, download) = outbound.test_xhttp_clients().unwrap();
+    let download = download.unwrap();
+    let mut pooled_upload = Fixture::new(upload.clone(), false, 8, BATCH as u32);
+    let mut pooled_download = Fixture::new(download.clone(), true, 8, BATCH as u32);
+    let pooled_peers = tokio::join!(pooled_upload.initialize(), pooled_download.initialize());
+    let mut bound_upload = Fixture::new(upload, false, 8, BATCH as u32);
+    let mut bound_download = Fixture::new(download, true, 8, BATCH as u32);
+    let upload_raw = bound_upload.raw.take().unwrap();
+    let download_raw = bound_download.raw.take().unwrap();
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    let (stream, upload_peer, download_peer) = timeout(LIMIT, async {
+        tokio::join!(
+            bound_upload.client.open_exclusive_bound_h3_with_download(
+                deadline,
+                &bound_download.client,
+                async { Ok(TransportIo::Quic(Box::new(upload_raw))) },
+                async { Ok(TransportIo::Quic(Box::new(download_raw))) },
+            ),
+            async { bound_upload.endpoint.accept().await.unwrap().await.unwrap() },
+            async {
+                bound_download
+                    .endpoint
+                    .accept()
+                    .await
+                    .unwrap()
+                    .await
+                    .unwrap()
+            },
+        )
+    })
+    .await
+    .expect("bound split HTTP must start two new QUIC connections");
+    drop(stream.unwrap());
+    drop((upload_peer, download_peer, pooled_peers));
+    bound_upload.stop().await;
+    bound_download.stop().await;
+    pooled_upload.stop().await;
+    pooled_download.stop().await;
+}
+
 fn node(smux: Option<serde_json::Value>, placement: &str, split: bool) -> VlessOutbound {
     node_with_encryption(smux, placement, split, false)
 }

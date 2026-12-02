@@ -220,3 +220,5 @@ H3 的 QUIC 驱动、数据报适配器和后台任务归节点所有。物理�
 业务 HTTP 保留同一已建逻辑 TCP 流与本章的 XHTTP 物理 transport 池不同。静态业务资格检查真实上传及下载每一腿的版本、security、path 和 owner 取消；H3 不能借用父 connector 的 TCP 证明。业务 HTTP 资格与物理 transport 池分别判断，不能由业务资格替代 packet-up／stream-up／stream-one 的原条件。Apple 平台的 `mptcp: true` 普通 TCP 标记例外也适用于私有 active-H2-pair 的每腿静态路径证明；其余资格、池及额度不变。逻辑流的发送／关闭合同和显式 reuse-settings 保持。
 
 Apple TUN 的 VLESS XHTTP/H1/H2 可在每个配置腿都使用独占载体、固定 IPv4 直连对端和固定物理接口时复用业务 HTTP 逻辑流。支持明文、固定标准 TLS、REALITY 和固定 JLS 身份。标准 TLS 的文件客户端证书和动态 ECH、显式复用设置或活动载体池不符合此路径。新逻辑流所需的每条物理连接均验证自己的接口绑定。配置独立下载腿时，两腿保持并行建链，共用原绝对建链期限。
+
+Apple TUN 也可复用 VLESS XHTTP/H3 `packet-up` Body 的业务 HTTP 逻辑流，包括归一到该模式的 `auto`。上传与独立下载腿均要求 H3、固定标准 TLS 身份、字面 IPv4 直连对端和当前物理接口索引，且无显式 `reuse-settings`。此路径不启用 sing-mux 或 VLESS Encryption。新建业务流时，两腿在同一绝对期限内并行创建各自独占的 QUIC 连接，每个物理 UDP socket 设置并读回 `IP_BOUND_IF`。普通代理 TCP 和业务 UDP 沿用原有 H3 载体池策略。
