@@ -78,15 +78,15 @@ CI 使用 `deps --github-env "$GITHUB_ENV"` 自动传给后续步骤。
 
 ## 发布
 
-`main` 上的 [Tests workflow](../.github/workflows/test.yml) 直接调用只读的
+`main` push 运行 [Tests workflow](../.github/workflows/test.yml) 的 Linux Debug、Release 和 Quality 三项检查。
+[Release workflow](../.github/workflows/release.yml) 通过手动运行或推送 `vX.Y.Z` 标签触发
 [Release build](../.github/workflows/release-build.yml)，构建和汇总全部十六个归档。
+手动运行的归档可从 Artifacts 下载。标签必须与 Cargo 包版本完全匹配，全部归档通过校验后发布到 GitHub Releases。
 
-[Release workflow](../.github/workflows/release.yml) 在手动运行或推送 `vX.Y.Z` 标签时
-也调用 Release build。手动运行完成后可从该运行的 Artifacts 下载同一套归档。标签必须与
-Cargo 包版本完全匹配，全部归档通过校验后发布到 GitHub Releases。
-
-[PR workflow](../.github/workflows/test.yml) 运行 Linux Debug 和 Quality，并在 macOS ARM64 和
-Windows ARM64 上构建原生 CLI 和 FFI。iOS、tvOS 和 Android 按相关文件改动触发。
+PR 最多运行五个 job。Linux 运行 Debug 和 Quality。普通 PR 执行代表性 feature 检查，依赖或 feature 合约变更以及
+`main` push 执行全量检查。Apple 在同一台 ARM64 runner 上构建 macOS CLI 和 FFI，并在相关文件改动时编译
+iOS、tvOS 真机 FFI。Windows ARM64 单独构建 Wintun CLI 和 FFI、UWP FFI 和宿主，并检查 UWP COM 生命周期。
+Android 按相关文件改动独立构建两种 ABI。
 CI 使用最新稳定 Python 3 和 uv。`actions/setup-python` 安装系统解释器，
 `astral-sh/setup-uv` 使用默认版本选择。脚本通过系统解释器运行锁定的项目依赖。
 CLI 构建后执行 `-h/-v/-t` 检查。发布矩阵的 Windows CLI、Wintun FFI、UWP FFI 分别使用独立的

@@ -15,53 +15,46 @@ defaults:
     shell: bash
 
 jobs:
-  macos:
-    name: macOS arm64
+  apple:
+    name: Apple arm64
     runs-on: xcode-27
-    timeout-minutes: 90
-    outputs:
-      apple-mobile: ${{ steps.scope.outputs['apple-mobile'] }}
-      android: ${{ steps.scope.outputs.android }}
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 2
           persist-credentials: false
-      - uses: maxim-lobanov/setup-xcode@v1
-        id: xcode
-        with:
-          xcode-version: latest-stable
-      - name: Select mobile build targets
+      - &mobile-scope
+        name: Check for mobile build changes
         id: scope
         run: |
           set -euo pipefail
-          shared=(
+          paths=(
             Cargo.toml Cargo.lock build.rs .cargo .github/workflows
             include scripts crates/vole-blake3-raw
             src/lib.rs src/ffi src/http_processing src/invoke src/platform
           )
-          changed() {
-            if git diff --quiet HEAD^1 HEAD -- "$@"; then
-              printf false
-            else
-              local status=$?
-              if [[ "$status" != 1 ]]; then return "$status"; fi
-              printf true
-            fi
-          }
-
+          build=true
           git rev-parse --verify HEAD >/dev/null
+          # The first parent of the PR merge commit is the base.
           if git rev-parse --verify --quiet 'HEAD^1^{commit}' >/dev/null; then
-            apple_mobile="$(changed "${shared[@]}")"
-            android="$(changed "${shared[@]}")"
+            if git diff --quiet HEAD^1 HEAD -- "${paths[@]}"; then
+              build=false
+            elif [[ "$?" != 1 ]]; then
+              exit 1
+            fi
           else
             status=$?
             if [[ "$status" != 1 ]]; then exit "$status"; fi
-            apple_mobile=true
-            android=true
           fi
-          printf 'apple-mobile=%s\nandroid=%s\n' "$apple_mobile" "$android" >> "$GITHUB_OUTPUT"
+          printf 'build=%s\n' "$build" >> "$GITHUB_OUTPUT"
+      - uses: maxim-lobanov/setup-xcode@v1
+        id: xcode
+        with:
+          xcode-version: latest-stable
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ steps.scope.outputs.build == 'true' && 'aarch64-apple-ios,aarch64-apple-tvos' || '' }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.x"
@@ -70,7 +63,7 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.0
       - uses: Swatinem/rust-cache@v2
         with:
-          key: pr-native-macos-arm64-${{ steps.xcode.outputs.version }}-${{ hashFiles('scripts/src/vole_scripts/*.py', 'scripts/cmake/**', 'scripts/native/**') }}
+          key: pr-native-apple-arm64-${{ steps.scope.outputs.build }}-${{ steps.xcode.outputs.version }}-${{ hashFiles('scripts/src/vole_scripts/*.py', 'scripts/cmake/**', 'scripts/native/**') }}
           workspaces: ". -> target"
           env-vars: ImageOS ImageVersion SDKROOT DEVELOPER_DIR VOLE BORING AWS_LC LIBCLANG BINDGEN
           cache-bin: "false"
@@ -83,6 +76,16 @@ jobs:
           _smoke(build_cli())
           if not build_apple_target("aarch64-apple-darwin").is_file():
               raise SystemExit("Missing macOS static library")
+          PY
+      - name: Build iOS and tvOS static libraries
+        if: steps.scope.outputs.build == 'true'
+        run: |
+          uv run --project scripts --locked python - <<'PY'
+          from vole_scripts.builds import build_apple_target
+
+          for target in ("aarch64-apple-ios", "aarch64-apple-tvos"):
+              if not build_apple_target(target).is_file():
+                  raise SystemExit(f"Missing static library for {target}")
           PY
 
   windows:
@@ -121,79 +124,34 @@ jobs:
       - name: Check unpackaged UWP COM lifecycle
         run: python scripts/check_windows_com.py --dll dist/windows/arm64/uwp/vole.dll
 
-  apple-mobile:
-    name: ${{ matrix.name }}
-    needs: macos
-    if: needs.macos.outputs['apple-mobile'] == 'true'
-    runs-on: xcode-27
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: iOS arm64
-            target: aarch64-apple-ios
-          - name: tvOS arm64
-            target: aarch64-apple-tvos
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: maxim-lobanov/setup-xcode@v1
-        id: xcode
-        with:
-          xcode-version: latest-stable
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.x"
-          check-latest: true
-          architecture: arm64
-      - uses: astral-sh/setup-uv@v10.4.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: pr-native-${{ matrix.target }}-${{ steps.xcode.outputs.version }}-${{ hashFiles('scripts/src/vole_scripts/*.py', 'scripts/cmake/**', 'scripts/native/**') }}
-          workspaces: ". -> target"
-          env-vars: ImageOS ImageVersion SDKROOT DEVELOPER_DIR VOLE BORING AWS_LC LIBCLANG BINDGEN
-          cache-bin: "false"
-      - name: Build the device-target static library
-        env:
-          VOLE_TARGET: ${{ matrix.target }}
-        run: |
-          uv run --project scripts --locked python - "$VOLE_TARGET" <<'PY'
-          import sys
-
-          from vole_scripts.builds import build_apple_target
-
-          if not build_apple_target(sys.argv[1]).is_file():
-              raise SystemExit("Missing Apple static library")
-          PY
-
   android:
     name: Android
-    needs: macos
-    if: needs.macos.outputs.android == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 2
           persist-credentials: false
+      - *mobile-scope
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.scope.outputs.build == 'true'
         with:
           targets: aarch64-linux-android,x86_64-linux-android
       - uses: actions/setup-python@v7
+        if: steps.scope.outputs.build == 'true'
         with:
           python-version: "3.x"
           check-latest: true
       - uses: astral-sh/setup-uv@v10.4.0
+        if: steps.scope.outputs.build == 'true'
       - name: Android native build dependencies
+        if: steps.scope.outputs.build == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y libclang-dev
       - name: Install stable Android NDK r30
+        if: steps.scope.outputs.build == 'true'
         run: |
           set -euo pipefail
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -209,10 +167,12 @@ jobs:
           "$sdkmanager" --channel=0 "$ndk_package"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${ndk_package#ndk;}" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
+        if: steps.scope.outputs.build == 'true'
         with:
           key: pr-native-android-${{ hashFiles('scripts/src/vole_scripts/*.py', 'scripts/cmake/**', 'scripts/native/**') }}
           workspaces: ". -> target"
           env-vars: ImageOS ImageVersion ANDROID_NDK_HOME VOLE BORING AWS_LC LIBCLANG BINDGEN
           cache-bin: "false"
       - name: Build Android arm64 and x86_64 FFI
+        if: steps.scope.outputs.build == 'true'
         run: uv run --project scripts --locked vole-scripts build android

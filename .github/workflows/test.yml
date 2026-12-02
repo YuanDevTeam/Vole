@@ -29,6 +29,8 @@ jobs:
             && '["debug","features"]' || '["debug","release","features"]') }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
@@ -350,15 +352,20 @@ jobs:
             test "$(grep -Ec '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$test_log")" -eq "$expected_summaries"
             rm -f "$test_log"
           }
-          protocols=(socks5 anytls shadowsocks trojan trusttunnel mieru masque vmess vless hysteria2 tuic wireguard)
           cargo check --locked --no-default-features --lib
-          for protocol in "${protocols[@]}"; do
-            cargo check --locked --no-default-features --features "outbound-$protocol" --lib
-            run_test 1 --features "outbound-$protocol" --lib runtime::tests::integration_feature_admission_is_explicit_without_opening_sockets -- --exact
-          done
-          for feature in outbound-http inbound-http inbound-socks5 stream-transport quic-transport quinn-h3-transport quiche-h3-transport dns-quic sing-mux shadow-tls-v3 tun invoke ffi windows-wintun windows-uwp; do
-            cargo check --locked --no-default-features --features "$feature" --lib
-          done
+          # Compare the PR merge commit to its base parent. Missing history also runs the full matrix.
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]] ||
+            ! git diff --quiet HEAD^1 HEAD -- .cargo rust-toolchain rust-toolchain.toml \
+              ':(glob)**/Cargo.toml' ':(glob)**/Cargo.lock' ':(glob)**/build.rs'; then
+            protocols=(socks5 anytls shadowsocks trojan trusttunnel mieru masque vmess vless hysteria2 tuic wireguard)
+            for protocol in "${protocols[@]}"; do
+              cargo check --locked --no-default-features --features "outbound-$protocol" --lib
+              run_test 1 --features "outbound-$protocol" --lib runtime::tests::integration_feature_admission_is_explicit_without_opening_sockets -- --exact
+            done
+            for feature in outbound-http inbound-http inbound-socks5 stream-transport quic-transport quinn-h3-transport quiche-h3-transport dns-quic sing-mux shadow-tls-v3 tun invoke ffi windows-wintun windows-uwp; do
+              cargo check --locked --no-default-features --features "$feature" --lib
+            done
+          fi
           dns_graph="$(mktemp "$RUNNER_TEMP/vole-dns-graph.XXXXXX")"
           cargo tree --locked --no-default-features --features dns-quic --target all --edges normal,build --prefix none | tee "$dns_graph"
           if grep -Eq '^(quiche|boring|boring-sys|tokio-boring) v' "$dns_graph"; then
@@ -376,8 +383,3 @@ jobs:
     name: Native
     if: github.event_name == 'pull_request'
     uses: ./.github/workflows/pr-native.yml
-
-  release-build:
-    name: Build
-    if: github.event_name == 'push'
-    uses: ./.github/workflows/release-build.yml
