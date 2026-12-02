@@ -1243,20 +1243,42 @@ impl OutboundConnector for VlessOutbound {
         session: StreamSession,
         context: EstablishContext,
     ) -> Option<Box<dyn crate::dispatch::HttpTcpPlan>> {
-        if session.inbound != crate::session::InboundKind::Tun
-            || self.cancellation.is_cancelled()
-            || self.vision
-            || self.encryption.is_some()
-        {
+        if session.inbound != crate::session::InboundKind::Tun || self.cancellation.is_cancelled() {
             return None;
         }
 
-        let exclusive_http_h3 = match (
+        let route = (
             &self.transport,
             &self.xhttp,
             self.upload.http_reuse_security,
             &self.download,
-        ) {
+        );
+        match &self.encryption {
+            Some(client)
+                if !client.permits_http_tcp_reuse()
+                    || !matches!(
+                        route,
+                        (StreamTransport::Tcp, None, HttpReuseSecurity::Plain, None)
+                    ) =>
+            {
+                return None;
+            }
+            None if self.vision
+                && !matches!(
+                    route,
+                    (
+                        StreamTransport::Tcp,
+                        None,
+                        HttpReuseSecurity::Standard | HttpReuseSecurity::Reality,
+                        None
+                    )
+                ) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        let exclusive_http_h3 = match route {
             (StreamTransport::Tcp | StreamTransport::WebSocket { .. }, None, _, None)
                 if self.upload.permits_http_security_reuse(false) =>
             {

@@ -392,16 +392,28 @@ async fn apple_bound_exclusive_streams_require_static_security() {
     grpc["network"] = json!("grpc");
     let mut dynamic_ech = tls.clone();
     dynamic_ech["ech-opts"] = json!({"enable":true});
+    let mut tls_vision = tls.clone();
+    tls_vision["flow"] = json!("xtls-rprx-vision");
+    let encrypted_ws = with_owned_encryption(ws.clone(), "native", "1rtt");
+    let encrypted = with_owned_encryption(base(), "native", "1rtt");
+    let mut encrypted_vision = with_owned_encryption(base(), "random", "0rtt");
+    encrypted_vision["flow"] = json!("xtls-rprx-vision");
 
-    for raw in [tls, reality(base()), jls(base()), ws, ws_tls, upgrade] {
+    for raw in [
+        tls,
+        tls_vision,
+        vision(),
+        encrypted,
+        encrypted_vision,
+        reality(base()),
+        jls(base()),
+        ws,
+        ws_tls,
+        upgrade,
+    ] {
         assert!(plan(raw).await.is_some());
     }
-    for raw in [
-        grpc,
-        dynamic_ech,
-        vision(),
-        with_owned_encryption(base(), "native", "1rtt"),
-    ] {
+    for raw in [grpc, dynamic_ech, encrypted_ws] {
         assert!(plan(raw).await.is_none());
     }
 }

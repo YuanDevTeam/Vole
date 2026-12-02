@@ -220,7 +220,7 @@ H1 上游协商 HTTP/1.1，H2 下游对接实际协商的 H2 或 H1。普通 H2 
 
 固定连接器资格由实际出站图提供。动态策略组、未知上游路径、会改变安全身份的外部资源以及已停止的节点走单次路径。VLESS 的上传、下载腿分别校验其真实 TCP 或 UDP 载体；在 Apple 平台上，`mptcp: true` 沿用普通 TCP 路径。各协议的静态端点、安全身份和封装限制见 [出站契约](outbounds.md)、[VLESS](vless.md) 和 [XHTTP](xhttp.md)。保留的业务连接继续拥有其协议逻辑流和租约，直到退役、下游结束或 Stop。
 
-Apple TUN 上显式绑定物理接口的 DIRECT IPv4 路径，以及直连固定 IPv4 对端的明文 VLESS TCP、明文 VLESS HTTP cover 和使用固定安全身份的独占 VLESS XHTTP/H1/H2 路径，将当前接口索引纳入业务上游复用身份。HTTP cover 使用单一路径和固定请求头，保留同一条已建立的 VLESS 流。VLESS 路径禁用 Vision 和 VLESS Encryption。配置独立下载腿时，将上传、下载各自的对端与接口索引按顺序纳入复用身份。每个请求重新选路并解析接口索引。新建上游按计划复核接口索引，设置并读回 `IP_BOUND_IF` 后才连接。接口消失或索引变化时，原连接停止接收新请求。
+Apple TUN 上显式绑定物理接口的 DIRECT IPv4 路径，以及直连固定 IPv4 对端并通过静态安全校验的 VLESS 路径，将当前接口索引纳入业务上游复用身份。HTTP cover 使用单一路径和固定请求头。Vision 和 Encryption 通过各自的静态身份检查后，在单腿原生 TCP 上复用已建立的同原站连接。配置独立下载腿时，将上传、下载各自的对端与接口索引按顺序纳入复用身份。每个请求重新选路并解析接口索引。新建上游按计划复核接口索引，设置并读回 `IP_BOUND_IF` 后才连接。接口消失或索引变化时，原连接停止接收新请求。
 
 Apple TUN 上的 VLESS XHTTP/H3 `packet-up` Body 使用固定标准 TLS 身份时，可复用通过独占 QUIC 连接建立的业务流。配置独立下载时，两腿分别校验对端、接口和身份，并行建立各自的 QUIC 连接。每个物理 UDP socket 都按计划设置并读回 `IP_BOUND_IF`。适用条件见 [XHTTP](xhttp.md)。
 
