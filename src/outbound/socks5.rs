@@ -175,11 +175,11 @@ impl Socks5Outbound {
 
     async fn connect_control(
         &self,
+        upstream: &UpstreamPath,
         session: StreamSession,
         context: &EstablishContext,
     ) -> Result<ConnectedStream, DispatchError> {
-        let mut control = self
-            .upstream
+        let mut control = upstream
             .connect_server(session, &self.server, context)
             .await?;
         if let Some(tls) = &self.tls {
@@ -192,11 +192,14 @@ impl Socks5Outbound {
 
     async fn establish_tcp(
         &self,
+        upstream: &UpstreamPath,
         session: StreamSession,
         context: &EstablishContext,
     ) -> Result<ConnectedStream, DispatchError> {
         let effective_peer = session.destination.clone();
-        let mut control = self.connect_control(session.clone(), context).await?;
+        let mut control = self
+            .connect_control(upstream, session.clone(), context)
+            .await?;
         context
             .run("SOCKS5 CONNECT handshake", async {
                 negotiate_auth(&mut control.io, self.auth.as_ref()).await?;
@@ -223,7 +226,9 @@ impl Socks5Outbound {
             destination: self.server.clone(),
             sniffed_domain: None,
         };
-        let mut control = self.connect_control(control_session, context).await?;
+        let mut control = self
+            .connect_control(&self.upstream, control_session, context)
+            .await?;
         let wildcard = Destination::Ip("0.0.0.0:0".parse().expect("valid wildcard address"));
         let relay = context
             .run("SOCKS5 UDP ASSOCIATE handshake", async {
@@ -273,12 +278,34 @@ impl OutboundConnector for Socks5Outbound {
         self.http_reuse_security_static && self.upstream.permits_static_http_reuse(&self.server)
     }
 
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn prepare_bound_http_tcp(
+        self: std::sync::Arc<Self>,
+        session: StreamSession,
+        context: EstablishContext,
+    ) -> Option<Box<dyn crate::dispatch::HttpTcpPlan>> {
+        use crate::{dispatch::HttpTcpReuseKey, outbound::connector::BoundHttpTcpPlan};
+
+        if session.inbound != crate::session::InboundKind::Tun || !self.http_reuse_security_static {
+            return None;
+        }
+        let (upstream, binding) = self.upstream.bind_for_http_reuse(&self.server)?;
+        Some(Box::new(BoundHttpTcpPlan::new(
+            HttpTcpReuseKey::new(binding),
+            move || async move {
+                self.establish_tcp(&upstream, session, &context)
+                    .await
+                    .map(|connected| connected.io)
+            },
+        )))
+    }
+
     async fn connect_stream(
         &self,
         session: StreamSession,
         context: &EstablishContext,
     ) -> Result<ConnectedStream, DispatchError> {
-        self.establish_tcp(session, context).await
+        self.establish_tcp(&self.upstream, session, context).await
     }
 
     async fn open_datagram(

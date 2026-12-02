@@ -1025,6 +1025,47 @@ proxy-groups: [{name: choice, type: select, use: [nodes]}]
         assert!(Config::parse_yaml(b"proxy-providers: {nodes: {type: inline, payload: [], override: {override-expr: ['.port = (']}}}").is_err());
     }
 
+    #[cfg(feature = "outbound-vless")]
+    #[test]
+    fn vless_subscription_nodes_are_validated_after_filters_and_overrides() {
+        const PROVIDER: &str =
+            "proxy-providers:\n  nodes:\n    type: file\n    path: fixture.yaml\n";
+        const LINK: &str = "vless://00000000-0000-4000-8000-000000000001@proxy.invalid:443?";
+        let template = |yaml: &str| {
+            Arc::new(ProviderTemplate::extract(serde_yaml_ng::from_str(yaml).unwrap()).unwrap())
+        };
+        let materialize = |template: &Arc<ProviderTemplate>, uri: &str| {
+            let content = template
+                .parse_content(&template.proxies[0].1, uri.as_bytes())
+                .expect("URI conversion precedes node validation");
+            template.materialize(&ProviderContents::from([(
+                ProviderTemplate::key(false, "nodes"),
+                content,
+            )]))
+        };
+        let unmodified = template(PROVIDER);
+        for query in [
+            "type=h2",
+            "type=http&security=tls",
+            "type=ws&ed=256&eh=X-Early",
+        ] {
+            assert!(
+                materialize(&unmodified, &format!("{LINK}{query}#edge")).is_err(),
+                "{query}"
+            );
+        }
+        assert!(materialize(&unmodified, &format!("{LINK}type=tcp&headerType=http#edge")).is_ok());
+
+        let overrides = r#"    filter: '^keep$'
+    override:
+      override-expr: ['."ws-opts"."early-data-header-name" = "Sec-WebSocket-Protocol"']
+"#;
+        let source = format!("{LINK}type=h2#omit\n{LINK}type=ws&ed=256&eh=X-Early#keep");
+        let candidate = materialize(&template(&format!("{PROVIDER}{overrides}")), &source).unwrap();
+        assert_eq!(candidate.proxies.len(), 1);
+        assert_eq!(candidate.proxies[0].tag, "keep");
+    }
+
     #[test]
     fn static_members_filtered_to_empty_use_the_declared_fallback() {
         for (fallback, expected) in [

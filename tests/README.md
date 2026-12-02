@@ -29,14 +29,23 @@ cargo test --locked --features cli,interop-test --lib config::tests::
 cargo test --locked --lib geodata::tests::
 cargo test --locked --features cli --lib routing::proxy_group::tests::
 cargo test --locked --features cli --lib dns::runtime::tests::stale_refresh_
-cargo test --locked --features cli --lib runtime::providers::apply::http_tests::
-cargo test --locked --features cli --lib resource::http_control::tests::
+cargo test --locked --features invoke --lib dns::runtime::tests::dns_source_replacement_
+cargo test --locked --features invoke --lib dns::source::tests::replacement
+cargo test --locked --features invoke --lib controller::secure_tests::
 cargo test --locked --features cli --lib invoke::foreground::tests::
 cargo test --locked --features cli --lib invoke::tests::envelope_and_payload_are_strict -- --exact
+cargo test --locked --features invoke --lib invoke::tests::update_dns_network
 cargo test --locked --features cli --bin vole cli::tests::
 ```
 
-覆盖配置准入、GeoData、选择与缓存、HTTP 在线候选、资源回收和 Invoke 边界。全量 `invoke::tests::` 含监听用例，宿主执行应使用明确的过滤器。集成范围见[配置与资源](../docs/http-processing.md#配置与资源)及 [Invoke API](../docs/invoke-api.md)。
+覆盖配置准入、GeoData、选择与缓存、资源回收、Controller 内存传输和 Invoke 边界。全量 `invoke::tests::` 含监听用例，宿主执行应使用明确的过滤器。集成范围见[HTTP 会话边界](../docs/http-processing.md#会话边界)及 [Invoke API](../docs/invoke-api.md)。
+
+CLI 启动 DNS 快照参数和 Linux 文件校验使用以下定向检查：
+
+```sh
+cargo test --locked --features cli --bin vole cli::tests::dns_network_flag_transports_the_file_path_only_for_run_and_validate -- --exact
+cargo test --locked --features cli --lib invoke::foreground::tests::dns_network_snapshot_
+```
 
 ### 协议与传输
 
@@ -68,17 +77,22 @@ cargo test --locked --manifest-path crates/vole-netstack/Cargo.toml mapped_rx_
 
 ```sh
 cargo test --locked --features invoke --lib http_processing::config::document::selector_sharing_tests::
+cargo test --locked --features invoke --lib http_processing::config::tests::
 cargo test --locked --features invoke --lib http_processing::script_config::tests::
 cargo test --locked --features invoke --lib http_processing::script_message::tests::
 cargo test --locked --features invoke --lib http_processing::tests::ingress_memory_tests::
+cargo test --locked --features invoke --lib http_processing::h1_boundary_tests::
+cargo test --locked --features invoke --lib http_processing::h2_tests:: -- --test-threads=1
 cargo test --locked --features invoke --lib http_processing::h2_frame_validation::
 cargo test --locked --features invoke --lib shared_collector
 cargo test --locked --features invoke --lib outbound::connector::http_reuse_memory_tests::
 cargo test --locked --features invoke --lib invoke::http::tests::
+cargo test --locked --features invoke --lib invoke::http::evaluation::tests::
+cargo test --locked --features invoke --lib invoke::tests::managed_plugin_validation
 cargo test --locked --features invoke,http-diagnostics --lib invoke::tests::http_diagnostics_
 ```
 
-该组覆盖规则与脚本静态校验、共享入口与原始 URL、内存 H2 帧、正文的收集和回放、静态复用资格、私密输入与只读诊断。macOS 的真实脚本后端测试串行运行，避免独立用例争用进程内的单个执行许可：
+该组覆盖规则与脚本静态校验、共享入口与原始 URL、内存 H1/H2 回包和分阶段匹配、正文的收集和回放、静态复用资格、私密输入与只读诊断。macOS 的真实脚本后端测试串行运行，避免独立用例争用进程内的单个执行许可：
 
 ```sh
 cargo test --locked --features invoke --lib http_processing::tests::script_h1_tests:: -- --test-threads=1
@@ -88,7 +102,28 @@ cargo test --locked --features invoke --lib platform::apple_runtime_qos::tests::
 
 这些 Apple 用例验证本进程的事务、JSC 和线程请求等级。HTTPS 客户端信任、物理设备包 I/O 与性能单独运行。[HTTP 处理](../docs/http-processing.md) · [诊断 Invoke](../docs/invoke-api.md#方法)
 
+跨平台用例共用 [HTTP JS 插件](fixtures/http-js-platform.yaml)。离线验收检查请求 bytes、响应 UTF-8、非法结果回退和本地响应。在 Linux 上运行同一份 fixture 和 QuickJS-NG 适配器回归：
+
+```sh
+cargo test --locked --profile ci-release --features invoke,http-js-quickjs --lib quickjs_engine::tests:: -- --test-threads=1
+cargo test --locked --profile ci-release --features invoke,http-js-quickjs --lib platform_fixture_rewrites_each_origin_through_test_http
+```
+
+独立 benchmark 的 Android HTTP JS 功能探针从指定的 Core 源码目录加载同一份插件。它通过 JNI 和真实 TUN 验证明文 HTTP、HTTPS/H1、HTTPS/H2、重连与 Stop。独立原站校验请求改写，探针校验响应及实际 HTTP 版本。
+
 ## Windows原生检查
+
+在 x64 MSVC 开发者 shell 中按[编译文档](../scripts/README.md)准备
+`vole-scripts deps --backend uwp --target x86_64-pc-windows-msvc` 输出的环境变量，
+然后运行共用 `testHttp` fixture 和三个 QuickJS-NG 适配器回归：
+
+```powershell
+cargo test --locked --target x86_64-pc-windows-msvc --profile ci-release --no-default-features --features ffi,windows-uwp --lib invoke::http::evaluation::tests::platform_fixture_rewrites_each_origin_through_test_http -- --exact --test-threads=1
+cargo test --locked --target x86_64-pc-windows-msvc --profile ci-release --no-default-features --features ffi,windows-uwp --lib quickjs_engine::tests:: -- --test-threads=1
+```
+
+适配器回归覆盖字节视图偏移和 Unicode 输出、文本转换分配前的预算准入，以及
+未插桩脚本的超时、取消和后续调用恢复。
 
 内存 profile 的名称选择测试使用 Windows UWP feature：
 

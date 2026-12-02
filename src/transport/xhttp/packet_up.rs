@@ -85,6 +85,22 @@ pub(super) struct Writer {
     chunk: usize,
     _task: ConnectionGuard,
 }
+pub(super) const DEFAULT_OVERLAP_DELAY: Duration = Duration::from_millis(2);
+
+pub(super) struct Overlap {
+    pub(super) default_delay: Duration,
+    pub(super) batch_limit: usize,
+}
+
+impl Overlap {
+    pub(super) fn shared(default_delay: Duration) -> Self {
+        Self {
+            default_delay,
+            batch_limit: crate::limits::XHTTP_H3_PACKET_BATCH_BYTES,
+        }
+    }
+}
+
 impl Writer {
     pub(super) fn new(
         sender: SendRequest,
@@ -93,7 +109,7 @@ impl Writer {
         chunk: usize,
         owner: &DriverOwner,
     ) -> io::Result<Self> {
-        Self::with_responses(sender, request, session, chunk, owner, false)
+        Self::with_responses(sender, request, session, chunk, owner, None)
     }
 
     pub(super) fn new_overlapping(
@@ -102,8 +118,9 @@ impl Writer {
         session: Arc<str>,
         chunk: usize,
         owner: &DriverOwner,
+        overlap: Overlap,
     ) -> io::Result<Self> {
-        Self::with_responses(sender, request, session, chunk, owner, true)
+        Self::with_responses(sender, request, session, chunk, owner, Some(overlap))
     }
 
     fn with_responses(
@@ -112,16 +129,15 @@ impl Writer {
         session: Arc<str>,
         chunk: usize,
         owner: &DriverOwner,
-        overlap_responses: bool,
+        overlap: Option<Overlap>,
     ) -> io::Result<Self> {
         // Mihomo samples this maximum once per logical writer. Never allocate
         // the configurable (up to 16 MiB) maximum per connection.
         let batch_limit = if matches!(&sender, SendRequest::H3(_)) {
-            if overlap_responses {
-                crate::limits::XHTTP_H3_PACKET_BATCH_BYTES
-            } else {
-                crate::limits::XHTTP_H3_SERIAL_PACKET_BATCH_BYTES
-            }
+            overlap.as_ref().map_or(
+                crate::limits::XHTTP_H3_SERIAL_PACKET_BATCH_BYTES,
+                |overlap| overlap.batch_limit,
+            )
         } else if matches!(&sender, SendRequest::H1 { .. }) {
             crate::limits::XHTTP_H1_PACKET_BATCH_BYTES
         } else {
@@ -154,11 +170,18 @@ impl Writer {
         let lifetime = Lifetime(shared.clone());
         let worker = shared.clone();
         // Branch before spawning: ordinary writers keep the original future layout.
-        let task = if overlap_responses {
+        let task = if let Some(Overlap { default_delay, .. }) = overlap {
             owner.spawn(async move {
                 let _lifetime = lifetime;
-                if let Err(error) =
-                    overlap::transmit(&worker, sender, request, session, eager_capacity).await
+                if let Err(error) = overlap::transmit(
+                    &worker,
+                    sender,
+                    request,
+                    session,
+                    eager_capacity,
+                    default_delay,
+                )
+                .await
                 {
                     worker.state.lock().unwrap().error = Some(Arc::new(error));
                 }

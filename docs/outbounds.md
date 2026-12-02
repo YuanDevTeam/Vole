@@ -92,7 +92,7 @@ DoQ/DoH H3 的当前 DIRECT 发送预算为 IPv4 65,507、IPv6 65,527 字节，�
 ECN 开启时传递实际发送标记和接收元数据；关闭时不发送/交付 ECN 标记。
 系统无法开启 ECN 接收元数据时，保留同一受保护 socket，沿用原单包、无元数据路径。
 GRO 保持关闭，接收仍使用一个有界完整包，不放大 QUIC 接收区或 socket 缓冲。
-macOS 的 DIRECT QUIC 适配器可提交当前就绪的最多 4 个独立数据报、合计 8 KiB。只确认实际提交的 FIFO 前缀，保留未发送后缀。能力不可用时逐包发送，物理错误关闭原 owner。此能力适用于 Quinn 和 quiche，使用 Tokio 公共发送接口。
+Apple 平台的 DIRECT QUIC 适配器可提交当前就绪的最多 4 个独立数据报、合计 8 KiB。只确认实际提交的 FIFO 前缀，保留未发送后缀。能力不可用时逐包发送，物理错误关闭原 owner。此能力适用于 Quinn 和 quiche，使用 Tokio 公共发送接口。
 代理 hop、HY2 的 pacer/混淆/Realm、quiche 后端以及非 Linux 平台仍保持独立数据报边界且不保留 ECN；
 这些路径不消费上述Linux元数据能力。Linux原生路径停止时撤销物理 socket 的共同租约；保留已关闭的 QUIC
 连接或写就绪 poller 不会延长物理 fd 的生命周期。GSO 的明确能力错误只关闭后续批量发送，失败批次
@@ -269,7 +269,7 @@ TCP CONNECT 仍按最新 RTT 计算。两类业务保留原退避、超时上限
 Stop 结束驱动并回收驱动缓存，不等待应用读取；外部仍持有流的已递交数据由读取或释放流回收。
 待确认明文仍持有发送预算。物理驱动每轮最多接收8个就绪数据报、发送8个数据报，
 ACK 优先于该会话的批量数据，会话轮换服务；接收每8包让出一次执行机会。
-macOS 的低熵 UDP 载体可为已建立 SID 的首次 DATA 提交当前就绪的最多 4 包、8 KiB，计入原发送、拥塞与未确认预算。正完成只确认 FIFO 前缀，余下密文沿原路逐包发送。ACK、重传和控制帧使用各自路径。
+Apple 平台的低熵 UDP 载体可为已建立 SID 的首次 DATA 提交当前就绪的最多 4 包、8 KiB，计入原发送、拥塞与未确认预算。正完成只确认 FIFO 前缀，余下密文沿原路逐包发送。ACK、重传和控制帧使用各自路径。
 Mieru UDP 向共享 Dialer 请求512 KiB物理接收缓冲；当前Linux接受时通常为1 MiB有效容量。
 这是内部性能提示，OS可钳位或拒绝；保留原socket、protect、接口绑定及停止所有权，
 不改变逻辑包预算，不新增配置字段，协议自有池仍管理自己的物理载体。
@@ -281,6 +281,8 @@ Mieru UDP 向共享 Dialer 请求512 KiB物理接收缓冲；当前Linux接受�
 不会扩大队列或接收预算。重传重新应用 nonce 与 padding，控制帧分片由物理写任务完成。
 
 业务 HTTP 可在单物理端口和不可变 factory／凭据／编译 traffic-pattern 下保留同 origin TCP 流：TCP 载体递归证明完整静态 TCP 图，UDP 载体仅接受固定直接 UDP 路径；端口范围、域名、动态组、未知依赖及已停止 client／Dialer 保持单次路径。现有 logical stream 不因一个 HTTP 请求结束而归还载体，所有固定 mux／握手模式沿原语义；NO_WAIT 仍先发送合并的 SOCKS 请求与首段业务数据，再在首写成功返回前验证 SOCKS 回复。协议池、随机调度、信用、可靠性、计时器和 Stop 屏障保持，见[HTTP 处理](http-processing.md)。
+
+Apple TUN 的固定接口复用要求字面 IPv4 单端口直连、标准握手和 LOW 复用。支持 UDP 及启用控制帧分片并配置非零间隔的显式 TCP 模式。UDP 使用同一节点的固定流量模式，TCP CONNECT 仍只从空闲载体建立新逻辑流。复用限定在同一接口代际。
 
 ## MASQUE
 
@@ -303,11 +305,20 @@ PMTU 反馈按连接生效，通过包层软件分段恢复，重传由官方 sm
 初始发送 MTU 取配置与真实隧道预算的交集，避免已知预算下的持续二次分段。
 内部队列、capsule 和 packet 均有界，停止等待其工作任务回收。
 H3 IP 的物理 UDP 请求沿原受控 dialer 携带 512 KiB 接收缓冲提示；系统可限制或忽略该提示，不构成进程 RSS 或真机内存保证。
-macOS MASQUE H3/IP 与 H3/L4 的 Direct/LazyDirect 路径可在首次发送时为同一受控 UDP socket 固定完整 peer。绑定、保护和接口检查完成后才 connect 并发布，初始化失败结束本代际。Group、Proxy 和 codec 路径仍使用各自的传输。
+Apple 平台的 MASQUE H3/IP 与 H3/L4 的 Direct/LazyDirect 路径可在首次发送时为同一受控 UDP socket 固定完整 peer。绑定、保护和接口检查完成后才 connect 并发布，初始化失败结束本代际。Group、Proxy 和 codec 路径仍使用各自的传输。
+
+Apple TUN 上，H2/IP 和 H3/IP 已就绪的共享隧道可保留同原站 HTTP 的内层 TCP 流。
+要求该隧道从绑定接口并核验过的固定 IPv4 物理连接建立，且最终业务目标已是字面 IP。
+复用使用原有隧道和内部栈。观察到接口丢失或索引变化时，该隧道停止接受新的 HTTP 复用。
 
 `network: h3-l4proxy` 使用 Cloudflare L4 HTTP/3 CONNECT，每个 TCP 目标独占请求流，共享受控 QUIC 连接；
 等待 2xx 响应后才交付业务流，拒绝响应不取消其它流，节点 Stop 等待所有驱动退出。
 基础 UDP 始终关闭，`udp: true` 也不启用它。
+Apple TUN 的同原站业务 HTTP 可在直连固定 IPv4 对端且显式绑定接口时保留 L4 CONNECT。
+有节点私有 DNS 上游时，仅最终业务目标已是字面 IP 的请求可使用此复用路径。域名目标沿用节点私有解析。
+节点为该路径持有一个独立的有界 QUIC 池。新载体在固定 peer 的 UDP socket 上验证 `IP_BOUND_IF`，
+并在 QUIC 握手及身份校验后发布。接口消失或索引变化被观察到时停止旧池及其业务流，
+等待驱动回收期间使用普通出站路径。新池使用新的复用代际。节点 Stop 同时等待两类池。
 
 `remote-dns-resolve: true` 且 `dns` 非空时启用节点私有 DNS；否则忽略 dns 内容，
 业务域名沿原受控本地解析。IP 模式的 DNS 查询通过同一个内部栈，L4 仅支持经节点的
@@ -466,6 +477,10 @@ TLS 支持独立的 `name-cert-verify` 和成对内联 PEM 或文件路径 `cert
 
 启用 `inbound-http` 时，HTTP 首包伪装仅在实际节点为明文安全身份、恰有一个固定 URI、每个已声明头恰有一个值（无头也固定），且完整静态上游和节点所有者均通过原门禁时，提供同 origin 业务 HTTP 复用资格。TLS 即使身份固定、多 URI 或多头值候选及其它安全模式仍为单次路径；不在资格查询时选择随机值。每条上述固定明文 HTTP 的完整 TCP 流沿原 child 绑定独立读写唤醒，绑定按固定类型决定，不因 Stop 已撤销许可而省略。父停止唤醒两个方向，后续轮询按原取消错误释放 IO；单流 Drop 不停止父或兄弟流，HTTP 父级仍负责实际缓存退役与释放。该绑定不增加任务，不改变原 raw owner、VMess AEAD／目标、整流关闭、传输、建链期限或 UDP 路径；没有 `inbound-http` 时不新增资格或绑定。
 
+Apple TUN 上，明文或静态标准 TLS 的 TCP、WebSocket 和单 URI legacy H2，以及满足上述固定条件的
+明文 HTTP 首包伪装，可以复用直连固定 IPv4 对端的业务 HTTP 流。每个请求校验物理接口与对端，连接
+保留原 VMess 流及其关闭责任。gRPC 继续由节点载体池管理。[业务上游复用](http-processing.md#业务上游复用)
+
 关闭对齐 Mihomo：TCP/WS 可保留上传 EOF 后的读取；gRPC/HTTP/H2 关闭整条逻辑流，
 完整响应应在关闭前读取，不统一要求半关闭尾包。
 
@@ -575,10 +590,16 @@ pacer；这是混淆不是认证，错误密钥由 QUIC 拒绝，短包有界丢
 接收新旧路径，最多两条，之后回收旧路径。Stop 同步 join 路径/重组/HTTP3/QUIC，
 关闭交换最多一秒。
 
+Apple TUN 的字面 IPv4 直连跳跃路径在无混淆且 `up=0` 时，可在已初始化的受控 UDP socket
+上一次提交最多四个已就绪的数据报。按实际发送成功的连续前缀消费队列，不等待凑批，
+继续使用原有拥塞控制和跳跃路径生命周期。
+
 官方 Hysteria 已验证版本的 4096 字节回包缓冲包含头，更大回包可能在分片前丢弃。
 原生测试记录实际版本和限制，Vole 完整 4096 字节另对 Mihomo 验证，不修改第三方。
 
 在业务 HTTP/MITM 中，仅字面IP、固定客户端TLS身份、无跳端口/Realm且物理直接UDP出口可证明固定的 Hysteria2 节点，才可保留同origin业务TCP/TLS连接。代理UDP链和动态身份仍走原单次路径。该资格不改变上述认证会话槽、拥塞/带宽、接收窗口、队列、定时器和Stop所有权；规则与脚本仍每HTTP请求执行，边界见[HTTP处理](http-processing.md)。
+
+Apple TUN 可复用已认证的固定 IPv4 直连 QUIC 槽位。适用配置显式指定正上下行带宽并协商出正发送速率，使用固定标准 TLS 验证，且未启用客户端证书、ECH、混淆、端口跳跃或 Realm。UDP socket 按既有 `IP_BOUND_IF` 绑定及读回后完成认证。同原站 HTTP 复用绑定到实际槽位代次，物理接口丢失或索引变化后永久撤销该代次的复用资格。
 
 ## TUIC v5
 
@@ -611,8 +632,9 @@ Authenticate 与 Connect 没有成功 ACK；本地 open 成功不是密码通过
 或 DIRECT。业务 UDP 能力声明不替代上游实际数据报能力和预算检查。
 SS UoT、AnyTLS 与支持 UDP ASSOCIATE 的 SOCKS5 可作为上游；组快照绑定物理会话。
 
-`udp-relay-mode` 为 native（默认）或 quic。native 使用 DATAGRAM，按实际容量拆为
+`udp-relay-mode` 控制发送方式，取 native（默认）或 quic。native 使用 DATAGRAM，按实际容量拆为
 最多 255 片；quic 每包使用一条单向流，不受单 DATAGRAM MTU 限制，也不是 UoT。
+对端可以通过协商的 DATAGRAM 回包，同一已登记关联仍执行原有长度和重组预算校验。
 quic 收齐声明长度的报文后立即交付并释放接收流，TCP 通道的关闭与 FIN 保留规则不变。
 两者逐包携带 IPv4/IPv6/域名，业务负载取 u16 和调用方双向预算交集，超限不截断。
 未知关联不分配状态；每关联最多 64 个未完成包、256 KiB 分片负载、TTL 5 秒和
@@ -627,7 +649,7 @@ quic 收齐声明长度的报文后立即交付并释放接收流，TCP 通道�
 目标改写、域名目标及不同出站实例在该追踪路径保留独立关联。
 未启用追踪时沿用既有路由缓存的关联复用规则。
 
-macOS TUN 的 quic relay（未启用 UoT v2）对已打开、目标及连接标识未变的
+Apple TUN 的 quic relay（未启用 UoT v2）对已打开、目标及连接标识未变的
 缓存路由，每来源至多保留一个独立发送操作；等待 UNI 信用或流写入期间继续接收
 同关联的响应。首次路由、新目标、连接标识变化、目标改写及维护到期时沿用原发送路径。
 不增加 sender 任务或数据报队列，原发送绝对期限仍为15秒；取消和关闭先丢弃发送操作，
@@ -644,7 +666,7 @@ quic relay（不含 UoT v2）的 TCP 与原生 UDP 各自按需使用独立池�
 native 模式（不含 UoT v2）向共享 Dialer 请求512 KiB物理 UDP 接收缓冲；
 这是可钳位或拒绝的性能提示，沿用同一个受保护、已绑定的 socket，不改变 QUIC 信用、
 应用队列或逻辑包预算。quic relay 与 UoT v2 不请求该提示；Linux 内核缓冲与进程 RSS 分开核算。
-macOS 的 quic relay（不含 UoT v2）为直接声明的 Direct/LazyDirect 物理会话固定完整 peer，TCP 与 UDP 池均适用。首次发送在原 socket 完成绑定、保护与接口检查后 connect。Peer 变化使用新的传输代际；其余 UDP 路径沿原工厂处理。
+Apple 平台的 quic relay（不含 UoT v2）为直接声明的 Direct/LazyDirect 物理会话固定完整 peer，TCP 与 UDP 池均适用。首次发送在原 socket 完成绑定、保护与接口检查后 connect。Peer 变化使用新的传输代际；其余 UDP 路径沿原工厂处理。
 
 `ip` 覆盖物理拨号地址，逻辑 server/SNI 保留。heartbeat-interval 单位毫秒，<=0 回落
 10000，同时控制 QUIC keepalive 与实际 v5 HEARTBEAT，两种 UDP relay 模式均用 DATAGRAM。
@@ -654,8 +676,9 @@ recv-window-conn 实际为 stream，recv-window 实际为 connection；正值同
 窗口是信用额度，不预分配全部缓冲；显式正值不按默认窗口钳位。
 
 max-open-streams 控制客户端 TCP/UDP 所有者池，不把业务所有者阈值写入 Quinn 远端 stream 表；
-远端双向流信用固定为0。仅macOS、quic relay且未启用UoT v2的实际UDP池1，通告独立的128条远端单向流许可；
-同节点TCP池0、native、UoT v2和其它平台仍为32。实际并行入站decoder仍为32，未增加正文交付队列。
+远端双向流信用固定为0。Apple 平台的 quic relay 实际UDP池1在未启用UoT v2时通告128条远端单向流许可。
+其他平台同样允许该额度，适用于由 TUN UDP 建立、以字面 IP 直接连接对端的 QUIC UDP 业务会话。
+TCP池0、native、UoT v2及不满足上述条件的路径仍为32。实际并行入站decoder仍为32，未增加正文交付队列。
 额外最多96条尚未accept的UNI由Quinn持有，可能增加流表、未读数据和排队驻留；原连接接收信用与payload预算保持，
 不预分配128份正文，也不保证进程内存不增加。max-open-streams为0使用100；参考客户端100阈值转换90，入池计数必须严格小于阈值，所以
 默认89个同时所有者，其它正N为N-1；1和负值可解析但无法开启业务。饱和新建物理
@@ -832,6 +855,10 @@ Dialer/UpstreamPath，节点端点由 Core 代理 DNS 角色解析；旧会话�
 入站身份。真实握手完成才交付业务流，握手重试与保活使用官方定时器；一个 peer
 失败不会关闭其他 peer 或整个共享栈，后续新业务可重建失败会话，不重放旧业务。
 
+Apple TUN 在单一固定 IPv4 对端、直连、显式接口绑定且未开启节点私有 DNS 或端点刷新时，
+可复用字面 IPv4 业务目标的同源 HTTP 连接。复用身份取已完成 Noise 握手的同一个 UDP 载体代际。
+接口绑定发生变化时取消旧载体，后续流量仍使用同一个共享 TCP 栈。
+
 remote-dns-resolve 默认 false；只有 true 且 dns 非空时，业务域名使用节点私有 DNS，
 查询经过该 WireGuard 节点的内层 TCP/UDP。dns 支持 Core 的 UDP/TCP/DoT/DoH/DoQ/RCODE
 上游；fragment 中的出口 token（包括未定义的名称）不改变这个固定出口，键值参数仍按
@@ -863,7 +890,7 @@ UDP 响应仍在满队列时丢当前包；业务 UDP 发送保留直接等待�
 不经过 TCP 输出 pump。解密后校验本地目的地址、来源地址族、
 最长前缀所属 peer 和关联端口；这些是局部结构边界，不是业务连接总数限制。
 
-macOS 已建立 peer 可批量发送当前就绪的 Noise type 4 数据包，每批最多 4 包、8 KiB，适用于 MTU≤2016。只确认实际发送的前缀；余下原密文沿同一路径发送。接收事件可处理首包及最多 3 个就绪外层数据报，Pending、待准入 ingress、取消或首次握手完成时停止扩展本轮。
+Apple 平台已建立 peer 可批量发送当前就绪的 Noise type 4 数据包，每批最多 4 包、8 KiB，适用于 MTU≤2016。只确认实际发送的前缀；余下原密文沿同一路径发送。接收事件可处理首包及最多 3 个就绪外层数据报，Pending、待准入 ingress、取消或首次握手完成时停止扩展本轮。
 
 Direct/LazyDirect 物理路径在首次发送时固定 peer 的完整 endpoint，沿共享 Dialer 完成保护与绑定后 connect。同一端点的 refresh 保持原传输，端点变化时创建新传输并重新握手。接收继续应用 Noise 验证、内层路由和包大小检查。Connected UDP 的来源过滤与 ICMP 错误由内核体现。
 

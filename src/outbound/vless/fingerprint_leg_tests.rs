@@ -170,16 +170,16 @@ async fn selected_xhttp_legs_isolate_tickets_and_client_identities() {
     let download_identity = identity();
     for runtime in [false, true] {
         for profile in ["chrome", "firefox", "safari", "ios"] {
-            for variant in ["inherit", "different", "clear"] {
-                let other = if profile == "chrome" {
-                    "firefox"
-                } else {
-                    "chrome"
-                };
-                let override_identity = variant != "inherit";
-                let download = if override_identity {
+            let alternate_profile = if profile == "chrome" {
+                "firefox"
+            } else {
+                "chrome"
+            };
+            for download_profile in [None, Some(alternate_profile), Some("none")] {
+                let override_identity = download_profile.is_some();
+                let download = if let Some(download_profile) = download_profile {
                     json!({
-                        "client-fingerprint": if variant == "clear" { "none" } else { other },
+                        "client-fingerprint": download_profile,
                         "certificate": download_identity.certificate, "private-key": download_identity.key,
                     })
                 } else {
@@ -195,11 +195,17 @@ async fn selected_xhttp_legs_isolate_tickets_and_client_identities() {
                     peer.clone()
                 };
                 accepted(upload, peer.clone(), false).await;
-                accepted(upload, peer.clone(), true).await;
+                // This TLS 1.3 peer issues no tickets on a cold Firefox 148 hello.
+                accepted(upload, peer.clone(), profile != "firefox").await;
                 // Even inherited policy, certificate, name and template may
                 // not reuse an upload ticket in a freshly constructed leg.
                 accepted(download, download_peer.clone(), false).await;
-                accepted(download, download_peer.clone(), true).await;
+                accepted(
+                    download,
+                    download_peer.clone(),
+                    download_profile.unwrap_or(profile) != "firefox",
+                )
+                .await;
                 if override_identity {
                     for (client, wrong_peer) in
                         [(upload, download_peer.clone()), (download, peer.clone())]

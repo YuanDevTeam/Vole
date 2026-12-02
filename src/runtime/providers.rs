@@ -87,24 +87,6 @@ pub(super) struct ProviderRuntime {
     geo: Arc<dyn GeoMatcher>,
 }
 impl ProviderRuntime {
-    pub(super) fn http_download_context(
-        &self,
-    ) -> crate::http_processing::providers::DownloadContext {
-        let generation = self.current.load_full();
-        let dispatcher = Arc::new(
-            ConnectorDispatcher::new(Arc::new(crate::outbound::NamedDirectOutbound::new(
-                generation.graph.dialer.clone(),
-            )))
-            .with_resolution(generation.graph.resolution.clone()),
-        );
-        crate::http_processing::providers::DownloadContext {
-            dispatcher: Arc::new(PinnedDispatcher {
-                generation,
-                dispatcher,
-            }),
-            security: self.security.clone(),
-        }
-    }
     pub(super) fn new(
         cache: ProviderCache,
         prepared: &PreparedCore,
@@ -717,6 +699,19 @@ impl Dispatcher for ProviderRuntime {
         ))
     }
 
+    #[cfg(feature = "inbound-http")]
+    fn http_h3_fallback(&self, port: u16, server_name: Option<&str>) -> bool {
+        !self.cancellation.is_cancelled()
+            && self
+                .current
+                .load()
+                .config
+                .providers
+                .as_deref()
+                .and_then(|template| template.http_policy.as_deref())
+                .is_some_and(|policy| policy.h3_fallback_for_udp(port, server_name))
+    }
+
     fn supports_udp(&self) -> bool {
         self.current.load().dispatcher.supports_udp()
     }
@@ -870,7 +865,7 @@ impl AsyncWrite for GenerationStream {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn pin_tun_send_generation<T: Send + Sync + 'static>(
     pending: crate::dispatch::TunPendingSend,
     generation: Arc<T>,
@@ -888,7 +883,7 @@ fn pin_tun_send_generation<T: Send + Sync + 'static>(
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 #[path = "providers_tun_send_memory_tests.rs"]
 mod tun_send_memory_tests;
 
@@ -906,7 +901,7 @@ impl DatagramTransport for GenerationDatagram {
         self.io.payload_budget(peer)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn try_begin_tun_send(
         &mut self,
         datagram: Datagram,
@@ -917,7 +912,7 @@ impl DatagramTransport for GenerationDatagram {
             .map(|pending| pin_tun_send_generation(pending, self._generation.clone()))
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     async fn finish_tun_send(
         &mut self,
         completion: crate::dispatch::TunSendToken,

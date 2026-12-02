@@ -138,7 +138,11 @@ impl Default for ResourceLimits {
             event_queue_capacity: 128,
             max_datagram_size: 65_535,
             tun_max_datagram_size: 1_500,
-            tcp_buffer_per_direction: 32 * 1024,
+            tcp_buffer_per_direction: if cfg!(target_os = "android") {
+                64 * 1024
+            } else {
+                32 * 1024
+            },
             tun_tcp_send_buffer: 128 * 1024,
             dns_address_cache_entries: 256,
             dns_redir_host_entries: 256,

@@ -152,6 +152,10 @@ impl PhysicalPing {
 // message, without a per-receive heap allocation or a 64-KiB scratch buffer.
 #[repr(C, align(16))]
 struct Control([u8; 128]);
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "GNU and musl use different ancillary length types"
+)]
 fn receive(fd: libc::c_int, bytes: &mut [u8]) -> io::Result<PingReceipt> {
     let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut control = Control([0; 128]);
@@ -165,14 +169,15 @@ fn receive(fd: libc::c_int, bytes: &mut [u8]) -> io::Result<PingReceipt> {
     msg.msg_iov = &raw mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.0.as_mut_ptr().cast();
-    msg.msg_controllen = control.0.len();
+    msg.msg_controllen = control.0.len() as _;
     // SAFETY: all output buffers have the capacities advertised in msghdr.
     let length = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_TRUNC) };
     if length < 0 {
         return Err(io::Error::last_os_error());
     }
+    let control_len = msg.msg_controllen as usize;
     if length as usize > bytes.len()
-        || msg.msg_controllen > control.0.len()
+        || control_len > control.0.len()
         || msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0
     {
         return Err(io::Error::new(
@@ -205,10 +210,11 @@ fn receive(fd: libc::c_int, bytes: &mut [u8]) -> io::Result<PingReceipt> {
         let header = unsafe { &*cmsg };
         let minimum = unsafe { libc::CMSG_LEN(0) as usize };
         let base = cmsg as usize - msg.msg_control as usize;
-        if header.cmsg_len < minimum
+        let cmsg_len = header.cmsg_len as usize;
+        if cmsg_len < minimum
             || base
-                .checked_add(header.cmsg_len)
-                .is_none_or(|end| end > msg.msg_controllen)
+                .checked_add(cmsg_len)
+                .is_none_or(|end| end > control_len)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -218,7 +224,7 @@ fn receive(fd: libc::c_int, bytes: &mut [u8]) -> io::Result<PingReceipt> {
         let data = unsafe { libc::CMSG_DATA(cmsg) };
         let found = if header.cmsg_level == libc::IPPROTO_IP
             && header.cmsg_type == libc::IP_PKTINFO
-            && header.cmsg_len
+            && cmsg_len
                 == unsafe { libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as _) as usize }
         {
             let info = unsafe { std::ptr::read_unaligned(data.cast::<libc::in_pktinfo>()) };
@@ -228,7 +234,7 @@ fn receive(fd: libc::c_int, bytes: &mut [u8]) -> io::Result<PingReceipt> {
             ))
         } else if header.cmsg_level == libc::IPPROTO_IPV6
             && header.cmsg_type == libc::IPV6_PKTINFO
-            && header.cmsg_len
+            && cmsg_len
                 == unsafe { libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as _) as usize }
         {
             let info = unsafe { std::ptr::read_unaligned(data.cast::<libc::in6_pktinfo>()) };

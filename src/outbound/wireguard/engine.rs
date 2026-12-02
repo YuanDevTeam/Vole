@@ -17,6 +17,8 @@ use vole_netstack::{
     ClientAddresses, ClientNetStackParts, NetStack, NetStackConfig, NetStackControl, PacketSink,
     PacketStream, TcpConnector,
 };
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+use {super::channel::BoundHttpPeer, crate::session::InboundKind, std::net::SocketAddr};
 #[derive(Default)]
 struct PeerSlot {
     gate: AsyncMutex<()>,
@@ -112,6 +114,43 @@ impl Engine {
         }
         .ok_or(DispatchError::HostUnreachable)
     }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn bound_http_path(&self, inbound: InboundKind) -> Option<(UpstreamPath, (SocketAddr, u32))> {
+        if inbound != InboundKind::Tun
+            || !self.config.dns.is_empty()
+            || self.config.refresh_server_ip_interval != 0
+        {
+            return None;
+        }
+        let [peer] = self.config.peers.as_slice() else {
+            return None;
+        };
+        let server = crate::outbound::server_destination(&peer.address, peer.port).ok()?;
+        self.upstream.bind_for_http_reuse(&server)
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    pub(super) fn ready_bound_http(&self, ip: IpAddr) -> Option<(Arc<Channel>, BoundHttpPeer)> {
+        self.local(ip).ok()?;
+        let slot = &self.slots[self.routes.select(ip)?];
+        let channel = slot.current.lock().unwrap().as_ref()?.clone();
+        // Ready refers to the Noise handshake on this Channel's actual socket.
+        let binding = channel.bound_http.as_ref()?.clone();
+        if !channel.is_ready() {
+            return None;
+        }
+        if self
+            .bound_http_path(InboundKind::Tun)
+            .map(|(_, bound)| bound)
+            != Some(*binding)
+        {
+            channel.cancel.cancel();
+            return None;
+        }
+        (channel.is_ready() && !self.cancel.is_cancelled()).then_some((channel, binding))
+    }
+
     pub async fn peer(
         &self,
         ip: IpAddr,
@@ -129,7 +168,13 @@ impl Engine {
             if let Some(channel)=current.as_ref().filter(|c|!c.cancel.is_cancelled()){return Ok(channel.clone());}
             let _admission=self.admission.lock().unwrap();if self.cancel.is_cancelled(){return Err(DispatchError::NotAllowed);}
             if let Some(old)=current.take(){self.retired.spawn(observation::task(async move{old.stop().await;}));}
-            let channel=Channel::start(self.config.clone(),index,self.upstream.clone(),session,context.clone(),self.cancel.child_token(),self.sink.clone(),self.registry.clone(),self.routes.clone());
+            let upstream=self.upstream.clone();
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            let (upstream,bound_http)=self.bound_http_path(session.inbound)
+                .map_or((upstream,None),|(path,binding)|(path,Some(Arc::new(binding))));
+            let channel=Channel::start(self.config.clone(),index,upstream,session,context.clone(),self.cancel.child_token(),self.sink.clone(),self.registry.clone(),self.routes.clone(),
+                #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+                bound_http);
             *current=Some(channel.clone());Ok(channel)
         })=>result?};
         channel.wait_ready(context).await?;
@@ -253,6 +298,91 @@ async fn pump_output(
         }
     }
     cancel.cancel();
+}
+
+#[cfg(all(
+    test,
+    target_vendor = "apple",
+    feature = "inbound-http",
+    feature = "tun"
+))]
+#[tokio::test]
+async fn wireguard_bound_http_uses_only_the_ready_channel_generation() {
+    use super::WireGuardOutbound;
+    use crate::{
+        config::EgressOptions,
+        dialer::Dialer,
+        outbound::OutboundConnector,
+        session::{Destination, InboundMetadata, StreamSession},
+    };
+
+    let dialer = Dialer::default().with_egress(&EgressOptions {
+        interface: Some("lo0".into()),
+        ..Default::default()
+    });
+    let node = Arc::new(
+        WireGuardOutbound::new_with_path(
+            &super::tests::config(),
+            UpstreamPath::LazyDirect { dialer },
+        )
+        .unwrap(),
+    );
+    let context = EstablishContext::default();
+    let engine = node.engine(&context).await.unwrap();
+    let session = StreamSession {
+        inbound: InboundKind::Tun,
+        source: "198.18.0.2:31000".parse().unwrap(),
+        destination: Destination::Ip("10.0.0.1:443".parse().unwrap()),
+        metadata: InboundMetadata::new(443),
+        sniffed_domain: None,
+    };
+    let prepare = |inbound| {
+        node.clone().prepare_bound_http_tcp(
+            StreamSession {
+                inbound,
+                ..session.clone()
+            },
+            context.clone(),
+        )
+    };
+    let slot = &engine.slots[0].current;
+    let (ordinary, _) = Channel::memory_ready(engine.cancel.child_token());
+    *slot.lock().unwrap() = Some(ordinary);
+    assert!(prepare(InboundKind::Tun).is_none());
+
+    let (_, binding) = engine.bound_http_path(InboundKind::Tun).unwrap();
+    let install = |binding| {
+        let (mut channel, _) = Channel::memory_ready(engine.cancel.child_token());
+        Arc::get_mut(&mut channel).unwrap().bound_http = Some(Arc::new(binding));
+        if let Some(old) = slot.lock().unwrap().replace(channel.clone()) {
+            old.cancel.cancel();
+        }
+        channel
+    };
+    install(binding);
+    let first = prepare(InboundKind::Tun).unwrap();
+    let same = prepare(InboundKind::Tun).unwrap();
+    assert!(first.reuse_key().unwrap().same(same.reuse_key().unwrap()));
+    assert!(prepare(InboundKind::Http).is_none());
+
+    install(binding);
+    let replacement = prepare(InboundKind::Tun).unwrap();
+    assert!(
+        !first
+            .reuse_key()
+            .unwrap()
+            .same(replacement.reuse_key().unwrap())
+    );
+    assert!(matches!(
+        first.connect().await,
+        Err(DispatchError::NotAllowed)
+    ));
+
+    let stale = install((binding.0, binding.1.wrapping_add(1)));
+    assert!(prepare(InboundKind::Tun).is_none());
+    assert!(stale.cancel.is_cancelled());
+    node.shutdown().await;
+    assert!(prepare(InboundKind::Tun).is_none());
 }
 
 #[cfg(test)]

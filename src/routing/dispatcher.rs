@@ -806,10 +806,8 @@ impl Dispatcher for RoutingDispatcher {
         let (decision, selected) = prepared?;
         let direct =
             decision.action == RuleAction::Direct || selected.as_ref().is_some_and(|s| s.direct);
-        let static_connector = selected
-            .as_ref()
-            .map_or(&self.direct, |s| &s.dispatcher)
-            .permits_http_tcp_reuse();
+        let connector = selected.as_ref().map_or(&self.direct, |s| &s.dispatcher);
+        let static_connector = connector.permits_http_tcp_reuse();
         // DIRECT still needs a fixed selected IP without address racing. A
         // proven proxy has its own immutable physical path; its business
         // destination may remain a remotely resolved name. No route is rerun
@@ -824,12 +822,31 @@ impl Dispatcher for RoutingDispatcher {
         } else {
             selected.as_ref().is_some_and(|s| !s.direct)
         };
+        #[cfg(all(target_vendor = "apple", feature = "tun"))]
+        let bound_leaf = if stable_route && !static_connector {
+            let leaf_session = StreamSession {
+                destination: decision.destination.clone(),
+                sniffed_domain: None,
+                ..session.clone()
+            };
+            connector
+                .prepare_http_tcp(leaf_session)
+                .await?
+                .filter(|plan| plan.reuse_key().is_some())
+        } else {
+            None
+        };
+        #[cfg(all(target_vendor = "apple", feature = "tun"))]
+        let physical_binding = bound_leaf
+            .as_ref()
+            .and_then(|plan| plan.reuse_key())
+            .cloned();
+        #[cfg(all(target_vendor = "apple", feature = "tun"))]
+        let static_connector = static_connector || physical_binding.is_some();
         let key = if static_connector && stable_route {
             Some(crate::dispatch::HttpTcpReuseKey::new(HttpRouteIdentity {
                 rules: self.rules.clone(),
-                leaf: selected
-                    .as_ref()
-                    .map_or_else(|| self.direct.clone(), |s| s.dispatcher.clone()),
+                leaf: connector.clone(),
                 session: session.clone(),
                 action: decision.action,
                 rule_index: decision.rule_index,
@@ -839,6 +856,8 @@ impl Dispatcher for RoutingDispatcher {
                 process: decision.process.clone(),
                 dns_mode: decision.dns_mode,
                 chain: selected.as_ref().map_or_else(Vec::new, |s| s.chain.clone()),
+                #[cfg(all(target_vendor = "apple", feature = "tun"))]
+                physical_binding,
             }))
         } else {
             None
@@ -851,6 +870,8 @@ impl Dispatcher for RoutingDispatcher {
             key,
             trace,
             traced,
+            #[cfg(all(target_vendor = "apple", feature = "tun"))]
+            bound_leaf,
         })))
     }
 
@@ -932,10 +953,18 @@ struct HttpRouteIdentity {
     process: crate::process::Identity,
     dns_mode: &'static str,
     chain: Vec<String>,
+    #[cfg(all(target_vendor = "apple", feature = "tun"))]
+    physical_binding: Option<crate::dispatch::HttpTcpReuseKey>,
 }
 #[cfg(feature = "inbound-http")]
 impl PartialEq for HttpRouteIdentity {
     fn eq(&self, other: &Self) -> bool {
+        #[cfg(all(target_vendor = "apple", feature = "tun"))]
+        match (&self.physical_binding, &other.physical_binding) {
+            (None, None) => {}
+            (Some(left), Some(right)) if left.same(right) => {}
+            _ => return false,
+        }
         Arc::ptr_eq(&self.rules, &other.rules)
             && Arc::ptr_eq(&self.leaf, &other.leaf)
             && self.session == other.session
@@ -960,6 +989,8 @@ struct RoutingHttpTcpPlan {
     key: Option<crate::dispatch::HttpTcpReuseKey>,
     trace: Vec<&'static str>,
     traced: bool,
+    #[cfg(all(target_vendor = "apple", feature = "tun"))]
+    bound_leaf: Option<Box<dyn crate::dispatch::HttpTcpPlan>>,
 }
 #[cfg(feature = "inbound-http")]
 #[async_trait]
@@ -975,23 +1006,28 @@ impl crate::dispatch::HttpTcpPlan for RoutingHttpTcpPlan {
             selected,
             trace,
             traced,
+            #[cfg(all(target_vendor = "apple", feature = "tun"))]
+            bound_leaf,
             ..
         } = *self;
+        let connect = router.connect_tcp_decision(
+            session,
+            decision,
+            selected,
+            #[cfg(all(target_vendor = "apple", feature = "tun"))]
+            bound_leaf,
+        );
         if traced {
             crate::dns::trace::capture(async {
                 for step in trace {
                     crate::dns::trace::record(step);
                 }
-                router
-                    .connect_tcp_decision(session, decision, selected)
-                    .await
+                connect.await
             })
             .await
             .0
         } else {
-            router
-                .connect_tcp_decision(session, decision, selected)
-                .await
+            connect.await
         }
     }
 }
@@ -1015,7 +1051,7 @@ impl RoutingDispatcher {
             flows: DatagramRoutes::new(self.tun_config.udp_timeout),
             logged_route_actions: HashSet::new(),
             receive_wakeup: Arc::new(Notify::new()),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             pending_tun_send: None,
         }
     }
@@ -1036,8 +1072,14 @@ impl RoutingDispatcher {
         }
 
         let (decision, resolved_target) = self.prepare_tcp_route(&session).await?;
-        self.connect_tcp_decision(session, decision, resolved_target)
-            .await
+        self.connect_tcp_decision(
+            session,
+            decision,
+            resolved_target,
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            None,
+        )
+        .await
     }
 
     async fn prepare_tcp_route(
@@ -1067,6 +1109,8 @@ impl RoutingDispatcher {
         mut session: StreamSession,
         decision: RouteDecision,
         resolved_target: Option<ResolvedProxyGroupLeaf>,
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        bound_leaf: Option<Box<dyn crate::dispatch::HttpTcpPlan>>,
     ) -> Result<BoxStream, DispatchError> {
         let chain = resolved_target
             .as_ref()
@@ -1083,6 +1127,14 @@ impl RoutingDispatcher {
         let setup = async {
             let direct = decision.action == RuleAction::Direct
                 || resolved_target.as_ref().is_some_and(|target| target.direct);
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            if let Some(plan) = bound_leaf {
+                let result = plan.connect().await;
+                if let Some(target) = &resolved_target {
+                    target.report(&result);
+                }
+                return result;
+            }
             if direct
                 && self.tcp_concurrent
                 && let Some(addresses) = &decision.resolved_addresses
@@ -1247,11 +1299,11 @@ struct RoutedDatagramTransport {
     flows: DatagramRoutes,
     logged_route_actions: HashSet<LoggedRouteAction>,
     receive_wakeup: Arc<Notify>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pending_tun_send: Option<PendingRouteSend>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 enum PendingTunRoute {
     Managed {
         key: Destination,
@@ -1261,7 +1313,7 @@ enum PendingTunRoute {
     Cached((RouteTargetId, Option<Destination>)),
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 struct PendingRouteSend {
     route: PendingTunRoute,
     completion: crate::dispatch::TunSendToken,
@@ -1456,7 +1508,7 @@ impl RoutedDatagramTransport {
         self.router.diagnostics.is_some() && business(self.session.inbound)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn tun_send_removal_deferred(&self) -> bool {
         self.pending_tun_send
             .as_ref()
@@ -1464,7 +1516,7 @@ impl RoutedDatagramTransport {
     }
 
     async fn remove_managed(&mut self, key: &Destination) -> Result<(), DispatchError> {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if let Some(pending) = self.pending_tun_send.as_mut()
             && matches!(&pending.route, PendingTunRoute::Managed { key: sending, .. } if sending == key)
         {
@@ -1818,7 +1870,7 @@ impl RoutedDatagramTransport {
     async fn receive_managed(&mut self) -> Result<Datagram, DispatchError> {
         loop {
             self.clean_managed().await;
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             if self.tun_send_removal_deferred() {
                 // Yield to the TUN owner even under an unconstrained poll.
                 // It must drop IO before completing the deferred removal.
@@ -1885,7 +1937,7 @@ impl RoutedDatagramTransport {
                         flow.connection.failed(&error);
                     }
                     let _ = self.remove_managed(&key).await;
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_vendor = "apple")]
                     if self.tun_send_removal_deferred() {
                         return Err(DispatchError::NotAllowed);
                     }
@@ -1897,7 +1949,7 @@ impl RoutedDatagramTransport {
                     {
                         if flow.connection.cancelled() || flow.last_used.elapsed() >= idle_timeout {
                             let _ = self.remove_managed(key).await;
-                            #[cfg(target_os = "macos")]
+                            #[cfg(target_vendor = "apple")]
                             if self.tun_send_removal_deferred() {
                                 return Err(DispatchError::NotAllowed);
                             }
@@ -1910,7 +1962,7 @@ impl RoutedDatagramTransport {
                 }
                 Some(ManagedDatagramEvent::Shared(id, Err(error))) => {
                     self.fail_managed_shared(id, &error).await;
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_vendor = "apple")]
                     if self.tun_send_removal_deferred() {
                         return Err(error);
                     }
@@ -1932,7 +1984,7 @@ impl RoutedDatagramTransport {
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
         for key in expired {
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             if let Some(pending) = self.pending_tun_send.as_mut()
                 && matches!(&pending.route, PendingTunRoute::Cached(sending) if sending == &key)
             {
@@ -2189,7 +2241,7 @@ impl DatagramTransport for RoutedDatagramTransport {
         false
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn try_begin_tun_send(
         &mut self,
         datagram: Datagram,
@@ -2322,7 +2374,7 @@ impl DatagramTransport for RoutedDatagramTransport {
         Ok(operation)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     async fn finish_tun_send(
         &mut self,
         completion: crate::dispatch::TunSendToken,
@@ -2656,7 +2708,7 @@ mod tests {
 
     include!("numeric_host_sniff_tests.rs");
     include!("http_reuse_memory_tests.rs");
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     include!("dispatcher_tun_send_green_tests.rs");
 
     #[derive(Default)]

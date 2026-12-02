@@ -206,6 +206,13 @@ impl NetworkSources {
     pub(crate) fn epoch(&self) -> Arc<RwLock<u64>> {
         self.epoch.clone()
     }
+    #[cfg(target_os = "linux")]
+    pub(super) fn generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
+    }
     pub(crate) fn register(&self, root: &Arc<super::runtime::RuntimeDns>) {
         let mut roots = self
             .roots
@@ -238,13 +245,19 @@ impl NetworkSources {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(previous) = &state.host {
                 if update.generation < previous.generation {
-                    return Err(invalid("obsolete DNS network generation"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "obsolete DNS network generation",
+                    ));
                 }
                 if update.generation == previous.generation {
                     return if *previous == update {
                         Ok(())
                     } else {
-                        Err(invalid("conflicting DNS network generation"))
+                        Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "conflicting DNS network generation",
+                        ))
                     };
                 }
             }

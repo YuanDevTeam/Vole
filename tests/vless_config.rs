@@ -159,7 +159,6 @@ fn stream_transports_and_explicit_tls_policy_have_strict_public_fields() {
         json!({"network":"ws","ws-opts":{"path":"/vless","headers":{"Host":"localhost:443"},"max-early-data":64}}),
         json!({"network":"grpc","grpc-opts":{"grpc-service-name":"vless"}}),
         json!({"network":"http","http-opts":{"method":"POST","path":["/one","/two"]}}),
-        json!({"network":"h2","h2-opts":{"host":["localhost"],"path":"/vless"}}),
     ] {
         for tls in [false, true] {
             let mut fields = transport.clone();
@@ -181,7 +180,6 @@ fn stream_transports_and_explicit_tls_policy_have_strict_public_fields() {
         "ws-opts",
         "grpc-opts",
         "http-opts",
-        "h2-opts",
     ] {
         assert!(Config::parse_yaml(&document(json!({"tls":true,field:null}))).is_err());
     }
@@ -276,31 +274,72 @@ fn extended_ws_and_grpc_fields_are_scoped_and_bounded() {
 }
 
 #[test]
-fn h2_omitted_and_empty_options_use_the_reference_authority() {
-    use vole::config::{ProxyProtocol, StreamTransport, VlessTransport};
+fn legacy_h2_is_rejected_with_or_without_options() {
     for tls in [false, true] {
-        for options in [
-            json!({}),
-            json!({"h2-opts":{}}),
-            json!({"h2-opts":{"host":[],"path":""}}),
-        ] {
-            let mut fields = options;
-            fields["network"] = json!("h2");
-            fields["tls"] = json!(tls);
-            let config = Config::parse_yaml(&document(fields)).unwrap();
-            let ProxyProtocol::Vless(node) = &config.proxies[0].protocol else {
-                unreachable!()
-            };
-            let VlessTransport::Stream(StreamTransport::H2 { uris }) = &node.transport else {
-                unreachable!()
-            };
-            assert_eq!(
-                uris,
-                &[format!(
-                    "{}://www.example.com/",
-                    if tls { "https" } else { "http" }
-                )]
+        let fields = json!({"network":"h2","tls":tls});
+        let error = Config::parse_yaml(&document(fields.clone())).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("VLESS network h2 is unsupported")
+        );
+        for options in [json!({}), json!({"host":["cover.invalid"],"path":"/vless"})] {
+            let mut fields = fields.clone();
+            fields["h2-opts"] = options;
+            let error = Config::parse_yaml(&document(fields)).unwrap_err();
+            assert!(
+                error.to_string().contains("unknown field `h2-opts`"),
+                "{error}"
             );
         }
+    }
+}
+
+#[test]
+fn websocket_early_data_uses_the_standard_header_after_query_normalization() {
+    use vole::config::{ProxyProtocol, StreamTransport, VlessTransport};
+    for (options, path, maximum) in [
+        (json!({"path":"/edge","max-early-data":64}), "/edge", 64),
+        (
+            json!({"path":"/edge","max-early-data":64,"early-data-header-name":"sEc-WeBsOcKeT-pRoToCoL"}),
+            "/edge",
+            64,
+        ),
+        (
+            json!({"path":"/edge?keep=yes&ed=4096","max-early-data":1,"early-data-header-name":"X-Explicit-Unused"}),
+            "/edge?keep=yes",
+            4096,
+        ),
+    ] {
+        let config =
+            Config::parse_yaml(&document(json!({"network":"ws","ws-opts":options}))).unwrap();
+        let ProxyProtocol::Vless(node) = &config.proxies[0].protocol else {
+            unreachable!()
+        };
+        let VlessTransport::Stream(StreamTransport::WebSocket {
+            uri,
+            max_early_data,
+            early_data_header_name,
+            ..
+        }) = &node.transport
+        else {
+            unreachable!()
+        };
+        assert_eq!(uri, &format!("ws://example.com:443{path}"));
+        assert_eq!(*max_early_data, maximum);
+        assert!(early_data_header_name.eq_ignore_ascii_case("Sec-WebSocket-Protocol"));
+    }
+    for header in ["X-Interop-Early-Data", ""] {
+        let error = Config::parse_yaml(&document(json!({
+            "network":"ws",
+            "ws-opts":{"path":"/edge/","max-early-data":256,"early-data-header-name":header},
+        })))
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("VLESS WebSocket early data requires Sec-WebSocket-Protocol"),
+            "{error}"
+        );
     }
 }

@@ -1,6 +1,7 @@
 //! CLI adapter: arguments -> Invoke request -> output and exit status.
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     io::{self, Write},
     path::PathBuf,
@@ -28,8 +29,38 @@ struct Options {
     external_controller_unix: Option<Zeroizing<String>>,
     external_controller_routing_mark: Option<i64>,
     secret: Option<Zeroizing<String>>,
-    http_config_file: Option<PathBuf>,
+    http_config_files: Vec<PathBuf>,
+    http_parameter_overrides: BTreeMap<usize, BTreeMap<String, Value>>,
+    http_plugins_file: Option<PathBuf>,
+    http_settings: HttpOptions,
     http_ca_file: Option<PathBuf>,
+    dns_network_file: Option<PathBuf>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct HttpOptions {
+    mitm_enabled: Option<bool>,
+    exclude_domains: Vec<String>,
+    rewrite_enabled: Option<bool>,
+    allow_intercept_only: Option<bool>,
+}
+impl HttpOptions {
+    fn into_context(self) -> Option<Value> {
+        let mut context = serde_json::Map::new();
+        for (key, value) in [
+            ("mitmEnabled", self.mitm_enabled),
+            ("rewriteEnabled", self.rewrite_enabled),
+            ("allowInterceptOnly", self.allow_intercept_only),
+        ] {
+            if let Some(value) = value {
+                context.insert(key.into(), Value::Bool(value));
+            }
+        }
+        if !self.exclude_domains.is_empty() {
+            context.insert("excludeDomains".into(), json!(self.exclude_domains));
+        }
+        (!context.is_empty()).then_some(Value::Object(context))
+    }
 }
 
 impl std::fmt::Debug for Options {
@@ -57,8 +88,12 @@ impl Options {
         let mut external_controller_unix = None;
         let mut external_controller_routing_mark = None;
         let mut secret = None;
-        let mut http_config_file = None;
+        let mut http_config_files = Vec::new();
+        let mut http_parameter_overrides = BTreeMap::new();
+        let mut http_plugins_file = None;
+        let mut http_settings = HttpOptions::default();
         let mut http_ca_file = None;
+        let mut dns_network_file = None;
         while let Some(argument) = arguments.next() {
             let Some((flag, inline)) = flag_parts(&argument)? else {
                 // Like Go flag, a positional argument or -- ends parsing.
@@ -79,8 +114,12 @@ impl Options {
                         external_controller_unix,
                         external_controller_routing_mark,
                         secret,
-                        http_config_file,
+                        http_config_files,
+                        http_parameter_overrides,
+                        http_plugins_file,
+                        http_settings,
                         http_ca_file,
+                        dns_network_file,
                     });
                 }
                 b"v" | b"t" => {
@@ -127,6 +166,40 @@ impl Options {
                     }
                     drop(Zeroizing::new(argument.into_encoded_bytes()));
                 }
+                b"http-mitm" | b"http-rewrite" | b"http-intercept-only" => {
+                    let value = Some(inline.map_or(Ok(true), parse_bool)?);
+                    match flag {
+                        b"http-mitm" => http_settings.mitm_enabled = value,
+                        b"http-rewrite" => http_settings.rewrite_enabled = value,
+                        _ => http_settings.allow_intercept_only = value,
+                    }
+                }
+                b"http-mitm-exclude" => {
+                    let value = inline
+                        .map(OsStr::to_owned)
+                        .or_else(|| arguments.next())
+                        .ok_or(CliError::argument("missing value for -http-mitm-exclude"))?;
+                    http_settings.exclude_domains.push(
+                        value
+                            .into_string()
+                            .map_err(|_| CliError::argument("-http-mitm-exclude requires UTF-8"))?,
+                    );
+                }
+                b"http-param" => {
+                    let value = inline
+                        .map(OsStr::to_owned)
+                        .or_else(|| arguments.next())
+                        .ok_or(CliError::argument("missing value for -http-param"))?;
+                    let (index, key, value) = parse_http_parameter(&value)?;
+                    if http_parameter_overrides
+                        .entry(index)
+                        .or_insert_with(BTreeMap::new)
+                        .insert(key, value)
+                        .is_some()
+                    {
+                        return Err(CliError::argument("duplicate -http-param for a plugin"));
+                    }
+                }
                 b"http-config" | b"http-ca" => {
                     let value = inline
                         .map(OsStr::to_owned)
@@ -139,8 +212,24 @@ impl Options {
                     if flag == b"http-ca" {
                         http_ca_file = Some(PathBuf::from(value));
                     } else {
-                        http_config_file = Some(PathBuf::from(value));
+                        http_config_files.push(PathBuf::from(value));
                     }
+                }
+                b"http-plugins-file" => {
+                    let value = inline
+                        .map(OsStr::to_owned)
+                        .or_else(|| arguments.next())
+                        .ok_or(CliError::argument("missing value for -http-plugins-file"))?;
+                    if http_plugins_file.replace(PathBuf::from(value)).is_some() {
+                        return Err(CliError::argument("duplicate -http-plugins-file"));
+                    }
+                }
+                b"dns-network" => {
+                    let value = inline
+                        .map(OsStr::to_owned)
+                        .or_else(|| arguments.next())
+                        .ok_or(CliError::argument("missing value for -dns-network"))?;
+                    dns_network_file = Some(PathBuf::from(value));
                 }
                 b"d" | b"f" => {
                     let value = inline
@@ -160,6 +249,15 @@ impl Options {
                 _ => return Err(CliError::argument("unknown option")),
             }
         }
+        if http_plugins_file.is_some()
+            && (!http_config_files.is_empty()
+                || !http_parameter_overrides.is_empty()
+                || http_settings != HttpOptions::default())
+        {
+            return Err(CliError::argument(
+                "-http-plugins-file conflicts with raw plugin and HTTP settings options",
+            ));
+        }
         Ok(Self {
             mode: if version {
                 Mode::Version
@@ -177,10 +275,34 @@ impl Options {
             external_controller_unix,
             external_controller_routing_mark,
             secret,
-            http_config_file,
+            http_config_files,
+            http_parameter_overrides,
+            http_plugins_file,
+            http_settings,
             http_ca_file,
+            dns_network_file,
         })
     }
+}
+
+fn parse_http_parameter(value: &OsStr) -> Result<(usize, String, Value), CliError> {
+    let invalid = || CliError::argument("-http-param requires index:key=JSON-scalar");
+    let text = value.to_str().ok_or_else(invalid)?;
+    let (index, assignment) = text.split_once(':').ok_or_else(invalid)?;
+    let index = index
+        .parse::<usize>()
+        .ok()
+        .and_then(|index| index.checked_sub(1))
+        .ok_or_else(invalid)?;
+    let (key, text) = assignment.split_once('=').ok_or_else(invalid)?;
+    if key.is_empty() || text.len() > 6 * 2048 + 2 {
+        return Err(invalid());
+    }
+    let value: Value = serde_json::from_str(text).map_err(|_| invalid())?;
+    if !value.is_boolean() && !value.is_string() && !value.is_i64() {
+        return Err(invalid());
+    }
+    Ok((index, key.to_owned(), value))
 }
 
 type ParsedFlag<'a> = (&'a [u8], Option<&'a OsStr>);
@@ -333,12 +455,31 @@ fn request(options: Options) -> Value {
     if let Some(mark) = options.external_controller_routing_mark {
         payload["externalControllerRoutingMark"] = Value::from(mark);
     }
-    if let Some(path) = options.http_config_file {
-        payload["httpConfigPath"] =
+    if !options.http_config_files.is_empty() {
+        let paths: Vec<_> = options
+            .http_config_files
+            .into_iter()
+            .map(InvokePath::from)
+            .collect();
+        payload["httpConfigPaths"] =
+            serde_json::to_value(paths).expect("native path serialization");
+    }
+    if let Some(context) = options.http_settings.into_context() {
+        payload["httpContext"] = context;
+    }
+    if !options.http_parameter_overrides.is_empty() {
+        payload["httpParameterOverrides"] = json!(options.http_parameter_overrides);
+    }
+    if let Some(path) = options.http_plugins_file {
+        payload["httpPluginsPath"] =
             serde_json::to_value(InvokePath::from(path)).expect("native path serialization");
     }
     if let Some(path) = options.http_ca_file {
         payload["httpCaPath"] =
+            serde_json::to_value(InvokePath::from(path)).expect("native path serialization");
+    }
+    if let Some(path) = options.dns_network_file {
+        payload["dnsNetworkPath"] =
             serde_json::to_value(InvokePath::from(path)).expect("native path serialization");
     }
     let mut request = json!({"method":"foreground"});
@@ -411,6 +552,24 @@ mod tests {
         Options::parse(args.iter().map(OsString::from), None, None)
     }
     #[test]
+    fn managed_http_file_is_passed_as_path_and_conflicts_with_raw_flags() {
+        let options = parse(&[
+            "-t",
+            "-http-plugins-file",
+            "private.json",
+            "-http-ca",
+            "ca.json",
+        ])
+        .unwrap();
+        let request = request(options);
+        assert_eq!(request["payload"]["httpPluginsPath"], "private.json");
+        assert_eq!(request["payload"]["httpCaPath"], "ca.json");
+        for extra in ["-http-config=raw.yaml", "-http-param=1:tag=1", "-http-mitm"] {
+            assert!(parse(&["-http-plugins-file=private.json", extra]).is_err());
+        }
+        assert!(parse(&["-http-plugins-file=one", "-http-plugins-file=two"]).is_err());
+    }
+    #[test]
     fn controller_mark_flag_uses_go_integer_syntax_and_numeric_invoke_metadata() {
         for (input, expected) in [
             ("42", 42),
@@ -453,6 +612,25 @@ mod tests {
         let value = request(options);
         assert_eq!(value["payload"]["externalControllerUnix"], "/run/vole.sock");
         assert!(Options::parse(["-ext-ctl-unix".into()], None, None).is_err());
+    }
+
+    #[test]
+    fn dns_network_flag_transports_the_file_path_only_for_run_and_validate() {
+        for arguments in [
+            vec!["-dns-network", "state/dns.json"],
+            vec!["-t", "--dns-network=state/dns.json"],
+        ] {
+            let value = request(parse(&arguments).unwrap());
+            assert_eq!(value["payload"]["dnsNetworkPath"], "state/dns.json");
+        }
+        for action in ["-h", "-v"] {
+            assert!(
+                request(parse(&["-dns-network=missing", action]).unwrap())["payload"]
+                    .get("dnsNetworkPath")
+                    .is_none()
+            );
+        }
+        assert!(parse(&["-dns-network"]).is_err());
     }
 
     #[test]
@@ -592,15 +770,21 @@ mod tests {
     }
 
     #[test]
-    fn http_addendum_option_only_transports_an_explicit_native_path() {
+    fn http_options_transport_ordered_native_paths_and_local_settings() {
         for option in ["-http-config=extra.yaml", "--http-config=extra.yaml"] {
             let value = request(parse(&[option, "-t"]).unwrap());
-            assert_eq!(value["payload"]["httpConfigPath"], "extra.yaml");
+            assert_eq!(value["payload"]["httpConfigPaths"], json!(["extra.yaml"]));
         }
         let value = request(
             parse(&[
                 "-http-config",
                 "extra.yaml",
+                "-http-config=other.yaml",
+                "-http-mitm",
+                "-http-mitm-exclude",
+                "*.private.example",
+                "-http-rewrite=false",
+                "-http-intercept-only",
                 "-http-ca",
                 "private.json",
                 "-t",
@@ -608,6 +792,18 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(value["payload"]["httpCaPath"], "private.json");
+        assert_eq!(
+            value["payload"]["httpConfigPaths"],
+            json!(["extra.yaml", "other.yaml"])
+        );
+        assert_eq!(
+            value["payload"]["httpContext"],
+            json!({
+                "mitmEnabled": true, "excludeDomains": ["*.private.example"],
+                "rewriteEnabled": false, "allowInterceptOnly": true
+            })
+        );
+        assert!(parse(&["-http-js=false", "-t"]).is_err());
         assert_eq!(
             request(parse(&["-http-config", "extra.yaml", "-v"]).unwrap()),
             json!({"method":"version","payload":{}})

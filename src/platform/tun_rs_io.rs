@@ -7,7 +7,7 @@ use crate::{
     http_processing::diagnostics::{Counter, increment},
 };
 
-use super::{TUN_PACKET_BATCH_SIZE, TunFd};
+use super::{TUN_INGRESS_PACKET_BATCH_SIZE, TUN_PACKET_BATCH_SIZE, TunFd};
 
 #[cfg(all(test, target_os = "linux"))]
 use tests::Device;
@@ -235,7 +235,7 @@ impl TunRsIo {
         packets: &mut [Vec<u8>],
         outcomes: &mut Vec<Result<IpVersion>>,
     ) -> Result<()> {
-        debug_assert!(!packets.is_empty() && packets.len() <= TUN_PACKET_BATCH_SIZE);
+        debug_assert!(!packets.is_empty() && packets.len() <= TUN_INGRESS_PACKET_BATCH_SIZE);
         outcomes.clear();
         while outcomes.len() < packets.len() {
             let mut ready = self.device.readable().await?;
@@ -268,19 +268,32 @@ impl TunRsIo {
     /// Writes independent packets while sharing a readiness observation.
     /// Outcomes are recorded immediately, including local invalid-packet
     /// drops, so failure or cancellation never hides an accepted prefix.
+    #[cfg(any(not(target_os = "android"), test))]
     pub(crate) async fn write_packets(
         &self,
         packets: &[&[u8]],
         outcomes: &mut Vec<Result<IpVersion>>,
     ) -> Result<()> {
+        self.write_packets_with_completion(packets, outcomes, |_| {})
+            .await
+    }
+
+    /// Reports each completed index before processing any remaining packet.
+    pub(crate) async fn write_packets_with_completion(
+        &self,
+        packets: &[&[u8]],
+        outcomes: &mut Vec<Result<IpVersion>>,
+        mut complete: impl FnMut(usize) + Send,
+    ) -> Result<()> {
         debug_assert!(!packets.is_empty() && packets.len() <= TUN_PACKET_BATCH_SIZE);
         outcomes.clear();
         let mut readiness = None;
-        for packet in packets {
+        for (index, packet) in packets.iter().enumerate() {
             let version = match validate_write_packet(packet, self.mtu) {
                 Ok(version) => version,
                 Err(error) => {
                     outcomes.push(Err(error));
+                    complete(index);
                     continue;
                 }
             };
@@ -317,6 +330,7 @@ impl TunRsIo {
             }
             increment(Counter::TunWriteBatchAcceptedPackets);
             outcomes.push(Ok(version));
+            complete(index);
         }
         Ok(())
     }
@@ -848,15 +862,19 @@ mod tests {
         let mut received = [0_u8; 64];
         peer.recv(&mut received).unwrap();
         let mut outcomes = Vec::new();
+        let mut completed = Vec::new();
         assert!(
             tokio::time::timeout(
                 std::time::Duration::from_millis(10),
-                io.write_packets(&[&IPV4, &IPV6], &mut outcomes),
+                io.write_packets_with_completion(&[&IPV4, &IPV6], &mut outcomes, |index| {
+                    completed.push(index);
+                }),
             )
             .await
             .is_err()
         );
         assert_eq!(outcomes.len(), 1);
+        assert_eq!(completed, [0]);
         assert_eq!(outcomes[0].as_ref().unwrap(), &IpVersion::V4);
         // One original frame was removed, and the first batch packet replaced
         // it. Cancelling the pending second packet leaves exactly this count.

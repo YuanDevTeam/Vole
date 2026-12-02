@@ -130,15 +130,10 @@ async fn handshake(
         return Ok(stream);
     }
 }
-#[async_trait]
-impl OutboundConnector for HttpOutbound {
-    #[cfg(feature = "inbound-http")]
-    fn permits_http_tcp_reuse(&self) -> bool {
-        self.http_reuse_security_static && self.upstream.permits_static_http_reuse(&self.server)
-    }
-
-    async fn connect_stream(
+impl HttpOutbound {
+    async fn establish_tcp(
         &self,
+        upstream: &UpstreamPath,
         session: StreamSession,
         context: &EstablishContext,
     ) -> Result<ConnectedStream, DispatchError> {
@@ -146,8 +141,7 @@ impl OutboundConnector for HttpOutbound {
             return Err(DispatchError::TimedOut);
         }
         let target = session.destination.clone();
-        let raw = self
-            .upstream
+        let raw = upstream
             .connect_server(session, &self.server, context)
             .await?;
         let io = match &self.tls {
@@ -169,6 +163,45 @@ impl OutboundConnector for HttpOutbound {
             effective_peer: target,
         })
     }
+}
+
+#[async_trait]
+impl OutboundConnector for HttpOutbound {
+    #[cfg(feature = "inbound-http")]
+    fn permits_http_tcp_reuse(&self) -> bool {
+        self.http_reuse_security_static && self.upstream.permits_static_http_reuse(&self.server)
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn prepare_bound_http_tcp(
+        self: std::sync::Arc<Self>,
+        session: StreamSession,
+        context: EstablishContext,
+    ) -> Option<Box<dyn crate::dispatch::HttpTcpPlan>> {
+        use crate::{dispatch::HttpTcpReuseKey, outbound::connector::BoundHttpTcpPlan};
+
+        if session.inbound != crate::session::InboundKind::Tun || !self.http_reuse_security_static {
+            return None;
+        }
+        let (upstream, binding) = self.upstream.bind_for_http_reuse(&self.server)?;
+        Some(Box::new(BoundHttpTcpPlan::new(
+            HttpTcpReuseKey::new(binding),
+            move || async move {
+                self.establish_tcp(&upstream, session, &context)
+                    .await
+                    .map(|connected| connected.io)
+            },
+        )))
+    }
+
+    async fn connect_stream(
+        &self,
+        session: StreamSession,
+        context: &EstablishContext,
+    ) -> Result<ConnectedStream, DispatchError> {
+        self.establish_tcp(&self.upstream, session, context).await
+    }
+
     async fn open_datagram(
         &self,
         _: DatagramRequest,

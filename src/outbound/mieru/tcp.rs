@@ -244,6 +244,8 @@ impl AsyncWrite for CountedIo {
     }
 }
 pub(super) struct Carrier {
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    bound_http: Option<Arc<(std::net::SocketAddr, u32)>>,
     shared: Arc<Shared>,
     pub writer: mpsc::Sender<WriterCommand>,
     pub bytes: Arc<Semaphore>,
@@ -264,6 +266,46 @@ impl Drop for Reservation {
         self.0.shared.release();
     }
 }
+pub(super) enum CarrierPath {
+    Configured,
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    BoundHttp {
+        upstream: UpstreamPath,
+        binding: Arc<(std::net::SocketAddr, u32)>,
+    },
+}
+
+impl CarrierPath {
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    pub(super) fn binding(&self) -> Option<&Arc<(std::net::SocketAddr, u32)>> {
+        match self {
+            Self::Configured => None,
+            Self::BoundHttp { binding, .. } => Some(binding),
+        }
+    }
+
+    fn matches(&self, _carrier: &Carrier) -> bool {
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        {
+            match (self.binding(), _carrier.bound_http.as_ref()) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+        }
+        #[cfg(not(all(target_vendor = "apple", feature = "inbound-http", feature = "tun")))]
+        true
+    }
+
+    fn upstream<'a>(&'a self, configured: &'a UpstreamPath) -> &'a UpstreamPath {
+        match self {
+            Self::Configured => configured,
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            Self::BoundHttp { upstream, .. } => upstream,
+        }
+    }
+}
+
 struct Factory {
     config: MieruOutboundConfig,
     upstream: UpstreamPath,
@@ -283,6 +325,8 @@ pub(super) struct Client {
     capacity: usize,
     factor: usize,
     idle: Duration,
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    bound_http: Mutex<Option<Arc<(std::net::SocketAddr, u32)>>>,
 }
 impl Client {
     pub fn new(
@@ -322,6 +366,8 @@ impl Client {
             capacity,
             factor,
             idle,
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            bound_http: Mutex::default(),
         })
     }
     /// The factory owns immutable credentials and compiled traffic policy.
@@ -345,6 +391,48 @@ impl Client {
         }
     }
 
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    pub(super) fn prepare_bound_http(&self, session: &StreamSession) -> Option<CarrierPath> {
+        use crate::{config::MieruHandshake, session::InboundKind};
+
+        let config = &self.factory.config;
+        let carrier_eligible = match config.transport {
+            // Encoding remains owned by this immutable factory on each
+            // carrier, so it does not weaken the bound route proof.
+            MieruTransport::Udp => true,
+            MieruTransport::Tcp => {
+                config.traffic_pattern.is_some() && self.factory.pattern.delays_tcp_control_frames()
+            }
+        };
+        if session.inbound != InboundKind::Tun
+            || config.port == 0
+            || config.port != config.port_end
+            || !carrier_eligible
+            || config.multiplexing != MieruMultiplexing::Low
+            || config.handshake_mode != MieruHandshake::Standard
+            || self.cancel.is_cancelled()
+        {
+            return None;
+        }
+        let server = server_destination(&config.address, config.port).ok()?;
+        // Hold the lookup and epoch update together. A failed lookup revokes
+        // the old proof even if the interface later regains the same index.
+        let mut generation = self.bound_http.lock().unwrap();
+        let Some((upstream, address)) = self.factory.upstream.bind_for_http_reuse(&server) else {
+            *generation = None;
+            return None;
+        };
+        let binding = match generation.as_ref() {
+            Some(current) if **current == address => current.clone(),
+            _ => {
+                let binding = Arc::new(address);
+                *generation = Some(binding.clone());
+                binding
+            }
+        };
+        Some(CarrierPath::BoundHttp { upstream, binding })
+    }
+
     pub(super) fn queues_datagrams(&self) -> bool {
         self.factory.config.transport == MieruTransport::Udp
     }
@@ -358,9 +446,18 @@ impl Client {
         }
         Ok(self.tasks.spawn(observation::task(future)))
     }
+    #[cfg(test)]
     fn reserve_reusable(
         &self,
         business: Business,
+        choose: impl FnOnce(usize) -> usize,
+    ) -> io::Result<Option<Reservation>> {
+        self.reserve_on(business, &CarrierPath::Configured, choose)
+    }
+    fn reserve_on(
+        &self,
+        business: Business,
+        path: &CarrierPath,
         choose: impl FnOnce(usize) -> usize,
     ) -> io::Result<Option<Reservation>> {
         let _admission = self.admission.lock().unwrap();
@@ -380,7 +477,8 @@ impl Client {
                 carrier.shared.clean();
                 let active = idle_only && carrier.shared.count() != 0;
                 let schedule = carrier.shared.schedule.lock().unwrap();
-                carrier.shared.business == pool
+                path.matches(carrier)
+                    && carrier.shared.business == pool
                     && !schedule.closed
                     && schedule.disabled.is_none()
                     && !active
@@ -434,6 +532,36 @@ impl Client {
         datagram_receive_budget: Option<u16>,
         context: &EstablishContext,
     ) -> io::Result<RawStream> {
+        self.open_on(
+            session,
+            business,
+            datagram_receive_budget,
+            context,
+            CarrierPath::Configured,
+        )
+        .await
+    }
+
+    pub(super) async fn open_on(
+        &self,
+        session: StreamSession,
+        business: Business,
+        datagram_receive_budget: Option<u16>,
+        context: &EstablishContext,
+        path: CarrierPath,
+    ) -> io::Result<RawStream> {
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        if let Some(binding) = path.binding() {
+            if business != Business::TcpConnect
+                || !self.prepare_bound_http(&session).is_some_and(|current| {
+                    current
+                        .binding()
+                        .is_some_and(|key| Arc::ptr_eq(key, binding))
+                })
+            {
+                return Err(closed());
+            }
+        }
         // TCP UDP-associate readers need one bounded packet envelope, not a
         // full TCP stream window per destination. Physical UDP retains its
         // existing capacity for reliable windows and reordered data.
@@ -453,10 +581,10 @@ impl Client {
         let operation = async {
             let _waiter = observation::track(ResourceKind::Waiter);
             let reusable =
-                self.reserve_reusable(business, |weight| rand::random_range(0..=weight))?;
+                self.reserve_on(business, &path, |weight| rand::random_range(0..=weight))?;
             let reservation = match reusable {
                 Some(reservation) => reservation,
-                None => self.create(session, business, context).await?,
+                None => self.create_on(session, business, context, path).await?,
             };
             let carrier = reservation.0.clone();
             let state = {
@@ -487,11 +615,22 @@ impl Client {
         };
         tokio::select! {biased;()=self.cancel.cancelled()=>Err(closed()),result=timeout_at(context.deadline(),operation)=>result.map_err(|_|io::ErrorKind::TimedOut)?}
     }
+    #[cfg(test)]
     async fn create(
         &self,
         session: StreamSession,
         business: Business,
         context: &EstablishContext,
+    ) -> io::Result<Reservation> {
+        self.create_on(session, business, context, CarrierPath::Configured)
+            .await
+    }
+    async fn create_on(
+        &self,
+        session: StreamSession,
+        business: Business,
+        context: &EstablishContext,
+        path: CarrierPath,
     ) -> io::Result<Reservation> {
         let (control, control_frames) = mpsc::channel(1);
         let shared = Arc::new(Shared {
@@ -526,6 +665,8 @@ impl Client {
             self.capacity
         };
         let carrier = Arc::new(Carrier {
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            bound_http: path.binding().cloned(),
             shared: shared.clone(),
             writer,
             bytes: Arc::new(Semaphore::new(send_capacity)),
@@ -543,6 +684,7 @@ impl Client {
         let mut setup = SetupCancel(Some(shared.cancel.clone()));
         self.spawn(Box::pin(drive(
             factory,
+            path,
             session,
             context,
             shared,
@@ -643,6 +785,7 @@ pub(super) fn now() -> io::Result<u64> {
 #[allow(clippy::too_many_arguments)]
 async fn drive(
     factory: Arc<Factory>,
+    path: CarrierPath,
     session: StreamSession,
     context: EstablishContext,
     shared: Arc<Shared>,
@@ -656,7 +799,7 @@ async fn drive(
     if factory.config.transport == MieruTransport::Udp {
         super::udp::drive(
             &factory.config,
-            &factory.upstream,
+            path.upstream(&factory.upstream),
             &factory.pattern,
             session,
             context,
@@ -681,11 +824,17 @@ async fn drive(
         );
         let port = rand::random_range(factory.config.port..=factory.config.port_end);
         let server = server_destination(&factory.config.address, port)?;
-        let upstream = factory.upstream.for_server(&server, true);
+        let upstream = path.upstream(&factory.upstream).for_server(&server, true);
         let io = upstream
             .connect_server(session, &server, &context)
             .await
             .map_err(|_| closed())?;
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        if let Some(binding) = path.binding()
+            && io.effective_peer != crate::session::Destination::Ip(binding.0)
+        {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
         let key = Arc::new(crypto::derive_key(
             &factory.config.username,
             &factory.config.password,
@@ -1133,6 +1282,12 @@ mod tests {
                     shared.sessions.lock().unwrap().insert(1, state.clone());
                     let (writer, receiver) = mpsc::channel(WRITER_COMMANDS);
                     let carrier = Arc::new(Carrier {
+                        #[cfg(all(
+                            target_vendor = "apple",
+                            feature = "inbound-http",
+                            feature = "tun"
+                        ))]
+                        bound_http: None,
                         shared: shared.clone(),
                         writer,
                         bytes: Arc::new(Semaphore::new(1024)),

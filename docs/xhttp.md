@@ -55,6 +55,8 @@ h2mux 接收信用为每流 128 KiB、每连接 1 MiB，帧上限 16 KiB。共�
 
 无 Encryption、无显式下载、无 padding 且 `only-tcp: false` 的 VLESS h2mux／yamux，H3 PacketUp 的 body/auto 上传可持有两个有序响应槽。仅使用一个最多 128 KiB 的正文工作区，真实发送 FIN 和最后正文引用释放后才复用。两个槽满时暂停，按顺序收到 200 及读完最多 16 KiB 的响应体后确认连续前缀。错误取消未完成的上传，Stop 等待所有者退出。
 
+macOS、iOS、tvOS 的 TUN XUDP 通过直连 VLESS 节点的 H3 PacketUp body/auto 上传时，也可使用两个有序响应槽。此路径要求无 VLESS Encryption、sing-mux、独立下载腿或显式复用设置，沿用单个最多 48 KiB 的正文工作区和 10 ms 默认聚合间隔。显式间隔照常生效，原物理载体池和 QUIC 发送预算保持。
+
 合格 h2mux 的发送留存从 64 KiB 起，在同一物理连接成功写入并 flush 首个 mux UDP 请求的元数据后升至 256 KiB。合格 yamux 固定为 128 KiB。预算资格在工厂发布前固定，不同资格使用独立池。
 
 合格 Smux v1（同样无 Encryption、无显式下载、enabled、无 padding、only-tcp=false）
@@ -70,7 +72,9 @@ H1 编码保留正文 backing，不将整批正文再次拼入头部写缓冲；
 H1 请求命令队列以指针槽持有完整请求，避免底层分块队列为空槽预留整个请求对象；
 逻辑队列容量、请求顺序、正文共享及取消/Stop 所有权保持不变。
 
-省略或留空间隔时，普通路径的部分批次使用 10 ms 聚合；上述共享 H3 双响应路径使用 2 ms。
+省略或留空间隔时，普通路径的部分批次使用 10 ms 聚合，上述共享 H3 双响应路径使用 2 ms。
+Linux 或 Apple TUN 建立的 H2Mux 会话取得实际 VLESS H3 PacketUp Body 载体的 capture 且未启用 Brutal 时，
+部分批次使用 1 ms。该载体资格要求无独立下载腿、VLESS Encryption、padding 和 only-tcp。
 达到对应批次上限后立即提交，正文仍只使用一个有界工作区。
 显式配置的间隔与范围保持原值，满批仍遵守该间隔。
 未满批次及显式间隔以 POST 发起时间计时，前次交换和空闲时间计入间隔。
@@ -99,7 +103,7 @@ H1 请求命令队列以指针槽持有完整请求，避免底层分块队列�
 仅 VLESS packet-up 且存在显式 download-settings、上传和下载均为 H2 与静态普通 TLS、JLS 或 REALITY 时，可按每腿的字面 IP、固定直接上游和固定物理出口证明共享活动连接，每条最多 4 个逻辑租约。上传与显式下载腿各有独立池，不跨节点或资源代复用；单腿、stream-one/stream-up、明文和其它版本组合保持原路径。
 REALITY 的公钥、short ID、SNI、指纹与混合密钥交换选项固定于各腿节点；新物理连接仍执行原生 REALITY 认证，不跨两腿或身份复用握手材料。
 实际租约同时受对端 HTTP/2 并发 stream 额度约束；收到 GOAWAY 后新逻辑请求另建物理连接，现有流继续排空，不重放已发送正文。
-域名、动态组/代理上游、文件客户端证书、动态 ECH、ShadowTLS、opaque protect、DNS/source/interface binding、自动出口发现、非 dual IP-version、非 macOS 的 `mptcp: true` 和 Windows adapter binding 保持原独立路径；请求 TCP-control 的逻辑建链也独立。它们仍受支持，不增加配置拒绝。
+域名、动态组/代理上游、文件客户端证书、动态 ECH、ShadowTLS、opaque protect、DNS/source/interface binding、自动出口发现、非 dual IP-version、非 Apple 平台的 `mptcp: true` 和 Windows adapter binding 保持原独立路径；请求 TCP-control 的逻辑建链也独立。它们仍受支持，不增加配置拒绝。
 每次逻辑租约保留原路径预检：LazyDirect 使用字面端点 resolver，预解析 Direct 保留其端点而不新增 resolver 依赖，两者均保留 deadline/cancellation/地址族/IP4P 检查；Dialer 停机、节点 Stop、物理连接退役及原建链期限也覆盖等待池创建与命中活动连接的路径。mark、TFO、TLS 参数、HTTP 请求模板及队列预算保持原腿配置，不通过新默认 Dialer 重拨。
 最后一个租约释放后立即移出候选池，并进入既有的有界传输收尾流程，不保留空闲候选。
 这限制了并行连接的重复开销，不是全节点业务准入额度。
@@ -172,10 +176,15 @@ VLESS 的 PacketUp XHTTP、无 VLESS Encryption 且无 sing-mux padding 时，h2
 每个逻辑写端以固定确认状态合并进度，每次物理 flush 前至多登记一次；不按 DATA 分配
 oneshot，也不增加 payload 队列。显式 flush、元数据与首 UDP 帧仍等待真实底层 flush；
 后续 UDP 尾帧无需额外 write 即可推进。其它 h2mux 和普通 gRPC/legacy H2/CONNECT 保持原行为。
+Linux TUN UDP 使用实际建立的 VLESS H3 PacketUp Body h2mux 载体时，可复用容量不超过默认 TUN MTU
+（1500 字节）的已发送帧缓冲。此范围要求无独立下载腿、VLESS Encryption、padding、only-tcp 和 Brutal。
+较大的帧照常发送并释放缓冲。
+每条流仍只有一个待写帧，部分写入偏移、首帧实际 flush 和取消语义保持。
 该私有路径在底层实际写出字节、但强 flush 尚待完成时，主动再调度一次已有的 H2 驱动，
 使已排队 DATA 继续填充同一有界 PacketUp 批次。没有新写入进度便不重复唤醒，
 也不提前完成 flush 确认；显式 flush、FIN 与 Stop 仍遵守原屏障。
 私有 h2mux 在 codec 排空且底层 flush 挂起时保留当时的确认水位。旧前缀确认与后续 DATA 分别等待各自的实际 flush。有显式或强确认等待时，额外实际写入达到 128 KiB 后暂停，直到底层通知可推进。
+刷新已接纳的前缀时保留正在等待额度的下一次写入。部分写入返回时交还未接纳尾部的额度，关闭上传时撤回尚未满足的额度请求。
 h2mux 和 yamux 关闭上传后保留读取与租约，允许对端继续发送尾部；h2mux 的上传
 数据须到达上游 IO 的 flush 边界再发送 END_STREAM。节点 Stop 或 Drop 可取消待写，
 不承诺异常终止交付。
@@ -183,6 +192,12 @@ h2mux 和 yamux 关闭上传后保留读取与租约，允许对端继续发送�
 yamux 的内部资源边界是单物理连接累计分配 64 个流后退役；旧流继续，新请求另建连接，空闲即回收。该边界避免逻辑取消与库内 reset 回收不同步时误关兄弟流，不是全节点额度，详见 [资源策略](runtime-resource-policy.md)。
 
 业务 HTTP 可在完整内层静态身份有效且包装器仍存活时保留已建立的 mux 逻辑 TCP，继续持有原 lease。空闲 HTTP 缓存仍属于活动流，可能延后 Brutal／yamux 退役等待；原期限、单会话限制和 Stop 屏障保持，详见 [HTTP 处理](http-processing.md)。
+
+Apple TUN 的单连接 h2mux 可复用已有载体上的同源业务 HTTP 逻辑 TCP。此路径要求普通
+VLESS/TCP/TLS、固定 TLS 身份、直连字面 IPv4、显式物理接口绑定、无 VLESS Encryption
+或 Vision、无 padding，并且允许 UDP。只有实际设置并读回物理接口绑定的载体才可复用。
+每次尝试均检查当前对端、接口索引与连接代次。复用计划不会新建物理载体，原 Brutal 协商、
+流控、队列和 Stop 边界继续适用。
 
 同一 UDP 来源、相同具体节点且目标 IP 无需还原时，多个目标共享一条逐包地址 mux 流；
 Controller 仍逐目标记录与关闭业务连接。域名、fake-IP 和 QUIC 目标覆盖继续使用独立流，
@@ -210,4 +225,8 @@ H3 的 QUIC 驱动、数据报适配器和后台任务归节点所有。物理�
 
 对端、拓扑和平台证据见[测试隔离](testing-isolation.md)及[验收边界](acceptance.md)。
 
-业务 HTTP 保留同一已建逻辑 TCP 流与本章的 XHTTP 物理 transport 池不同。静态业务资格检查真实上传及下载每一腿的版本、security、path 和 owner 取消；H3 不能借用父 connector 的 TCP 证明。业务 HTTP 资格与物理 transport 池分别判断，不能由业务资格替代 packet-up／stream-up／stream-one 的原条件。macOS 的 `mptcp: true` 普通 TCP 标记例外也适用于私有 active-H2-pair 的每腿静态路径证明；其余资格、池及额度不变。逻辑流的发送／关闭合同和显式 reuse-settings 保持。
+业务 HTTP 保留同一已建逻辑 TCP 流与本章的 XHTTP 物理 transport 池不同。静态业务资格检查真实上传及下载每一腿的版本、security、path 和 owner 取消；H3 不能借用父 connector 的 TCP 证明。业务 HTTP 资格与物理 transport 池分别判断，不能由业务资格替代 packet-up／stream-up／stream-one 的原条件。Apple 平台的 `mptcp: true` 普通 TCP 标记例外也适用于私有 active-H2-pair 的每腿静态路径证明；其余资格、池及额度不变。逻辑流的发送／关闭合同和显式 reuse-settings 保持。
+
+Apple TUN 的 VLESS XHTTP/H1/H2 可在每个配置腿都使用独占载体、固定 IPv4 直连对端和固定物理接口时复用业务 HTTP 逻辑流。支持明文、固定标准 TLS、REALITY 和固定 JLS 身份。标准 TLS 的文件客户端证书和动态 ECH、显式复用设置或活动载体池不符合此路径。新逻辑流所需的每条物理连接均验证自己的接口绑定。配置独立下载腿时，两腿保持并行建链，共用原绝对建链期限。
+
+Apple TUN 也可复用 VLESS XHTTP/H3 `packet-up` Body 的业务 HTTP 逻辑流，包括归一到该模式的 `auto`。上传与独立下载腿均要求 H3、固定标准 TLS 身份、字面 IPv4 直连对端和当前物理接口索引，且无显式 `reuse-settings`。此路径不启用 sing-mux 或 VLESS Encryption。新建业务流时，两腿在同一绝对期限内并行创建各自独占的 QUIC 连接，每个物理 UDP socket 设置并读回 `IP_BOUND_IF`。普通代理 TCP 和业务 UDP 沿用原有 H3 载体池策略。

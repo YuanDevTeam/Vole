@@ -68,6 +68,8 @@ pub type PhysicalDatagram = ObservedIo<UdpSocket>;
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct UdpSocketOptions {
     pub receive_buffer: Option<usize>,
+    #[cfg(target_vendor = "apple")]
+    pub min_receive_buffer: Option<usize>,
 }
 
 const MAX_RESOLVED_ADDRESSES: usize = 8;
@@ -276,6 +278,34 @@ impl Resolver for SystemResolver {
 /// Platform hook invoked after socket creation and before connect.
 pub trait SocketProtector: Send + Sync {
     fn protect(&self, socket: i32) -> io::Result<()>;
+
+    /// An explicitly selected physical network and its one-way revocation.
+    /// Legacy protect callbacks supply no route ownership proof.
+    #[cfg(target_os = "android")]
+    #[doc(hidden)]
+    fn bound_android_network(&self) -> Option<(u64, &CancellationToken)> {
+        None
+    }
+
+    #[cfg(target_os = "android")]
+    #[doc(hidden)]
+    fn invalidate_bound_android_network(&self, _registration_id: i64) -> bool {
+        false
+    }
+}
+
+#[cfg(target_os = "android")]
+#[link(name = "android")]
+unsafe extern "C" {
+    fn android_setsocknetwork(handle: u64, socket: libc::c_int) -> libc::c_int;
+}
+
+#[cfg(target_os = "android")]
+fn android_network_revoked() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "Android network binding revoked",
+    )
 }
 
 /// Owns synchronous socket setup and its shutdown barrier. Platform/custom
@@ -287,6 +317,9 @@ pub trait SocketProtector: Send + Sync {
 struct SocketInitialization {
     closed: Mutex<bool>,
     cancellation: CancellationToken,
+    // A graph owns only this child of the host's network registration.
+    #[cfg(target_os = "android")]
+    android_network: Option<(u64, CancellationToken)>,
     tasks: TaskTracker,
     submissions: Arc<Semaphore>,
     process_submissions: Arc<Semaphore>,
@@ -297,6 +330,8 @@ impl Default for SocketInitialization {
         Self {
             closed: Mutex::new(false),
             cancellation: CancellationToken::new(),
+            #[cfg(target_os = "android")]
+            android_network: None,
             tasks: TaskTracker::new(),
             submissions: Arc::new(Semaphore::new(MAX_SOCKET_INITIALIZATIONS)),
             process_submissions: Arc::new(Semaphore::new(4)),
@@ -369,6 +404,10 @@ impl SocketInitialization {
             .unwrap_or_else(|error| error.into_inner());
         *closed = true;
         self.cancellation.cancel();
+        #[cfg(target_os = "android")]
+        if let Some((_, revoked)) = &self.android_network {
+            revoked.cancel();
+        }
         self.submissions.close();
         self.tasks.close();
     }
@@ -423,7 +462,11 @@ pub struct Dialer {
     connections: crate::config::ConnectionSettings,
     initialization: Arc<SocketInitialization>,
     protector: Option<Arc<dyn SocketProtector>>,
+    #[cfg(target_os = "android")]
+    bind_direct_tcp: bool,
     source_binding: Option<SourceBinding>,
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    http_bound_interface: Option<u32>,
     #[cfg(all(windows, feature = "windows-uwp"))]
     interface_binding: Option<InterfaceBinding>,
     ipv6: bool,
@@ -465,7 +508,11 @@ impl Default for Dialer {
             connections: crate::config::ConnectionSettings::default(),
             initialization: Arc::new(SocketInitialization::default()),
             protector: None,
+            #[cfg(target_os = "android")]
+            bind_direct_tcp: false,
             source_binding: None,
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            http_bound_interface: None,
             #[cfg(all(windows, feature = "windows-uwp"))]
             interface_binding: None,
             ipv6: true,
@@ -486,12 +533,29 @@ impl Dialer {
     }
     #[cfg(any(feature = "outbound-vless", feature = "inbound-http"))]
     pub(crate) fn permits_static_http_reuse(&self) -> bool {
-        if self.protector.is_some()
-            || self.dns_binding.is_some()
+        self.protector.is_none() && self.permits_static_http_path()
+    }
+
+    #[cfg(feature = "inbound-http")]
+    pub(crate) fn permits_static_direct_http_reuse(&self) -> bool {
+        #[cfg(target_os = "android")]
+        if let Some((_, revoked)) = self.bound_android_network() {
+            return !revoked.is_cancelled() && self.permits_static_http_path();
+        }
+        self.permits_static_http_reuse()
+    }
+
+    #[cfg(any(feature = "outbound-vless", feature = "inbound-http"))]
+    fn permits_static_http_path(&self) -> bool {
+        self.egress.interface.is_none() && self.permits_static_http_path_with_interface()
+    }
+
+    #[cfg(any(feature = "outbound-vless", feature = "inbound-http"))]
+    fn permits_static_http_path_with_interface(&self) -> bool {
+        if self.dns_binding.is_some()
             || self.source_binding.is_some()
-            || self.egress.interface.is_some()
-            // macOS currently keeps this preference on ordinary TCP sockets.
-            || (self.mptcp && !cfg!(target_os = "macos"))
+            // Apple targets keep this preference on ordinary TCP sockets.
+            || (self.mptcp && !cfg!(target_vendor = "apple"))
             || self.ip_version != crate::config::IpVersion::Dual
         {
             return false;
@@ -509,6 +573,39 @@ impl Dialer {
             return false;
         }
         true
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    pub(crate) fn prepare_bound_http_direct(&self, address: SocketAddr) -> Option<(Self, u32)> {
+        if !address.is_ipv4()
+            || address.ip().is_loopback()
+            || self.protector.is_some()
+            || self.egress.routing_mark != 0
+            || self.connections.dialer_ip4p_convert
+            || !self.permits_static_http_path_with_interface()
+            || self.http_reuse_cancelled()
+        {
+            return None;
+        }
+        let interface = self.egress.interface.as_deref()?;
+        let name = std::ffi::CString::new(interface).ok()?;
+        let index = interface_index(&name).ok()?;
+        let mut dialer = self.clone();
+        dialer.http_bound_interface = Some(index);
+        Some((dialer, index))
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        feature = "inbound-http",
+        feature = "outbound-vless"
+    ))]
+    pub(crate) fn permits_static_mptcp_http_reuse(&self, address: SocketAddr) -> bool {
+        !self.tfo
+            && self.ip_version == crate::config::IpVersion::Dual
+            && self.permits_mptcp()
+            && !self.http_reuse_cancelled()
+            && self.connected_address(address).is_ok()
     }
 
     #[cfg(feature = "outbound-vless")]
@@ -531,9 +628,7 @@ impl Dialer {
         }
         #[cfg(not(any(
             target_os = "linux",
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "tvos",
+            target_vendor = "apple",
             all(windows, any(feature = "windows-uwp", feature = "windows-wintun"))
         )))]
         if self.egress.interface.is_some() {
@@ -628,6 +723,12 @@ impl Dialer {
         destination: SocketAddr,
     ) -> io::Result<()> {
         self.validate_egress()?;
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        if self.http_bound_interface.is_some()
+            && (!destination.is_ipv4() || destination.ip().is_loopback())
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         if destination.ip().is_loopback() && self.dns_binding.is_none() {
             // Local proxies must remain reachable when a physical default
             // interface is selected. Keep native TUN's private isolation.
@@ -672,12 +773,15 @@ impl Dialer {
         };
         let name = std::ffi::CString::new(binding.interface.as_ref())
             .map_err(|_| io::ErrorKind::InvalidInput)?;
-        // SAFETY: `name` is terminated and only inspected by the kernel.
-        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-        if index == 0 {
+        let index = interface_index(&name)?;
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        if self
+            .http_bound_interface
+            .is_some_and(|expected| expected != index)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                "outbound interface is unavailable",
+                "HTTP outbound interface index changed",
             ));
         }
         if binding
@@ -717,7 +821,7 @@ impl Dialer {
                 name.as_bytes_with_nul().len() as libc::socklen_t,
             )
         };
-        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        #[cfg(target_vendor = "apple")]
         let status = {
             let (level, option) = if destination.is_ipv6() {
                 (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
@@ -735,22 +839,17 @@ impl Dialer {
                 )
             }
         };
-        #[cfg(not(any(
-            target_os = "linux",
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "tvos"
-        )))]
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
         return Err(io::ErrorKind::Unsupported.into());
-        #[cfg(any(
-            target_os = "linux",
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "tvos"
-        ))]
-        if status < 0 {
-            Err(io::Error::last_os_error())
-        } else {
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        {
+            if status < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            if let Some(expected) = self.http_bound_interface {
+                verify_ipv4_socket_interface(socket, expected)?;
+            }
             Ok(())
         }
     }
@@ -848,7 +947,17 @@ impl Dialer {
     /// Start a new owner for a Running Session or private measurement. Policy
     /// is retained, but stopping one graph must not close another session.
     pub(crate) fn with_fresh_initialization(mut self) -> Self {
-        self.initialization = Arc::new(SocketInitialization::default());
+        let initialization = SocketInitialization::default();
+        #[cfg(target_os = "android")]
+        let initialization = SocketInitialization {
+            android_network: self
+                .protector
+                .as_ref()
+                .and_then(|protector| protector.bound_android_network())
+                .map(|(handle, revoked)| (handle, revoked.child_token())),
+            ..initialization
+        };
+        self.initialization = Arc::new(initialization);
         self
     }
 
@@ -909,8 +1018,33 @@ impl Dialer {
 
     #[must_use]
     pub fn with_protector(mut self, protector: Arc<dyn SocketProtector>) -> Self {
+        #[cfg(target_os = "android")]
+        let changes_network_scope = self.initialization.android_network.is_some()
+            || protector.bound_android_network().is_some();
         self.protector = Some(protector);
+        #[cfg(target_os = "android")]
+        if changes_network_scope {
+            return self.with_fresh_initialization();
+        }
         self
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) const fn with_bound_direct_tcp(mut self) -> Self {
+        self.bind_direct_tcp = true;
+        self
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn bound_android_network(&self) -> Option<(u64, &CancellationToken)> {
+        if self.bind_direct_tcp {
+            self.initialization
+                .android_network
+                .as_ref()
+                .map(|(handle, revoked)| (*handle, revoked))
+        } else {
+            None
+        }
     }
 
     #[must_use]
@@ -990,6 +1124,22 @@ impl Dialer {
         self.connect_one(address).await
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn permits_dns_udp_reuse(&self) -> bool {
+        #[cfg(feature = "tun")]
+        if self
+            .linux_policy
+            .as_ref()
+            .is_some_and(|policy| policy.detects_interface())
+        {
+            return false;
+        }
+        self.protector.is_none()
+            && self.source_binding.is_none()
+            && self.dns_binding.is_none()
+            && self.egress.interface.is_none()
+    }
+
     /// Creates a direct UDP socket for one destination and applies the
     /// platform protect or binding policy before exposing it to the caller.
     pub async fn bind_udp_for(&self, destination: SocketAddr) -> io::Result<PhysicalDatagram> {
@@ -1006,6 +1156,8 @@ impl Dialer {
             destination,
             UdpSocketOptions {
                 receive_buffer: receive_buffer_size,
+                #[cfg(target_vendor = "apple")]
+                min_receive_buffer: None,
             },
         )
         .await
@@ -1067,6 +1219,15 @@ impl Dialer {
             .filter(|&size| size > 0 && size <= i32::MAX as usize)
         {
             let _ = socket.set_recv_buffer_size(size);
+        }
+        #[cfg(target_vendor = "apple")]
+        if options.receive_buffer.is_none()
+            && let Some(minimum) = options.min_receive_buffer
+            && let Ok(before) = socket.recv_buffer_size()
+        {
+            if before < minimum {
+                let _ = socket.set_recv_buffer_size(minimum);
+            }
         }
         socket.set_nonblocking(true)?;
         check()?;
@@ -1188,12 +1349,29 @@ impl Dialer {
     }
 
     async fn connect_one(&self, address: SocketAddr) -> io::Result<PhysicalStream> {
-        let (socket, guard, address) = self.prepare_tcp_socket(address).await?;
-        let stream = timeout(self.connect_timeout, socket.connect(address))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
-        stream.set_nodelay(true)?;
-        Ok(ObservedIo::with_guard(stream, guard))
+        let operation = async {
+            let (socket, guard, address) = self.prepare_tcp_socket(address).await?;
+            let stream = timeout(self.connect_timeout, socket.connect(address))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
+            stream.set_nodelay(true)?;
+            Ok(ObservedIo::with_guard(stream, guard))
+        };
+        #[cfg(target_os = "android")]
+        if let Some((_, revoked)) = self.bound_android_network() {
+            return tokio::select! {
+                biased;
+                () = revoked.cancelled() => Err(android_network_revoked()),
+                result = operation => {
+                    if revoked.is_cancelled() {
+                        Err(android_network_revoked())
+                    } else {
+                        result
+                    }
+                },
+            };
+        }
+        operation.await
     }
 
     async fn prepare_tcp_socket(
@@ -1249,7 +1427,28 @@ impl Dialer {
         let guard = track(ResourceKind::Socket);
         check()?;
         self.connections.apply(&socket2::SockRef::from(&socket))?;
+        #[cfg(target_os = "android")]
+        if self
+            .bound_android_network()
+            .is_some_and(|(_, revoked)| revoked.is_cancelled())
+        {
+            return Err(android_network_revoked());
+        }
         self.protect_socket(&socket)?;
+        #[cfg(target_os = "android")]
+        if let Some((handle, revoked)) = self.bound_android_network() {
+            if revoked.is_cancelled() {
+                return Err(android_network_revoked());
+            }
+            // SAFETY: the socket is live, protected and not yet connected.
+            // The host supplies the handle of its selected physical Network.
+            if unsafe { android_setsocknetwork(handle, socket.as_raw_fd()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if revoked.is_cancelled() {
+                return Err(android_network_revoked());
+            }
+        }
         #[cfg(unix)]
         self.apply_socket_policy(&socket, address)?;
         check()?;
@@ -1292,6 +1491,46 @@ impl Dialer {
         }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn interface_index(name: &std::ffi::CStr) -> io::Result<u32> {
+    // SAFETY: The name is NUL-terminated and the kernel only inspects it.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if index == 0 {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "outbound interface is unavailable",
+        ))
+    } else {
+        Ok(index)
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+fn verify_ipv4_socket_interface(socket: &impl AsRawFd, expected: u32) -> io::Result<()> {
+    let mut actual = 0_u32;
+    let mut size = size_of::<u32>() as libc::socklen_t;
+    // SAFETY: The socket is live and both output pointers are valid for this call.
+    let status = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_BOUND_IF,
+            (&raw mut actual).cast(),
+            &raw mut size,
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if size as usize != size_of::<u32>() || actual != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "HTTP outbound socket interface does not match the plan",
+        ));
+    }
+    Ok(())
 }
 
 /// Conversion cannot grant a loopback exemption forbidden by the original
@@ -1339,11 +1578,9 @@ fn interface_option_value(index: NonZeroU32, ipv6: bool) -> [u8; 4] {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use std::sync::atomic::AtomicUsize;
     use std::{
         net::{IpAddr, Ipv4Addr, Ipv6Addr},
-        sync::atomic::Ordering,
+        sync::atomic::{AtomicUsize, Ordering},
     };
 
     use tokio::net::TcpListener;

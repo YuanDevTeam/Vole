@@ -147,6 +147,22 @@ fn parse_dns_nameserver_with_route(
     let (endpoint, fragment) = input.split_once('#').unwrap_or((input, ""));
     let (route_name, mut options) =
         parse_nameserver_options(fragment, !endpoint.starts_with("https://"))?;
+    let allow_udp_reuse = cfg!(target_os = "linux") && targets.is_some() && route_name == "DIRECT";
+    let validate = |server: DnsNameserver| {
+        if server.options.udp_reuse
+            && !(allow_udp_reuse
+                && server.transport == DnsTransport::Udp
+                && matches!(
+                    server.address,
+                    DnsAddress::Ip(IpAddr::V4(ip)) if ip.is_private() || ip.is_loopback()
+                ))
+        {
+            return invalid(
+                "udp-reuse requires Linux and an explicit DIRECT UDP upstream with a private or loopback IPv4 address",
+            );
+        }
+        Ok(server)
+    };
     // Special sources remain physical, but use the same query wrappers.
     let source = match endpoint {
         "system" | "system://" | "dhcp://system" => Some(DnsSource::System),
@@ -158,7 +174,7 @@ fn parse_dns_nameserver_with_route(
         _ => None,
     };
     if let Some(source) = source {
-        return Ok(DnsNameserver {
+        return validate(DnsNameserver {
             address: DnsAddress::Source(source),
             transport: DnsTransport::Udp,
             port: 53,
@@ -185,7 +201,7 @@ fn parse_dns_nameserver_with_route(
         _ => default_route,
     };
     if let Ok(address) = endpoint.parse::<IpAddr>() {
-        return Ok(DnsNameserver {
+        return validate(DnsNameserver {
             address: address.into(),
             transport: DnsTransport::Udp,
             port: 53,
@@ -217,7 +233,7 @@ fn parse_dns_nameserver_with_route(
         if url.port().is_some() {
             return Err(bad());
         }
-        return Ok(DnsNameserver {
+        return validate(DnsNameserver {
             transport: DnsTransport::Rcode(rcode),
             address: DnsAddress::Domain(host.to_owned()),
             port: 0,
@@ -291,7 +307,7 @@ fn parse_dns_nameserver_with_route(
     };
     let port = url.port().unwrap_or(default_port);
     validate_port(port, "DNS nameserver")?;
-    Ok(DnsNameserver {
+    validate(DnsNameserver {
         transport,
         address,
         port,
@@ -361,6 +377,11 @@ fn parse_nameserver_options(
                 options.verification_name = normalize_verification_name(Some(value.to_owned()))?
             }
             "disable-reuse" => options.disable_reuse = value == "true",
+            "udp-reuse" => {
+                options.udp_reuse = value.parse().map_err(|_| {
+                    VoleError::InvalidConfig("udp-reuse must be true or false".into())
+                })?;
+            }
             "h3" if value != "true" || ignore_h3 => {}
             "h3" if cfg!(feature = "dns-quic") => options.force_h3 = true,
             _ => return invalid("unsupported DNS upstream parameter"),
@@ -379,6 +400,43 @@ fn valid_disabled_type(kind: u16) -> bool {
 #[cfg(test)]
 mod upstream_options_tests {
     use super::*;
+
+    #[test]
+    fn udp_reuse_requires_an_explicit_trusted_linux_endpoint() {
+        let targets = RouteTargetsByName::new();
+        let parse = |url| parse_dns_nameserver(url, &targets, DnsRoute::Direct);
+        for url in [
+            "udp://192.168.1.53:5353#DIRECT&udp-reuse=true",
+            "127.0.0.1#DIRECT&udp-reuse=true",
+        ] {
+            let server = parse(url);
+            if cfg!(target_os = "linux") {
+                assert!(server.unwrap().options.udp_reuse);
+            } else {
+                assert!(server.unwrap_err().to_string().contains("udp-reuse"));
+            }
+        }
+        for url in [
+            "udp://192.168.1.53#udp-reuse=true",
+            "udp://192.168.1.53#COMPATIBLE&udp-reuse=true",
+            "udp://192.168.1.53#eth0&udp-reuse=true",
+            "udp://192.168.1.53#RULES&udp-reuse=true",
+            "udp://1.1.1.1#DIRECT&udp-reuse=true",
+            "udp://[::1]#DIRECT&udp-reuse=true",
+            "udp://dns.example#DIRECT&udp-reuse=true",
+            "tcp://192.168.1.53#DIRECT&udp-reuse=true",
+            "system#DIRECT&udp-reuse=true",
+            "dhcp://eth0#DIRECT&udp-reuse=true",
+            "rcode://success#DIRECT&udp-reuse=true",
+            "udp://192.168.1.53#DIRECT&udp-reuse=1",
+        ] {
+            assert!(parse(url).unwrap_err().to_string().contains("udp-reuse"));
+        }
+        assert!(parse_node_dns_nameserver("udp://192.168.1.53#DIRECT&udp-reuse=true").is_err());
+        for url in ["1.1.1.1", "1.1.1.1#udp-reuse=false"] {
+            assert!(!parse(url).unwrap().options.udp_reuse);
+        }
+    }
 
     #[test]
     fn dns_interface_selector_prefers_proxy_names_and_separates_pool_identity() {

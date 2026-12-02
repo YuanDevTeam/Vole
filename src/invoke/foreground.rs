@@ -5,6 +5,8 @@ use super::{
 mod input;
 mod overrides;
 mod reload;
+use super::http::{HttpInputs, ParameterOverrides};
+use crate::{dns::source::DnsNetworkUpdate, http_processing::config::HttpSettings};
 pub(super) use overrides::ControllerOverrides;
 
 use serde::{Deserialize, Serialize};
@@ -28,7 +30,7 @@ use tracing::{
 use zeroize::Zeroizing;
 
 const HELP: &str = "Vole standalone proxy core\n\
-Usage: vole [-d <data-dir>] [-f <config-file>] [-config <base64>] [-age-secret-key <key>] [-ext-ctl <address>] [-ext-ctl-tls <address>] [-ext-ctl-unix <path>] [-ext-ctl-routing-mark <mark>] [-secret <token>] [-http-config <file>] [-http-ca <file>] [-t] [-v] [-h]\n\
+Usage: vole [-d <data-dir>] [-f <config-file>] [-config <base64>] [-age-secret-key <key>] [-ext-ctl <address>] [-ext-ctl-tls <address>] [-ext-ctl-unix <path>] [-ext-ctl-routing-mark <mark>] [-secret <token>] [-dns-network <file>] [-http-config <file>] [-http-ca <file>] [-t] [-v] [-h]\n\
   -d <data-dir>     Data directory (default: home/.config/vole)\n\
   -f <config-file>  Configuration file; - reads stdin (default: <data-dir>/config.yaml)\n\
   -config <base64>  Base64-encoded configuration; nonempty text takes priority\n\
@@ -38,7 +40,14 @@ Usage: vole [-d <data-dir>] [-f <config-file>] [-config <base64>] [-age-secret-k
   -ext-ctl-unix <path>  Override the Linux Unix Controller path when nonempty\n\
   -ext-ctl-routing-mark <mark>  Override the Linux management socket mark when nonzero\n\
   -secret <token>   Override Controller authentication when nonempty\n\
-  -http-config <file>  Explicit HTTP processing addendum (optional)\n\
+  -dns-network <file>  Initial Linux physical DNS snapshot (private JSON file)\n\
+  -http-config <file>  HTTP rewrite plugin YAML (repeatable)\n\
+  -http-param <index:key=JSON>  Local parameter for a one-based plugin index (repeatable)\n\
+  -http-plugins-file <file>  Private managed HTTP plugin and settings JSON\n\
+  -http-mitm       Enable interception for eligible HTTPS targets\n\
+  -http-mitm-exclude <host>  Exclude an exact host or *.suffix from MITM (repeatable)\n\
+  -http-rewrite=false  Disable built-in HTTP rewrite actions\n\
+  -http-intercept-only  Allow plugins declaring intercept-only HTTPS targets\n\
   -http-ca <file>   Private CA JSON file for selected HTTPS processing\n\
   -t               Validate configuration and exit\n\
   -v               Print software version and build identity\n\
@@ -131,9 +140,17 @@ pub(super) struct ForegroundPayload {
     #[serde(default, deserialize_with = "input::private_text")]
     secret: Option<Zeroizing<String>>,
     #[serde(default)]
-    http_config_path: Option<InvokePath>,
+    http_config_paths: Vec<InvokePath>,
+    #[serde(default)]
+    http_parameter_overrides: super::http::ParameterOverrides,
+    #[serde(default)]
+    http_plugins_path: Option<InvokePath>,
+    #[serde(default)]
+    http_context: Option<HttpSettings>,
     #[serde(default)]
     http_ca_path: Option<InvokePath>,
+    #[serde(default)]
+    dns_network_path: Option<InvokePath>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -174,8 +191,22 @@ pub(super) fn execute(payload: ForegroundPayload) -> Result<Value, InvokeFailure
     if matches!(payload.action, ForegroundAction::Help) {
         return Ok(json!({"output":"","diagnostics":HELP}));
     }
-    if payload.http_ca_path.is_some() && payload.http_config_path.is_none() {
-        return Err(failure("httpCaPath requires httpConfigPath"));
+    if payload.http_config_paths.is_empty()
+        && payload.http_plugins_path.is_none()
+        && (payload.http_ca_path.is_some()
+            || payload.http_context.is_some()
+            || !payload.http_parameter_overrides.is_empty())
+    {
+        return Err(failure("local HTTP settings and CA require HTTP plugins"));
+    }
+    if payload.http_plugins_path.is_some()
+        && (!payload.http_config_paths.is_empty()
+            || !payload.http_parameter_overrides.is_empty()
+            || payload.http_context.is_some())
+    {
+        return Err(failure(
+            "managed HTTP plugins conflict with raw plugin inputs or settings",
+        ));
     }
     let _lease = if matches!(payload.action, ForegroundAction::Run) {
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -202,26 +233,71 @@ pub(super) fn execute(payload: ForegroundPayload) -> Result<Value, InvokeFailure
     let cwd = std::env::current_dir().map_err(|e| io_failure("resolve working directory", e))?;
     let paths = Paths::resolve(&options, &cwd, &PathDefaults::environment())
         .map_err(|e| io_failure("resolve paths", e))?;
-    let http_input = payload
-        .http_config_path
+    let dns_network_path = payload
+        .dns_network_path
         .map(|path| {
             let path = path.into_path();
             if path.as_os_str().is_empty() || path == Path::new("-") {
-                return Err(failure("HTTP configuration requires an explicit file path"));
+                return Err(failure(
+                    "DNS network snapshot requires an explicit file path",
+                ));
             }
-            let path = if path.is_absolute() {
-                path
-            } else {
-                cwd.join(path)
-            };
-            let bytes = read_config_limit(&path, crate::http_processing::MAX_ADDENDUM)
-                .map_err(|error| io_failure("read HTTP configuration", error))?;
-            String::from_utf8(bytes)
-                .map(|yaml| (yaml, path))
-                .map_err(|_| failure("HTTP configuration is not UTF-8"))
+            Ok(cwd.join(path))
         })
         .transpose()?;
-    let http_yaml = http_input.as_ref().map(|(yaml, _)| yaml.as_str());
+    let dns_network = dns_network_path
+        .as_deref()
+        .map(read_dns_network)
+        .transpose()?;
+    let http_plugins_path = payload
+        .http_plugins_path
+        .map(|path| {
+            let path = path.into_path();
+            if path.as_os_str().is_empty() || path == Path::new("-") {
+                return Err(failure(
+                    "managed HTTP plugins require an explicit file path",
+                ));
+            }
+            Ok(cwd.join(path))
+        })
+        .transpose()?;
+    let (managed, settings) = match &http_plugins_path {
+        Some(path) => {
+            let (plugins, settings) = read_http_plugins(path)?;
+            (Some(plugins), settings)
+        }
+        None => (None, payload.http_context.unwrap_or_default()),
+    };
+    if payload.http_config_paths.len() > crate::http_processing::config::MAX_DOCUMENTS {
+        return Err(failure("too many HTTP plugin files"));
+    }
+    let mut http_paths = Vec::with_capacity(payload.http_config_paths.len());
+    let mut documents = Vec::with_capacity(payload.http_config_paths.len());
+    let mut remaining = crate::http_processing::MAX_ADDENDUM;
+    for path in payload.http_config_paths {
+        let path = path.into_path();
+        if path.as_os_str().is_empty() || path == Path::new("-") {
+            return Err(failure("HTTP configuration requires an explicit file path"));
+        }
+        let path = if path.is_absolute() {
+            path
+        } else {
+            cwd.join(path)
+        };
+        let bytes = read_config_limit(&path, remaining)
+            .map_err(|error| io_failure("read HTTP configuration", error))?;
+        remaining -= bytes.len();
+        documents.push(
+            String::from_utf8(bytes).map_err(|_| failure("HTTP configuration is not UTF-8"))?,
+        );
+        http_paths.push(path);
+    }
+    let http = HttpInputs::new(
+        None,
+        (!documents.is_empty()).then_some(documents),
+        managed,
+        payload.http_parameter_overrides,
+    )?;
     // Stdin belongs to the foreground request. Default OS Ctrl+C handling is
     // preserved while it is still supplying its bounded configuration input.
     let input = input::MainInput::read(source.config, source.key, &paths, || {
@@ -229,16 +305,8 @@ pub(super) fn execute(payload: ForegroundPayload) -> Result<Value, InvokeFailure
     })?;
     if matches!(payload.action, ForegroundAction::Validate) {
         let config = Zeroizing::new(input.into_yaml(None)?);
-        validate_yaml(&config, &paths.data_dir, http_yaml)?;
-        let external = http_yaml
-            .filter(|input| !input.is_empty())
-            .map(crate::http_processing::config::Document::parse)
-            .transpose()
-            .map_err(|_| failure("invalid HTTP processing configuration"))?
-            .is_some_and(|document| document.unresolved_count() != 0);
-        return Ok(
-            json!({"output":"configuration valid\n","diagnostics":if external {"HTTP external resources are not validated\n"} else {""}}),
-        );
+        validate_yaml(&config, &paths.data_dir, http, settings)?;
+        return Ok(json!({"output":"configuration valid\n","diagnostics":""}));
     }
     // Like Mihomo, -t validates the source and returns before run-only overrides.
     let overrides = ControllerOverrides::read(
@@ -257,9 +325,13 @@ pub(super) fn execute(payload: ForegroundPayload) -> Result<Value, InvokeFailure
     if let Some(path) = input.source_file() {
         reserved.push((path.to_owned(), false));
     }
-    if let Some((_, path)) = &http_input {
-        reserved.push((path.clone(), false));
+    if let Some(path) = dns_network_path {
+        reserved.push((path, true));
     }
+    if let Some(path) = http_plugins_path {
+        reserved.push((path, true));
+    }
+    reserved.extend(http_paths.into_iter().map(|path| (path, false)));
     if let Some(path) = &payload.http_ca_path {
         let path = path.clone().into_path();
         reserved.push((
@@ -279,7 +351,7 @@ pub(super) fn execute(payload: ForegroundPayload) -> Result<Value, InvokeFailure
         .enable_all()
         .build()
         .map_err(|e| io_failure("create foreground runtime", e))?;
-    let ca = read_http_ca(payload.http_ca_path, http_yaml, &cwd)?;
+    let ca = read_http_ca(payload.http_ca_path, http.as_ref(), &settings, &cwd)?;
     runtime.block_on(async {
         let mut signals =
             ShutdownSignals::register().map_err(|e| io_failure("register shutdown signals", e))?;
@@ -309,18 +381,22 @@ pub(super) fn execute(payload: ForegroundPayload) -> Result<Value, InvokeFailure
             .map_err(|_| failure("data directory initialization failed"))?;
         let controller = registry().create_instance()?;
         let mut cleanup = ForegroundInstance(Some(controller.clone()));
-        let context = http_input
-            .as_ref()
-            .map(|(_, path)| super::http::HttpContextInput {
-                base_dir: path.parent().map(|path| path.to_owned().into()),
-                ca,
-            });
-        let (http_config_yaml, source_file) = http_input.unzip();
+        if let Some(update) = dns_network {
+            registry().dns_sources()?.replace(update).await.map_err(InvokeFailure::from)?;
+        }
+        let context = http.as_ref().map(|_| super::http::HttpContextInput::from_settings(settings, ca));
+        let (http_config_yamls, http_parameter_overrides, http_plugins) = match http {
+            Some(HttpInputs::Raw(documents, overrides)) => (Some(documents), overrides, None),
+            Some(HttpInputs::Managed(plugins)) => (None, ParameterOverrides::new(), Some(plugins)),
+            None => (None, ParameterOverrides::new(), None),
+        };
         let startup = StartupConfig::Input(Box::new(super::http::StartPayload {
             config_yaml: std::mem::take(&mut *yaml),
-            http_config_yaml,
+            http_config_yaml: None,
+            http_config_yamls,
+            http_plugins,
+            http_parameter_overrides,
             http_context: context,
-            source_file,
             cancellation: Some(cancellation.clone()),
             foreground_overrides: overrides,
             provider_paths: Some(provider_paths.clone()),
@@ -332,19 +408,106 @@ pub(super) fn execute(payload: ForegroundPayload) -> Result<Value, InvokeFailure
     Ok(json!({"output":"","diagnostics":""}))
 }
 
+fn read_http_plugins(
+    path: &Path,
+) -> Result<
+    (
+        Vec<crate::http_processing::config::PluginInput>,
+        HttpSettings,
+    ),
+    InvokeFailure,
+> {
+    use super::http::{MAX_MANAGED_INPUT_BYTES, check_managed_values};
+    use crate::http_processing::private_context::read_private_file;
+
+    use serde_json::value::RawValue;
+
+    const MAX_HTTP_SETTINGS: usize = 64 * 1024;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct Input<'a> {
+        #[serde(borrow)]
+        http_plugins: &'a RawValue,
+        #[serde(borrow)]
+        http_context: Option<&'a RawValue>,
+    }
+
+    let bytes = read_private_file(path, MAX_MANAGED_INPUT_BYTES + MAX_HTTP_SETTINGS + 256)
+        .map_err(|error| io_failure("read private HTTP plugins", error))?;
+    let invalid = |_| failure("invalid private HTTP plugin JSON");
+    let input: Input<'_> = serde_json::from_slice(&bytes).map_err(invalid)?;
+    check_managed_values(input.http_plugins)?;
+    let inputs: Vec<_> = serde_json::from_str(input.http_plugins.get()).map_err(invalid)?;
+    if inputs.is_empty() {
+        return Err(failure(
+            "a private HTTP plugin file must contain at least one plugin",
+        ));
+    }
+    let settings = match input.http_context {
+        Some(context) if context.get().len() > MAX_HTTP_SETTINGS => {
+            return Err(failure("private HTTP settings exceed 64 KiB"));
+        }
+        Some(context) => serde_json::from_str(context.get()).map_err(invalid)?,
+        None => HttpSettings::default(),
+    };
+    Ok((inputs, settings))
+}
+
+#[cfg(target_os = "linux")]
+fn read_dns_network(path: &Path) -> Result<DnsNetworkUpdate, InvokeFailure> {
+    use crate::dns::source::MAX_METADATA_BYTES;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| io_failure("open DNS network snapshot", error))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| io_failure("inspect DNS network snapshot", error))?;
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(failure(
+            "DNS network snapshot must be an owner-only regular file",
+        ));
+    }
+    if metadata.len() > MAX_METADATA_BYTES as u64 {
+        return Err(failure("DNS network snapshot exceeds 64 KiB"));
+    }
+    let bytes = read_bounded_limit(file, MAX_METADATA_BYTES)
+        .map_err(|error| io_failure("read DNS network snapshot", error))?;
+    let update: DnsNetworkUpdate =
+        serde_json::from_slice(&bytes).map_err(|_| failure("invalid DNS network snapshot JSON"))?;
+    update.validate().map_err(InvokeFailure::from)?;
+    Ok(update)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_dns_network(_: &Path) -> Result<DnsNetworkUpdate, InvokeFailure> {
+    Err(failure("DNS network snapshot input requires Linux"))
+}
+
 fn read_http_ca(
     path: Option<InvokePath>,
-    http_yaml: Option<&str>,
+    http: Option<&HttpInputs>,
+    settings: &HttpSettings,
     cwd: &Path,
 ) -> Result<Option<crate::http_processing::private_context::CaMaterial>, InvokeFailure> {
-    let Some(path) = path else { return Ok(None) };
-    let input = http_yaml.ok_or_else(|| failure("httpCaPath requires httpConfigPath"))?;
-    let enabled = !input.is_empty()
-        && crate::http_processing::config::Document::parse(input)
-            .map_err(|_| failure("invalid HTTP processing configuration"))?
-            .mitm
-            .enabled;
-    if !enabled {
+    let Some(path) = path.filter(|_| settings.mitm_enabled) else {
+        return Ok(None);
+    };
+    let requires_ca = http
+        .map(HttpInputs::candidate)
+        .transpose()?
+        .flatten()
+        .map(|candidate| candidate.requires_ca(settings))
+        .transpose()
+        .map_err(|_| failure("invalid HTTP settings"))?
+        .unwrap_or(false);
+    if !requires_ca {
         return Ok(None);
     }
     let path = path.into_path();
@@ -358,12 +521,21 @@ fn read_http_ca(
         .map_err(|_| failure("private HTTP CA input failed"))
 }
 
-fn validate_yaml(yaml: &str, directory: &Path, http: Option<&str>) -> Result<(), InvokeFailure> {
+fn validate_yaml(
+    yaml: &str,
+    directory: &Path,
+    http: Option<HttpInputs>,
+    settings: HttpSettings,
+) -> Result<(), InvokeFailure> {
     let mut config = super::parse_config_yaml_with_directory(yaml, Some(directory))
         .map_err(|_| failure("invalid configuration"))?;
+    let context = http
+        .as_ref()
+        .map(|_| super::http::HttpContextInput::from_settings(settings, None));
+    let policy = super::http::static_policy(http, context)?;
     config
-        .set_http_config(http)
-        .map_err(|_| failure("invalid HTTP processing configuration"))?;
+        .set_http_policy(policy)
+        .map_err(InvokeFailure::from)?;
     crate::runtime::PreparedCore::validate_config(config)
         .map_err(|_| failure("invalid configuration"))
 }
@@ -830,6 +1002,71 @@ mod tests {
         .unwrap();
         assert_eq!(defaults.config_file, dir.path().join("state/config.yaml"));
     }
+    #[cfg(all(unix, feature = "inbound-http"))]
+    #[test]
+    fn managed_http_input_file_is_private_and_validates_without_reading_ca() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("config.yaml");
+        let plugins = directory.path().join("managed.json");
+        let data = directory.path().join("unused-data");
+        let inaccessible_ca = directory.path().join("nonexistent-ca.json");
+        fs::write(&root, "rules: ['MATCH,DIRECT']").unwrap();
+        let plugin = r#"
+parameters:
+  label: {type: string, default: default}
+targets:
+  - origins: ['https://example.com']
+    rules:
+      - request: {headers: [{set: {x-vole: active}}]}
+"#;
+        let mut bundle = json!({"httpPlugins":[{
+            "id":"managed-fixture",
+            "yaml":plugin,
+            "digest":Sha256::digest(plugin).iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+            "parameters":{"label":"router-private"},
+            "permissions":{"httpsOrigins":["https://example.com:443"]}
+        }],"httpContext":{"mitmEnabled":true}});
+        let write = |bundle: &Value| {
+            fs::write(&plugins, serde_json::to_vec(bundle).unwrap()).unwrap();
+            fs::set_permissions(&plugins, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let validate = |path: &Path| {
+            execute(
+                serde_json::from_value(json!({
+                    "action":"validate", "dataDir":data, "configPath":root,
+                    "httpPluginsPath":path, "httpCaPath":inaccessible_ca,
+                }))
+                .unwrap(),
+            )
+        };
+        write(&bundle);
+        assert_eq!(
+            validate(&plugins).unwrap()["output"],
+            "configuration valid\n"
+        );
+        assert!(!data.exists());
+
+        let mut obsolete = bundle.clone();
+        obsolete["httpContext"]["jsEnabled"] = false.into();
+        write(&obsolete);
+        assert!(validate(&plugins).is_err());
+        write(&bundle);
+
+        let link = directory.path().join("link.json");
+        symlink(&plugins, &link).unwrap();
+        assert!(validate(&link).is_err());
+        fs::set_permissions(&plugins, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(validate(&plugins).is_err());
+        bundle["httpPlugins"][0]["yaml"] = format!("{plugin}# changed\n").into();
+        write(&bundle);
+        assert!(validate(&plugins).is_err());
+        bundle["httpContext"]["ca"] = json!({"privateKey":"unexpected"});
+        write(&bundle);
+        assert!(read_http_plugins(&plugins).is_err());
+    }
     #[cfg(unix)]
     #[test]
     fn absolute_paths_preserve_symlink_parent_resolution() {
@@ -926,11 +1163,81 @@ mod tests {
             secret: None,
             data_dir: Some(data.clone().into()),
             config_path: Some(config.into()),
-            http_config_path: None,
+            http_config_paths: Vec::new(),
+            http_parameter_overrides: Default::default(),
+            http_plugins_path: None,
+            http_context: None,
             http_ca_path: None,
+            dns_network_path: None,
         };
         assert_eq!(execute(payload).unwrap()["output"], "configuration valid\n");
         assert!(!data.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dns_network_snapshot_validation_does_not_initialize_data() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("absent");
+        let config = root.path().join("config.yaml");
+        let snapshot = root.path().join("dns.json");
+        fs::write(&config, "rules: ['MATCH,DIRECT']").unwrap();
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&snapshot)
+            .unwrap();
+        file.write_all(br#"{"generation":1,"system":[],"dhcp":[]}"#)
+            .unwrap();
+        let validate = || {
+            execute(
+                serde_json::from_value(json!({
+                    "action":"validate",
+                    "dataDir":data,
+                    "configPath":config,
+                    "dnsNetworkPath":snapshot
+                }))
+                .unwrap(),
+            )
+        };
+        assert_eq!(validate().unwrap()["output"], "configuration valid\n");
+        fs::write(&snapshot, br#"{"generation":0,"system":[],"dhcp":[]}"#).unwrap();
+        assert!(
+            validate()
+                .unwrap_err()
+                .message
+                .contains("DNS network generation must be positive")
+        );
+        assert!(!data.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dns_network_snapshot_rejects_untrusted_files_and_excess_bytes() {
+        use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let snapshot = root.path().join("dns.json");
+        let symlink = root.path().join("linked.json");
+        let fifo = root.path().join("fifo");
+        fs::write(&snapshot, br#"{"generation":1,"system":[],"dhcp":[]}"#).unwrap();
+        fs::set_permissions(&snapshot, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_dns_network(&snapshot).is_err());
+        fs::set_permissions(&snapshot, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&snapshot, &symlink).unwrap();
+        assert!(read_dns_network(&symlink).is_err());
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert!(read_dns_network(&fifo).is_err());
+        fs::write(
+            &snapshot,
+            vec![b' '; crate::dns::source::MAX_METADATA_BYTES + 1],
+        )
+        .unwrap();
+        assert!(read_dns_network(&snapshot).is_err());
     }
     #[test]
     #[cfg(feature = "outbound-http")]
@@ -969,8 +1276,12 @@ mod tests {
             secret: None,
             data_dir: Some(data.clone().into()),
             config_path: Some(config.into()),
-            http_config_path: None,
+            http_config_paths: Vec::new(),
+            http_parameter_overrides: Default::default(),
+            http_plugins_path: None,
+            http_context: None,
             http_ca_path: None,
+            dns_network_path: None,
         })
         .unwrap();
         assert_eq!(result["output"], "configuration valid\n");
@@ -994,8 +1305,12 @@ mod tests {
             secret: None,
             data_dir: Some(data.clone().into()),
             config_path: Some(config.into()),
-            http_config_path: None,
+            http_config_paths: Vec::new(),
+            http_parameter_overrides: Default::default(),
+            http_plugins_path: None,
+            http_context: None,
             http_ca_path: None,
+            dns_network_path: None,
         })
         .unwrap_err();
         assert!(!error.message.contains("secret"));
@@ -1007,14 +1322,24 @@ mod tests {
         assert!(
             read_http_ca(
                 invalid_path(),
-                Some("mitm: {enabled: false}"),
+                None,
+                &HttpSettings::default(),
                 Path::new("/")
             )
             .unwrap()
             .is_none()
         );
+        let excluded = HttpSettings {
+            mitm_enabled: true,
+            exclude_domains: vec!["*.example.com".into()],
+            ..Default::default()
+        };
+        let documents = vec![
+            "targets: [{origins: ['https://api.example.com'], rules: [{response: {headers: [{set: {x-test: test}}]}}]}]".into(),
+        ];
+        let http = HttpInputs::Raw(documents, ParameterOverrides::new());
         assert!(
-            read_http_ca(invalid_path(), Some(""), Path::new("/"))
+            read_http_ca(invalid_path(), Some(&http), &excluded, Path::new("/"))
                 .unwrap()
                 .is_none()
         );
@@ -1029,11 +1354,18 @@ mod tests {
             secret: None,
             data_dir: invalid_path(),
             config_path: invalid_path(),
-            http_config_path: None,
+            http_config_paths: Vec::new(),
+            http_parameter_overrides: Default::default(),
+            http_plugins_path: None,
+            http_context: None,
             http_ca_path: invalid_path(),
+            dns_network_path: None,
         })
         .unwrap_err();
-        assert_eq!(error.message, "httpCaPath requires httpConfigPath");
+        assert_eq!(
+            error.message,
+            "local HTTP settings and CA require HTTP plugins"
+        );
     }
     #[test]
     fn run_admission_rejects_busy_before_reading_input() {
@@ -1049,8 +1381,12 @@ mod tests {
             secret: None,
             data_dir: Some(InvokePath::Text("\0".to_owned())),
             config_path: Some(InvokePath::Text("-".to_owned())),
-            http_config_path: None,
+            http_config_paths: Vec::new(),
+            http_parameter_overrides: Default::default(),
+            http_plugins_path: None,
+            http_context: None,
             http_ca_path: None,
+            dns_network_path: None,
         })
         .unwrap_err();
         assert_eq!(error.message, "foreground is already running");
@@ -1068,8 +1404,12 @@ mod tests {
             secret: None,
             data_dir: None,
             config_path: Some(InvokePath::Text("-".to_owned())),
-            http_config_path: None,
+            http_config_paths: Vec::new(),
+            http_parameter_overrides: Default::default(),
+            http_plugins_path: None,
+            http_context: None,
             http_ca_path: None,
+            dns_network_path: None,
         })
         .unwrap_err();
         assert!(error.message.contains("synchronous caller"));
@@ -1088,8 +1428,12 @@ mod tests {
             secret: None,
             data_dir: Some(InvokePath::Text("\0".to_owned())),
             config_path: Some(InvokePath::Text("\0".to_owned())),
-            http_config_path: None,
+            http_config_paths: Vec::new(),
+            http_parameter_overrides: Default::default(),
+            http_plugins_path: None,
+            http_context: None,
             http_ca_path: None,
+            dns_network_path: None,
         })
         .unwrap();
         assert_eq!(result["diagnostics"], HELP);
@@ -1296,7 +1640,7 @@ mod tests {
         fs::write(&main, "rules: ['MATCH,DIRECT']").unwrap();
         fs::write(
             &http,
-            "rewrite: {enabled: true, rules: [{url: '.', action: reject}]}",
+            "targets: [{origins: ['http://example.com'], rules: [{request: {url: {reject: true}}}]}]",
         )
         .unwrap();
         let result = execute(ForegroundPayload {
@@ -1310,8 +1654,12 @@ mod tests {
             secret: None,
             data_dir: Some(data.clone().into()),
             config_path: Some(main.clone().into()),
-            http_config_path: Some(http.clone().into()),
+            http_config_paths: vec![http.clone().into()],
+            http_parameter_overrides: Default::default(),
+            http_plugins_path: None,
+            http_context: None,
             http_ca_path: Some(root.path().join("missing-private-ca.json").into()),
+            dns_network_path: None,
         })
         .unwrap();
         assert_eq!(result["output"], "configuration valid\n");
@@ -1328,8 +1676,12 @@ mod tests {
             secret: None,
             data_dir: Some(data.clone().into()),
             config_path: Some(main.clone().into()),
-            http_config_path: None,
+            http_config_paths: Vec::new(),
+            http_parameter_overrides: Default::default(),
+            http_plugins_path: None,
+            http_context: None,
             http_ca_path: None,
+            dns_network_path: None,
         })
         .unwrap();
         assert_eq!(result["output"], "configuration valid\n");

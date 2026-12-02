@@ -45,7 +45,7 @@ fn address_snapshot(name: [libc::c_char; libc::IFNAMSIZ]) -> io::Result<Vec<IpCi
     let control = socket(libc::AF_INET, libc::SOCK_DGRAM, 0)?;
     let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
     request.ifr_name = name;
-    if unsafe { libc::ioctl(control.as_raw_fd(), libc::SIOCGIFINDEX, &mut request) } < 0 {
+    if unsafe { libc::ioctl(control.as_raw_fd(), libc::SIOCGIFINDEX as _, &mut request) } < 0 {
         return Err(os_error("Linux TUN Echo interface index"));
     }
     let index = unsafe { request.ifr_ifru.ifru_ifindex };

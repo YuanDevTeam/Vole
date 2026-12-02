@@ -3,12 +3,24 @@ use super::{ConnectedStream, DatagramRequest, EstablishContext, OutboundConnecto
 use crate::{
     config::SingMuxConfig,
     dispatch::{DatagramTransport, DispatchError},
-    session::{Destination, StreamSession},
+    session::{Destination, InboundKind, StreamSession},
     transport::sing_mux::{Pool, SuppliedStream, datagram::DatagramIo},
 };
 use async_trait::async_trait;
 use std::{io, sync::Arc};
 use tokio_util::sync::CancellationToken;
+
+#[cfg(all(
+    target_vendor = "apple",
+    feature = "inbound-http",
+    feature = "tun",
+    feature = "outbound-vless"
+))]
+use crate::{
+    config::SingMuxProtocol,
+    dispatch::{HttpTcpPlan, HttpTcpReuseKey},
+    transport::sing_mux::BoundMuxPath,
+};
 
 pub struct SingMuxConnector {
     inner: Arc<dyn OutboundConnector>,
@@ -88,6 +100,34 @@ impl SingMuxConnector {
         });
         self
     }
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "inbound-http",
+        feature = "tun",
+        feature = "outbound-vless"
+    ))]
+    fn prepare_bound_h2mux_carrier(
+        &self,
+        session: &StreamSession,
+        context: &EstablishContext,
+    ) -> Option<((std::net::SocketAddr, u32), Box<dyn HttpTcpPlan>)> {
+        if session.inbound != InboundKind::Tun
+            || self.pool.warm_http_protocol() != Some(SingMuxProtocol::H2Mux)
+        {
+            return None;
+        }
+        let peer = self
+            .inner
+            .bound_sing_mux_http_peer(SingMuxProtocol::H2Mux)?;
+        let plan = self
+            .inner
+            .clone()
+            .prepare_bound_http_tcp(session.clone(), context.clone())?;
+        // Both lookups must name the same interface generation.
+        plan.reuse_key()?
+            .same(&HttpTcpReuseKey::new(peer))
+            .then_some((peer, plan))
+    }
     async fn connect(
         &self,
         mut session: StreamSession,
@@ -97,10 +137,30 @@ impl SingMuxConnector {
         session.sniffed_domain = None;
         let source = session.source;
         #[cfg(feature = "outbound-vless")]
-        let h3_capture = self
-            .pool
-            .captures_h3_udp()
-            .then(crate::transport::xhttp::UdpAssociationCapture::default);
+        let h3_capture = self.pool.captures_h3_udp().then(|| {
+            let capture = crate::transport::xhttp::UdpAssociationCapture::default();
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            if session.inbound == InboundKind::Tun && !self.pool.brutal_enabled() {
+                return capture.with_short_tun_packet_up_delay();
+            }
+            capture
+        });
+        #[cfg(all(
+            target_vendor = "apple",
+            feature = "inbound-http",
+            feature = "tun",
+            feature = "outbound-vless"
+        ))]
+        let h3_capture = h3_capture.or_else(|| {
+            if session.inbound != InboundKind::Tun
+                || self.pool.warm_http_protocol() != Some(SingMuxProtocol::Smux)
+            {
+                return None;
+            }
+            self.inner
+                .bound_sing_mux_http_peer(SingMuxProtocol::Smux)
+                .map(crate::transport::xhttp::UdpAssociationCapture::for_bound_smux)
+        });
         #[cfg(feature = "outbound-vless")]
         let h3_context = h3_capture
             .as_ref()
@@ -117,12 +177,40 @@ impl SingMuxConnector {
             .map(|capture| context.capture_tcp_control(capture.clone()));
         #[cfg(target_os = "linux")]
         let context = captured_context.as_ref().unwrap_or(context);
-        let raw = self
-            .inner
-            .connect_stream(session, context)
-            .await
-            .map(|connected| connected.io)
-            .map_err(io::Error::other)?;
+        #[cfg(all(
+            target_vendor = "apple",
+            feature = "inbound-http",
+            feature = "tun",
+            feature = "outbound-vless"
+        ))]
+        let bound_plan = self.prepare_bound_h2mux_carrier(&session, context);
+        let connect = || async move {
+            self.inner
+                .connect_stream(session, context)
+                .await
+                .map(|connected| connected.io)
+                .map_err(io::Error::other)
+        };
+        #[cfg(all(
+            target_vendor = "apple",
+            feature = "inbound-http",
+            feature = "tun",
+            feature = "outbound-vless"
+        ))]
+        let (raw, bound_h2mux) = match bound_plan {
+            Some((peer, plan)) => (
+                plan.connect().await.map_err(io::Error::other)?,
+                Some(BoundMuxPath::NativeH2Mux(peer)),
+            ),
+            None => (connect().await?, None),
+        };
+        #[cfg(not(all(
+            target_vendor = "apple",
+            feature = "inbound-http",
+            feature = "tun",
+            feature = "outbound-vless"
+        )))]
+        let raw = connect().await?;
         let io = match &self.tracking {
             None => raw,
             Some(tracking) => tracking
@@ -153,7 +241,18 @@ impl SingMuxConnector {
             #[cfg(target_os = "linux")]
             control: capture.and_then(|capture| capture.finish()),
             #[cfg(feature = "outbound-vless")]
-            h3_udp: h3_capture.and_then(|capture| capture.take()),
+            h3_udp: h3_capture.as_ref().and_then(|capture| capture.take()),
+            #[cfg(all(
+                target_vendor = "apple",
+                feature = "inbound-http",
+                feature = "tun",
+                feature = "outbound-vless"
+            ))]
+            bound_http: bound_h2mux.or_else(|| {
+                h3_capture
+                    .and_then(|capture| capture.take_bound_smux())
+                    .map(BoundMuxPath::H3Smux)
+            }),
         })
     }
 }
@@ -193,6 +292,38 @@ impl OutboundConnector for SingMuxConnector {
         !self.cancellation.is_cancelled() && self.inner.permits_http_tcp_reuse()
     }
 
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "inbound-http",
+        feature = "tun",
+        feature = "outbound-vless"
+    ))]
+    fn prepare_bound_http_tcp(
+        self: Arc<Self>,
+        session: StreamSession,
+        context: EstablishContext,
+    ) -> Option<Box<dyn crate::dispatch::HttpTcpPlan>> {
+        if session.inbound != InboundKind::Tun || self.cancellation.is_cancelled() {
+            return None;
+        }
+        let protocol = self.pool.warm_http_protocol()?;
+        let peer = self.inner.bound_sing_mux_http_peer(protocol)?;
+        let carrier = self.pool.warm_http_carrier(peer)?;
+        let key = crate::dispatch::HttpTcpReuseKey::new(carrier.clone());
+        Some(Box::new(super::connector::BoundHttpTcpPlan::new(
+            key,
+            move || async move {
+                if self.inner.bound_sing_mux_http_peer(protocol) != Some(peer) {
+                    return Err(DispatchError::NotAllowed);
+                }
+                self.pool
+                    .open_warm_http(&session.destination, context.deadline(), &carrier)
+                    .await
+                    .map_err(DispatchError::from)
+            },
+        )))
+    }
+
     async fn connect_stream(
         &self,
         session: StreamSession,
@@ -202,7 +333,7 @@ impl OutboundConnector for SingMuxConnector {
             return Err(DispatchError::TimedOut);
         }
         let effective_peer = session.destination.clone();
-        let io = self
+        let (io, _) = self
             .pool
             .open(&effective_peer, false, context.deadline(), || {
                 self.connect(session, context)
@@ -224,9 +355,17 @@ impl OutboundConnector for SingMuxConnector {
                 if self.pool.only_tcp() { return self.inner.open_datagram(request, context).await; }
                 let target = Destination::domain("sp.mux.sing-box.arpa", 444)?;
                 let session = StreamSession { metadata:request.session.metadata.clone(), inbound:request.session.inbound, source:request.session.source, destination:target.clone(), sniffed_domain:None };
-                let io=self.pool.open(&target, true, context.deadline(), || self.connect(session, context)).await?;
+                let (io, reusable_frame) = self
+                    .pool
+                    .open(&target, true, context.deadline(), || self.connect(session, context))
+                    .await?;
                 let transport = DatagramIo::new(io,request.budget(),context.resolution(),context.deadline(),self.cancellation.clone());
                 let transport = if self.pool.autonomous_writes() { transport.with_autonomous_writes() } else { transport };
+                let transport = if reusable_frame && request.session.inbound == InboundKind::Tun {
+                    transport.with_reusable_write_frame()
+                } else {
+                    transport
+                };
                 Ok(crate::dispatch::bound_datagram(Box::new(transport),request.budget()))
             }=>result,
         }

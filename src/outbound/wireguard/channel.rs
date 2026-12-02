@@ -17,6 +17,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use vole_netstack::{Packet, PacketSink};
+
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+pub(super) type BoundHttpPeer = Arc<(std::net::SocketAddr, u32)>;
+
 #[derive(Clone, Copy)]
 pub(super) enum Ready {
     Waiting,
@@ -30,6 +34,8 @@ pub(super) struct Refresh {
 pub(super) struct Channel {
     pub tx: mpsc::Sender<Packet>,
     pub cancel: CancellationToken,
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    pub bound_http: Option<BoundHttpPeer>,
     ready: watch::Receiver<Ready>,
     commands: mpsc::Sender<Refresh>,
     initial: EstablishContext,
@@ -47,6 +53,8 @@ impl Channel {
         let channel = Arc::new(Self {
             tx,
             cancel,
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            bound_http: None,
             ready,
             commands,
             initial: EstablishContext::default(),
@@ -68,14 +76,20 @@ impl Channel {
         sink: PacketSink,
         registry: Arc<Registry>,
         routes: Arc<Routes>,
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        bound_http: Option<BoundHttpPeer>,
     ) -> Arc<Self> {
         let (tx, rx) = mpsc::channel(32);
         let (ready, state) = watch::channel(Ready::Waiting);
         let (commands, requests) = mpsc::channel(1);
         let updated = Arc::new(Mutex::new(Instant::now()));
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        let bound_peer = bound_http.as_deref().map(|binding| binding.0);
         let channel = Arc::new(Self {
             tx,
             cancel: cancel.clone(),
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            bound_http,
             ready: state,
             commands,
             initial: context.clone(),
@@ -85,8 +99,21 @@ impl Channel {
             stop: AsyncMutex::new(()),
         });
         let task = observation::spawn(peer::drive(
-            config, index, upstream, session, context, cancel, rx, requests, ready, sink, registry,
-            routes, updated,
+            config,
+            index,
+            upstream,
+            session,
+            context,
+            cancel,
+            rx,
+            requests,
+            ready,
+            sink,
+            registry,
+            routes,
+            updated,
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            bound_peer,
         ));
         *channel.task.lock().unwrap() = Some(task);
         channel

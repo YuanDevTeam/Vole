@@ -1,0 +1,5 @@
+# Keep Git metadata for release_info.
+target/
+dist/
+scripts/.venv/
+**/__pycache__/

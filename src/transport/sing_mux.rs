@@ -36,6 +36,13 @@ pub(crate) struct SuppliedStream {
     pub control: Option<crate::dialer::tcp_control::Control>,
     #[cfg(feature = "outbound-vless")]
     pub h3_udp: Option<Weak<super::xhttp::UdpAssociationControl>>,
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "inbound-http",
+        feature = "tun",
+        feature = "outbound-vless"
+    ))]
+    pub bound_http: Option<BoundMuxPath>,
 }
 pub(crate) struct Pool {
     options: SingMuxConfig,
@@ -66,6 +73,13 @@ struct Connection {
     _observation: observation::Guard,
     #[cfg(feature = "outbound-vless")]
     h3_udp: Option<Weak<super::xhttp::UdpAssociationControl>>,
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "inbound-http",
+        feature = "tun",
+        feature = "outbound-vless"
+    ))]
+    bound_http: Option<BoundMuxPath>,
 }
 struct Reservation {
     sender: Sender,
@@ -73,6 +87,52 @@ struct Reservation {
     #[cfg(feature = "outbound-vless")]
     h3_udp: Option<Weak<super::xhttp::UdpAssociationControl>>,
 }
+
+#[cfg(all(
+    target_vendor = "apple",
+    feature = "inbound-http",
+    feature = "tun",
+    feature = "outbound-vless"
+))]
+pub(crate) enum BoundMuxPath {
+    H3Smux(Weak<super::xhttp::BoundH3Path>),
+    // The H2 driver owns one immutable TCP socket after the bound dial.
+    NativeH2Mux((std::net::SocketAddr, u32)),
+}
+
+#[cfg(all(
+    target_vendor = "apple",
+    feature = "inbound-http",
+    feature = "tun",
+    feature = "outbound-vless"
+))]
+#[derive(Clone)]
+pub(crate) struct WarmHttpCarrier {
+    peer: (std::net::SocketAddr, u32),
+    // The existing lease counter identifies this generation without owning IO.
+    generation: Arc<AtomicUsize>,
+}
+
+#[cfg(all(
+    target_vendor = "apple",
+    feature = "inbound-http",
+    feature = "tun",
+    feature = "outbound-vless"
+))]
+impl PartialEq for WarmHttpCarrier {
+    fn eq(&self, other: &Self) -> bool {
+        self.peer == other.peer && Arc::ptr_eq(&self.generation, &other.generation)
+    }
+}
+
+#[cfg(all(
+    target_vendor = "apple",
+    feature = "inbound-http",
+    feature = "tun",
+    feature = "outbound-vless"
+))]
+impl Eq for WarmHttpCarrier {}
+
 #[derive(Clone)]
 enum Sender {
     H2(super::h2_write::Sender),
@@ -130,13 +190,86 @@ impl Pool {
     pub(crate) fn only_tcp(&self) -> bool {
         self.options.only_tcp
     }
+
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "inbound-http",
+        feature = "tun",
+        feature = "outbound-vless"
+    ))]
+    pub(crate) fn warm_http_protocol(&self) -> Option<SingMuxProtocol> {
+        if !self.options.enabled || self.options.max_connections != 1 {
+            return None;
+        }
+        // The qualified Body/PacketUp factory already separates TCP and UDP.
+        if self.udp_lane.is_some() || self.captures_h3_udp() {
+            Some(self.options.protocol)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "inbound-http",
+        feature = "tun",
+        feature = "outbound-vless"
+    ))]
+    pub(crate) fn warm_http_carrier(
+        &self,
+        peer: (std::net::SocketAddr, u32),
+    ) -> Option<WarmHttpCarrier> {
+        self.state
+            .lock()
+            .unwrap()
+            .bound_http(peer)
+            .map(|connection| WarmHttpCarrier {
+                peer,
+                generation: connection.active.clone(),
+            })
+    }
+
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "inbound-http",
+        feature = "tun",
+        feature = "outbound-vless"
+    ))]
+    pub(crate) async fn open_warm_http(
+        &self,
+        target: &Destination,
+        deadline: Instant,
+        carrier: &WarmHttpCarrier,
+    ) -> io::Result<BoxStream> {
+        let operation = async {
+            let reservation = {
+                let state = self.state.lock().unwrap();
+                state
+                    .bound_http(carrier.peer)
+                    .filter(|connection| Arc::ptr_eq(&connection.active, &carrier.generation))
+                    .ok_or(io::ErrorKind::ConnectionAborted)?
+                    .reserve(&self.state, self.drained.as_ref())
+            };
+            let (io, _) = self
+                .open_reserved(reservation, target, false, deadline)
+                .await?;
+            Ok(io)
+        };
+        tokio::select! { biased;
+            () = self.cancel.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
+            result = timeout_at(deadline, operation) => result.map_err(|_|io::Error::from(io::ErrorKind::TimedOut))?,
+        }
+    }
     #[cfg(feature = "outbound-vless")]
     pub(crate) fn captures_h3_udp(&self) -> bool {
         self.options.protocol == SingMuxProtocol::H2Mux
             && !self.options.only_tcp
             && !self.options.padding
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(
+        target_os = "linux",
+        all(target_vendor = "apple", feature = "outbound-vless")
+    ))]
     pub(crate) fn brutal_enabled(&self) -> bool {
         self.options.brutal.is_some()
     }
@@ -146,7 +279,7 @@ impl Pool {
         udp: bool,
         deadline: Instant,
         connect: F,
-    ) -> io::Result<BoxStream>
+    ) -> io::Result<(BoxStream, bool)>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = io::Result<SuppliedStream>>,
@@ -230,6 +363,14 @@ impl Pool {
                     let connection = {
                         let mut connection = connection;
                         connection.h3_udp = supplied.h3_udp;
+                        #[cfg(all(
+                            target_vendor = "apple",
+                            feature = "inbound-http",
+                            feature = "tun"
+                        ))]
+                        {
+                            connection.bound_http = supplied.bound_http;
+                        }
                         connection
                     };
                     if let Some(options) = self.options.brutal {
@@ -259,33 +400,56 @@ impl Pool {
                     break pair;
                 }
             };
-            let mut raw = reservation
-                .sender
-                .open(deadline, self.autonomous_writes)
-                .await?;
-            let mut request = Vec::with_capacity(262);
-            request.extend_from_slice(&(if udp { 3_u16 } else { 0 }).to_be_bytes());
-            crate::socks5::encode_address(target, &mut request)?;
-            raw.write_all(&request).await?;
-            raw.flush().await?;
-            #[cfg(feature = "outbound-vless")]
-            if udp && let Some(control) = reservation.h3_udp.and_then(|control| control.upgrade()) {
-                // Local metadata flush, not peer status or a transport ACK.
-                control.raise();
-            }
-            Ok(Box::new(ResponseStream {
+            self.open_reserved(reservation, target, udp, deadline).await
+        };
+        tokio::select! { biased;
+            () = self.cancel.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
+            result = timeout_at(deadline, operation) => result.map_err(|_|io::Error::from(io::ErrorKind::TimedOut))?,
+        }
+    }
+
+    async fn open_reserved(
+        &self,
+        reservation: Reservation,
+        target: &Destination,
+        udp: bool,
+        deadline: Instant,
+    ) -> io::Result<(BoxStream, bool)> {
+        let mut raw = reservation
+            .sender
+            .open(deadline, self.autonomous_writes)
+            .await?;
+        let mut request = Vec::with_capacity(262);
+        request.extend_from_slice(&(if udp { 3_u16 } else { 0 }).to_be_bytes());
+        crate::socks5::encode_address(target, &mut request)?;
+        raw.write_all(&request).await?;
+        raw.flush().await?;
+        #[cfg(feature = "outbound-vless")]
+        let reusable_frame = if udp
+            && let Some(control) = reservation.h3_udp.and_then(|control| control.upgrade())
+        {
+            // Use the selected H3 PacketUp carrier after the local metadata flush.
+            control.raise();
+            cfg!(target_os = "linux")
+                && self.captures_h3_udp()
+                && self.autonomous_writes
+                && self.options.brutal.is_none()
+        } else {
+            false
+        };
+        #[cfg(not(feature = "outbound-vless"))]
+        let reusable_frame = false;
+        Ok((
+            Box::new(ResponseStream {
                 raw: Some(raw),
                 lease: Some(reservation.lease),
                 response: false,
                 half_close: self.options.protocol != SingMuxProtocol::Smux,
                 upload_closed: false,
                 deadline: Some(Box::pin(tokio::time::sleep_until(deadline))),
-            }) as BoxStream)
-        };
-        tokio::select! { biased;
-            () = self.cancel.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
-            result = timeout_at(deadline, operation) => result.map_err(|_|io::Error::from(io::ErrorKind::TimedOut))?,
-        }
+            }) as BoxStream,
+            reusable_frame,
+        ))
     }
     async fn establish(
         &self,
@@ -338,6 +502,13 @@ impl Pool {
             _observation: observation::track(ResourceKind::Pool),
             #[cfg(feature = "outbound-vless")]
             h3_udp: None,
+            #[cfg(all(
+                target_vendor = "apple",
+                feature = "inbound-http",
+                feature = "tun",
+                feature = "outbound-vless"
+            ))]
+            bound_http: None,
         })
     }
     pub(crate) fn begin_stop(&self) {
@@ -357,6 +528,31 @@ impl Pool {
         self.tasks.wait().await;
     }
 }
+
+#[cfg(all(
+    target_vendor = "apple",
+    feature = "inbound-http",
+    feature = "tun",
+    feature = "outbound-vless"
+))]
+impl State {
+    fn bound_http(&self, peer: (std::net::SocketAddr, u32)) -> Option<&Connection> {
+        if self.closed {
+            return None;
+        }
+        self.connections.iter().find(|connection| {
+            !connection.cancel.is_cancelled()
+                && match (&connection.sender, &connection.bound_http) {
+                    (Sender::Smux(_), Some(BoundMuxPath::H3Smux(path))) => {
+                        path.upgrade().is_some_and(|path| path.is_open_on(peer))
+                    }
+                    (Sender::H2(_), Some(BoundMuxPath::NativeH2Mux(bound))) => *bound == peer,
+                    _ => false,
+                }
+        })
+    }
+}
+
 impl Drop for Pool {
     fn drop(&mut self) {
         self.begin_stop();
@@ -928,6 +1124,13 @@ rules: ['MATCH,DIRECT']
                         control: None,
                         #[cfg(feature = "outbound-vless")]
                         h3_udp: None,
+                        #[cfg(all(
+                            target_vendor = "apple",
+                            feature = "inbound-http",
+                            feature = "tun",
+                            feature = "outbound-vless"
+                        ))]
+                        bound_http: None,
                     })
                 },
             )

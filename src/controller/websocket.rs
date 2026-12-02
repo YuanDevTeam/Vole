@@ -377,6 +377,7 @@ mod tests {
         (
             RequestContext {
                 secret: Some("token".into()),
+                dns_network: None,
                 traffic: None,
                 proxy_groups: groups.clone(),
                 resources: Some(Arc::new(Resources {

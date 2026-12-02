@@ -111,8 +111,8 @@ async fn public_hybrid_reality_preserves_real_shares_on_both_transport_legs() {
             handshake.abort();
             assert!(matches!(handshake.await, Err(error) if error.is_cancelled()));
             let expected = match profile {
-                "none" | "chrome" => vec![(X25519_MLKEM768, 1216), (X25519, 32)],
-                "firefox" => vec![(X25519, 32), (23, 65)],
+                "none" | "chrome" | "safari" => vec![(X25519_MLKEM768, 1216), (X25519, 32)],
+                "firefox" => vec![(X25519_MLKEM768, 1216), (X25519, 32), (23, 65)],
                 _ => vec![(X25519, 32)],
             };
             assert_eq!(shares, expected, "public {profile} REALITY");

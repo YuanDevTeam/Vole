@@ -32,33 +32,15 @@ use crate::{
     runtime::PreparedCore,
 };
 
-#[cfg(any(
-    target_os = "android",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "macos",
-    target_os = "linux"
-))]
+#[cfg(any(target_os = "android", target_vendor = "apple", target_os = "linux"))]
 use crate::{
     TunFraming,
     platform::{TunFd, TunIo},
 };
 
-#[cfg(any(
-    target_os = "android",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "macos",
-    target_os = "linux"
-))]
+#[cfg(any(target_os = "android", target_vendor = "apple", target_os = "linux"))]
 type InvokeTun = (TunFd, TunFraming, u16);
-#[cfg(not(any(
-    target_os = "android",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "macos",
-    target_os = "linux"
-)))]
+#[cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "linux")))]
 type InvokeTun = ();
 
 mod foreground;
@@ -78,11 +60,10 @@ thread_local! {
 #[derive(Default)]
 struct RegistryInner {
     instance: Option<Arc<CoreController>>,
-    idle_http_refresh: bool,
     #[cfg(all(
         feature = "http-diagnostics",
         feature = "inbound-http",
-        target_os = "tvos"
+        target_vendor = "apple"
     ))]
     script_plan_validation_process: bool,
 }
@@ -90,6 +71,7 @@ struct RegistryInner {
 #[derive(Default)]
 struct PlatformState {
     tun_owner: Option<u64>,
+    // The host registration can be reused by subsequent TUN leases.
     #[cfg(target_os = "android")]
     android_protector: Option<Arc<dyn SocketProtector>>,
 }
@@ -105,7 +87,6 @@ struct RuntimeData {
     directory: Arc<DataDirectory>,
     geodata: Arc<GeoDataManager>,
     dns_sources: Arc<crate::dns::source::NetworkSources>,
-    http: Arc<tokio::sync::Mutex<crate::http_processing::providers::Store>>,
     provider_paths: Arc<crate::resource::paths::ProviderPaths>,
 }
 
@@ -289,19 +270,25 @@ thread_local! {
 pub(crate) fn engine_runtime_builder() -> tokio::runtime::Builder {
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let mut builder = tokio::runtime::Builder::new_multi_thread();
-    #[cfg(any(target_os = "ios", target_os = "tvos", target_os = "macos"))]
+    #[cfg(any(target_vendor = "apple", target_os = "android"))]
     builder.event_interval(16);
+    #[cfg(target_os = "android")]
+    builder.global_queue_interval(8);
     builder
         .on_thread_start(move || {
             RUNTIME_WORKER_SCOPE.with(|scope| {
                 *scope.borrow_mut() = Some(RuntimeWorkerScope::enter(&dispatch));
             });
-            #[cfg(any(target_os = "ios", target_os = "tvos", target_os = "macos"))]
+            #[cfg(all(target_os = "android", feature = "ffi"))]
+            crate::ffi::android::enter_runtime_worker();
+            #[cfg(target_vendor = "apple")]
             crate::platform::apple_runtime_qos::request(
                 crate::platform::apple_runtime_qos::Role::Tokio,
             );
         })
         .on_thread_stop(|| {
+            #[cfg(all(target_os = "android", feature = "ffi"))]
+            crate::ffi::android::exit_runtime_worker();
             let scope = RUNTIME_WORKER_SCOPE.with(|scope| scope.borrow_mut().take());
             drop(scope);
         });
@@ -400,8 +387,12 @@ where
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ConfigYamlPayload {
     config_yaml: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "http::present")]
     http_config_yaml: Option<String>,
+    #[serde(default, deserialize_with = "http::present")]
+    http_config_yamls: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "http::present")]
+    http_plugins: Option<Vec<crate::http_processing::config::PluginInput>>,
     #[serde(default)]
     http_context: Option<http::HttpContextInput>,
 }
@@ -432,6 +423,8 @@ pub(crate) struct InvokeResponse {
     success: bool,
     data: Value,
     error: String,
+    #[serde(skip)]
+    _http_test: Option<http::TestResources>,
 }
 
 impl InvokeResponse {
@@ -440,6 +433,7 @@ impl InvokeResponse {
             success: true,
             data,
             error: String::new(),
+            _http_test: None,
         }
     }
 
@@ -448,6 +442,7 @@ impl InvokeResponse {
             success: false,
             data: Value::Null,
             error: bounded_error(error.into()),
+            _http_test: None,
         }
     }
 }
@@ -505,9 +500,6 @@ impl RuntimeRegistry {
             provider_paths: provider_paths.unwrap_or_default(),
             geodata,
             dns_sources: Arc::new(crate::dns::source::NetworkSources::default()),
-            http: Arc::new(tokio::sync::Mutex::new(
-                crate::http_processing::providers::Store::new(),
-            )),
         });
         Ok(initialized)
     }
@@ -550,16 +542,11 @@ impl RuntimeRegistry {
         #[cfg(all(
             feature = "http-diagnostics",
             feature = "inbound-http",
-            target_os = "tvos"
+            target_vendor = "apple"
         ))]
         if inner.script_plan_validation_process {
             return Err(InvokeFailure::invalid_state(
                 "JS plan validation requires this process to exit before any business instance",
-            ));
-        }
-        if inner.idle_http_refresh {
-            return Err(InvokeFailure::invalid_state(
-                "HTTP resource preparation is busy",
             ));
         }
         if inner.instance.is_some() {
@@ -643,8 +630,24 @@ impl RuntimeRegistry {
     ) -> Result<(), String> {
         let mut platform = lock(&self.platform);
         ensure_android_protector_replaceable(platform.tun_owner)?;
+        if let Some((_, revoked)) = platform
+            .android_protector
+            .as_ref()
+            .and_then(|protector| protector.bound_android_network())
+        {
+            revoked.cancel();
+        }
         platform.android_protector = protector;
         Ok(())
+    }
+
+    #[cfg(target_os = "android")]
+    fn invalidate_bound_android_socket_protector(&self, registration_id: i64) -> bool {
+        let platform = lock(&self.platform);
+        platform
+            .android_protector
+            .as_ref()
+            .is_some_and(|protector| protector.invalidate_bound_android_network(registration_id))
     }
 }
 
@@ -666,6 +669,15 @@ fn select_android_protector(
 ) -> Result<Option<Arc<dyn SocketProtector>>, InvokeFailure> {
     if !has_tun {
         return Ok(None);
+    }
+    #[cfg(target_os = "android")]
+    if registered
+        .and_then(|protector| protector.bound_android_network())
+        .is_some_and(|(_, revoked)| revoked.is_cancelled())
+    {
+        return Err(InvokeFailure::new(
+            "platform operation failed: Android network binding is revoked",
+        ));
     }
     registered.cloned().map(Some).ok_or_else(|| {
         InvokeFailure::new(
@@ -702,7 +714,7 @@ pub fn invoke_owned_bytes(request: Vec<u8>) -> Vec<u8> {
     if is_runtime_thread() {
         return runtime_thread_response();
     }
-    #[cfg(any(target_os = "ios", target_os = "tvos", target_os = "macos"))]
+    #[cfg(target_vendor = "apple")]
     let _logging = crate::platform::apple_logging::enter();
     invoke_guarded(move || {
         let decoded = decode_request(&request)?;
@@ -715,7 +727,7 @@ pub fn invoke_owned_bytes(request: Vec<u8>) -> Vec<u8> {
 /// It intentionally returns bytes so JNI never routes arbitrary JSON through
 /// Modified UTF-8 strings.
 pub(crate) fn invoke_bytes_admitted(request: &[u8]) -> Vec<u8> {
-    #[cfg(any(target_os = "ios", target_os = "tvos", target_os = "macos"))]
+    #[cfg(target_vendor = "apple")]
     let _logging = crate::platform::apple_logging::enter();
     invoke_guarded(|| dispatch_bytes(request))
 }
@@ -848,35 +860,31 @@ fn dispatch_config_update(request: &str) -> Result<Option<InvokeResponse>, Invok
             .try_admit()
             .map_err(|e| InvokeFailure::new(e.message()))?;
         let input = decode_update_input(raw.payload.get())?;
-        let base_dir = input
+        let documents = http::document_inputs(input.http_config_yaml, input.http_config_yamls)?;
+        let settings = input
             .http_context
             .map(|context| {
-                if context.ca.is_some() {
+                let (settings, ca) = context.into_settings();
+                if ca.is_some() {
                     return Err(InvokeFailure::invalid_request(
                         "updateConfig does not accept CA material",
                     ));
                 }
-                let base = context.base_dir.map(InvokePath::into_path);
-                if base.as_ref().is_some_and(|path| !path.is_absolute()) {
-                    return Err(InvokeFailure::invalid_request(
-                        "HTTP baseDir must be absolute",
-                    ));
-                }
-                Ok(base)
+                Ok(settings)
             })
             .transpose()?;
-        if input.http_config_yaml.is_none() && base_dir.is_some() {
-            return Err(InvokeFailure::invalid_request(
-                "httpContext requires httpConfigYaml",
-            ));
-        }
-        let update = match input.http_config_yaml {
-            Some(http) => ConfigUpdate::ReplaceWithHttp {
+        let update = match documents {
+            Some(documents) => ConfigUpdate::ReplaceWithHttp {
                 yaml: input.config_yaml,
-                http,
-                base_dir,
+                documents,
+                settings,
             },
-            None => ConfigUpdate::Replace(input.config_yaml),
+            None if settings.is_none() => ConfigUpdate::Replace(input.config_yaml),
+            None => {
+                return Err(InvokeFailure::invalid_request(
+                    "httpContext requires at least one HTTP plugin",
+                ));
+            }
         };
         admission
             .submit(update)
@@ -893,17 +901,27 @@ fn decode_update_input(payload: &str) -> Result<ConfigYamlPayload, InvokeFailure
     struct RawConfig<'a> {
         #[serde(rename = "configYaml", borrow)]
         yaml: &'a serde_json::value::RawValue,
-        #[serde(rename = "httpConfigYaml", default, borrow)]
+        #[serde(
+            rename = "httpConfigYaml",
+            default,
+            borrow,
+            deserialize_with = "http::present"
+        )]
         http: Option<&'a serde_json::value::RawValue>,
+        #[serde(
+            rename = "httpConfigYamls",
+            default,
+            borrow,
+            deserialize_with = "http::present"
+        )]
+        http_documents: Option<&'a serde_json::value::RawValue>,
         #[serde(rename = "httpContext", default, borrow)]
         context: Option<&'a serde_json::value::RawValue>,
     }
     let raw: RawConfig<'_> = serde_json::from_str(payload)
         .map_err(|_| InvokeFailure::invalid_request("invalid configuration update payload"))?;
     check_json_string_limit(raw.yaml.get(), crate::config::MAX_CONFIG_BYTES)?;
-    if let Some(http) = raw.http {
-        check_json_string_limit(http.get(), crate::http_processing::MAX_ADDENDUM)?;
-    }
+    http::check_document_values(raw.http, raw.http_documents)?;
     if raw.context.is_some_and(|raw| raw.get().len() > 8192) {
         return Err(InvokeFailure::invalid_request(
             "HTTP context exceeds input limit",
@@ -917,6 +935,12 @@ fn decode_update_input(payload: &str) -> Result<ConfigYamlPayload, InvokeFailure
             .map(|http| serde_json::from_str(http.get()))
             .transpose()
             .map_err(|_| InvokeFailure::invalid_request("invalid httpConfigYaml string"))?,
+        http_config_yamls: raw
+            .http_documents
+            .map(|documents| serde_json::from_str(documents.get()))
+            .transpose()
+            .map_err(|_| InvokeFailure::invalid_request("invalid httpConfigYamls array"))?,
+        http_plugins: None,
         http_context: raw
             .context
             .map(|raw| serde_json::from_str(raw.get()))
@@ -932,6 +956,10 @@ fn decode_update_yaml(payload: &str) -> Result<String, InvokeFailure> {
 // RawValue validates JSON syntax without decoding strings. Count decoded UTF-8
 // first, including surrogate pairs, so escaped input cannot allocate >8 MiB.
 fn check_json_string_limit(raw: &str, limit: usize) -> Result<(), InvokeFailure> {
+    bounded_json_string_len(raw, limit).map(|_| ())
+}
+
+fn bounded_json_string_len(raw: &str, limit: usize) -> Result<usize, InvokeFailure> {
     let bad = || InvokeFailure::invalid_request("configYaml must be a valid string");
     let bytes = raw.as_bytes();
     if bytes.len() < 2 || bytes[0] != b'"' || *bytes.last().unwrap() != b'"' {
@@ -996,12 +1024,12 @@ fn check_json_string_limit(raw: &str, limit: usize) -> Result<(), InvokeFailure>
     if i != bytes.len() - 1 {
         return Err(bad());
     }
-    Ok(())
+    Ok(decoded)
 }
 
 enum DecodedRequest {
     Complete(InvokeResponse),
-    Envelope(RequestEnvelope),
+    Envelope(RequestEnvelope, Option<http::TestResources>),
 }
 
 fn dispatch_bytes(request: &[u8]) -> Result<InvokeResponse, InvokeFailure> {
@@ -1017,7 +1045,7 @@ fn decode_request(request: &[u8]) -> Result<DecodedRequest, InvokeFailure> {
     let request = str::from_utf8(request)
         .map_err(|_| InvokeFailure::invalid_request("request is not valid UTF-8"))?;
     check_dns_network_envelope(request)?;
-    http::check_envelope(request)?;
+    let http_test = http::check_envelope(request)?;
     foreground::check_envelope(request)?;
     if let Some(response) = dispatch_config_update(request)? {
         return Ok(DecodedRequest::Complete(response));
@@ -1028,13 +1056,13 @@ fn decode_request(request: &[u8]) -> Result<DecodedRequest, InvokeFailure> {
         return Err(InvokeFailure::invalid_request("payload must be an object"));
     }
 
-    Ok(DecodedRequest::Envelope(envelope))
+    Ok(DecodedRequest::Envelope(envelope, http_test))
 }
 
 fn dispatch_request(request: DecodedRequest) -> Result<InvokeResponse, InvokeFailure> {
-    let envelope = match request {
+    let (envelope, http_test) = match request {
         DecodedRequest::Complete(response) => return Ok(response),
-        DecodedRequest::Envelope(envelope) => envelope,
+        DecodedRequest::Envelope(envelope, http_test) => (envelope, http_test),
     };
     let data = match envelope.method.as_str() {
         "initialize" => {
@@ -1073,32 +1101,31 @@ fn dispatch_request(request: DecodedRequest) -> Result<InvokeResponse, InvokeFai
         "validateConfig" => {
             require_instance_omitted(&envelope)?;
             let payload: ConfigYamlPayload = decode_payload(envelope.payload)?;
-            if let Some(context) = payload.http_context {
-                if context.ca.is_some() {
-                    return Err(InvokeFailure::invalid_request(
-                        "validateConfig does not accept CA material",
-                    ));
-                }
-                if context
-                    .base_dir
-                    .map(InvokePath::into_path)
-                    .is_some_and(|path| !path.is_absolute())
-                {
-                    return Err(InvokeFailure::invalid_request(
-                        "HTTP baseDir must be absolute",
-                    ));
-                }
-            }
-            let resources_ready = payload
-                .http_config_yaml
-                .as_deref()
-                .filter(|input| !input.is_empty())
-                .map(crate::http_processing::config::Document::parse)
-                .transpose()
-                .map_err(|_| InvokeFailure::new("invalid HTTP processing configuration"))?
-                .is_none_or(|document| document.unresolved_count() == 0);
-            validate_config_with_http(payload.config_yaml, payload.http_config_yaml)?;
-            json!({"httpResourcesValidated":resources_ready,"httpsReady":false})
+            let inputs = http::HttpInputs::new(
+                payload.http_config_yaml,
+                payload.http_config_yamls,
+                payload.http_plugins,
+                Default::default(),
+            )?;
+            let mut config = parse_config_yaml(&payload.config_yaml)?;
+            let policy = http::static_policy(inputs, payload.http_context)?;
+            let (targets, plugins) = policy.as_ref().map_or_else(
+                || (Vec::new(), Vec::new()),
+                |policy| {
+                    (
+                        policy.document().target_summary(),
+                        policy.document().plugin_summary(),
+                    )
+                },
+            );
+            let summary_error = |_| InvokeFailure::new("HTTP plugin summary encoding failed");
+            let targets = serde_json::to_value(targets).map_err(summary_error)?;
+            let plugins = serde_json::to_value(plugins).map_err(summary_error)?;
+            config
+                .set_http_policy(policy)
+                .map_err(InvokeFailure::from)?;
+            PreparedCore::validate_config(config).map_err(InvokeFailure::from)?;
+            json!({"httpResourcesValidated":true,"httpsReady":false,"httpTargets":targets,"httpPlugins":plugins})
         }
         "measureDelay" => {
             require_instance_omitted(&envelope)?;
@@ -1119,13 +1146,14 @@ fn dispatch_request(request: DecodedRequest) -> Result<InvokeResponse, InvokeFai
                 Ok(json!({}))
             })?
         }
-        "refreshHttpProviders" => {
-            require_instance_omitted(&envelope)?;
-            http::refresh(decode_payload(envelope.payload)?)?
-        }
         "testHttp" => {
             require_instance_omitted(&envelope)?;
-            http::evaluate(decode_payload::<http::TestPayload>(envelope.payload)?)?
+            let payload = decode_payload::<http::TestPayload>(envelope.payload)?;
+            let (data, resources) =
+                http::evaluate(payload, http_test.expect("testHttp admission"))?;
+            let mut response = InvokeResponse::success(data);
+            response._http_test = Some(resources);
+            return Ok(response);
         }
         "foreground" => {
             require_instance_omitted(&envelope)?;
@@ -1156,17 +1184,14 @@ fn dispatch_request(request: DecodedRequest) -> Result<InvokeResponse, InvokeFai
         #[cfg(all(
             feature = "http-diagnostics",
             feature = "inbound-http",
-            target_os = "tvos"
+            target_vendor = "apple"
         ))]
         "runHttpScriptPlanValidation" => {
             require_instance_omitted(&envelope)?;
             let _: EmptyPayload = decode_payload(envelope.payload)?;
             {
                 let mut inner = lock(&registry().inner);
-                if inner.instance.is_some()
-                    || inner.idle_http_refresh
-                    || inner.script_plan_validation_process
-                {
+                if inner.instance.is_some() || inner.script_plan_validation_process {
                     return Err(InvokeFailure::invalid_state(
                         "JS plan validation requires a fresh, idle, dedicated process",
                     ));
@@ -1186,13 +1211,13 @@ fn dispatch_request(request: DecodedRequest) -> Result<InvokeResponse, InvokeFai
         "getHttpDiagnostics" => {
             require_instance_omitted(&envelope)?;
             let _: EmptyPayload = decode_payload(envelope.payload)?;
-            #[cfg(any(target_os = "ios", target_os = "tvos", target_os = "macos"))]
+            #[cfg(target_vendor = "apple")]
             {
                 let mut snapshot = crate::http_processing::diagnostics::snapshot();
                 snapshot["runtimeThreadQoS"] = crate::platform::apple_runtime_qos::snapshot();
                 snapshot
             }
-            #[cfg(not(any(target_os = "ios", target_os = "tvos", target_os = "macos")))]
+            #[cfg(not(target_vendor = "apple"))]
             crate::http_processing::diagnostics::snapshot()
         }
         "version" => {
@@ -1334,15 +1359,18 @@ impl CoreController {
                     .as_ref()
                     .and_then(|input| input.cancellation.clone());
                 if let Some(input) = http_input {
+                    let inputs = http::HttpInputs::new(
+                        input.http_config_yaml,
+                        input.http_config_yamls,
+                        input.http_plugins,
+                        input.http_parameter_overrides,
+                    )?;
                     http::attach(
                         &mut config,
-                        input.http_config_yaml.as_deref(),
+                        inputs,
                         input.http_context,
-                        input.source_file,
-                        input.provider_paths,
                         input.cancellation.as_ref(),
-                    )
-                    .await?;
+                    )?;
                 }
                 let prepared = match resolved_cache {
                     Some(cache) => {
@@ -1430,10 +1458,38 @@ impl CoreController {
                     InvokeFailure::invalid_state("runtime cannot capture a recovery snapshot")
                 })?
         };
-        // Resolve external sources while the old engine and its platform lease
-        // are still usable. GeoData registration and TUN binding happen only
-        // after the synchronous old-engine stop barrier.
-        let config = http::parse_reconnect(input, &apply)?;
+        let running = apply
+            .recovery_snapshot()
+            .map_err(|error| InvokeFailure::new(error.message()))?;
+        let mut config = parse_config_yaml(&input.config_yaml)?;
+        if let (Some(template), Some(paths)) = (&mut config.providers, input.provider_paths) {
+            Arc::make_mut(template).resource_paths = paths;
+        } else if let (Some(template), Some(active)) =
+            (&mut config.providers, &running.config.providers)
+        {
+            Arc::make_mut(template).resource_paths = active.resource_paths.clone();
+        }
+        let inputs = http::HttpInputs::new(
+            input.http_config_yaml,
+            input.http_config_yamls,
+            input.http_plugins,
+            input.http_parameter_overrides,
+        )?;
+        if inputs.is_none() && input.http_context.is_none() {
+            config
+                .set_http_policy(running.config.http_policy())
+                .map_err(InvokeFailure::from)?;
+        } else {
+            http::attach(
+                &mut config,
+                inputs,
+                input.http_context,
+                input.cancellation.as_ref(),
+            )?;
+        }
+        drop(running);
+        // Resolve routing resources while the old engine and its platform
+        // lease are still usable.
         let manager = registry().geodata_manager()?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1522,7 +1578,7 @@ impl CoreController {
                 let _logging = tracing::dispatcher::set_default(&dispatch);
                 let _completion = EngineCompletion(completed_tx);
                 let _runtime_thread = RuntimeThreadGuard::enter();
-                #[cfg(any(target_os = "ios", target_os = "tvos", target_os = "macos"))]
+                #[cfg(target_vendor = "apple")]
                 crate::platform::apple_runtime_qos::request(
                     crate::platform::apple_runtime_qos::Role::EngineOwner,
                 );
@@ -1746,29 +1802,18 @@ pub(crate) fn replace_android_socket_protector(
     registry().replace_android_socket_protector(protector)
 }
 
-fn validate_config_with_http(
-    config_yaml: String,
-    http_config_yaml: Option<String>,
-) -> Result<(), InvokeFailure> {
-    let config = parse_config_yaml_with_http(&config_yaml, http_config_yaml.as_deref())?;
-    drop(config_yaml);
-    PreparedCore::validate_config(config).map_err(InvokeFailure::from)
+#[cfg(target_os = "android")]
+pub(crate) fn invalidate_bound_android_socket_protector(registration_id: i64) -> bool {
+    registry().invalidate_bound_android_socket_protector(registration_id)
 }
 
 fn parse_config_yaml(config_yaml: &str) -> Result<Config, InvokeFailure> {
-    parse_config_yaml_with_http(config_yaml, None)
-}
-fn parse_config_yaml_with_http(
-    config_yaml: &str,
-    http: Option<&str>,
-) -> Result<Config, InvokeFailure> {
     let directory = registry().data_directory().ok();
     let mut config =
         parse_config_yaml_with_directory(config_yaml, directory.as_ref().map(|dir| dir.root()))?;
     if let (Some(template), Some(paths)) = (&mut config.providers, registry().provider_paths()) {
         Arc::make_mut(template).resource_paths = paths;
     }
-    config.set_http_config(http).map_err(InvokeFailure::from)?;
     Ok(config)
 }
 
@@ -1811,11 +1856,7 @@ fn acquire_start_tun(
     let Some(config) = config else {
         return Ok(None);
     };
-    let framing = if cfg!(any(
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "macos"
-    )) {
+    let framing = if cfg!(target_vendor = "apple") {
         TunFraming::Utun
     } else {
         TunFraming::RawIp
@@ -1877,6 +1918,7 @@ fn run_engine(
             tracing::error!(
                 instance_id,
                 error_kind = ?error.kind(),
+                os_error = ?error.raw_os_error(),
                 "Vole runtime engine failed"
             );
         }
@@ -1902,13 +1944,7 @@ fn run_engine_inner(
         }
     };
     runtime.block_on(async move {
-        #[cfg(any(
-            target_os = "android",
-            target_os = "ios",
-            target_os = "tvos",
-            target_os = "macos",
-            target_os = "linux"
-        ))]
+        #[cfg(any(target_os = "android", target_vendor = "apple", target_os = "linux"))]
         let started = match tun {
             Some((fd, framing, mtu)) => match TunIo::new_with_mtu(fd, framing, mtu) {
                 Ok(tun) => prepared.start_tun(tun, dialer).await,
@@ -1949,16 +1985,14 @@ fn run_engine_inner(
         #[cfg(not(any(
             all(windows, feature = "windows-wintun"),
             target_os = "android",
-            target_os = "ios",
-            target_os = "tvos",
-            target_os = "macos",
+            target_vendor = "apple",
             target_os = "linux"
         )))]
         let started = {
             debug_assert!(tun.is_none());
             prepared.start_local(dialer).await
         };
-        let mut running = match started {
+        let running = match started {
             Ok(running) => running,
             Err(error) => {
                 let kind = error.kind();
@@ -1967,9 +2001,6 @@ fn run_engine_inner(
                 return Err(io::Error::new(kind, message));
             }
         };
-        running.maintain_http(
-            http::runtime_store().map_err(|_| io::Error::other("HTTP runtime store is missing"))?,
-        );
         tracing::info!(instance_id, has_tun, "Vole runtime engine started");
         if startup.send(Ok(running.config_apply_handle())).is_err() {
             return running.stop().await;
@@ -2115,7 +2146,7 @@ mod tests {
         sync::{Arc, Barrier, Mutex},
     };
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     use std::os::{fd::AsRawFd, unix::net::UnixDatagram};
 
     use super::*;
@@ -3082,6 +3113,47 @@ rules:
         assert_eq!(&bytes, b"ok");
     }
 
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn start_prefers_host_tun_fd_and_preserves_ownership() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_registry();
+        let _directory = initialize_test_data_directory();
+        let id = create_instance();
+        let (host, peer) = UnixDatagram::pair().unwrap();
+        // The name cannot open a native utun on macOS.
+        let config = json!({"configYaml": format!(
+            "tun:\n  enable: true\n  device: invalid-tun\n  file-descriptor: {}\n  mtu: 1500\nrules: ['MATCH,DIRECT']",
+            host.as_raw_fd()
+        )});
+
+        let rejected = request("start", Some(&id), config.clone());
+        assert_failure(&rejected);
+        assert!(
+            rejected["error"]
+                .as_str()
+                .unwrap()
+                .contains("host TUN descriptor must already be nonblocking"),
+            "{rejected}"
+        );
+        assert_eq!(state(&id)["data"]["state"], "stopped");
+
+        host.set_nonblocking(true).unwrap();
+        let started = request("start", Some(&id), config);
+        assert_eq!(started["success"], true, "{started}");
+        assert_eq!(state(&id)["data"]["state"], "running");
+        let stopped = request("stop", Some(&id), json!({}));
+        assert_eq!(stopped["success"], true, "{stopped}");
+        destroy_instance(&id);
+        assert_registry_is_idle();
+
+        host.send(b"ok").unwrap();
+        let mut bytes = [0; 2];
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(peer.recv(&mut bytes).unwrap(), 2);
+        assert_eq!(&bytes, b"ok");
+    }
+
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn repeated_create_run_stop_destroy_leaves_registry_idle() {
@@ -3170,6 +3242,70 @@ rules:
 
         assert!(ensure_android_protector_replaceable(None).is_ok());
         assert!(ensure_android_protector_replaceable(Some(7)).is_err());
+    }
+
+    #[cfg(target_os = "android")]
+    #[test]
+    fn android_bound_registration_survives_tun_lease_turnover() {
+        use tokio_util::sync::CancellationToken;
+
+        struct BoundProtector(CancellationToken);
+        impl SocketProtector for BoundProtector {
+            fn protect(&self, _: i32) -> io::Result<()> {
+                unreachable!("memory-only test");
+            }
+
+            fn bound_android_network(&self) -> Option<(u64, &CancellationToken)> {
+                Some((7, &self.0))
+            }
+
+            fn invalidate_bound_android_network(&self, registration_id: i64) -> bool {
+                if registration_id != 1 {
+                    return false;
+                }
+                self.0.cancel();
+                true
+            }
+        }
+
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_registry();
+        let registry = registry();
+        let registration = Arc::new(BoundProtector(CancellationToken::new()));
+        registry
+            .replace_android_socket_protector(Some(registration.clone()))
+            .unwrap();
+        let first = registry.acquire_platform_resources(1, true).unwrap();
+        let base = Dialer::default()
+            .with_protector(first.protector.unwrap())
+            .with_bound_direct_tcp();
+        let graph = base.clone().with_fresh_initialization();
+        let generation = base.with_fresh_initialization();
+        let first_flow = graph.bound_android_network().unwrap().1.child_token();
+        let other_flow = generation.bound_android_network().unwrap().1.child_token();
+        graph.begin_shutdown();
+        assert!(first_flow.is_cancelled());
+        assert!(!other_flow.is_cancelled());
+        generation.begin_shutdown();
+        drop(first.tun_lease);
+        assert!(other_flow.is_cancelled());
+        assert!(!registration.0.is_cancelled());
+
+        let next = registry.acquire_platform_resources(1, true).unwrap();
+        let dialer = Dialer::default()
+            .with_protector(next.protector.unwrap())
+            .with_fresh_initialization()
+            .with_bound_direct_tcp();
+        let (handle, revoked) = dialer.bound_android_network().unwrap();
+        assert_eq!(handle, 7);
+        assert!(!revoked.is_cancelled());
+        assert!(!registry.invalidate_bound_android_socket_protector(2));
+        assert!(!revoked.is_cancelled());
+        assert!(registry.invalidate_bound_android_socket_protector(1));
+        assert!(revoked.is_cancelled());
+        drop(next.tun_lease);
+        assert!(registry.acquire_platform_resources(1, true).is_err());
+        registry.replace_android_socket_protector(None).unwrap();
     }
 
     #[test]
@@ -3442,24 +3578,145 @@ rules:
     }
 
     #[test]
-    fn update_http_addendum_preserves_optional_clear_and_its_separate_byte_limit() {
-        let input = decode_update_input(
-            r#"{"configYaml":"rules: ['MATCH,DIRECT']","httpConfigYaml":"rewrite: []"}"#,
-        )
-        .unwrap();
-        assert_eq!(input.http_config_yaml.as_deref(), Some("rewrite: []"));
+    fn reconnect_retains_frozen_http_on_omission_and_replaces_only_valid_input() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_registry();
+        let _directory = initialize_test_data_directory();
+        let id = create_instance();
+        let routing = "rules: ['MATCH,DIRECT']";
+        let plugin = "targets: [{origins: ['http://example.com'], rules: [{request: {url: {reject: true}}}]}]";
+        let context = json!({"excludeDomains": ["internal.example"]});
+        let configured =
+            json!({"configYaml":routing,"httpConfigYaml":plugin,"httpContext":context});
         assert_eq!(
-            decode_update_input(r#"{"configYaml":"x","httpConfigYaml":""}"#)
+            request("start", Some(&id), configured.clone())["success"],
+            true
+        );
+        let active = || {
+            let controller = registry().instance(&id).unwrap();
+            let apply = lock(&controller.inner)
+                .engine
+                .as_ref()
                 .unwrap()
-                .http_config_yaml
-                .as_deref(),
-            Some("")
+                .config_apply
+                .clone()
+                .unwrap();
+            apply.recovery_snapshot().unwrap().config.http_policy()
+        };
+        let original = active().unwrap();
+        assert_eq!(original.settings().exclude_domains, ["internal.example"]);
+        assert_eq!(
+            request("updateConfig", Some(&id), configured)["success"],
+            true
         );
-        assert!(decode_update_input(r#"{"configYaml":"x","httpConfigYaml":1}"#).is_err());
-        let input = format!(
-            r#"{{"configYaml":"x","httpConfigYaml":"{}"}}"#,
-            "x".repeat(crate::http_processing::MAX_ADDENDUM + 1)
+
+        let invalid = json!({"configYaml":routing,"httpConfigYamls":["targets: []"]});
+        assert_failure(&request("reconnect", Some(&id), invalid));
+        assert!(Arc::ptr_eq(&original, &active().unwrap()));
+        let omitted = json!({"configYaml":routing});
+        assert_eq!(request("reconnect", Some(&id), omitted)["success"], true);
+        assert!(Arc::ptr_eq(&original, &active().unwrap()));
+
+        let cleared = json!({"configYaml":routing,"httpConfigYamls":[]});
+        assert_failure(&request("updateConfig", Some(&id), cleared.clone()));
+        assert_eq!(request("reconnect", Some(&id), cleared)["success"], true);
+        assert!(active().is_none());
+        destroy_instance(&id);
+    }
+
+    #[test]
+    fn validation_reports_targets_from_ordered_raw_plugins() {
+        let result = request(
+            "validateConfig",
+            None,
+            json!({
+                "configYaml": "rules: ['MATCH,DIRECT']",
+                "httpConfigYamls": [
+                    "targets: [{origins: ['https://example.com:8443'], intercept-only: true}]",
+                    "targets: [{origins: ['http://other.example'], rules: [{request: {url: {reject: true}}}]}]"
+                ],
+                "httpContext": {"mitmEnabled":true,"allowInterceptOnly":true}
+            }),
         );
-        assert!(decode_update_input(&input).is_err());
+        assert_eq!(result["success"], true, "{result}");
+        assert_eq!(result["data"]["httpsReady"], false);
+        let targets = result["data"]["httpTargets"].as_array().unwrap();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0]["source"], 0);
+        assert_eq!(
+            targets[0]["origins"][0],
+            json!({"scheme":"https","host":"example.com","port":8443,
+                "wildcard":false,"origin":"https://example.com:8443"})
+        );
+        assert_eq!(targets[0]["interceptOnly"], true);
+        assert_eq!(targets[1]["source"], 1);
+        assert_eq!(targets[1]["rewrite"], true);
+    }
+
+    #[test]
+    fn managed_plugin_validation_shares_the_raw_document_and_checks_its_digest() {
+        use sha2::{Digest, Sha256};
+        let yaml = "# preserve this original document\nname: Test plugin\nparameters: {flag: {type: boolean, default: true}}\ntargets: [{origins: ['https://*.cdn.example.com:8443'], rules: [{id: sample, request: {respond: {status: 204}}}]}]\n";
+        let mut payload = json!({
+            "configYaml": "rules: ['MATCH,DIRECT']",
+            "httpPlugins":[{"id":"managed-example","yaml":yaml,
+                "digest":Sha256::digest(yaml.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+                "parameters":{"flag":false}, "permissions": {}}]
+        });
+        let result = request("validateConfig", None, payload.clone());
+        assert_eq!(result["success"], true, "{result}");
+        assert_eq!(
+            result["data"]["httpPlugins"][0]["parameters"]["flag"]["default"],
+            true
+        );
+        assert_eq!(
+            result["data"]["httpTargets"][0]["origins"][0]["origin"],
+            "https://*.cdn.example.com:8443"
+        );
+        assert_eq!(
+            result["data"]["httpTargets"][0]["rules"][0]["request"]["respond"],
+            true
+        );
+        let mut obsolete = payload.clone();
+        obsolete["httpContext"] = json!({"jsEnabled":false});
+        assert_failure(&request("validateConfig", None, obsolete));
+        let mut obsolete = payload.clone();
+        obsolete["httpPlugins"][0]["permissions"]["js"] = true.into();
+        assert_failure(&request("validateConfig", None, obsolete));
+        let mut obsolete = payload.clone();
+        obsolete["httpPlugins"][0]["enabled"] = false.into();
+        assert_failure(&request("validateConfig", None, obsolete));
+        payload["httpPlugins"][0]["yaml"] = json!(format!("{yaml}# changed\n"));
+        assert_failure(&request("validateConfig", None, payload));
+    }
+
+    #[test]
+    fn update_http_input_distinguishes_omission_and_empty_array() {
+        let input = decode_update_input(r#"{"configYaml":"x"}"#).unwrap();
+        assert_eq!(
+            http::document_inputs(input.http_config_yaml, input.http_config_yamls).unwrap(),
+            None
+        );
+        let input = decode_update_input(r#"{"configYaml":"x","httpConfigYamls":[]}"#).unwrap();
+        assert_eq!(
+            http::document_inputs(input.http_config_yaml, input.http_config_yamls).unwrap(),
+            Some(Vec::new())
+        );
+        let input =
+            decode_update_input(r#"{"configYaml":"x","httpConfigYamls":["first","second"]}"#)
+                .unwrap();
+        assert_eq!(input.http_config_yamls.unwrap(), ["first", "second"]);
+        for invalid in [
+            r#"{"configYaml":"x","httpConfigYaml":1}"#,
+            r#"{"configYaml":"x","httpConfigYamls":[["invalid"]]}"#,
+            r#"{"configYaml":"x","httpConfigYaml":"first","httpConfigYamls":["second"]}"#,
+        ] {
+            assert!(decode_update_input(invalid).is_err());
+        }
+        let input = serde_json::json!({
+            "configYaml": "x",
+            "httpConfigYamls": ["x".repeat(crate::http_processing::MAX_ADDENDUM), "y"],
+        });
+        assert!(decode_update_input(&input.to_string()).is_err());
     }
 }

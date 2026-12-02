@@ -33,7 +33,7 @@ use crate::{
         runtime::{DnsQueryPermit, RuntimeDns},
     },
     http_processing::diagnostics::{Counter, increment, record_tun_ingress_header},
-    platform::{TUN_PACKET_BATCH_SIZE, TunIo},
+    platform::{TUN_INGRESS_PACKET_BATCH_SIZE, TUN_PACKET_BATCH_SIZE, TunIo},
     quic_sniffer::QuicSniffer,
     resources::{
         ResourceActivity, ResourceActivityGuard, ResourceQueue, RuntimeResourceStats, observation,
@@ -41,6 +41,12 @@ use crate::{
     session::{Datagram, DatagramSession, Destination, InboundKind, StreamSession},
     traffic::TunTrafficStats,
 };
+
+#[cfg(any(target_os = "android", all(unix, test)))]
+#[path = "tun_dns_flights.rs"]
+mod dns_flights;
+#[cfg(any(target_os = "android", all(unix, test)))]
+use dns_flights::{DnsFlight, DnsFlights};
 
 #[cfg(target_os = "linux")]
 #[path = "tun_echo.rs"]
@@ -468,9 +474,9 @@ async fn tun_read_inner(
     cancellation: CancellationToken,
 ) -> io::Result<()> {
     let mtu = effective_tun_mtu(udp.context.limits);
-    let mut packets: [Vec<u8>; TUN_PACKET_BATCH_SIZE] =
+    let mut packets: [Vec<u8>; TUN_INGRESS_PACKET_BATCH_SIZE] =
         std::array::from_fn(|_| Vec::with_capacity(mtu));
-    let mut outcomes = Vec::with_capacity(TUN_PACKET_BATCH_SIZE);
+    let mut outcomes = Vec::with_capacity(TUN_INGRESS_PACKET_BATCH_SIZE);
     let cleanup_interval = UDP_CLEANUP_INTERVAL.min(udp.context.config.udp_timeout);
     let mut cleanup = interval_at(TokioInstant::now() + cleanup_interval, cleanup_interval);
     cleanup.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -607,7 +613,7 @@ async fn tun_read_inner(
         }
         result.map_err(vole_to_io)?;
         // Fast-path packet and borrowed UDP offers have no channel await.
-        // Charge every packet, including drops, after each <=8 batch.
+        // Charge every packet, including drops, after each bounded batch.
         for _ in 0..processed {
             tokio::task::consume_budget().await;
         }
@@ -764,7 +770,7 @@ async fn tun_write_loop_with_echo(
     let mut frames: [Vec<u8>; TUN_PACKET_BATCH_SIZE] =
         std::array::from_fn(|_| Vec::with_capacity(mtu));
     let mut raw: [Option<Packet>; TUN_PACKET_BATCH_SIZE] = std::array::from_fn(|_| None);
-    let mut permits: [Option<DnsQueryPermit>; TUN_PACKET_BATCH_SIZE] =
+    let mut permits: [Option<TunDnsQueryPermit>; TUN_PACKET_BATCH_SIZE] =
         std::array::from_fn(|_| None);
     let mut echo_permits: [Option<tokio::sync::OwnedSemaphorePermit>; TUN_PACKET_BATCH_SIZE] =
         std::array::from_fn(|_| None);
@@ -818,10 +824,17 @@ async fn tun_write_loop_with_echo(
                     .as_ref()
                     .map_or(frames[index].as_slice(), Packet::data)
             });
+            #[cfg(any(target_os = "android", all(unix, test)))]
+            let write =
+                tun.write_packets_with_completion(&slices[..count], &mut outcomes, |index| {
+                    drop(permits[index].take())
+                });
+            #[cfg(not(any(target_os = "android", all(unix, test))))]
+            let write = tun.write_packets(&slices[..count], &mut outcomes);
             let result = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => None,
-                result = tun.write_packets(&slices[..count], &mut outcomes) => Some(result),
+                result = write => Some(result),
             };
             // Platform completion is the ownership boundary for each DNS
             // permit. Unaccepted suffixes stay owned until error/cancel/drop.
@@ -1235,6 +1248,8 @@ struct UdpIngress {
     associations: HashMap<SocketAddr, UdpAssociation>,
     tasks: JoinSet<UdpAssociationCompletion>,
     dns_tasks: JoinSet<()>,
+    #[cfg(any(target_os = "android", all(unix, test)))]
+    dns_flights: DnsFlights,
     responses: mpsc::Sender<QueuedUdpResponse>,
     dns_responses: mpsc::Sender<QueuedUdpResponse>,
     cancellation: CancellationToken,
@@ -1253,12 +1268,16 @@ impl UdpIngress {
         let (responses, response_rx) =
             mpsc::channel(context.limits.tun_udp_response_queue_capacity);
         let (dns_responses, dns_rx) = mpsc::channel(context.limits.tun_dns_response_queue_capacity);
+        #[cfg(any(target_os = "android", all(unix, test)))]
+        let dns_flights = DnsFlights::new(context.limits.tun_dns_response_queue_capacity);
         (
             Self {
                 context,
                 associations: HashMap::new(),
                 tasks: JoinSet::new(),
                 dns_tasks: JoinSet::new(),
+                #[cfg(any(target_os = "android", all(unix, test)))]
+                dns_flights,
                 responses,
                 dns_responses,
                 cancellation: cancellation.child_token(),
@@ -1290,19 +1309,32 @@ impl UdpIngress {
                 })
             && snapshot.dns.is_enabled()
         {
-            let dns = snapshot.dns.clone();
             if let Err(error) = classify_query(datagram.payload) {
                 tracing::debug!(%error, "dropping invalid TUN DNS datagram");
                 return;
             }
-            let permit = dns
-                .begin_query()
-                .with_cancellation(self.cancellation.clone());
-            let request = UdpDatagram::new(
-                datagram.source,
-                datagram.destination,
-                Bytes::copy_from_slice(datagram.payload),
-            );
+            #[cfg(any(target_os = "android", all(unix, test)))]
+            let (payload, flight) = {
+                let epoch = snapshot.dns.try_tun_query_epoch();
+                let Some(admitted) =
+                    self.dns_flights
+                        .admit(datagram, &snapshot.dns, epoch.as_deref().copied())
+                else {
+                    return;
+                };
+                admitted
+            };
+            #[cfg(not(any(target_os = "android", all(unix, test))))]
+            let payload = Bytes::copy_from_slice(datagram.payload);
+            let permit = TunDnsQueryPermit {
+                dns: snapshot
+                    .dns
+                    .begin_query()
+                    .with_cancellation(self.cancellation.clone()),
+                #[cfg(any(target_os = "android", all(unix, test)))]
+                _flight: flight,
+            };
+            let request = UdpDatagram::new(datagram.source, datagram.destination, payload);
             self.dns_tasks.spawn(observation::task(run_tun_dns_snapshot(
                 snapshot,
                 permit,
@@ -1425,9 +1457,15 @@ impl Drop for UdpIngress {
     }
 }
 
+struct TunDnsQueryPermit {
+    dns: DnsQueryPermit,
+    #[cfg(any(target_os = "android", all(unix, test)))]
+    _flight: Option<DnsFlight>,
+}
+
 struct QueuedUdpResponse {
     datagram: UdpDatagram,
-    dns_permit: Option<DnsQueryPermit>,
+    dns_permit: Option<TunDnsQueryPermit>,
 }
 
 impl QueuedUdpResponse {
@@ -1438,7 +1476,7 @@ impl QueuedUdpResponse {
         }
     }
 
-    fn dns(datagram: UdpDatagram, permit: DnsQueryPermit) -> Self {
+    fn dns(datagram: UdpDatagram, permit: TunDnsQueryPermit) -> Self {
         Self {
             datagram,
             dns_permit: Some(permit),
@@ -1456,7 +1494,7 @@ impl Deref for QueuedUdpResponse {
 
 async fn run_tun_dns_snapshot(
     snapshot: crate::resource::control::DnsSnapshot,
-    permit: DnsQueryPermit,
+    permit: TunDnsQueryPermit,
     request: UdpDatagram,
     responses: mpsc::Sender<QueuedUdpResponse>,
     tun_mtu: usize,
@@ -1478,7 +1516,7 @@ async fn run_tun_dns_snapshot(
 
 async fn run_tun_dns_query(
     dns: Arc<RuntimeDns>,
-    permit: DnsQueryPermit,
+    permit: TunDnsQueryPermit,
     request: UdpDatagram,
     responses: mpsc::Sender<QueuedUdpResponse>,
     tun_mtu: usize,
@@ -1488,7 +1526,7 @@ async fn run_tun_dns_query(
     let response = tokio::select! {
         biased;
         () = cancellation.cancelled() => return,
-        response = dns.exchange_admitted(&request.payload, &permit) => match response {
+        response = dns.exchange_admitted(&request.payload, &permit.dns) => match response {
             Ok(response) => response,
             Err(error) => {
                 tracing::debug!(%error, "dropping invalid TUN DNS datagram");
@@ -1504,7 +1542,7 @@ async fn run_tun_dns_query(
 fn try_queue_tun_dns_response(
     responses: &mpsc::Sender<QueuedUdpResponse>,
     response: UdpDatagram,
-    permit: Option<DnsQueryPermit>,
+    permit: Option<TunDnsQueryPermit>,
     resource_stats: &RuntimeResourceStats,
 ) {
     let response = match permit {
@@ -1580,7 +1618,7 @@ enum AssociationEvent<'a> {
     Cancelled,
     SniffDeadline,
     ReadySend,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     SendFinished(crate::dispatch::TunSendOutcome),
     Inbound(Option<UdpDatagram>),
     Outbound(Result<Datagram, DispatchError>),
@@ -1684,7 +1722,7 @@ async fn prepare_tun_udp_datagram(
     Ok((datagram, flow_id))
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(target_vendor = "apple"), test))]
 async fn send_tun_udp_datagram(
     transport: &mut dyn DatagramTransport,
     prepared: PreparedTunUdpDatagram,
@@ -1725,13 +1763,13 @@ async fn send_prepared_tun_udp_datagram(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 struct PendingTunOperation {
     send: crate::dispatch::TunPendingSend,
     deadline: TokioInstant,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 async fn wait_tun_send(
     pending: &mut Option<PendingTunOperation>,
 ) -> crate::dispatch::TunSendOutcome {
@@ -1747,7 +1785,7 @@ async fn wait_tun_send(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 async fn complete_tun_send(
     transport: &mut dyn DatagramTransport,
     pending: PendingTunOperation,
@@ -1850,14 +1888,14 @@ where
     };
     let mut first_response_logged = false;
     let mut received_in_burst = 0;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let mut owned_send: Option<PendingTunOperation> = None;
     // Preserve ordinary protocol early-error behavior. Only a leased operation
     // adds mandatory drop/completion cleanup before this result escapes.
     let result: io::Result<()> = async {
     loop {
         let sniff_deadline = quic_sniff.next_deadline();
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let event = tokio::select! {
             biased;
             () = context.cancellation.cancelled() => AssociationEvent::Cancelled,
@@ -1875,7 +1913,7 @@ where
             () = std::future::ready(()), if (pending_send.is_some() || !ready.is_empty()) && owned_send.is_none() => AssociationEvent::ReadySend,
             datagram = inbound.recv(), if owned_send.is_none() => AssociationEvent::Inbound(datagram),
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let event = tokio::select! {
             biased;
             () = context.cancellation.cancelled() => AssociationEvent::Cancelled,
@@ -1910,7 +1948,7 @@ where
                     .take()
                     .or_else(|| ready.pop_front())
                     .expect("ready-send event requires a queued datagram");
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 {
                     let (datagram, flow_id) = prepare_tun_udp_datagram(prepared, context).await?;
                     // Original send selects parent cancellation before polling
@@ -1927,16 +1965,17 @@ where
                         }
                     }
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(target_vendor = "apple"))]
                 if !send_tun_udp_datagram(transport.as_mut(), prepared, context).await? { break; }
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             AssociationEvent::SendFinished(outcome) => {
                 let pending = owned_send.take().expect("one pending TUN send");
                 complete_tun_send(transport.as_mut(), pending, outcome).await?;
             }
             AssociationEvent::Inbound(Some(datagram)) => {
-                let sniff_quic = if let Some(plan) = context
+                let port = datagram.destination.port();
+                let sniff_for_routing = if let Some(plan) = context
                     .dispatcher
                     .sniff_plan(context.source, &Destination::Ip(datagram.destination))
                     .await
@@ -1944,18 +1983,24 @@ where
                 {
                     plan.quic_enabled()
                 } else {
-                    configured_quic_sniffing(
-                        context.sniffer.as_deref(),
-                        datagram.destination.port(),
-                    )
+                    configured_quic_sniffing(context.sniffer.as_deref(), port)
                 };
-                let result = if sniff_quic {
+                let fallback = crate::quic_sniffer::is_quic_fallback_candidate(&datagram.payload)
+                    && context.dispatcher.http_h3_fallback(port, None);
+                let result = if fallback {
+                    quic_sniff.ingest_with_h3_fallback(
+                        datagram,
+                        TokioInstant::now(),
+                        sniff_for_routing,
+                        |host| context.dispatcher.http_h3_fallback(port, Some(host)),
+                    )
+                } else if sniff_for_routing {
                     quic_sniff.ingest_datagram(datagram, TokioInstant::now())
                 } else {
                     QuicIngressResult::Forward(PreparedTunUdpDatagram::without_domain(datagram))
                 };
                 match result {
-                    QuicIngressResult::Buffered => {}
+                    QuicIngressResult::Buffered | QuicIngressResult::Dropped => {}
                     QuicIngressResult::Forward(prepared) => {
                         debug_assert!(pending_send.is_none());
                         pending_send = Some(prepared);
@@ -2010,7 +2055,7 @@ where
     }
     Ok(())
     }.await;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if let Some(pending) = owned_send.take() {
         // Also covers receive errors, response closure, sniff errors and cancel.
         // No operation can outlive the transport or reach close while leased.
@@ -2073,7 +2118,7 @@ fn dispatch_to_io(error: DispatchError) -> io::Error {
 #[cfg(all(feature = "interop-test", unix))]
 pub(crate) mod interop;
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 #[path = "tun_runtime/tun_send_completion_memory_tests.rs"]
 mod tun_send_completion_memory_tests;
 

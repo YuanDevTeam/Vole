@@ -2,12 +2,12 @@ use std::{io, sync::Arc};
 
 use async_trait::async_trait;
 use tokio::io::AsyncWriteExt as _;
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::{
         StreamTransport, VlessOutboundConfig, VlessPacketEncoding, VlessTransport,
-        XHttpMode as ConfigXHttpMode,
+        XHttpMode as ConfigXHttpMode, vless_ws_early_data_header_supported,
     },
     dialer::{Dialer, ResolvedEndpoint},
     dispatch::{BoxStream, DatagramTransport, DispatchError, Dispatcher},
@@ -46,6 +46,8 @@ use super::{VlessCommand, VlessStream};
 mod fingerprint_leg_tests;
 #[cfg(all(test, feature = "outbound-socks5"))]
 use crate::outbound::Socks5Outbound;
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+use crate::outbound::connector::BoundHttpTcpPlan;
 use crate::outbound::{
     ConnectedStream, DatagramRequest, EstablishContext, OutboundConnector, UpstreamPath,
     server_destination,
@@ -84,6 +86,9 @@ struct VlessTransportLeg {
     security: SecurityClient,
     #[cfg(feature = "inbound-http")]
     http_reuse_security: HttpReuseSecurity,
+    // Set only on legs owned by an eligible bound H3 HTTP plan.
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    exclusive_http_h3: bool,
 }
 
 fn static_h2_security(config: &crate::config::SecurityConfig) -> bool {
@@ -101,9 +106,27 @@ fn static_h2_security(config: &crate::config::SecurityConfig) -> bool {
 }
 
 impl VlessTransportLeg {
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn bind_for_http_reuse(
+        &self,
+        exclusive_http_h3: bool,
+    ) -> Option<(Self, (std::net::SocketAddr, u32))> {
+        let (upstream, binding) = self.upstream.bind_for_http_reuse(&self.server)?;
+        Some((
+            Self {
+                server: self.server.clone(),
+                upstream,
+                security: self.security.clone(),
+                http_reuse_security: self.http_reuse_security,
+                exclusive_http_h3,
+            },
+            binding,
+        ))
+    }
+
     #[cfg(feature = "inbound-http")]
-    fn permits_static_http_reuse(&self, datagram_carrier: bool) -> bool {
-        let security = match self.http_reuse_security {
+    fn permits_http_security_reuse(&self, datagram_carrier: bool) -> bool {
+        match self.http_reuse_security {
             HttpReuseSecurity::Plain => {
                 !datagram_carrier && self.security.permits_static_http_reuse()
             }
@@ -111,8 +134,24 @@ impl VlessTransportLeg {
             HttpReuseSecurity::Reality => !datagram_carrier,
             HttpReuseSecurity::Jls => !datagram_carrier && self.security.has_fixed_jls_identity(),
             HttpReuseSecurity::Unproven => false,
-        };
-        security
+        }
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn permits_bound_xhttp_reuse(&self, carrier: &XHttpClient) -> bool {
+        carrier.permits_bound_tcp_http_reuse() && self.permits_http_security_reuse(false)
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn permits_bound_h3_reuse(&self, carrier: &XHttpClient) -> bool {
+        matches!(self.http_reuse_security, HttpReuseSecurity::Standard)
+            && carrier.permits_bound_h3_http_reuse()
+            && self.permits_http_security_reuse(true)
+    }
+
+    #[cfg(feature = "inbound-http")]
+    fn permits_static_http_reuse(&self, datagram_carrier: bool) -> bool {
+        self.permits_http_security_reuse(datagram_carrier)
             && if datagram_carrier {
                 self.upstream.permits_static_direct_http_reuse(&self.server)
             } else {
@@ -215,11 +254,12 @@ pub struct VlessOutbound {
     upload: VlessTransportLeg,
     xhttp: Option<XHttpClient>,
     download: Option<VlessDownloadLeg>,
+    #[cfg(all(target_vendor = "apple", feature = "tun"))]
+    sing_mux_enabled: bool,
     encoding: VlessPacketEncoding,
     transport: StreamTransport,
     stream_options: crate::config::VlessStreamOptions,
     cancellation: CancellationToken,
-    tasks: TaskTracker,
     grpc_pool: Option<crate::transport::GrpcPool>,
     vision: bool,
     vision_stats: Arc<crate::security::vision::SpliceStats>,
@@ -366,6 +406,10 @@ impl VlessOutbound {
         &mut self,
         smux: Option<&crate::config::SingMuxConfig>,
     ) {
+        #[cfg(all(target_vendor = "apple", feature = "tun"))]
+        {
+            self.sing_mux_enabled = smux.is_some_and(|options| options.enabled);
+        }
         let shared = self.encryption.is_none()
             && self.download.is_none()
             && smux.is_some_and(|options| {
@@ -399,6 +443,27 @@ impl VlessOutbound {
             upload.set_packet_up_response_overlap(response_overlap || smux_response_overlap);
             upload.set_yamux_packet_up_send_retention(response_overlap);
         }
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "tun"))]
+    pub(crate) fn tun_xudp_xhttp(
+        &self,
+        inbound: crate::session::InboundKind,
+    ) -> Option<XHttpClient> {
+        if inbound != crate::session::InboundKind::Tun
+            || self.encoding != VlessPacketEncoding::Xudp
+            || self.encryption.is_some()
+            || self.vision
+            || self.download.is_some()
+            || self.sing_mux_enabled
+            || !matches!(
+                self.upload.upstream,
+                UpstreamPath::Direct { .. } | UpstreamPath::LazyDirect { .. }
+            )
+        {
+            return None;
+        }
+        self.xhttp.as_ref()?.for_tun_xudp_packet_up()
     }
 
     #[cfg(test)]
@@ -595,6 +660,30 @@ impl VlessOutbound {
         download_security: Option<SecurityClient>,
         mut build_xhttp: impl FnMut(XHttpConfig) -> io::Result<XHttpClient>,
     ) -> io::Result<Self> {
+        let transport = match &config.transport {
+            VlessTransport::Stream(StreamTransport::H2 { .. }) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "VLESS network h2 is unsupported",
+                ));
+            }
+            VlessTransport::Stream(StreamTransport::WebSocket {
+                max_early_data,
+                early_data_header_name,
+                ..
+            }) if !vless_ws_early_data_header_supported(
+                *max_early_data,
+                Some(early_data_header_name),
+            ) =>
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "VLESS WebSocket early data requires Sec-WebSocket-Protocol",
+                ));
+            }
+            VlessTransport::Stream(transport) => transport.clone(),
+            VlessTransport::Xhttp(_) => StreamTransport::Tcp,
+        };
         let encryption = match &config.encryption {
             crate::config::VlessEncryption::None => None,
             crate::config::VlessEncryption::MlKem768X25519Plus(value) => {
@@ -636,6 +725,12 @@ impl VlessOutbound {
                     security,
                     #[cfg(feature = "inbound-http")]
                     http_reuse_security: HttpReuseSecurity::from_config(&config.security),
+                    #[cfg(all(
+                        target_vendor = "apple",
+                        feature = "inbound-http",
+                        feature = "tun"
+                    ))]
+                    exclusive_http_h3: false,
                 },
                 xhttp: {
                     let mut request =
@@ -654,10 +749,6 @@ impl VlessOutbound {
                 ));
             }
         };
-        let transport = match &config.transport {
-            VlessTransport::Stream(transport) => transport.clone(),
-            VlessTransport::Xhttp(_) => StreamTransport::Tcp,
-        };
         let mut outbound = Self {
             uuid: config.id,
             encryption,
@@ -667,13 +758,16 @@ impl VlessOutbound {
                 security: upload_security,
                 #[cfg(feature = "inbound-http")]
                 http_reuse_security: HttpReuseSecurity::from_config(&config.security),
+                #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+                exclusive_http_h3: false,
             },
             xhttp,
             download,
+            #[cfg(all(target_vendor = "apple", feature = "tun"))]
+            sing_mux_enabled: false,
             encoding: config.packet_encoding,
             cancellation: CancellationToken::new(),
             stream_options: config.stream_options.clone(),
-            tasks: TaskTracker::new(),
             grpc_pool: match &transport {
                 StreamTransport::Grpc { options, .. } => Some(
                     crate::transport::GrpcPool::new_client_first(options.clone()),
@@ -718,16 +812,55 @@ impl VlessOutbound {
 
     fn connect_transport<'a>(
         &'a self,
+        upload_leg: &'a VlessTransportLeg,
+        download: Option<&'a VlessDownloadLeg>,
+        xhttp: Option<&'a XHttpClient>,
         session: StreamSession,
         context: &'a EstablishContext,
     ) -> futures_util::future::BoxFuture<'a, Result<BoxStream, DispatchError>> {
         Box::pin(async move {
-            let Some(xhttp) = &self.xhttp else {
-                return Self::connect_transport_leg(&self.upload, session, context).await;
+            let Some(xhttp) = xhttp else {
+                return Self::connect_transport_leg(upload_leg, session, context).await;
             };
-            let (upload_client, upload_scope) = self.upload.h2_lease(xhttp, context).await?;
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            if upload_leg.exclusive_http_h3 {
+                let deadline = context.deadline();
+                return context
+                    .run_io("VLESS XHTTP handshake", async {
+                        let connect = |leg: &'a VlessTransportLeg, version, session| async move {
+                            Self::connect_xhttp_leg(leg, version, session, context)
+                                .await
+                                .map_err(io::Error::other)
+                        };
+                        let Some(download) = download else {
+                            return xhttp
+                                .open_exclusive_bound_h3(
+                                    deadline,
+                                    connect(upload_leg, xhttp.http_version(), session),
+                                )
+                                .await;
+                        };
+                        if !download.transport.exclusive_http_h3 {
+                            return Err(io::ErrorKind::InvalidInput.into());
+                        }
+                        xhttp
+                            .open_exclusive_bound_h3_with_download(
+                                deadline,
+                                &download.xhttp,
+                                connect(upload_leg, xhttp.http_version(), session.clone()),
+                                connect(
+                                    &download.transport,
+                                    download.xhttp.http_version(),
+                                    session,
+                                ),
+                            )
+                            .await
+                    })
+                    .await;
+            }
+            let (upload_client, upload_scope) = upload_leg.h2_lease(xhttp, context).await?;
             let xhttp = upload_client.as_ref();
-            let (download_client, download_scope) = match &self.download {
+            let (download_client, download_scope) = match download {
                 Some(download) => {
                     let (client, scope) = download
                         .transport
@@ -741,17 +874,12 @@ impl VlessOutbound {
                 let upload = || {
                     let session = session.clone();
                     async move {
-                        Self::connect_xhttp_leg(
-                            &self.upload,
-                            xhttp.http_version(),
-                            session,
-                            context,
-                        )
-                        .await
-                        .map_err(io::Error::other)
+                        Self::connect_xhttp_leg(upload_leg, xhttp.http_version(), session, context)
+                            .await
+                            .map_err(io::Error::other)
                     }
                 };
-                let Some(download) = &self.download else {
+                let Some(download) = download else {
                     let connected = context
                         .run_io("VLESS XHTTP handshake", async {
                             #[cfg(feature = "sing-mux")]
@@ -804,6 +932,9 @@ impl VlessOutbound {
 
     async fn prepare(
         &self,
+        upload: &VlessTransportLeg,
+        download: Option<&VlessDownloadLeg>,
+        xhttp: Option<&XHttpClient>,
         session: StreamSession,
         context: &EstablishContext,
     ) -> Result<PreparedStream, DispatchError> {
@@ -815,16 +946,16 @@ impl VlessOutbound {
             result=async {
                 let mut vision_control=None;
                 let (raw,transport)=if self.vision && self.encryption.is_none() {
-                    let raw=self.upload.upstream.connect_server(session,&self.upload.server,context).await?.io;
-                    let (raw,control)=context.run_io("Vision TLS handshake",self.upload.security.connect_vision(raw,self.vision_stats.clone())).await?;
+                    let raw=upload.upstream.connect_server(session,&upload.server,context).await?.io;
+                    let (raw,control)=context.run_io("Vision TLS handshake",upload.security.connect_vision(raw,self.vision_stats.clone())).await?;
                     vision_control=Some(control);
                     (raw,StreamTransport::Tcp)
                 } else if let StreamTransport::Grpc{uri,..}=&self.transport {
                     let io=self.grpc_pool.as_ref().expect("gRPC pool").open(uri,context.deadline(),||async {
-                        self.connect_transport(session,context).await.map_err(io::Error::other)
+                        self.connect_transport(upload,download,xhttp,session,context).await.map_err(io::Error::other)
                     }).await?;
                     (io,StreamTransport::Tcp)
-                } else {(self.connect_transport(session,context).await?,self.transport.clone())};
+                } else {(self.connect_transport(upload,download,xhttp,session,context).await?,self.transport.clone())};
                 if self.vision && self.encryption.is_some() {
                     vision_control=Some(crate::security::vision::SpliceControl::default());
                 }
@@ -835,7 +966,7 @@ impl VlessOutbound {
                 }).transpose()?;
                 let token=self.cancellation.child_token();
                 Ok(PreparedStream { raw:Box::new(crate::outbound::owned_stream::OwnedStream::new(raw,token.clone())),
-                    id:self.uuid, encryption, transport, options:self.stream_options.clone(), vision_control, deadline:context.deadline(), tasks:self.tasks.clone(), token })
+                    id:self.uuid, encryption, transport, options:self.stream_options.clone(), vision_control, deadline:context.deadline(), token })
             }=>result,
         }
     }
@@ -902,6 +1033,26 @@ impl VlessOutbound {
                     .await
                     .map(TransportIo::Stream);
             }
+            #[cfg(all(
+                target_vendor = "apple",
+                feature = "inbound-http",
+                feature = "tun",
+                feature = "sing-mux"
+            ))]
+            let bound = context
+                .h3_udp_capture()
+                .and_then(|capture| capture.bound_smux_peer())
+                .and_then(|expected| {
+                    leg.bind_for_http_reuse(false)
+                        .filter(|(_, peer)| *peer == expected)
+                });
+            #[cfg(all(
+                target_vendor = "apple",
+                feature = "inbound-http",
+                feature = "tun",
+                feature = "sing-mux"
+            ))]
+            let leg = bound.as_ref().map_or(leg, |(bound_leg, _)| bound_leg);
             let (tls, server_name) = leg.security.quic_config_with_context(context).await?;
             let server = leg.upstream.datagram_server(&leg.server, context).await?;
             let peer = context.resolve_ip(&server).await?;
@@ -916,6 +1067,13 @@ impl VlessOutbound {
                 budget,
                 tls,
                 server_name,
+                #[cfg(all(
+                    target_vendor = "apple",
+                    feature = "inbound-http",
+                    feature = "tun",
+                    feature = "sing-mux"
+                ))]
+                bound_smux_peer: bound.map(|(_, binding)| binding),
             })))
         })
     }
@@ -928,7 +1086,6 @@ pub(super) struct PreparedStream {
     options: crate::config::VlessStreamOptions,
     vision_control: Option<crate::security::vision::SpliceControl>,
     pub(super) deadline: tokio::time::Instant,
-    tasks: TaskTracker,
     pub(super) token: CancellationToken,
 }
 impl PreparedStream {
@@ -946,7 +1103,6 @@ impl PreparedStream {
             options: Default::default(),
             vision_control: None,
             deadline,
-            tasks: TaskTracker::new(),
             token,
         }
     }
@@ -970,7 +1126,6 @@ impl PreparedStream {
         let guard = token.clone().drop_guard();
         let stream = tokio::time::timeout_at(deadline, async {
             let mut raw = self.raw;
-            let mut driver = None;
             let mut prefix_sent = false;
             match &self.transport {
                 StreamTransport::Tcp => {}
@@ -1012,28 +1167,9 @@ impl PreparedStream {
                     }
                 }
                 StreamTransport::Grpc { .. } => unreachable!("gRPC opened during prepare"),
-                StreamTransport::H2 { uris } => {
-                    let connected = crate::transport::legacy_h2(
-                        raw,
-                        &uris[rand::random_range(0..uris.len())],
-                        deadline,
-                    )
-                    .await?;
-                    raw = connected.0;
-                    driver = Some(connected.1);
+                StreamTransport::H2 { .. } => {
+                    return Err(io::ErrorKind::InvalidInput.into());
                 }
-            }
-            if let Some(driver) = driver {
-                let token = token.clone();
-                let observation = crate::resources::observation::track(
-                    crate::resources::observation::ResourceKind::Task,
-                );
-                self.tasks
-                    .spawn(crate::resources::observation::bind(async move {
-                        let _observation = observation;
-                        token.cancelled().await;
-                        let _ = driver.stop().await;
-                    }));
             }
             if let Some(flight) = self.encryption {
                 raw = flight.finish(raw, prefix_sent, deadline).await?;
@@ -1060,6 +1196,25 @@ impl PreparedStream {
         Ok(stream)
     }
 }
+impl VlessOutbound {
+    async fn connect_on(
+        &self,
+        upload: &VlessTransportLeg,
+        download: Option<&VlessDownloadLeg>,
+        session: StreamSession,
+        context: &EstablishContext,
+    ) -> Result<ConnectedStream, DispatchError> {
+        let effective_peer = session.destination.clone();
+        let prepared = self
+            .prepare(upload, download, self.xhttp.as_ref(), session, context)
+            .await?;
+        let io = prepared
+            .finish(VlessCommand::Tcp, Some(&effective_peer))
+            .await?;
+        Ok(ConnectedStream { io, effective_peer })
+    }
+}
+
 #[async_trait]
 impl OutboundConnector for VlessOutbound {
     #[cfg(feature = "inbound-http")]
@@ -1093,25 +1248,176 @@ impl OutboundConnector for VlessOutbound {
         })
     }
 
+    #[cfg(all(target_os = "linux", feature = "inbound-http"))]
+    fn permits_http_tcp_reuse_as_route_leaf(&self) -> bool {
+        OutboundConnector::permits_http_tcp_reuse(self)
+            || (!self.cancellation.is_cancelled()
+                && matches!(self.transport, StreamTransport::Tcp)
+                && matches!(self.upload.http_reuse_security, HttpReuseSecurity::Plain)
+                && !self.vision
+                && self.encryption.is_none()
+                && self.xhttp.is_none()
+                && self.download.is_none()
+                && self
+                    .upload
+                    .upstream
+                    .permits_static_mptcp_http_reuse(&self.upload.server))
+    }
+
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "inbound-http",
+        feature = "tun",
+        feature = "sing-mux"
+    ))]
+    fn bound_sing_mux_http_peer(
+        &self,
+        protocol: crate::config::SingMuxProtocol,
+    ) -> Option<(std::net::SocketAddr, u32)> {
+        use crate::config::SingMuxProtocol;
+        if self.cancellation.is_cancelled()
+            || !self.sing_mux_enabled
+            || self.vision
+            || self.encryption.is_some()
+            || self.download.is_some()
+            || !matches!(self.upload.http_reuse_security, HttpReuseSecurity::Standard)
+        {
+            return None;
+        }
+        match protocol {
+            SingMuxProtocol::Smux
+                if self.upload.permits_http_security_reuse(true)
+                    && self.xhttp.as_ref()?.permits_bound_smux_h3() => {}
+            SingMuxProtocol::H2Mux
+                if matches!(self.transport, StreamTransport::Tcp)
+                    && self.xhttp.is_none()
+                    && self.upload.permits_http_security_reuse(false) => {}
+            _ => return None,
+        }
+        self.upload
+            .upstream
+            .bind_for_http_reuse(&self.upload.server)
+            .map(|(_, binding)| binding)
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn prepare_bound_http_tcp(
+        self: Arc<Self>,
+        session: StreamSession,
+        context: EstablishContext,
+    ) -> Option<Box<dyn crate::dispatch::HttpTcpPlan>> {
+        if session.inbound != crate::session::InboundKind::Tun || self.cancellation.is_cancelled() {
+            return None;
+        }
+
+        let route = (
+            &self.transport,
+            &self.xhttp,
+            self.upload.http_reuse_security,
+            &self.download,
+        );
+        match &self.encryption {
+            Some(client)
+                if !client.permits_http_tcp_reuse()
+                    || !matches!(
+                        route,
+                        (StreamTransport::Tcp, None, HttpReuseSecurity::Plain, None)
+                    ) =>
+            {
+                return None;
+            }
+            None if self.vision
+                && !matches!(
+                    route,
+                    (
+                        StreamTransport::Tcp,
+                        None,
+                        HttpReuseSecurity::Standard | HttpReuseSecurity::Reality,
+                        None
+                    )
+                ) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        let exclusive_http_h3 = match route {
+            (StreamTransport::Tcp | StreamTransport::WebSocket { .. }, None, _, None)
+                if self.upload.permits_http_security_reuse(false) =>
+            {
+                false
+            }
+            (StreamTransport::Http { uris, headers, .. }, None, HttpReuseSecurity::Plain, None)
+                if uris.len() == 1 && headers.values().all(|values| values.len() == 1) =>
+            {
+                false
+            }
+            (StreamTransport::Tcp, Some(carrier), _, download)
+                if self.upload.permits_bound_xhttp_reuse(carrier)
+                    && download.as_ref().is_none_or(|download| {
+                        download
+                            .transport
+                            .permits_bound_xhttp_reuse(&download.xhttp)
+                    }) =>
+            {
+                false
+            }
+            (StreamTransport::Tcp, Some(carrier), _, download)
+                if self.upload.permits_bound_h3_reuse(carrier)
+                    && download.as_ref().is_none_or(|download| {
+                        download.transport.permits_bound_h3_reuse(&download.xhttp)
+                    }) =>
+            {
+                true
+            }
+            _ => return None,
+        };
+        let (upload, upload_binding) = self.upload.bind_for_http_reuse(exclusive_http_h3)?;
+        let (download, key) = match &self.download {
+            Some(download) => {
+                let (transport, download_binding) =
+                    download.transport.bind_for_http_reuse(exclusive_http_h3)?;
+                let download = VlessDownloadLeg {
+                    transport,
+                    xhttp: download.xhttp.clone(),
+                };
+                (
+                    Some(download),
+                    crate::dispatch::HttpTcpReuseKey::new((upload_binding, download_binding)),
+                )
+            }
+            None => (None, crate::dispatch::HttpTcpReuseKey::new(upload_binding)),
+        };
+        Some(Box::new(BoundHttpTcpPlan::new(key, move || async move {
+            self.connect_on(&upload, download.as_ref(), session, &context)
+                .await
+                .map(|connected| connected.io)
+        })))
+    }
+
     async fn connect_stream(
         &self,
         session: StreamSession,
         context: &EstablishContext,
     ) -> Result<ConnectedStream, DispatchError> {
-        let effective_peer = session.destination.clone();
-        let prepared = self.prepare(session, context).await?;
-        let io = prepared
-            .finish(VlessCommand::Tcp, Some(&effective_peer))
-            .await?;
-        Ok(ConnectedStream { io, effective_peer })
+        self.connect_on(&self.upload, self.download.as_ref(), session, context)
+            .await
     }
     async fn open_datagram(
         &self,
         request: DatagramRequest,
         context: &EstablishContext,
     ) -> Result<Box<dyn DatagramTransport>, DispatchError> {
-        let prepared = self
-            .prepare(
+        let prepared = {
+            let xhttp = self.xhttp.as_ref();
+            #[cfg(all(target_vendor = "apple", feature = "tun"))]
+            let xudp_client = self.tun_xudp_xhttp(request.session.inbound);
+            #[cfg(all(target_vendor = "apple", feature = "tun"))]
+            let xhttp = xudp_client.as_ref().or(xhttp);
+            self.prepare(
+                &self.upload,
+                self.download.as_ref(),
+                xhttp,
                 StreamSession {
                     metadata: request.session.metadata.clone(),
                     inbound: request.session.inbound,
@@ -1121,7 +1427,8 @@ impl OutboundConnector for VlessOutbound {
                 },
                 context,
             )
-            .await?;
+            .await?
+        };
         let transport: Box<dyn DatagramTransport> = if self.encoding == VlessPacketEncoding::Xudp {
             let mut io = prepared.finish(VlessCommand::Mux, None).await?;
             context.run_io("VLESS XUDP request", io.flush()).await?;
@@ -1173,8 +1480,6 @@ impl OutboundConnector for VlessOutbound {
     }
     async fn shutdown(&self) {
         self.begin_shutdown();
-        self.tasks.close();
-        self.tasks.wait().await;
         if let Some(pool) = &self.grpc_pool {
             pool.shutdown().await;
         }
@@ -1429,11 +1734,12 @@ mod active_h2_memory_tests {
         time::Duration,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_util::task::TaskTracker;
 
     type Downloads = Arc<Mutex<HashMap<String, h2::SendStream<bytes::Bytes>>>>;
 
     #[test]
-    fn private_split_h2_mptcp_preference_tracks_macos_plain_tcp_scope() {
+    fn private_split_h2_mptcp_preference_tracks_apple_plain_tcp_scope() {
         let base = serde_json::json!({
             "mixed-port": 1080,
             "proxies": [{
@@ -1469,29 +1775,24 @@ mod active_h2_memory_tests {
                 .upstream
                 .static_h2_dialer(&outbound.upload.server)
                 .map(Dialer::h2_reuse_cancellation);
-            let tasks = outbound.tasks.len();
-            drop(outbound);
-            (active, tasks, requested, cancellation)
+            (active, requested, cancellation)
         };
-        let (ordinary, ordinary_tasks, ordinary_requested, token) =
-            observe(&base, Dialer::default());
+        let (ordinary, ordinary_requested, token) = observe(&base, Dialer::default());
         drop(token);
         let mut marked = base.clone();
         marked["proxies"][0]["mptcp"] = serde_json::json!(true);
         let dialer = Dialer::default().with_mptcp(true);
-        let (active, tasks, requested, token) = observe(&marked, dialer.clone());
+        let (active, requested, token) = observe(&marked, dialer.clone());
         let before_stop = token.as_ref().map(CancellationToken::is_cancelled);
         dialer.begin_shutdown();
         let after_stop = token.as_ref().map(CancellationToken::is_cancelled);
         drop(token);
         drop(dialer);
         assert_eq!(ordinary, [true, true]);
-        assert_eq!(ordinary_tasks, 0);
         assert!(!ordinary_requested && requested && marked["proxies"][0]["mptcp"] == true);
-        assert_eq!(tasks, 0);
-        assert_eq!(active, [cfg!(target_os = "macos"); 2]);
-        assert_eq!(before_stop, cfg!(target_os = "macos").then_some(false));
-        assert_eq!(after_stop, cfg!(target_os = "macos").then_some(true));
+        assert_eq!(active, [cfg!(target_vendor = "apple"); 2]);
+        assert_eq!(before_stop, cfg!(target_vendor = "apple").then_some(false));
+        assert_eq!(after_stop, cfg!(target_vendor = "apple").then_some(true));
         // uses_active_h2_reuse is an immutable pool-selection fact, not a
         // shutdown receipt. Check the real Dialer cancellation token above.
 
@@ -1503,9 +1804,8 @@ mod active_h2_memory_tests {
                 ..Default::default()
             }),
         ] {
-            let (active, tasks, requested, token) = observe(&marked, restricted.with_mptcp(true));
+            let (active, requested, token) = observe(&marked, restricted.with_mptcp(true));
             drop(token);
-            assert_eq!(tasks, 0);
             assert!(requested);
             assert_eq!(active, [false, false]);
         }
@@ -1517,10 +1817,8 @@ mod active_h2_memory_tests {
                 "security" => raw["proxies"][0]["ech-opts"] = serde_json::json!({"enable": true}),
                 _ => unreachable!(),
             }
-            let (active, tasks, requested, token) =
-                observe(&raw, Dialer::default().with_mptcp(true));
+            let (active, requested, token) = observe(&raw, Dialer::default().with_mptcp(true));
             drop(token);
-            assert_eq!(tasks, 0);
             assert!(requested);
             assert_eq!(
                 active,

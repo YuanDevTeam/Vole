@@ -8,7 +8,10 @@ use std::{
     time::Duration,
 };
 use vole::{
-    config::{Config, ProxyProtocol},
+    config::{
+        Config, ProxyProtocol, SecurityConfig, StreamTransport, VlessEncryption,
+        VlessOutboundConfig, VlessTransport,
+    },
     dialer::{Dialer, ResolvedEndpoint, SocketProtector},
     outbound::{EstablishContext, OutboundConnector, UpstreamPath, VlessOutbound},
     session::{InboundKind, StreamSession},
@@ -42,7 +45,7 @@ impl OutboundConnector for SuppliedStream {
 #[tokio::test]
 async fn vless_all_handshakes_keep_the_original_deadline_and_join_cancelled_io() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    for mode in ["tcp", "tls", "ws", "grpc", "http", "h2", "vision", "xhttp"] {
+    for mode in ["tcp", "tls", "ws", "grpc", "http", "vision", "xhttp"] {
         let mut node = serde_json::json!({"name":"edge","type":"vless","server":"fixture.invalid","port":443,"uuid":"07070707-0707-0707-0707-070707070707","network":if mode=="tls" || mode=="vision" {"tcp"}else{mode}});
         match mode {
             "tls" | "xhttp" | "vision" => {
@@ -52,7 +55,6 @@ async fn vless_all_handshakes_keep_the_original_deadline_and_join_cancelled_io()
                 node["tls"] = serde_json::json!(true);
             }
             "grpc" => node["grpc-opts"] = serde_json::json!({"grpc-service-name":"edge"}),
-            "h2" => node["h2-opts"] = serde_json::json!({"host":["fixture.invalid"]}),
             _ => {}
         }
         let parsed = Config::parse_yaml(
@@ -113,6 +115,58 @@ async fn vless_all_handshakes_keep_the_original_deadline_and_join_cancelled_io()
         assert!(!observed.is_empty());
         assert!(observed.len() <= 1);
     }
+}
+
+#[test]
+fn vless_rust_constructor_rejects_retired_transports() {
+    let construct = |transport| {
+        let config = VlessOutboundConfig {
+            address: "fixture.invalid".into(),
+            port: 443,
+            id: uuid::Uuid::from_bytes([7; 16]),
+            encryption: VlessEncryption::None,
+            flow: String::new(),
+            security: SecurityConfig::None,
+            transport: VlessTransport::Stream(transport),
+            packet_encoding: Default::default(),
+            stream_options: Default::default(),
+        };
+        VlessOutbound::new_with_path(
+            &config,
+            UpstreamPath::LazyDirect {
+                dialer: Dialer::default(),
+            },
+        )
+    };
+    let websocket = |header: &str| StreamTransport::WebSocket {
+        uri: "ws://fixture.invalid/ws".into(),
+        headers: Default::default(),
+        max_early_data: 64,
+        early_data_header_name: header.into(),
+        handshake: Default::default(),
+    };
+
+    for (transport, message) in [
+        (
+            StreamTransport::H2 {
+                uris: vec!["http://fixture.invalid/h2".into()],
+            },
+            "VLESS network h2 is unsupported",
+        ),
+        (
+            websocket("X-Early-Data"),
+            "VLESS WebSocket early data requires Sec-WebSocket-Protocol",
+        ),
+        (
+            websocket(""),
+            "VLESS WebSocket early data requires Sec-WebSocket-Protocol",
+        ),
+    ] {
+        let error = construct(transport).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), message);
+    }
+    assert!(construct(websocket("sEc-WeBsOcKeT-pRoToCoL")).is_ok());
 }
 
 struct RejectProtect(AtomicUsize);

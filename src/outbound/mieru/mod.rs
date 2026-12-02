@@ -58,12 +58,22 @@ impl MieruOutbound {
             .client
             .open(session, business, datagram_receive_budget, context)
             .await?;
+        self.start_business(raw, &target, business, context).await
+    }
+
+    async fn start_business(
+        &self,
+        raw: stream::RawStream,
+        target: &Destination,
+        business: tcp::Business,
+        context: &EstablishContext,
+    ) -> io::Result<BoxStream> {
         let command = business.command();
         let stream: BoxStream = match self.handshake {
             MieruHandshake::Standard => {
-                Box::new(stream::Stream::standard(raw, &target, command, context.deadline()).await?)
+                Box::new(stream::Stream::standard(raw, target, command, context.deadline()).await?)
             }
-            MieruHandshake::NoWait => Box::new(stream::Stream::no_wait(raw, &target, command)?),
+            MieruHandshake::NoWait => Box::new(stream::Stream::no_wait(raw, target, command)?),
         };
         Ok(stream)
     }
@@ -73,6 +83,32 @@ impl OutboundConnector for MieruOutbound {
     #[cfg(feature = "inbound-http")]
     fn permits_http_tcp_reuse(&self) -> bool {
         self.client.permits_http_tcp_reuse()
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn prepare_bound_http_tcp(
+        self: std::sync::Arc<Self>,
+        session: StreamSession,
+        context: EstablishContext,
+    ) -> Option<Box<dyn crate::dispatch::HttpTcpPlan>> {
+        use crate::{dispatch::HttpTcpReuseKey, outbound::connector::BoundHttpTcpPlan};
+
+        let path = self.client.prepare_bound_http(&session)?;
+        let binding = path.binding()?;
+        let key = HttpTcpReuseKey::new(*binding.as_ref()).with_generation(binding.clone());
+        Some(Box::new(BoundHttpTcpPlan::new(key, move || async move {
+            let target = session.destination.clone();
+            let business = tcp::Business::TcpConnect;
+            context
+                .run_io("Mieru bound HTTP business connection", async {
+                    let raw = self
+                        .client
+                        .open_on(session, business, None, &context, path)
+                        .await?;
+                    self.start_business(raw, &target, business, &context).await
+                })
+                .await
+        })))
     }
 
     async fn connect_stream(

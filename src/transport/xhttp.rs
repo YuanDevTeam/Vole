@@ -23,6 +23,13 @@ use tokio::{
 use crate::dispatch::BoxStream;
 mod h2_driver;
 mod h3_driver;
+#[cfg(all(
+    target_vendor = "apple",
+    feature = "inbound-http",
+    feature = "tun",
+    feature = "sing-mux"
+))]
+pub(crate) use h3_driver::BoundH3Path;
 pub(crate) use h3_driver::QuicTransport;
 mod http_io;
 mod packet_up;
@@ -101,9 +108,62 @@ pub(crate) use h3_driver::UdpAssociationControl;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UdpAssociationCapture {
     slot: Arc<Mutex<Option<Option<Weak<UdpAssociationControl>>>>>,
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    short_tun_packet_up_delay: bool,
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    smux: Option<BoundSmuxCapture>,
 }
+
+#[cfg(all(
+    target_vendor = "apple",
+    feature = "inbound-http",
+    feature = "tun",
+    feature = "sing-mux"
+))]
+#[derive(Clone, Debug)]
+struct BoundSmuxCapture {
+    peer: (std::net::SocketAddr, u32),
+    selected: Arc<Mutex<Option<Weak<BoundH3Path>>>>,
+}
+
 #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
 impl UdpAssociationCapture {
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    pub(crate) fn for_bound_smux(peer: (std::net::SocketAddr, u32)) -> Self {
+        Self {
+            smux: Some(BoundSmuxCapture {
+                peer,
+                selected: Arc::default(),
+            }),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    pub(crate) fn bound_smux_peer(&self) -> Option<(std::net::SocketAddr, u32)> {
+        self.smux.as_ref().map(|capture| capture.peer)
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    pub(crate) fn take_bound_smux(&self) -> Option<Weak<BoundH3Path>> {
+        self.smux.as_ref()?.selected.lock().unwrap().take()
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    pub(crate) fn with_short_tun_packet_up_delay(mut self) -> Self {
+        self.short_tun_packet_up_delay = true;
+        self
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    fn packet_up_delay(&self, actual_h3_control: bool) -> Duration {
+        if actual_h3_control && self.short_tun_packet_up_delay {
+            Duration::from_millis(1)
+        } else {
+            packet_up::DEFAULT_OVERLAP_DELAY
+        }
+    }
+
     fn report(&self, control: Option<Weak<UdpAssociationControl>>) {
         let mut slot = self.slot.lock().unwrap();
         let value = if slot.is_none() { control } else { None };
@@ -121,12 +181,19 @@ pub struct XHttpClient {
     send_buffer_size: usize,
     upload_chunk_size: usize,
     shared_packet_up: bool,
-    packet_up_response_overlap: bool,
+    packet_up_response_overlap: Option<PacketUpResponseOverlap>,
     yamux_packet_up_send_retention: bool,
     http_version: crate::config::XHttpVersion,
     owner: Arc<DriverOwner>,
     reuse: Option<Arc<crate::config::XHttpReuseConfig>>,
     pool: Arc<pool::Pool>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PacketUpResponseOverlap {
+    Shared,
+    #[cfg(all(target_vendor = "apple", feature = "outbound-vless", feature = "tun"))]
+    TunXudp,
 }
 
 #[derive(Debug)]
@@ -167,7 +234,7 @@ impl XHttpClient {
             send_buffer_size: DEFAULT_H2_SEND_BUFFER_SIZE,
             upload_chunk_size: DEFAULT_UPLOAD_CHUNK_SIZE,
             shared_packet_up: false,
-            packet_up_response_overlap: false,
+            packet_up_response_overlap: None,
             yamux_packet_up_send_retention: false,
             http_version,
             owner: Arc::default(),
@@ -195,13 +262,36 @@ impl XHttpClient {
     /// Fixed by the VLESS factory before publication; geometry grants no UDP credit.
     #[cfg(any(feature = "invoke", test))]
     pub(crate) fn set_packet_up_response_overlap(&mut self, enabled: bool) {
-        self.packet_up_response_overlap = enabled
+        self.packet_up_response_overlap = (enabled
             && self.http_version == crate::config::XHttpVersion::Http3
             && self.mode == XHttpMode::PacketUp
             && matches!(
                 &self.request.options.data,
                 crate::config::xhttp::DataPlacement::Body
-            );
+            ))
+        .then_some(PacketUpResponseOverlap::Shared);
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "outbound-vless", feature = "tun"))]
+    pub(crate) fn for_tun_xudp_packet_up(&self) -> Option<Self> {
+        if self.http_version != crate::config::XHttpVersion::Http3
+            || self.mode != XHttpMode::PacketUp
+            || self.reuse.is_some()
+            || self.shared_packet_up
+            || self.packet_up_response_overlap.is_some()
+            || self.yamux_packet_up_send_retention
+            || !matches!(
+                &self.request.options.data,
+                crate::config::xhttp::DataPlacement::Body
+            )
+        {
+            return None;
+        }
+        // Keep the original H3 pool, connection budget, and driver owner.
+        Some(Self {
+            packet_up_response_overlap: Some(PacketUpResponseOverlap::TunXudp),
+            ..self.clone()
+        })
     }
 
     /// Fixed by the VLESS/Yamux factory before publication; this is not an
@@ -308,13 +398,15 @@ impl XHttpClient {
             ));
         }
         let (sender, connection) = self.handshake(stream).await?;
-        self.connect_http(sender, connection.into()).await
+        self.connect_http(sender, connection.into(), packet_up::DEFAULT_OVERLAP_DELAY)
+            .await
     }
 
     async fn connect_http(
         &self,
         sender: SendRequest,
         connection: ConnectionLease,
+        default_packet_up_delay: Duration,
     ) -> io::Result<BoxStream> {
         match self.mode {
             XHttpMode::StreamOne => self.connect_stream_one(sender, connection).await,
@@ -335,6 +427,7 @@ impl XHttpClient {
                     self,
                     download_sender,
                     ConnectionGuards::single(connection),
+                    default_packet_up_delay,
                 )
                 .await
             }
@@ -376,6 +469,72 @@ impl XHttpClient {
         )
         .await
     }
+
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "outbound-vless",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    pub(crate) async fn open_exclusive_bound_h3(
+        &self,
+        deadline: tokio::time::Instant,
+        transport: impl Future<Output = io::Result<TransportIo>>,
+    ) -> io::Result<BoxStream> {
+        let operation = async {
+            if !self.permits_bound_h3_http_reuse() {
+                return Err(request::invalid_request());
+            }
+            let (sender, lease) = self.acquire_exclusive_h3(transport).await?;
+            self.connect_http(sender, lease, packet_up::DEFAULT_OVERLAP_DELAY)
+                .await
+        };
+        tokio::select! { biased;
+            () = self.owner.cancellation.cancelled() => Err(connection_closed()),
+            result = tokio::time::timeout_at(deadline, operation) => result.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?,
+        }
+    }
+
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "outbound-vless",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    pub(crate) async fn open_exclusive_bound_h3_with_download(
+        &self,
+        deadline: tokio::time::Instant,
+        download_client: &Self,
+        upload: impl Future<Output = io::Result<TransportIo>>,
+        download: impl Future<Output = io::Result<TransportIo>>,
+    ) -> io::Result<BoxStream> {
+        if !self.permits_bound_h3_http_reuse() || !download_client.permits_bound_h3_http_reuse() {
+            return Err(request::invalid_request());
+        }
+        self.open_split_transports(
+            deadline,
+            download_client,
+            self.acquire_exclusive_h3(upload),
+            download_client.acquire_exclusive_h3(download),
+        )
+        .await
+    }
+
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "outbound-vless",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    async fn acquire_exclusive_h3(
+        &self,
+        transport: impl Future<Output = io::Result<TransportIo>>,
+    ) -> io::Result<(SendRequest, ConnectionLease)> {
+        // The ordinary H3 pool cannot prove which interface bound a candidate.
+        let (sender, driver) = self.handshake_transport(transport.await?).await?;
+        Ok((sender, driver.into()))
+    }
+
     #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
     pub(crate) async fn open_transport_captured<F, Fut>(
         &self,
@@ -422,7 +581,36 @@ impl XHttpClient {
                     )
                     .await;
             }
-            let connected = self.connect_http(sender, driver).await?;
+            let delay = packet_up::DEFAULT_OVERLAP_DELAY;
+            #[cfg(all(
+                any(target_os = "linux", target_vendor = "apple"),
+                feature = "sing-mux"
+            ))]
+            let delay = capture.map_or(delay, |capture| capture.packet_up_delay(control.is_some()));
+            #[cfg(all(
+                target_vendor = "apple",
+                feature = "inbound-http",
+                feature = "tun",
+                feature = "sing-mux"
+            ))]
+            let selected_smux = match (capture.and_then(|capture| capture.smux.as_ref()), &sender) {
+                (Some(capture), SendRequest::H3(sender)) => sender
+                    .bound_smux
+                    .as_ref()
+                    .filter(|bound| bound.is_open_on(capture.peer))
+                    .map(|bound| (capture, Arc::downgrade(bound))),
+                _ => None,
+            };
+            let connected = self.connect_http(sender, driver, delay).await?;
+            #[cfg(all(
+                target_vendor = "apple",
+                feature = "inbound-http",
+                feature = "tun",
+                feature = "sing-mux"
+            ))]
+            if let Some((capture, path)) = selected_smux {
+                *capture.selected.lock().unwrap() = Some(path);
+            }
             #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
             if let Some(capture) = capture {
                 capture.report(control);
@@ -470,14 +658,28 @@ impl XHttpClient {
         UF: Future<Output = io::Result<TransportIo>>,
         DF: Future<Output = io::Result<TransportIo>>,
     {
+        self.open_split_transports(
+            deadline,
+            download_client,
+            self.acquire(false, upload),
+            download_client.acquire(true, download),
+        )
+        .await
+    }
+
+    async fn open_split_transports(
+        &self,
+        deadline: tokio::time::Instant,
+        download_client: &Self,
+        upload: impl Future<Output = io::Result<(SendRequest, ConnectionLease)>>,
+        download: impl Future<Output = io::Result<(SendRequest, ConnectionLease)>>,
+    ) -> io::Result<BoxStream> {
         if self.mode == XHttpMode::StreamOne {
             return Err(request::invalid_request());
         }
         let operation = async {
-            let up = self.acquire(false, upload);
-            let down = download_client.acquire(true, download);
             let ((upload_sender, upload_connection), (download_sender, download_connection)) =
-                tokio::try_join!(up, down)?;
+                tokio::try_join!(upload, download)?;
             self.connect_split(
                 upload_sender,
                 download_client,
@@ -571,6 +773,7 @@ impl XHttpClient {
                     download_client,
                     download_sender,
                     connections,
+                    packet_up::DEFAULT_OVERLAP_DELAY,
                 )
                 .await
             }
@@ -594,6 +797,66 @@ impl XHttpClient {
     #[cfg(all(feature = "outbound-vless", feature = "inbound-http"))]
     pub(crate) fn is_http_reuse_owner_open(&self) -> bool {
         !self.owner.cancellation.is_cancelled()
+    }
+
+    /// The normal opener must dial through the plan's frozen TCP binding for
+    /// every physical connection it needs. A pool could supply another socket.
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "outbound-vless",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    pub(crate) fn permits_bound_tcp_http_reuse(&self) -> bool {
+        matches!(
+            self.http_version,
+            crate::config::XHttpVersion::Http1 | crate::config::XHttpVersion::Http2
+        ) && self.reuse.is_none()
+            && !self.pool.shares_active()
+            && self.is_http_reuse_owner_open()
+    }
+
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "outbound-vless",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    pub(crate) fn permits_bound_h3_http_reuse(&self) -> bool {
+        self.http_version == crate::config::XHttpVersion::Http3
+            && self.mode == XHttpMode::PacketUp
+            && self.reuse.is_none()
+            && !self.shared_packet_up
+            && self.packet_up_response_overlap.is_none()
+            && !self.yamux_packet_up_send_retention
+            && matches!(
+                &self.request.options.data,
+                crate::config::xhttp::DataPlacement::Body
+            )
+            && self.is_http_reuse_owner_open()
+    }
+
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "inbound-http",
+        feature = "tun",
+        feature = "sing-mux"
+    ))]
+    pub(crate) fn permits_bound_smux_h3(&self) -> bool {
+        self.http_version == crate::config::XHttpVersion::Http3
+            && self.mode == XHttpMode::PacketUp
+            && self.reuse.is_none()
+            && !self.shared_packet_up
+            && matches!(
+                self.packet_up_response_overlap,
+                Some(PacketUpResponseOverlap::Shared)
+            )
+            && !self.yamux_packet_up_send_retention
+            && matches!(
+                &self.request.options.data,
+                crate::config::xhttp::DataPlacement::Body
+            )
+            && self.is_http_reuse_owner_open()
     }
 
     #[cfg(feature = "interop-test")]
@@ -686,21 +949,36 @@ impl XHttpClient {
         &self,
         sender: SendRequest,
         session: Arc<str>,
+        default_delay: Duration,
     ) -> io::Result<packet_up::Writer> {
-        let overlap = (self.shared_packet_up || self.packet_up_response_overlap)
+        let overlap = self.packet_up_response_overlap.or(self
+            .shared_packet_up
+            .then_some(PacketUpResponseOverlap::Shared));
+        if let Some(overlap) = overlap
             && self.mode == XHttpMode::PacketUp
             && matches!(&sender, SendRequest::H3(_))
             && matches!(
                 &self.request.options.data,
                 crate::config::xhttp::DataPlacement::Body
-            );
-        if overlap {
+            )
+        {
+            let overlap = match overlap {
+                PacketUpResponseOverlap::Shared => packet_up::Overlap::shared(default_delay),
+                #[cfg(all(target_vendor = "apple", feature = "outbound-vless", feature = "tun"))]
+                PacketUpResponseOverlap::TunXudp => packet_up::Overlap {
+                    default_delay: Duration::from_millis(
+                        self.request.options.post_interval_ms.min as u64,
+                    ),
+                    batch_limit: crate::limits::XHTTP_H3_SERIAL_PACKET_BATCH_BYTES,
+                },
+            };
             packet_up::Writer::new_overlapping(
                 sender,
                 self.request.clone(),
                 session,
                 self.upload_chunk_size,
                 &self.owner,
+                overlap,
             )
         } else {
             packet_up::Writer::new(
@@ -719,6 +997,7 @@ impl XHttpClient {
         download_client: &XHttpClient,
         download_sender: SendRequest,
         connections: ConnectionGuards,
+        default_delay: Duration,
     ) -> io::Result<BoxStream> {
         let session_id: Arc<str> = Arc::from(self.request.options.session_id.generate());
         let mut download_sender = download_sender;
@@ -727,7 +1006,7 @@ impl XHttpClient {
         let (response, _) = download_sender.send_request(request, true).await?;
 
         Ok(Box::new(XHttpStream::new(PacketUp {
-            upload: self.packet_up_writer(upload_sender, session_id)?,
+            upload: self.packet_up_writer(upload_sender, session_id, default_delay)?,
             download: Downlink::pending(response, "packet-up download", false),
             closed: false,
             _connections: connections,

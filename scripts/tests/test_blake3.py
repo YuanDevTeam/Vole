@@ -1,5 +1,6 @@
 """Check target/SDK selection and package acquisition without native builds."""
 
+import hashlib
 import io
 import json
 import subprocess
@@ -229,4 +230,57 @@ class Blake3DependencyTests(unittest.TestCase):
         self.assertIn("--x-wait-for-lock", commands[-1])
         self.assertIn("--x-manifest-root=" + str(blake3.CONFIG_DIR), commands[-1])
         include = prepared["VOLE_BLAKE3_INCLUDE_DIR_X86_64_UNKNOWN_LINUX_GNU"]
+        self.assertTrue((Path(include) / "blake3.h").is_file())
+
+    def test_native_musl_checks_the_source_digest_before_extraction(self):
+        target = "x86_64-unknown-linux-musl"
+        env = {"VOLE_NATIVE_CACHE_DIR": str(self.root)}
+
+        def download(command, environment):
+            self.assertEqual(command[0], "curl")
+            self.assertTrue(command[-1].endswith("/1.8.7"))
+            Path(command[command.index("--output") + 1]).write_bytes(b"bad archive")
+
+        with (
+            patch.object(blake3.subprocess, "check_output", return_value=b"musl cc"),
+            patch.object(blake3, "_run", side_effect=download) as run,
+            self.assertRaisesRegex(RuntimeError, "source digest does not match"),
+        ):
+            blake3.environment(target, target, env)
+        run.assert_called_once()
+
+    def test_native_musl_uses_namespaced_intrinsics_and_caches_complete_package(self):
+        target = "x86_64-unknown-linux-musl"
+        env = {"VOLE_NATIVE_CACHE_DIR": str(self.root)}
+        archive = b"expected official archive"
+        digest = hashlib.sha512(archive).hexdigest()
+        install = None
+
+        def simulate(command, environment):
+            nonlocal install
+            if command[0] == "curl":
+                Path(command[command.index("--output") + 1]).write_bytes(archive)
+            elif command[:2] == ["cmake", "-S"]:
+                self.assertIn("-DBLAKE3_SIMD_TYPE=x86-intrinsics", command)
+                self.assertIn(str(blake3.CONFIG_DIR / "musl.cmake"), command)
+                install = Path(
+                    next(
+                        item.removeprefix("-DCMAKE_INSTALL_PREFIX=")
+                        for item in command
+                        if item.startswith("-DCMAKE_INSTALL_PREFIX=")
+                    )
+                )
+            elif command[:2] == ["cmake", "--install"]:
+                self.package(install)
+
+        with (
+            patch.object(blake3.subprocess, "check_output", return_value=b"musl cc"),
+            patch.object(blake3, "BLAKE3_MUSL_SHA512", digest),
+            patch.object(blake3, "_run", side_effect=simulate) as run,
+        ):
+            prepared = blake3.environment(target, target, env)
+            self.assertEqual(run.call_count, 5)
+            self.assertEqual(blake3.environment(target, target, env), prepared)
+            self.assertEqual(run.call_count, 5)
+        include = prepared["VOLE_BLAKE3_INCLUDE_DIR_X86_64_UNKNOWN_LINUX_MUSL"]
         self.assertTrue((Path(include) / "blake3.h").is_file())

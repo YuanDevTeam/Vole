@@ -37,6 +37,19 @@ impl Dispatcher for ActiveDispatcher {
         self.dispatcher.permits_http_tcp_reuse()
     }
 
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    async fn prepare_http_tcp(
+        &self,
+        session: StreamSession,
+    ) -> Result<Option<Box<dyn crate::dispatch::HttpTcpPlan>>, DispatchError> {
+        let business = session.inbound != crate::session::InboundKind::InternalMeasure;
+        let plan = self.dispatcher.prepare_http_tcp(session).await?;
+        if business && plan.is_some() {
+            self.activity.touch();
+        }
+        Ok(plan)
+    }
+
     fn supports_udp(&self) -> bool {
         self.dispatcher.supports_udp()
     }
@@ -536,6 +549,69 @@ impl HealthRuntime {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[tokio::test(start_paused = true)]
+    async fn activity_wrapper_keeps_a_prepared_http_tcp_path() {
+        use crate::dispatch::{HttpTcpPlan, HttpTcpReuseKey};
+
+        struct Plan(HttpTcpReuseKey);
+        #[async_trait::async_trait]
+        impl HttpTcpPlan for Plan {
+            fn reuse_key(&self) -> Option<&HttpTcpReuseKey> {
+                Some(&self.0)
+            }
+
+            async fn connect(self: Box<Self>) -> Result<BoxStream, DispatchError> {
+                Ok(Box::new(tokio::io::duplex(1).0))
+            }
+        }
+
+        struct Leaf;
+        #[async_trait::async_trait]
+        impl Dispatcher for Leaf {
+            async fn prepare_http_tcp(
+                &self,
+                _: StreamSession,
+            ) -> Result<Option<Box<dyn HttpTcpPlan>>, DispatchError> {
+                Ok(Some(Box::new(Plan(HttpTcpReuseKey::new(42_u8)))))
+            }
+
+            async fn connect_tcp(&self, _: StreamSession) -> Result<BoxStream, DispatchError> {
+                panic!("the selected plan owns this connection")
+            }
+
+            async fn open_datagram(
+                &self,
+                _: DatagramSession,
+            ) -> Result<Box<dyn DatagramTransport>, DispatchError> {
+                Err(DispatchError::NotAllowed)
+            }
+        }
+
+        let activity = Activity::new();
+        let active = ActiveDispatcher {
+            dispatcher: Arc::new(Leaf),
+            activity: activity.clone(),
+        };
+        let freshness = Duration::from_secs(1);
+        tokio::time::advance(freshness).await;
+        assert!(!activity.active(freshness));
+        let plan = active
+            .prepare_http_tcp(StreamSession {
+                inbound: crate::session::InboundKind::Tun,
+                source: "198.18.0.2:10000".parse().unwrap(),
+                destination: crate::session::Destination::Ip("192.0.2.1:443".parse().unwrap()),
+                metadata: crate::session::InboundMetadata::new(443),
+                sniffed_domain: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(plan.reuse_key().unwrap().same(&HttpTcpReuseKey::new(42_u8)));
+        assert!(activity.active(freshness));
+        drop(plan.connect().await.unwrap());
+    }
 
     struct MemoryProbe {
         status: u16,

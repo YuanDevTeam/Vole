@@ -19,6 +19,12 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 pub(super) const SETUP: Duration = Duration::from_secs(10);
+pub(super) const CONNECTION_WINDOW: u32 = 64 * 1024;
+const REUSED_CONNECTION_WINDOW: u32 = if cfg!(target_os = "android") {
+    128 * 1024
+} else {
+    CONNECTION_WINDOW
+};
 pub(super) type Driver = Pin<Box<dyn Future<Output = Result<(), h2::Error>> + Send + 'static>>;
 type OwnedDriver = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
@@ -32,11 +38,12 @@ fn failed() -> io::Error {
 pub(super) async fn handshake(
     io: BoxStream,
     deadline: Instant,
+    connection_window: u32,
 ) -> io::Result<(h2::client::SendRequest<Bytes>, Driver)> {
     let mut builder = h2::client::Builder::new();
     builder
         .initial_window_size(64 * 1024)
-        .initial_connection_window_size(64 * 1024)
+        .initial_connection_window_size(connection_window)
         .header_table_size(0)
         .max_header_list_size(32 * 1024)
         .max_frame_size(16 * 1024)
@@ -247,7 +254,9 @@ impl Sessions {
             Some(_) => return Err(failed()),
         }
         let deadline = Instant::now() + SETUP;
-        let (sender, driver) = handshake(io, deadline).await?;
+        // Return updates are coalesced. Preserve room for a full stream
+        // window when a reusable connection carries credit from earlier DATA.
+        let (sender, driver) = handshake(io, deadline, REUSED_CONNECTION_WINDOW).await?;
         let state = State::new();
         let mut provisional = Provisional(Some(state.clone()));
         let (accepted, acknowledgement) = oneshot::channel();
@@ -324,11 +333,11 @@ impl Parent {
     }
 }
 
-#[cfg(any(test, all(target_os = "tvos", feature = "http-diagnostics")))]
+#[cfg(any(test, all(target_vendor = "apple", feature = "http-diagnostics")))]
 #[path = "h2_reuse_validation.rs"]
 mod validation;
 
-#[cfg(all(target_os = "tvos", feature = "http-diagnostics"))]
+#[cfg(all(target_vendor = "apple", feature = "http-diagnostics"))]
 pub(super) fn validate() -> io::Result<serde_json::Value> {
     validation::run()
 }

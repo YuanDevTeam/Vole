@@ -82,6 +82,7 @@ pub use vless::{
 #[cfg(feature = "outbound-hysteria2")]
 pub mod hysteria2;
 #[cfg(any(
+    target_os = "android",
     feature = "outbound-trojan",
     feature = "outbound-vmess",
     feature = "outbound-vless",

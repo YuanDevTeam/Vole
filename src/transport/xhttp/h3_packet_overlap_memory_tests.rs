@@ -170,6 +170,13 @@ impl Fixture {
                 budget: DatagramBudget::new(1400, 1400),
                 tls: Arc::new(client_tls),
                 server_name: "localhost".into(),
+                #[cfg(all(
+                    target_vendor = "apple",
+                    feature = "inbound-http",
+                    feature = "tun",
+                    feature = "sing-mux"
+                ))]
+                bound_smux_peer: None,
             }),
             sender: None,
             lease: None,
@@ -202,7 +209,11 @@ impl Fixture {
     }
     fn writer(&self, session: &str) -> packet_up::Writer {
         self.client
-            .packet_up_writer(self.sender.as_ref().unwrap().clone(), Arc::from(session))
+            .packet_up_writer(
+                self.sender.as_ref().unwrap().clone(),
+                Arc::from(session),
+                packet_up::DEFAULT_OVERLAP_DELAY,
+            )
             .unwrap()
     }
     fn spawn(&mut self, future: impl Future<Output = ()> + Send + 'static) {
@@ -249,6 +260,91 @@ impl Fixture {
             "physical datagram owner must close exactly once"
         );
     }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[tokio::test]
+async fn bound_http_h3_opens_its_own_carrier_beside_the_active_pool() {
+    let outbound = node(None, "body", false);
+    let (client, _) = outbound.test_xhttp_clients().unwrap();
+    assert!(client.permits_bound_h3_http_reuse());
+    let mut ordinary = Fixture::new(client.clone(), false, 8, BATCH as u32);
+    let ordinary_peer = ordinary.initialize().await;
+    let mut bound = Fixture::new(client, false, 8, BATCH as u32);
+    let raw = bound.raw.take().unwrap();
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    let (stream, bound_peer) = timeout(LIMIT, async {
+        tokio::join!(
+            bound
+                .client
+                .open_exclusive_bound_h3(deadline, async { Ok(TransportIo::Quic(Box::new(raw))) }),
+            async { bound.endpoint.accept().await.unwrap().await.unwrap() },
+        )
+    })
+    .await
+    .expect("bound HTTP must start a new QUIC connection");
+    let stream = stream.unwrap();
+    let (_, pooled_lease) = ordinary
+        .client
+        .acquire(false, || async {
+            panic!("ordinary H3 must reuse its active carrier")
+        })
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &ordinary.lease.as_ref().unwrap()._driver,
+        &pooled_lease._driver,
+    ));
+    drop(pooled_lease);
+    drop(stream);
+    drop(bound_peer);
+    drop(ordinary_peer);
+    bound.stop().await;
+    ordinary.stop().await;
+}
+
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[tokio::test]
+async fn bound_http_h3_split_opens_two_carriers_beside_the_active_pools() {
+    let outbound = node(None, "body", true);
+    let (upload, download) = outbound.test_xhttp_clients().unwrap();
+    let download = download.unwrap();
+    let mut pooled_upload = Fixture::new(upload.clone(), false, 8, BATCH as u32);
+    let mut pooled_download = Fixture::new(download.clone(), true, 8, BATCH as u32);
+    let pooled_peers = tokio::join!(pooled_upload.initialize(), pooled_download.initialize());
+    let mut bound_upload = Fixture::new(upload, false, 8, BATCH as u32);
+    let mut bound_download = Fixture::new(download, true, 8, BATCH as u32);
+    let upload_raw = bound_upload.raw.take().unwrap();
+    let download_raw = bound_download.raw.take().unwrap();
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    let (stream, upload_peer, download_peer) = timeout(LIMIT, async {
+        tokio::join!(
+            bound_upload.client.open_exclusive_bound_h3_with_download(
+                deadline,
+                &bound_download.client,
+                async { Ok(TransportIo::Quic(Box::new(upload_raw))) },
+                async { Ok(TransportIo::Quic(Box::new(download_raw))) },
+            ),
+            async { bound_upload.endpoint.accept().await.unwrap().await.unwrap() },
+            async {
+                bound_download
+                    .endpoint
+                    .accept()
+                    .await
+                    .unwrap()
+                    .await
+                    .unwrap()
+            },
+        )
+    })
+    .await
+    .expect("bound split HTTP must start two new QUIC connections");
+    drop(stream.unwrap());
+    drop((upload_peer, download_peer, pooled_peers));
+    bound_upload.stop().await;
+    bound_download.stop().await;
+    pooled_upload.stop().await;
+    pooled_download.stop().await;
 }
 
 fn node(smux: Option<serde_json::Value>, placement: &str, split: bool) -> VlessOutbound {
@@ -355,7 +451,7 @@ fn overlap_other_http_versions_and_stream_modes_keep_original_factories() {
             let node = overlap_version_mode_node(protocol, alpn, mode);
             let (client, download) = node.test_xhttp_clients().unwrap();
             assert!(download.is_none());
-            assert!(!client.packet_up_response_overlap);
+            assert!(client.packet_up_response_overlap.is_none());
             assert!(!client.shared_packet_up);
             assert!(!client.udp_budget_qualified());
             OutboundConnector::begin_shutdown(&node);
@@ -438,6 +534,25 @@ async fn qualified_default_partial_post_reaches_h3_before_ten_ms_with_strong_rec
         let mut fixture = Fixture::new(client, false, 16, 256 * 1024);
         let result = AssertUnwindSafe(timeout(LIMIT, async {
             let mut peer = fixture.initialize().await;
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            {
+                let Some(SendRequest::H3(sender)) = &fixture.sender else {
+                    unreachable!("fixture has a real H3 sender");
+                };
+                let capture = UdpAssociationCapture::default();
+                let actual_control = sender.udp_control.is_some();
+                assert_eq!(
+                    capture.packet_up_delay(actual_control),
+                    packet_up::DEFAULT_OVERLAP_DELAY
+                );
+                let capture = capture.with_short_tun_packet_up_delay();
+                let expected = if protocol == "h2mux" {
+                    Duration::from_millis(1)
+                } else {
+                    packet_up::DEFAULT_OVERLAP_DELAY
+                };
+                assert_eq!(capture.packet_up_delay(actual_control), expected);
+            }
             let (arrived, arrival) = oneshot::channel();
             let (release, released) = oneshot::channel();
             fixture.spawn(async move {
@@ -488,57 +603,92 @@ async fn two_held_post_responses_reuse_one_body_backing_and_bound_the_third_writ
             let node = shared_node(protocol, placement);
             let (client, download) = node.test_xhttp_clients().unwrap();
             assert!(download.is_none());
-            let mut fixture = Fixture::new(client, false, 16, 256 * 1024);
-            let result = AssertUnwindSafe(timeout(LIMIT, async {
-                let mut peer = fixture.initialize().await;
-                let (first, arrived_first) = oneshot::channel();
-                let (second, arrived_second) = oneshot::channel();
-                let (release, released) = oneshot::channel();
-                fixture.spawn(async move {
-                    let mut a = accept(&mut peer, "two", 0).await;
-                    body(&mut a, 0).await;
-                    first.send(()).unwrap();
-                    let mut b = accept(&mut peer, "two", 1).await;
-                    body(&mut b, 1).await;
-                    second.send(()).unwrap();
-                    released.await.unwrap();
-                    respond(&mut a, 200).await;
-                    respond(&mut b, 200).await;
-                    let _ = peer.accept().await;
-                });
-                let mut writer = fixture.writer("two");
-                writer.write_all(&payload(0)).await.unwrap();
-                // This immediate read occurs before yielding to the worker in the
-                // current-thread runtime. Do not inspect the taken/empty Vec later.
-                let first = writer.snapshot();
-                assert_eq!(first.buffer_len, BATCH);
-                assert_eq!(first.buffer_capacity, BATCH);
-                arrived_first.await.unwrap();
-                writer.write_all(&payload(1)).await.unwrap();
-                let second = writer.snapshot();
-                assert_eq!(second.buffer_len, BATCH);
-                assert_eq!(second.buffer_capacity, BATCH);
-                assert_eq!(
-                    second.buffer_ptr, first.buffer_ptr,
-                    "the body backing must be recovered, not copied into a parallel workspace"
-                );
-                arrived_second.await.unwrap();
-                pending_write(&mut writer).await;
-                pending_flush(&mut writer).await;
-                assert_eq!(writer.snapshot().accepted, (2 * BATCH) as u64);
-                assert_eq!(writer.snapshot().committed, 0);
-                release.send(()).unwrap();
-                writer.flush().await.unwrap();
-                writer.shutdown().await.unwrap();
-                assert_eq!(writer.snapshot().committed, (2 * BATCH) as u64);
-            }))
-            .catch_unwind()
-            .await;
-            fixture.stop().await;
+            check_two_held_post_responses(client, BATCH).await;
             node.shutdown().await;
-            finish(result);
         }
     }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "tun"))]
+#[tokio::test]
+async fn apple_tun_xudp_overlaps_responses_with_one_48k_body() {
+    use crate::session::InboundKind;
+
+    let plain = node(None, "auto", false);
+    let (ordinary, _) = plain.test_xhttp_clients().unwrap();
+    let client = plain.tun_xudp_xhttp(InboundKind::Tun).unwrap();
+    assert!(Arc::ptr_eq(&client.pool, &ordinary.pool));
+    assert!(Arc::ptr_eq(&client.owner, &ordinary.owner));
+    assert!(ordinary.packet_up_response_overlap.is_none());
+    assert_eq!(
+        client.h3_initial_send_window(),
+        ordinary.h3_initial_send_window()
+    );
+    assert!(plain.tun_xudp_xhttp(InboundKind::Socks5).is_none());
+    assert!(
+        node(None, "body", true)
+            .tun_xudp_xhttp(InboundKind::Tun)
+            .is_none()
+    );
+    assert!(
+        node(None, "header", false)
+            .tun_xudp_xhttp(InboundKind::Tun)
+            .is_none()
+    );
+    assert!(
+        shared_node("smux", "body")
+            .tun_xudp_xhttp(InboundKind::Tun)
+            .is_none()
+    );
+    check_two_held_post_responses(client, crate::limits::XHTTP_H3_SERIAL_PACKET_BATCH_BYTES).await;
+    plain.shutdown().await;
+}
+
+async fn check_two_held_post_responses(client: XHttpClient, batch: usize) {
+    let mut fixture = Fixture::new(client, false, 16, 256 * 1024);
+    let result = AssertUnwindSafe(timeout(LIMIT, async {
+        let mut peer = fixture.initialize().await;
+        let (first, arrived_first) = oneshot::channel();
+        let (second, arrived_second) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        fixture.spawn(async move {
+            let mut a = accept(&mut peer, "two", 0).await;
+            body_len(&mut a, 0, batch).await;
+            first.send(()).unwrap();
+            let mut b = accept(&mut peer, "two", 1).await;
+            body_len(&mut b, 1, batch).await;
+            second.send(()).unwrap();
+            released.await.unwrap();
+            respond(&mut a, 200).await;
+            respond(&mut b, 200).await;
+            let _ = peer.accept().await;
+        });
+        let mut writer = fixture.writer("two");
+        writer.write_all(&payload_len(0, batch)).await.unwrap();
+        // Read before the current-thread worker takes the Vec.
+        let first = writer.snapshot();
+        assert_eq!(first.buffer_len, batch);
+        assert_eq!(first.buffer_capacity, batch);
+        arrived_first.await.unwrap();
+        writer.write_all(&payload_len(1, batch)).await.unwrap();
+        let second = writer.snapshot();
+        assert_eq!(second.buffer_len, batch);
+        assert_eq!(second.buffer_capacity, batch);
+        assert_eq!(second.buffer_ptr, first.buffer_ptr);
+        arrived_second.await.unwrap();
+        pending_write(&mut writer).await;
+        pending_flush(&mut writer).await;
+        assert_eq!(writer.snapshot().accepted, (2 * batch) as u64);
+        assert_eq!(writer.snapshot().committed, 0);
+        release.send(()).unwrap();
+        writer.flush().await.unwrap();
+        writer.shutdown().await.unwrap();
+        assert_eq!(writer.snapshot().committed, (2 * batch) as u64);
+    }))
+    .catch_unwind()
+    .await;
+    fixture.stop().await;
+    finish(result);
 }
 
 #[tokio::test]
@@ -970,7 +1120,7 @@ async fn qualified_smux_overlap_keeps_native_send64_and_no_udp_raise_control() {
         let mut fixture = Fixture::new(client, false, 16, 256 * 1024);
         let result = AssertUnwindSafe(timeout(LIMIT, async {
             let peer = fixture.initialize().await;
-            assert!(fixture.client.packet_up_response_overlap);
+            assert!(fixture.client.packet_up_response_overlap.is_some());
             assert!(!fixture.client.shared_packet_up);
             assert!(!fixture.client.yamux_packet_up_send_retention);
             assert!(!fixture.client.udp_budget_qualified());

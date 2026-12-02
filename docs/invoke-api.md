@@ -125,11 +125,11 @@ stopped -> preparing -> prepared -> starting -> running
 {"method":"getHttpDiagnostics","payload":{}}
 ```
 
-省略 `instanceId`，使用空 payload。此调用直接读取 [进程级观测](http-processing.md#编译期诊断)，无需初始化。Apple 另提供本 Core 自有线程的 QoS 请求记录。累计量可比较同一进程的前后读数，峰值应按其实际覆盖范围解释。App 和 Network Extension 各自报告本进程。默认构建返回未知方法。
+省略 `instanceId`，使用空 payload。此调用直接读取 [进程级观测](http-processing.md#编译期诊断)，无需初始化。`planEntered` 和 `quickjsEngineEntered` 分别记录静态计划和 QuickJS-NG 适配器的调用入口。执行是否成功仍看结果或成功计数。Apple 另提供本 Core 自有线程的 QoS 请求记录。累计量可比较同一进程的前后读数，峰值应按其实际覆盖范围解释。App 和 Network Extension 各自报告本进程。默认构建返回未知方法。
 
-### `runHttpScriptPlanValidation`（仅 tvOS 诊断构建）
+### `runHttpScriptPlanValidation`（Apple 诊断构建）
 
-在同时启用 `http-diagnostics`、`inbound-http` 与 `invoke` 的 tvOS 构建中，尚未初始化或创建实例的独立进程可提交 `{"method":"runHttpScriptPlanValidation","payload":{}}`。省略 `instanceId`，使用空 payload。该调用离线运行固定合成用例，比较静态 Plan 与 JavaScriptCore 的事务结果、预算及取消后的释放。结果包含实际执行的范围、用例结果和进程身份。开始验证后，后续业务须使用新进程。默认构建和其他平台返回未知方法。
+在同时启用 `http-diagnostics`、`inbound-http` 与 `invoke` 的 Apple 构建中，尚未初始化或创建实例的独立进程可提交 `{"method":"runHttpScriptPlanValidation","payload":{}}`。省略 `instanceId`，使用空 payload。该调用离线运行固定合成用例，比较静态 Plan 与 JavaScriptCore 的事务结果、预算及取消后的释放。结果包含实际执行的范围、用例结果和进程身份。开始验证后，后续业务须使用新进程。默认构建和其他平台返回未知方法。
 
 ### `initialize`
 
@@ -268,7 +268,8 @@ TUN 资源参数来自 YAML 的 `tun`，平台包格式由内核选择。
 - 所有监听器和关键数据面成功后才进入 running。准备、资源获取或启动失败均清理本次临时资源并回到 stopped；重试需要再次提交完整 `configYaml`。
 - GeoData 更新只在启动后按需后台运行，不属于启动关键路径。
 
-`tun.file-descriptor > 0` 时，Unix 宿主借用已经 nonblocking 的 TUN fd。
+`tun.file-descriptor > 0` 时，Core 优先借用当前进程已设为 nonblocking 的 TUN fd。
+借用失败直接返回启动错误。
 Vole 校验后建立带 `CLOEXEC` 的副本，只关闭副本，不更改原始 fd 的所有权或标志。
 Apple 使用 utun 包头，Android 与 Linux 使用 raw-IP。Linux 要求真实单队列 TUN、关闭
 PI/VNET header，并验证实际 MTU 与 `tun.mtu` 相同；跨网络命名空间的校验需要宿主提供权限。
@@ -299,7 +300,7 @@ Stop 关闭本次持有的 fd、session 和原生句柄；Wintun 不承诺移除
 
 ### `updateConfig`
 
-实例级方法，只允许 running 状态。接受 `configYaml`、可选 `httpConfigYaml` 与只含 `baseDir` 的 `httpContext`；不接受 CA：
+实例级方法，只允许 running 状态。接受 `configYaml`、可选 `httpConfigYaml` 或 `httpConfigYamls` 与非私密 `httpContext`。
 
 ```json
 {"method":"updateConfig","instanceId":"1","payload":{"configYaml":"rules: [MATCH,DIRECT]"}}
@@ -307,8 +308,7 @@ Stop 关闭本次持有的 fd、session 和原生句柄；Wintun 不承诺移除
 
 共享 Controller 的单候选许可、解析、完整图准备与原子发布，不建立第二个运行时。
 先取得许可，再解码最多 8 MiB 的 YAML；并发应用返回 busy。无效候选或准备失败保留旧代，
-改变启动资源返回 reconnect required。成功仅表示候选配置及当前可用资源已经发布；HTTP provider
-继续沿原更新流程刷新，不表示所有远端订阅已下载。Controller GET `/configs` 可确认当前有效值。
+改变启动资源返回 reconnect required。成功表示候选配置及当前可用资源已经发布。省略 HTTP 时继承活动输入，显式提供时必须与活动输入一致。Controller GET `/configs` 可确认当前有效值。
 
 沿用实例命令锁：调用完成前，同实例 Stop/getState/其他命令返回 busy；候选等待上限 90 秒。
 超时或取消会阻止未发布候选继续提交；工作器保留许可并回收已开始的准备任务，Stop 仍等待其完成。如超时与发布同时发生，
@@ -365,10 +365,14 @@ Windows Session Snapshot 不由此重建；Windows UWP 的活动 Provider 配置
 非零值才覆盖，显式 0 不读环境且不清除 YAML mark。仅 Linux 网络 Controller 消费，沿用既有 socket mark 范围；
 它不更改业务 mark 或本地 Unix 入口。CLI 先执行 Go flag 整数语法检查，`validate` 仍不读取该环境默认或应用运行期覆盖。
 覆盖元数据不进入普通 `start` payload 或 Mihomo YAML schema；Controller 的 TLS 身份仍由主配置提供。新激活的入口保留主配置中的 secret/CORS；Unix 本地入口另依文件权限授权，不改变网络鉴权。
+Linux 可用可选路径 `dnsNetworkPath` 读取启动时的物理 DNS 快照。该文件采用
+[`updateDnsNetwork` 的 payload](#updatednsnetwork)，上限为 64 KiB，必须是当前有效用户拥有的
+私有普通文件（如 `0600`）。读取拒绝空路径、标准输入及符号链接文件。相对路径从启动工作目录解析。
+`validate` 只核对文件和元数据。`run` 在初始化并获得会话后、准备启动之前应用快照。
 前台运行可通过 `VOLE_SAFE_PATHS` 的系统原生路径列表扩展 provider 授权根；仅用于主配置 file provider 读取、
-HTTP provider 缓存正文及 sidecar 写入。目录在初始化时 canonicalize 并冻结，沿普通候选、HUP 和恢复快照继承；
+远程 provider 缓存写入。目录在初始化时 canonicalize 并冻结，沿普通候选、HUP 和恢复快照继承。
 重复初始化不得改变已明确设置的授权上下文。空项不授权工作目录，读取不创建目录，路径 traversal 与符号链接逃逸拒绝。
-本次显式主配置／独立 HTTP 输入禁止被缓存覆盖，显式私密 CA 路径禁止 provider 读写。
+本次显式主配置／独立 HTTP 输入禁止被缓存覆盖，显式私密 CA 和物理 DNS 快照路径禁止 provider 读写。
 它不扩展主配置写回、客户端身份／私密 CA、独立 HTTP 设置或 Controller 清理权限，也不进入 YAML／普通 initialize payload。
 详细命令行映射见 [CLI](cli.md)。
 
@@ -392,8 +396,7 @@ Unix SIGHUP 只通过已有候选许可与工作器热更新主配置：文件�
 后者不保留 Base64、AGE 密文或原始 JSON；文件 AGE 仅保留已解析身份，不重读密钥环境或独立 HTTP 私密 CA 文件。
 同一请求启动时的具体 Controller 覆盖继续应用于新候选。错误候选保留当前配置；启动资源变化返回
 reconnect required 的本地摘要并保留当前会话，HUP 不自动 Stop/start，也不关闭或替换宿主 fd。
-候选继承活动 HTTP policy 的同一实际 payload／CA，普通 provider 更新继续正常执行；独立 HTTP 文件和
-HTTP pending 不由 HUP 读取或应用。退出信号／引擎结束取消并等待重载的已开始工作，Stop 保留原同步屏障。
+候选继承活动 HTTP 插件原文、本机设置和 CA，普通 provider 更新继续执行。HUP 沿用已冻结的 HTTP 输入。退出信号或引擎结束时取消并等待已开始的重载，Stop 保留同步屏障。
 启动、关键数据面、
 信号或清理失败返回失败响应，错误保留有界摘要；操作返回前完成本次清理。
 
@@ -472,11 +475,13 @@ public final class NativeVole {
 
     public static native byte[] nativeInvoke(byte[] request);
     public static native boolean nativeRegisterProtectController(Object controller);
+    public static native long nativeRegisterBoundProtectController(Object controller, long networkHandle);
+    public static native boolean nativeInvalidateBoundProtectController(long registrationId);
     public static native boolean nativeUnregisterProtectController();
 }
 ```
 
-仅导出该命名空间下的三个 JNI 方法，不提供其它包名别名。宿主声明必须与原生库一致；
+宿主声明必须与原生库一致；
 代码压缩和混淆必须保留该类、这些 native 方法以及 controller 的 `boolean protect(int)`
 方法名。`nativeInvoke` 的请求与响应均为标准 UTF-8 JSON `byte[]`，由 JVM 管理，
 不使用 C ABI 的 `VoleFree` 释放。
@@ -497,6 +502,23 @@ ProtectFd(fd) -> bool
 - 回调必须快速、同步、非阻塞，且不能重入 Invoke 或注册接口。
 - TUN 租约存活期间不能替换或注销 controller；`stop`/`destroyInstance` 是释放屏障。
 - Android binding 使用 UTF-8 `byte[]`，不依赖 Modified UTF-8。
+
+宿主可用 `nativeRegisterBoundProtectController` 为 TUN 选择固定物理
+`Network`。传入已核验的非 VPN `Network.getNetworkHandle()` 和相同的 protect controller。
+注册成功返回正数，失败返回 0。Core 先保护每个 DIRECT TCP fd，再将同一未连接 fd 绑定到
+该 Network。保护、绑定或租约失效使对应拨号失败。现有 DIRECT HTTP 连接在同一下游、
+同一 origin 和同一连接器身份下获得复用资格。普通 UDP 和其他拨号器继续使用原保护流程。
+
+宿主负责监听物理 Network 丢失、路径变化及 VPN 撤销。发生变化时用本次注册 ID
+同步调用 `nativeInvalidateBoundProtectController`，随后执行正常 Stop。失效关闭新的
+DIRECT TCP 建链和已建立 DIRECT TCP 流的后续 I/O。失效后须重新注册才能启动 TUN。
+正常 Stop 只结束当前会话的绑定和连接复用。物理路径保持有效时，`reconnect`、恢复前一
+会话或再次启动 TUN 均可使用同一注册。替换或注销 controller 会使旧登记永久失效。
+宿主不再使用 controller 时，通过原注销接口释放。旧 ID 对后续注册无效。
+
+### Android HTTP 脚本
+
+Android 发行工具默认启用 `http-js-quickjs`，HTTP 脚本复用 Core 进程内的 QuickJS-NG；符合条件的静态文本计划直接在 Core 执行。宿主通过同一 `nativeInvoke` 交付 HTTP 插件和离线 `testHttp` 样本，TUN 实例继续按上述接口注册 protect controller。正文预算、执行期限、取消和同步停止沿用 [HTTP 处理](http-processing.md#内联-http-脚本)。
 
 ## Controller
 
@@ -594,9 +616,11 @@ ProtectFd(fd) -> bool
   `vole`，不继承宿主应用的 bundle identifier；Console 或 `log stream` 应按该标识筛选。
 
 
-## 独立 HTTP 设置与私密上下文
+## HTTP 插件与本机设置
 
-`validateConfig`、`start`、`reconnect` 可选 `httpConfigYaml`。HTTP YAML 不承载 CA；旧数组规则、字符串域名项和共享 PEM 字段均拒绝。字段、动作与 provider 见 [HTTP 处理](http-processing.md)。
+`validateConfig`、`start`、`reconnect` 可接收单份 `httpConfigYaml` 或有序的 `httpConfigYamls` 数组，也可以传入本机托管的 `httpPlugins`。三种输入互斥，YAML 统一按原始字符串交付。插件格式见 [HTTP 处理](http-processing.md)。
+
+宿主通过有序输入选择本次参与运行的插件，停用时从输入中移除对应插件。Core 按输入顺序采用插件，在业务请求或响应命中规则时执行相应的内联脚本。
 
 ```json
 {
@@ -604,55 +628,72 @@ ProtectFd(fd) -> bool
   "instanceId": "1",
   "payload": {
     "configYaml": "rules: ['MATCH,DIRECT']",
-    "httpConfigYaml": "mitm: {enabled: true, domains: [{pattern: example.com}]}",
+    "httpConfigYamls": [
+      "targets: [{origins: ['https://api.example.com:8443'], rules: [{request: {headers: [{set: {x-client: vole}}]}}]}]"
+    ],
     "httpContext": {
-      "baseDir": "/absolute/http-settings",
+      "mitmEnabled": true,
+      "excludeDomains": ["*.private.example"],
       "ca": {"certificate": "...PEM...", "privateKey": "...PEM..."}
     }
   }
 }
 ```
 
-baseDir 使用原生路径元数据并且必须绝对；相对 file 来源必须有该上下文。HTTP 缓存使用已初始化 dataDir。CA 仅由 start／reconnect 和 Windows startVpn 接受；私密 DTO 不可普通序列化、Debug 脱敏，临时密钥输入在释放时零化。关闭 MITM 不要求 CA。
+| `httpContext` 字段 | 默认值 | 用途 |
+| --- | --- | --- |
+| `mitmEnabled` | false | 允许从已启用插件的 HTTPS origins 选择性解密 |
+| `excludeDomains` | [] | 按域名排除所有插件的各个 HTTPS 端口 |
+| `rewriteEnabled` | true | 执行内置动作 |
+| `allowInterceptOnly` | false | 允许显式标为 `intercept-only: true` 的目标 |
+| `ca` | 省略 | 私密 CA 与私钥，MITM 开启且存在有效 HTTPS 目标时必需 |
 
-validateConfig 只静态校验，不读取外部 HTTP provider 或 CA。返回 `httpResourcesValidated` 表示外部资源是否全部可在输入中校验，`httpsReady` 固定 false；静态通过不代表真实 HTTPS 就绪。foreground 的 validate 也不读取 `httpCaPath`。
+`ca` 仅由 `start`、`reconnect` 和 Windows `startVpn` 接受。私密 DTO 的 Debug 输出脱敏，临时密钥输入在释放时零化。`validateConfig` 静态校验提交的数据，返回 `httpResourcesValidated: true`、`httpsReady: false` 和有序的 `httpTargets`。每个目标报告来源及目标组索引、可选显示名、规范化的协议／主机／端口，以及内置动作、JS 和仅解密声明。静态校验无需 CA 或脚本后端。
+
+托管输入每项包含 `id`、`yaml`、原文字节的十六进制 SHA-256 `digest`、可选 `parameters` 与 `permissions`。同一批输入的安装 ID 唯一。权限默认空。
+
+| `permissions` 字段 | 用途 |
+| --- | --- |
+| `httpsOrigins` | 批准该插件声明的 HTTPS origin。采用 `httpTargets.origins[].origin` 中的完整字符串 |
+| `interceptOnly` | 允许该实例的仅解密目标，默认 false |
+| `upstreamOrigins` | 批准插件声明的固定跨源上游，采用插件返回的规范化目标列表 |
+
+Core 验证原文摘要、已有参数声明及权限范围，并逐实例应用权限。HTTPS 目标受本机解密开关和排除项约束。托管脚本改写上游 URL 时限于同 origin。原生规则的固定跨源上游需由当前实例获准。
+
+`validateConfig` 的 `httpPlugins` 输出每份文档的名称、说明、类型化参数声明及固定的跨源上游。`httpTargets` 输出规则路径、ID、内容摘要、请求／响应阶段的原生动作、正文及 JS 正文模式，以及可静态确定的客户端重定向目标。规则摘要用于比较版本，授权校验使用整个插件原文的摘要。原文未获准执行时仍可校验并预览。
 
 ### `reconnect`
 
-实例级、只允许 running，payload 与 start 相同。先准备新资源候选，再执行停止屏障并启动。后续启动失败时用临时保留的旧主配置、实际 provider 内容及原 HTTP／CA 快照恢复，方法仍报告失败。新候选准备失败不停止旧引擎。恢复也失败则回到 stopped 并明确报告；普通 Stop 不长期保留恢复密钥。
-
-updateConfig 省略 HTTP 时继承 active；同设置可继续使用 active。显式改变 HTTP（包括空串关闭）或来源基目录返回 reconnect required，整个 routing 更新失败；不把待应用候选混入当前会话。节点切换与普通 provider 更新也不应用 pending HTTP。
-
-### `refreshHttpProviders`
-
-运行时级，要求 initialize，无须创建或启动实例。只接受 `httpConfigYaml` 与可选只含 baseDir 的 httpContext：
-
-```json
-{"method":"refreshHttpProviders","payload":{"httpConfigYaml":"...","httpContext":{"baseDir":"/absolute/http-settings"}}}
-```
-
-完整准备与缓存提交成功返回 `{"resourcesReady":true,"applied":false}`。未运行时只执行一轮；运行时与现有资源更新共用受保护出口、候选许可、取消和 Stop 屏障。周期 HTTP 更新只发布待应用候选；file 不 watch，interval 0 不周期刷新。Windows UWP 的物理更新由已绑定的 Session Host 承担，普通前台 Invoke 不回退到未绑定 socket。
+实例级、只允许 running，payload 与 start 相同。省略 HTTP 输入时继承活动会话的插件原文、本机设置与 CA。显式传 `httpPlugins: []` 或 `httpConfigYamls: []` 清除 HTTP 插件。先准备新候选，再经过停止屏障切换。准备失败保留旧会话，切换后启动失败则尝试恢复旧主配置和 HTTP 快照。普通 Stop 释放私密材料。
 
 ### `testHttp`
 
-运行时级离线演算，不初始化、不联网、不读文件、不读取 CA。输入必填 httpConfigYaml 和 url，可选只含 baseDir 的 httpContext、request／response 样本：
+运行时级离线演算，无需 `initialize` 或运行中的实例。执行使用提交的插件原文、非私密 `httpContext` 和显式样本，无业务网络、配置文件或 CA I/O。
 
 ```json
 {
   "method":"testHttp",
   "payload":{
-    "httpConfigYaml":"rewrite: {rules: [{url: '.', action: reject}]}",
+    "httpConfigYaml":"targets: [{origins: ['https://example.com'], rules: [{request: {url: {reject: true}}}]}]",
+    "httpContext":{"mitmEnabled":true},
     "url":"https://example.com/path",
+    "executeScripts": false,
     "request":{"method":"POST","headers":[["Content-Type","application/json"]],"bodyBase64":"e30="},
     "response":{"status":200,"headers":[["Content-Type","application/json"]],"bodyBase64":"e30="}
   }
 }
 ```
 
-method 默认 GET，response.status 必填；headers 是保留顺序与重复项的二元数组，bodyBase64 表示原始编码实体。外部资源只取同来源已准备内存候选；缺少则返回 resourcesReady false／unprepared，不伪装为未命中。总开关关闭仍可演算启用规则；没有样本只报告被选中。结果包含 U0/U1、来源索引、URL 结果、各阶段执行或旁路与样本输出，httpsReady 不宣称真实信任就绪。结果不含 CA，也不持久化正文。
+method 默认 GET，response.status 必填。headers 保留顺序与重复项。bodyBase64 表示原始编码实体，空字符串明确提供零字节实体，省略表示正文未知。没有样本时报告可能匹配的规则和 `sampleRequired`，由请求和响应样本提供头及状态条件。
 
-当前 `testHttp` 只演算原生规则，不执行 JS。`http-scripts.enabled: true` 且脚本列表非空时明确返回不支持错误，不静默跳过脚本后报告演算成功；脚本总开关关闭时仍做源码 AST 静态校验，然后只演算原生规则。`validateConfig` 的源码校验同样不初始化脚本后端。
+`executeScripts` 只控制本次离线演算。默认 false 时使用样本演算原生动作，命中的脚本报告 `not-run`。显式传 true 时使用本机脚本后端执行命中的脚本。命中脚本需提供 request，未终止且需要执行响应阶段时还需提供 response。响应 JS 可读取请求阶段提交后的当前视图。请求本地回包、重定向、拒绝或终止会跳过后续阶段。每个脚本结果报告规则位置、可用的 ID、执行、跳过或回退原因。终止、阶段超时和后端失败通过 `terminal` 报告。样本和 Base64 输出受共享正文预算约束，并行演算最多两个。静态 `validateConfig` 只校验脚本源码。
+
+结果包含原始 URL、最终 URL、原生 URL 动作和各阶段的变换结果。`httpsReady` 始终为 false，真实 TLS 信任取决于运行环境。Core 不持久化样本。
 
 ### foreground 私密文件
 
-可选 httpConfigPath、httpCaPath 都是明确的普通文件路径，不自动搜索、不从环境获取；HTTP 文件最多 1 MiB。私密文件格式为 `{"certificate":"...PEM...","privateKey":"...PEM..."}`，Unix 要求当前用户所有、group／other 权限全关闭，并拒绝符号链接。foreground 保留 HTTP 文件目录作为 baseDir。CLI 只传路径，读取仍归 Invoke；空路径与 `-` 拒绝。
+`httpConfigPaths` 是有序的原始插件文件路径数组，合计最多 1 MiB。`httpParameterOverrides` 使用从 0 开始的文件序号绑定原始输入的参数覆盖，`httpContext` 提供本机开关和排除项。
+
+`httpPluginsPath` 读取私密 JSON 对象，包含非空 `httpPlugins` 数组及可选 `httpContext`。数组沿用托管启动输入的原文、摘要、参数和权限格式及边界。文件内 `httpContext` 仅含设置，编码上限 64 KiB。指定该路径时，省略独立的 `httpConfigPaths`、`httpParameterOverrides` 和 `httpContext`。`validate` 读取并静态验证插件文件。
+
+`httpCaPath` 是可选私密 CA 路径，格式为 `{"certificate":"...PEM...","privateKey":"...PEM..."}`。`run` 在实际需要 HTTPS 解密时读取。两个私密文件均拒绝空路径和 `-`，按启动工作目录解析相对路径。Unix 要求当前有效用户所有、group／other 权限全关闭，并拒绝符号链接。

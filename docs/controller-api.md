@@ -71,7 +71,9 @@ OPTIONS 携带 Origin 和非空 `Access-Control-Request-Method` 时为预检，�
 
 ## 请求预算与停止
 
-HTTP/HTTPS/Unix 合计最多 8 条活动连接。普通 H1 每连接处理一个请求后关闭，WebSocket 升级后保持当前订阅；H2 每连接最多 8 条并发请求，超出准入复位 stream，接收窗口每流 1 KiB、连接 8 KiB，发送缓冲每流 16 KiB。头部上限 32 KiB/100 字段，H2 target 上限 8 KiB，组选择与 PATCH body 上限 1 KiB，内联配置 PUT body 上限 8 MiB；握手、H1 读头、body 与写响应各有 5 秒期限。停止取消活动请求与订阅、关闭协议 driver，并等待所有 H2 请求和文件候选读取完成。
+HTTP/HTTPS/Unix 合计最多 8 条活动连接。普通 H1 每连接处理一个请求后关闭，WebSocket 升级后保持当前订阅；H2 每连接最多 8 条并发请求，超出准入复位 stream，接收窗口每流 1 KiB、连接 8 KiB，发送缓冲每流 16 KiB。头部上限 32 KiB/100 字段，H2 target 上限 8 KiB，组选择与 PATCH body 上限 1 KiB，内联配置 PUT body 上限 8 MiB，物理 DNS 更新 body 上限 64 KiB。握手、H1 读头、body 与写响应各有 5 秒期限。停止取消活动请求与订阅、关闭协议 driver，并等待所有 H2 请求、文件候选读取及已接收的物理 DNS 更新完成。
+
+系统因文件描述符耗尽而拒绝接受新连接时，该监听器每隔 100 毫秒重试，已有请求和会话继续运行。恢复后可再次接收请求；停止可随时取消等待。首次拒绝记录监听器和系统错误码。其他监听错误仍按运行时故障处理。
 
 ## Bearer 鉴权
 
@@ -347,18 +349,29 @@ JSON 转义和名称展开后的正文最多 256 KiB。DNS 关闭、查询失败
 域名提示，成功返回 204；DNS 未启用时同样返回 204。旧在途查询可以完成，但不能回填
 清理后的缓存，新查询不会复用这些旧查询。fake-IP 映射和活动业务会话保留。
 
+### Linux Unix Controller 的物理 DNS 更新
+
+`PUT /dns/network` 只通过 Linux 的 `external-controller-unix` 提供，由 0600 socket 权限授权。
+网络 HTTP、HTTPS 和 HTTP/2 没有此入口。请求要求唯一 `Content-Length` 和严格
+`application/json`，正文最多 64 KiB，不接受分块编码或查询参数。
+正文沿用 Invoke [`updateDnsNetwork`](invoke-api.md#updatednsnetwork) 的 `generation`、
+`system` 和 `dhcp` 字段，更新同一份进程内物理 DNS 快照。
+成功返回 204，此时新快照已生效，旧 DNS 缓存及域名提示已失效。同代次同内容可以重试，
+旧代次或同代次冲突返回 409，格式或快照无效返回 400。内核保持现有 TUN、业务会话
+和 YAML，宿主继续负责发现物理接口与 DNS 服务器。
+
 ## HTTP 状态与协议边界
 
 | 状态 | 含义 |
 | --- | --- |
 | `200 OK` | 查询成功，返回 `application/json` |
-| `204 No Content` | 选择、规则开关、配置应用、刷新或清理成功，正文为空 |
+| `204 No Content` | 选择、规则开关、配置应用、物理 DNS 更新、刷新或清理成功，正文为空 |
 | `400 Bad Request` | 路径、JSON、长度格式、成员或候选配置无效 |
 | `401 Unauthorized` | Bearer 鉴权失败 |
 | `404 Not Found` | 路由、组、当前 session 的 TUN 流量或配置应用资源不存在 |
 | `405 Method Not Allowed` | 路由存在但方法不允许 |
 | `408 Request Timeout` | header 或 body 读取超时 |
-| `409 Conflict` | 在线配置修改涉及需重连的启动资源 |
+| `409 Conflict` | 在线配置修改涉及需重连的启动资源，或物理 DNS 代次过旧／冲突 |
 | `411 Length Required` | 管理写请求缺少 `Content-Length` |
 | `413 Payload Too Large` | 管理写请求正文超过对应路径预算 |
 | `415 Unsupported Media Type` | 管理写请求不是严格 `application/json` |
@@ -379,7 +392,7 @@ Controller 位于普通业务运行时。宿主通过配置的 HTTP 地址直接
 
 PATCH 仅接受 `mode`、`log-level`、`sniffing`、`tcp-concurrent`、`find-process-mode`、`interface-name`。`sniffing` 是 Mihomo Controller 的 API 字段，对应配置的 `sniffer.enable`；不向 YAML 增加同名旧字段。其余字段和值由严格配置解析器验证；未知字段失败。PUT 只接受 `{"payload":"完整 Mihomo YAML"}`，不接受任意本地路径。成功返回 204。
 
-候选基于新的本地可用 provider 内容完整构图后发布，HTTP provider 继续遵循既有本地缓存／bundle／后续更新语义，204 不表示所有远端订阅都已同步刷新。配置、图与 provider 模板一起替换；后续订阅更新使用新模板。坏配置保留活动代际；已建立业务保持其原代际，新连接取得新代际。可继承且仍存在的组选择保留。
+候选基于新的本地可用 provider 内容完整构图后发布。配置、图与 provider 模板一起替换。后续代理和分流订阅更新使用新模板。HTTP 插件和本机设置继续使用活动会话的内容。坏配置保留活动代际。已建立业务保持其原代际，新连接取得新代际。可继承且仍存在的组选择保留。
 
 地址、监听／TUN、全局 IPv6、TLS 根与 Controller 证书、安全配置、fake-IP 范围、profile 存储和系统网络相关启动资源需要宿主重新连接，在线更改返回 409。Linux 原生 auto-route 持有的物理出口隔离同样不在在线重建范围。在线 DNS 策略／hosts 改动在共享缓存 epoch 下清缓存与域名提示；退休 DNS 树继续服务其已持有业务，但不能重新填充活动域名提示。fake-IP 映射保持。
 

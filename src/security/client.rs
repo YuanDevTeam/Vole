@@ -94,6 +94,16 @@ impl SecurityClient {
         }
     }
 
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "inbound-http",
+        feature = "outbound-trojan",
+        feature = "tun"
+    ))]
+    pub(crate) fn permits_static_tls_http_reuse(&self) -> bool {
+        matches!(&self.backend, SecurityBackend::Standard(client) if client.permits_static_http_reuse())
+    }
+
     /// SS plugin-local permission; never broadens shared security permission.
     #[cfg(all(feature = "inbound-http", feature = "outbound-shadowsocks"))]
     pub(crate) fn permits_ss_shadowtls_http_reuse(&self) -> bool {

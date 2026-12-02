@@ -91,8 +91,9 @@ Vole 接受的字段与限制以 [config.yaml](config.yaml) 为准；兼容配�
   其余元数据沿零值 TCP/HTTP、端口0、空入口名和未知身份，不伪造业务来源、53端口或进程身份。
   selector 不发起额外地址解析或进程扫描，仍共用原决策预算。业务 IN-NAME 使用固定的
   DEFAULT-TUN/DEFAULT-MIXED，内部请求没有业务入口名，不新增 listeners。
-- Apple、Android、Windows UWP 的网络设置、权限和 App 生命周期仍归宿主；Windows Wintun 使用外置 DLL。
-  借用 Unix fd 只复制并保留原描述符。Linux 本机捕获范围与网络恢复见 TUN 契约；旁路由、防火墙/NAT 不在当前范围。
+- Apple、Android、Windows UWP 的网络设置、权限和 App 生命周期仍归宿主。Windows Wintun 使用外置 DLL。
+  借用 Unix fd 只复制并保留原描述符。Linux 自建 TUN 可按输入接口捕获本机和已送到网关的转发流量。
+  客户端下一跳、转发、DHCP、RA、防火墙和 NAT 由宿主及网络配置管理。捕获范围与恢复见 [TUN 契约](tun-platform.md#linux-捕获范围)。
   六类进程规则与 find-process-mode 按真实可获取的本机身份工作，UID 仅 Linux/Android；
   不复制 port-only、跨 namespace 或任一同 UID 进程的弱归属推断。权限、预算或平台无法证明时未知，
   不提权、不增加 Android owner 回调；范围和扫描预算见配置契约。

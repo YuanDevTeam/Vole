@@ -19,6 +19,106 @@ fn config(cipher: ShadowsocksCipher) -> ShadowsocksOutboundConfig {
     }
 }
 
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[tokio::test]
+async fn apple_bound_plan_requires_exclusive_shadowsocks_tcp() {
+    use crate::config::{EgressOptions, ShadowsocksPlugin, StreamTransport, WebSocketHandshake};
+
+    let dialer = Dialer::default().with_egress(&EgressOptions {
+        interface: Some("lo0".into()),
+        ..Default::default()
+    });
+    let session = StreamSession {
+        inbound: InboundKind::Tun,
+        source: "198.18.0.2:31000".parse().unwrap(),
+        destination: Destination::Ip("192.0.2.20:443".parse().unwrap()),
+        metadata: crate::session::InboundMetadata::new(443),
+        sniffed_domain: None,
+    };
+    let plan = |node: &Arc<ShadowsocksOutbound>| {
+        node.clone()
+            .prepare_bound_http_tcp(session.clone(), EstablishContext::default())
+    };
+    let outbound = |config, dialer| {
+        Arc::new(
+            ShadowsocksOutbound::new_with_path(&config, UpstreamPath::LazyDirect { dialer })
+                .unwrap(),
+        )
+    };
+    let mut bare = config(ShadowsocksCipher::Aes128Gcm);
+    bare.address = "192.0.2.10".into();
+    bare.udp_over_tcp = true;
+    let uot = outbound(bare.clone(), dialer.clone());
+    let first = plan(&uot).unwrap();
+    let second = plan(&uot).unwrap();
+    assert!(first.reuse_key().unwrap().same(second.reuse_key().unwrap()));
+    bare.udp_over_tcp = false;
+    assert!(plan(&outbound(bare.clone(), dialer.clone())).is_some());
+
+    let mut obfs = bare.clone();
+    obfs.plugin = Some(ShadowsocksPlugin::Obfs {
+        tls: true,
+        host: "cover.invalid".into(),
+    });
+    let obfs = outbound(obfs, dialer.clone());
+    assert!(plan(&obfs).is_some());
+    obfs.begin_shutdown();
+    assert!(plan(&obfs).is_none());
+
+    let websocket = |gost, mux, max_early_data, handshake| {
+        let mut config = bare.clone();
+        config.plugin = Some(ShadowsocksPlugin::WebSocket {
+            gost,
+            mux,
+            tls: None,
+            transport: StreamTransport::WebSocket {
+                uri: "ws://cover.invalid/".into(),
+                headers: Default::default(),
+                max_early_data,
+                early_data_header_name: if max_early_data == 0 {
+                    String::new()
+                } else {
+                    "Sec-WebSocket-Protocol".into()
+                },
+                handshake,
+            },
+        });
+        config
+    };
+    let fixed = websocket(false, true, 0, WebSocketHandshake::WebSocket);
+    let mux = outbound(fixed.clone(), dialer.clone());
+    let first = plan(&mux).unwrap();
+    let second = plan(&mux).unwrap();
+    assert!(first.reuse_key().unwrap().same(second.reuse_key().unwrap()));
+    mux.begin_shutdown();
+    assert!(plan(&mux).is_none());
+    assert!(matches!(
+        first.connect().await,
+        Err(DispatchError::NotAllowed)
+    ));
+
+    let mut dynamic = fixed.clone();
+    dynamic.address = "proxy.invalid".into();
+    for excluded in [
+        dynamic,
+        websocket(false, false, 0, WebSocketHandshake::WebSocket),
+        websocket(true, true, 0, WebSocketHandshake::WebSocket),
+        websocket(false, true, 128, WebSocketHandshake::WebSocket),
+        websocket(
+            false,
+            true,
+            0,
+            WebSocketHandshake::HttpUpgrade { fast_open: false },
+        ),
+    ] {
+        assert!(plan(&outbound(excluded, dialer.clone())).is_none());
+    }
+    let mux = outbound(fixed, dialer.clone());
+    dialer.begin_shutdown();
+    assert!(plan(&mux).is_none());
+    assert!(plan(&outbound(bare, dialer)).is_none());
+}
+
 #[tokio::test]
 async fn official_tcp_codecs_all_ciphers_first_payload_read_first_and_backpressure() {
     for cipher in [

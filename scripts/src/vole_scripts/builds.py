@@ -4,6 +4,7 @@ import locale
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sysconfig
@@ -15,6 +16,7 @@ from . import blake3
 CORE_DIR = Path(__file__).resolve().parents[3]
 # Both transports enable the production core through invoke -> tun in Cargo.toml.
 DEFAULT_FEATURES = "ffi"
+QUICKJS_FFI_FEATURES = DEFAULT_FEATURES + ",http-js-quickjs"
 
 APPLE_TARGETS = (
     "aarch64-apple-ios",
@@ -25,9 +27,12 @@ APPLE_TARGETS = (
     "aarch64-apple-tvos-sim",
 )
 WINDOWS_BACKENDS = {"wintun", "uwp"}
+MUSL_TARGETS = ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl")
 CLI_TARGETS = {
     "x86_64-unknown-linux-gnu": ("Linux", "x64"),
     "aarch64-unknown-linux-gnu": ("Linux", "arm64"),
+    "x86_64-unknown-linux-musl": ("Linux", "x64"),
+    "aarch64-unknown-linux-musl": ("Linux", "arm64"),
     "x86_64-apple-darwin": ("Darwin", "x64"),
     "aarch64-apple-darwin": ("Darwin", "arm64"),
     "x86_64-pc-windows-msvc": ("Windows", "x64"),
@@ -54,6 +59,19 @@ def native_target() -> str:
             "arm64": "arm64",
         }.get(machine)
     )
+    if system == "Linux" and architecture is not None:
+        details = subprocess.check_output(["rustc", "-vV"], cwd=CORE_DIR, text=True)
+        host = next(
+            (
+                line.removeprefix("host: ")
+                for line in details.splitlines()
+                if line.startswith("host: ")
+            ),
+            None,
+        )
+        if host not in CLI_TARGETS or CLI_TARGETS[host] != (system, architecture):
+            raise RuntimeError("Rust toolchain does not match the native Linux host")
+        return host
     for target, identity in CLI_TARGETS.items():
         if identity == (system, architecture):
             return target
@@ -132,6 +150,89 @@ def _windows_runtime_environment(
     }
 
 
+def _musl_runtime_environment(
+    target: str, host: str, env: dict[str, str]
+) -> dict[str, str]:
+    if target not in MUSL_TARGETS:
+        return env
+    if target != host:
+        raise ValueError("musl CLI build requires a matching native musl toolchain")
+    target_flags = "CARGO_TARGET_" + target.upper().replace("-", "_") + "_RUSTFLAGS"
+    encoded = env.get("CARGO_ENCODED_RUSTFLAGS")
+    if encoded is not None:
+        flags = encoded.split("\x1f") if encoded else []
+    else:
+        flags = env.get("RUSTFLAGS", env.get(target_flags, "")).split()
+    rustc_wrapper = str(CORE_DIR / "scripts/musl-rustc-wrapper.sh")
+    previous_wrapper = env.get("RUSTC_WRAPPER", "")
+    if previous_wrapper == rustc_wrapper:
+        previous_wrapper = env.get("VOLE_MUSL_RUSTC_WRAPPER", "")
+    # Use the same musl CRT as the native C and C++ libraries and link it
+    # statically so the CLI can run without a matching dynamic loader.
+    return env | {
+        "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(
+            [*flags, "-C", "target-feature=+crt-static", "-C", "link-self-contained=no"]
+        ),
+        "RUSTC_WRAPPER": rustc_wrapper,
+        "VOLE_MUSL_RUSTC_WRAPPER": previous_wrapper,
+    }
+
+
+def _windows_quickjs_variables(
+    target: str, env: dict[str, str], backend: str
+) -> dict[str, str]:
+    if not target.endswith("-pc-windows-msvc"):
+        return {}
+
+    suffix = target.replace("-", "_")
+    search_path = next(
+        (value for key, value in env.items() if key.upper() == "PATH"), ""
+    )
+    compiler = env.get(f"CC_{suffix}") or shutil.which("clang-cl", path=search_path)
+    candidates = []
+    if override := env.get("LIBCLANG_PATH"):
+        candidates.append(Path(override))
+    else:
+        if compiler:
+            candidates.append(Path(compiler).parent)
+        if program_files := next(
+            (value for key, value in env.items() if key.upper() == "PROGRAMFILES"), None
+        ):
+            candidates.append(Path(program_files) / "LLVM" / "bin")
+    for directory in candidates:
+        clang_cl = directory / "clang-cl.exe"
+        if clang_cl.is_file() and (directory / "libclang.dll").is_file():
+            break
+    else:
+        raise RuntimeError(
+            "Windows QuickJS requires native clang-cl.exe and libclang.dll; "
+            "set LIBCLANG_PATH to the LLVM bin directory"
+        )
+
+    # The crate explicitly reads TARGET_CC even when cc has a target compiler.
+    variables = {"LIBCLANG_PATH": str(directory), "TARGET_CC": str(clang_cl)}
+    if backend != "uwp":
+        return variables
+
+    # The APP partition defines reach clang-cl, ring's GNU-mode Clang, and bindgen.
+    defines = "-DWINAPI_FAMILY=WINAPI_FAMILY_APP -D_WIN32_WINNT=0x0A00"
+    for name in ("CFLAGS", "BINDGEN_EXTRA_CLANG_ARGS"):
+        target_name = f"{name}_{target}"
+        underscored_name = f"{name}_{suffix}"
+        output_name = target_name if target_name in env else underscored_name
+        fallbacks = ("TARGET_CFLAGS", "CFLAGS") if name == "CFLAGS" else (name,)
+        flags = next(
+            (
+                env[key]
+                for key in (target_name, underscored_name, *fallbacks)
+                if key in env
+            ),
+            "",
+        )
+        variables[output_name] = " ".join(part for part in (flags, defines) if part)
+    return variables
+
+
 def _cargo_build(
     target: str,
     profile_flags: list[str],
@@ -141,13 +242,16 @@ def _cargo_build(
 ) -> Path:
     _production_features(features)
     backend = "uwp" if "windows-uwp" in re.split(r"[,\s]+", features) else "wintun"
+    host = native_target()
     env = _windows_runtime_environment(target, env, backend)
+    env = _musl_runtime_environment(target, host, env)
     env = blake3.environment(
         target,
-        native_target(),
+        host,
         env,
         backend,
     )
+    env.update(_windows_quickjs_variables(target, env, backend))
     _run(
         [
             "cargo",
@@ -194,13 +298,27 @@ def prepare_native_dependencies(
     if platform.system() == "Windows":
         env = _windows_msvc_environment(CLI_TARGETS[host][1])
     env = _windows_runtime_environment(target, env, backend)
+    env = _musl_runtime_environment(target, host, env)
     env = blake3.environment(target, host, env, backend)
     suffix = "_" + target.upper().replace("-", "_")
     entries = [
         f"{name + suffix}={env[name + suffix]}" for name in blake3.DEPENDENCY_NAMES
     ]
-    if target.endswith("-pc-windows-msvc") and backend == "uwp":
+    if target in MUSL_TARGETS:
+        entries.extend(
+            f"{name}={env[name]}"
+            for name in (
+                "CARGO_ENCODED_RUSTFLAGS",
+                "RUSTC_WRAPPER",
+                "VOLE_MUSL_RUSTC_WRAPPER",
+            )
+        )
+    elif target.endswith("-pc-windows-msvc") and backend == "uwp":
         entries.append("CARGO_ENCODED_RUSTFLAGS=" + env["CARGO_ENCODED_RUSTFLAGS"])
+    entries.extend(
+        f"{name}={value}"
+        for name, value in _windows_quickjs_variables(target, env, backend).items()
+    )
     if github_env is not None:
         with github_env.open("a", encoding="utf-8") as stream:
             stream.write("\n".join(entries) + "\n")
@@ -241,14 +359,14 @@ def build_linux(target: str | None = None) -> Path:
         raise RuntimeError("Linux artifacts must be built on native Linux")
     native = native_target()
     target = native if target is None else target
-    if target != native:
+    if target != native or not target.endswith("-unknown-linux-gnu"):
         raise ValueError("Linux FFI build requires the native GNU Rust target")
     architecture = CLI_TARGETS[target][1]
     environment = os.environ.copy()
     release = _cargo_build(
         target,
         ["--release"],
-        DEFAULT_FEATURES,
+        QUICKJS_FFI_FEATURES,
         environment,
     )
     output = CORE_DIR / "dist/linux" / architecture
@@ -345,7 +463,11 @@ def build_android() -> Path:
     ndk_home = _android_ndk_home()
     android_api = _env("VOLE_ANDROID_API", "24")
     profile_name, profile_flags = _profile()
-    features = _production_features(_env("VOLE_FEATURES", DEFAULT_FEATURES))
+    features = _production_features(_env("VOLE_FEATURES", QUICKJS_FFI_FEATURES))
+    quickjs = any(
+        name.rsplit("/", 1)[-1] == "http-js-quickjs"
+        for name in re.split(r"[,\s]+", features)
+    )
     targets = _env(
         "VOLE_ANDROID_TARGETS", "aarch64-linux-android x86_64-linux-android"
     ).split()
@@ -412,6 +534,10 @@ def build_android() -> Path:
                 f"--target={clang.removesuffix('-clang')} {bindgen_extra}"
             ).strip(),
         }
+        if quickjs:
+            # The binding selects a compiler explicitly and honors TARGET_CC.
+            env["TARGET_CC"] = str(linker)
+            env[bindgen_key] += " " + shlex.quote(f"--sysroot={toolchain / 'sysroot'}")
         _cargo_build(target, profile_flags, features, env)
         artifact = _cargo_target_dir(env) / target / profile_name / "libvole.so"
         destination = output / abi / "libvole.so"

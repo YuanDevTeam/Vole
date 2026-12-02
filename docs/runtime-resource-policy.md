@@ -15,6 +15,7 @@
 Tokio `new_multi_thread()`，不按 TUN 分叉，不自行读取 CPU 数或设置 worker 数。
 worker 数遵循 Tokio 默认行为（包括其 `TOKIO_WORKER_THREADS` 环境覆盖）；
 线程栈使用 Tokio / Rust 默认值，不固定为 1 MiB。
+Apple 和 Android 的运行时每 16 次任务轮询检查 I/O 与定时器事件。 Android 每 8 次任务轮询检查全局任务队列。
 Apple 引擎在自建 owner 及 Tokio 新线程入口尽力请求 USER_INITIATED QoS。
 宿主调用线程保持自身策略。该观测记录公开的请求等级，线程释放按实际 join 确认。
 
@@ -29,7 +30,7 @@ Apple 引擎在自建 owner 及 Tokio 新线程入口尽力请求 USER_INITIATED
 普通 UDP 响应                   256
 DNS 响应                        128
 TUN TCP 转发复制缓冲（每方向）   4 KiB
-TUN TCP 接收总预算（每流）       32 KiB
+TUN TCP 接收总预算（每流）       Android 64 KiB，其他平台 32 KiB
 TUN TCP 发送总预算（每流）       128 KiB
 TLS / 流式 XHTTP 缓冲区         64 KiB
 XHTTP packet-up 单批             H1/H2 64 KiB；H3 128 KiB
@@ -46,7 +47,8 @@ MTU 由 `tun.mtu` 配置，默认值和平台限制统一见 [TUN 平台层](tun
 - TUN 域名提示只在 TUN 配置实际包含域名规则时创建，并从空容量按需增长。
 - 域名提示的读写使用短同步锁，临界区内不等待 IO 或执行异步操作；新 TUN IP 流读取当前提示，活动 UDP 五元组保持既定 action。
 - ICMP 响应复用原始包出站队列，不创建独立任务或长期状态。
-- TUN 读写每批最多处理 8 个已就绪包，不等待凑批。按配置 MTU 复用至多 8 个读缓冲区；
+- TUN reader 按配置 MTU 复用读缓冲区，Android 每批最多处理 32 个已就绪包，
+  其他平台最多处理 8 个。各平台写出批次保持最多 8 包，不等待凑批。
   唯一 writer 公平轮转 TCP/ICMP raw、普通 UDP/DNS 响应三通道，至多暂持 8 包，
   UDP 在复用 MTU frame 中构包，不增加中转队列。非法输出也计入工作预算。批次中途取消或
   失败仍按已完成结果逐包统计；非法包局部隔离，Unix 系统调用保持单包边界。
@@ -55,9 +57,12 @@ MTU 由 `tun.mtu` 配置，默认值和平台限制统一见 [TUN 平台层](tun
 ## TCP 与握手
 
 - TCP 流按需创建任务；TUN 转发每方向缓冲区为 4 KiB。
-- 生产 TUN 的 TCP 接收总预算默认 32 KiB，smoltcp RX 与应用接收队列各 16 KiB；发送总预算默认 128 KiB，smoltcp TX 与应用发送队列各 64 KiB。Rust `ResourceLimits::tun_tcp_send_buffer` 独立于原 `tcp_buffer_per_direction`，后者仍为 32 KiB 并用于 TUN 接收及原共享流缓冲；显式容量原样传递，不倍乘或钳制，不新增 YAML/Invoke 字段。所有平台 TUN 共用该策略。
+- 生产 TUN 的 TCP 接收总预算默认在 Android 为 64 KiB，其他平台为 32 KiB，
+  smoltcp RX 和应用接收队列各占一半。发送总预算默认 128 KiB，smoltcp TX 与应用发送队列各 64 KiB。
+  Rust `ResourceLimits::tun_tcp_send_buffer` 独立于共享流缓冲和 TUN 接收使用的 `tcp_buffer_per_direction`。
+  显式容量原样传递，不倍乘或钳制，不新增 YAML/Invoke 字段。
 - 应用队列按需增长并保持原容量。Unix 发送队列达到 64 KiB 时可使用匿名映射 ring；显式 `NetStackConfig::map_tcp_recv_buffer` 可为接收队列启用独立映射，默认关闭。映射不可用或 owner 已停止时使用有界 VecDeque。
-- 每个 Driver 按方向最多缓存四个已排空的映射，缓存请求长度合计受方向预算约束，只复用相同长度。Stop 清空缓存，未读数据和活动切片继续由实际 owner 持有至释放。Apple WireGuard 和 macOS MASQUE H3/IP 私有栈启用接收映射。逻辑容量、映射末页和进程内存采用各自口径。
+- 每个 Driver 按方向最多缓存四个已排空的映射，缓存请求长度合计受方向预算约束，只复用相同长度。Stop 清空缓存，未读数据和活动切片继续由实际 owner 持有至释放。Apple 平台的 WireGuard 和 MASQUE H3/IP 私有栈启用接收映射。逻辑容量、映射末页和进程内存采用各自口径。
 - WireGuard 私有主动栈的 TCP 接收总预算为 128 KiB：smoltcp 数组与按需应用队列
   各 64 KiB；发送总预算为 64 KiB，两部分各 32 KiB。MASQUE H2/IP 接收总预算为 96 KiB，
   发送为 64 KiB；H3/IP 接收为 128 KiB，发送与通用 netstack 默认值同为 32 KiB。
@@ -81,7 +86,9 @@ TCP/UDP 共用 Dialer。Linux 普通 socket 的创建、原生选项和 bind 在
 完成或被丢弃，调用方提前取消不会释放已开始阻塞工作的许可。它不限制已建立连接，
 不增加独立线程池或公开配置；也不把等待调用的数量或整进程内存变成有界保证。
 
-WireGuard 物理 UDP 路径通过原上游请求和共享 Dialer，尽力申请 512 KiB 接收缓冲。
+WireGuard 物理 UDP 和 Android 内置 DIRECT 的 TUN 业务 UDP 通过共享 Dialer，
+尽力申请 512 KiB 接收缓冲。Android 的提示在 DIRECT dispatcher 入口设置，
+因此不用于内部 DNS 或协议自身发起的上游请求。
 系统可以拒绝、放大或限制该提示；继续使用同一受保护 socket，不改变逻辑包预算、
 队列、初始化或停止契约。Linux 内核 socket 缓冲通常不计入进程 RSS，增加提示并不
 等于没有内存成本，也不能替代 Apple physical footprint 或真机验证。
@@ -99,6 +106,9 @@ WireGuard 物理 UDP 路径通过原上游请求和共享 Dialer，尽力申请 
 `stream-transport` 仅包装传入 IO，不创建 socket 或 DNS。WS/HTTP响应首部最多16 KiB、100字段；WS用户请求头最多100字段，额外固定升级头和early-data仍计入16 KiB总预算。WS early-data最多11,904原始字节，并按当前请求的实际剩余首部预算进一步缩小；头名称/路径后缀由类型化选项区分。WS消息和单帧最多64 KiB，写入切块16 KiB；HTTP首包正文直接写入，不整体复制或持续按HTTP正文定界。
 
 共享的无池gRPC/legacy H2适配器每个实例仅拥有一条底层连接与一个逻辑流，不是全局并发许可。Trojan/VMess/VLESS共用节点级gRPC池，物理连接按节点实例隔离，复用保留原上游与安全策略，每条逻辑流独立认证。流窗口64 KiB、连接窗口128 KiB、最大HTTP/2帧和发送缓冲各16 KiB、解码负载64 KiB。读侧按实际消费量释放窗口；每poll最多处理32个片段/控制消息。Trojan池使用内部duplex模式，仅发送END_STREAM并保留读取和lease；VMess/VLESS只结束当前逻辑流。关闭前已接受的数据须到达所提供IO的flush边界，不能仅排入h2队列后立即reset/abort；每个逻辑写端最多一个待确认数据块，Stop可取消等待。节点池最多保留4条空闲连接，PING ACK期限15秒；节点Stop取消并join全部物理驱动。无池模式的owner.stop同样等待驱动任务退出；Drop只做取消兜底，不作为同步停止通过证据。WS/HTTP适配器按底层CloseWrite语义工作，协议包装层可以根据已声明的协议关闭契约结束整个逻辑流。所有握手使用调用方同一个绝对deadline。
+
+Apple 平台的 client-first Gun 连接最多保留 256 条近期本地重置流的状态，等待对端在途帧。
+保留时限及连接级协议错误上限使用 h2 原有策略。
 
 Trojan/VMess/VLESS 的 YAML gRPC 池阈值省略或三项字面全零时采用 4/0/0，Mihomo 为 1/0/0。显式
 `max-connections: 1` 或 `max-connections: 2` 保留各自策略。连接按需建立，不预建四条，也不提高单连接的
@@ -169,6 +179,8 @@ mux驱动，再等待底层协议。provider代际与node-only测速复用此屏
 - 共享已发布代际的不可变节点和策略组注册表，不为每个关联复制指针数组；旧会话保留原代际直到释放；
 - 关联表不设固定项数；
 - 每个关联的入站队列最多 64 项，满时只丢当前数据报，不等待慢关联并阻塞其他来源；
+- Apple TUN 业务走内置 DIRECT 时，自有 UDP socket 尽力将系统接收缓冲提高到至少 512 KiB。
+  大于该值的系统缓冲和已有显式设置优先。此设置不改变 TUN 队列、socket 所有权或出站绑定。
 - 普通响应队列最多 256 项；满时每源关联最多暂持一个已接收响应，暂停该关联继续接收，
   同时等待写回容量、处理请求和取消，不增加队列或任务。取消或错误时丢弃未提交响应；
   没有共享 UDP 入站中转队列；
@@ -222,8 +234,8 @@ UoT 写入最多暂持一帧及偏移；取消单次发送后，后续收发先�
 
 `quic-transport` 只把已有 `DatagramTransport` 适配成 Quinn/quiche 共用的受控 UDP 接口，没有内部 bind、DNS 或 DIRECT 回落。每个连接双向各最多32个排队数据报，另允许一个正在发送的包；TX满返回WouldBlock，RX满暂停读取。接收等待不会持有发送队列锁；Pending发送不会重复提交。单逻辑peer/物理peer映射和来源校验独立保留，不接受未请求的目标、GSO或源地址覆盖。物理 socket 仍只能来自 Dialer。
 已打开且受保护的 UDP 路径可借出一个在途发送操作；驱动等待发送或 pacing 时继续接收，保持32包队列与一个发送中的包。首次发送仍由原路径完成初始化；上游不支持此能力时沿用原发送。停止先释放在途操作，再关闭并释放上游。
-macOS 的通用 QUIC owner 在 DIRECT 已打开的同一受保护 socket 上，可将当前就绪 FIFO 前缀按最多4包、合计8KiB提交；不等凑批，不改变逻辑分段或 pacing。批次只克隆既有 Bytes 句柄，原包仍留在32项队列作为唯一容量账本，确认正数的实际发送前缀后才消费、计数和释放容量，不增加32+4的负载容量。物理操作逐包使用 Tokio 的公开 poll_send_to（macOS MASQUE H3/IP、H3/L4及WireGuard 的固定直接物理路径使用公开 poll_send）：首包 Pending 保留同一发送操作，正数前缀后的 Pending 立即返回该实际前缀，未发送后缀保留原位；不依赖私有批量 syscall ABI，也不把多包拼为单个 UDP 数据报。等待发送时接收继续推进。能力不可用或批次不足时沿原单包路径；实际错误或异常短发送不回退重放，原错误种类沿有界 close/drop/join 返回。Stop先释放批次引用与原发送租约，再关闭上游。非macOS及未提供物理批量能力的代理、codec、pacer保持原路径。
-macOS MASQUE H3/IP、H3/L4及WireGuard 的直接声明 Direct/LazyDirect 路径可准备一个新代际、单peer的connected UDP socket；仍只有共享Dialer创建socket。首次原send在bind/protect/接口策略/取消检查后连接同一socket，成功才公布原Arc；失败或初始化future取消不允许同代际再次bind/connect，不回落到send_to。所有send入口先校验完整SocketAddr；Group/Proxy/codec不携带该意图，H2及其它平台或协议保持原路径。接收仍使用原recv_from、32次就绪重查和预算加一字节检测；kernel来源过滤和ICMP错误可观察差异不被掩盖。Stop先释放原在途发送，再关闭该socket的全部原持有者，不增加任务、队列、缓存或期限。
+Apple 平台的通用 QUIC owner 在 DIRECT 已打开的同一受保护 socket 上，可将当前就绪 FIFO 前缀按最多4包、合计8KiB提交；不等凑批，不改变逻辑分段或 pacing。批次只克隆既有 Bytes 句柄，原包仍留在32项队列作为唯一容量账本，确认正数的实际发送前缀后才消费、计数和释放容量，不增加32+4的负载容量。物理操作逐包使用 Tokio 的公开 poll_send_to（Apple 平台的 MASQUE H3/IP、H3/L4及WireGuard 的固定直接物理路径使用公开 poll_send）：首包 Pending 保留同一发送操作，正数前缀后的 Pending 立即返回该实际前缀，未发送后缀保留原位；不依赖私有批量 syscall ABI，也不把多包拼为单个 UDP 数据报。等待发送时接收继续推进。能力不可用或批次不足时沿原单包路径；实际错误或异常短发送不回退重放，原错误种类沿有界 close/drop/join 返回。Stop先释放批次引用与原发送租约，再关闭上游。其他平台及未提供物理批量能力的代理、codec、pacer保持原路径。
+Apple 平台的 MASQUE H3/IP、H3/L4及WireGuard 的直接声明 Direct/LazyDirect 路径可准备一个新代际、单peer的connected UDP socket；仍只有共享Dialer创建socket。首次原send在bind/protect/接口策略/取消检查后连接同一socket，成功才公布原Arc；失败或初始化future取消不允许同代际再次bind/connect，不回落到send_to。所有send入口先校验完整SocketAddr；Group/Proxy/codec不携带该意图，H2及其它平台或协议保持原路径。接收仍使用原recv_from、32次就绪重查和预算加一字节检测；kernel来源过滤和ICMP错误可观察差异不被掩盖。Stop先释放原在途发送，再关闭该socket的全部原持有者，不增加任务、队列、缓存或期限。
 立即就绪的读取、发送容量与发送完成检查不登记新的等待者；仅在同一状态锁内确认 Pending 后登记唤醒，保留后续数据、容量恢复、取消与 Stop 的通知。
 队列通知采用边沿：TX由空变非空、RX由满变为有容量时通知驱动；已排队TX由就绪条件继续推进。
 普通RX消费保持底层已有的接收等待，避免逐包取消并重建同一等待。
@@ -293,7 +305,10 @@ native 接收循环每处理最多 512 个就绪事件主动让出执行权，qu
 - `ResourceLimits::dns_address_cache_entries`默认256，只是显式低层构造可传入的容量，生产启动不会用它覆盖`dns.cache-max-size`。WireGuard/MASQUE的私有节点resolver通过独立`DnsConfig::default()`构造，当前默认同为4,096项，不继承用户全局缓存容量覆盖；DNS关闭时的系统ECH metadata resolver另固定64项。这些局部容量不构成进程RSS上限。
 - 不设置固定的活动请求或活动传输总许可数。
 - 相同 key 的 cache miss 使用 singleflight；leader 取消后 follower 重新选举。
-- UDP 传输属于单次请求，同一尝试的重发复用当前传输。
+- Android TUN 对同解析器及网络代际的同源、同目标、全报文相同的在途 DNS 查询合并写回。
+  跟踪最多 128 项，受 DNS 响应队列容量约束。未跟踪的查询仍按原路径准入。
+- UDP 默认每次尝试独立打开传输，同一尝试的重发复用当前传输。Linux 上显式启用
+  `udp-reuse=true` 的可信固定 DIRECT 上游使用共享 socket，并记录并发查询各自的事务 ID。
 - 上游尝试仅在选择 TCP/TLS 或 DoQ 后分配对应的异步状态；普通 UDP 不内嵌未使用的握手状态。装箱不创建额外任务，取消仍直接丢弃该尝试及其拥有的状态。
 - TCP、DoT、DoH 按上游身份、endpoint 和 route target 复用；TCP、DoT、HTTP/1.1 一条连接同时只处理一个查询，HTTP/2 和 HTTP/3 每连接最多 32 个并发查询。DNS TLS 不保留恢复票据，复用已认证连接。
 - 活动 TCP 不设固定数量上限；空闲连接总数最多 4，同 key 最多 2，空闲超时 30 秒。
@@ -439,6 +454,8 @@ TCP/ICMP ingress Full 记录 `packet_queue_drops`。这些计数
 不包含物理 socket、内核 TUN 或对端设施中的丢包。
 
 CLI 与 Controller 按日志级别完整输出事件的 target、message 和字段，不按敏感内容脱敏或删减。Controller 的订阅队列、WebSocket 消息与写入期限仍按上文限制；超过消息预算时关闭订阅，不发送截断事件。
+
+Apple Unified Logging 统一使用 Error 传输级别，以便 Xcode 转发 Network Extension 日志。事件正文仍标记原始 tracing 级别。
 
 仅`cfg(test)`/`interop-test`启用的`ResourceProbe`按测试作用域记录RAII当前值/峰值；子任务显式继承作用域，不使用进程全局reset或更换生产allocator。当前接入物理TCP/UDP、共享流/QUIC驱动与session、数据报association、DNS池/等待者及既有运行时活动guard。Hysteria2 的待完成分片通过 `Reassembly` 登记，交付后释放 Packet ID 和重组资源；零计数必须与实际执行过的重组路径一起解释。
 

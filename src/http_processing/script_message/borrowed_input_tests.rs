@@ -85,7 +85,7 @@ async fn borrowed_input_production_text_unicode_nul_and_writable_bytes_stay_isol
             BodyMode::None => unreachable!(),
         };
         let policy = Policy::compile(&format!(
-            "http-scripts:\n  enabled: true\n  scripts:\n    - name: owned-input\n      phase: request\n      match: exact\n      url: https://borrowed.example/path\n      body: {mode_name}\n      source: {}\n",
+            "targets:\n  - origins: [https://borrowed.example]\n    rules:\n      - name: owned-input\n        match: {{path-exact: /path}}\n        request:\n          js:\n            body: {mode_name}\n            source: {}\n",
             serde_json::to_string(source).unwrap(),
         ))
         .unwrap();
@@ -127,15 +127,15 @@ async fn borrowed_input_production_text_unicode_nul_and_writable_bytes_stay_isol
 #[tokio::test(flavor = "current_thread")]
 async fn borrowed_input_mutation_then_invalid_result_keeps_the_original_entity() {
     let policy = Policy::compile(
-        r#"http-scripts:
-  enabled: true
-  scripts:
-    - name: reject-after-input-mutation
-      phase: request
-      match: exact
-      url: https://borrowed.example/path
-      body: bytes
-      source: 'function rewrite(input){input.body.data[0]=90;return {type:"modify",headers:[{op:"set",name:"host",values:["rejected.example"]}],body:{kind:"bytes",data:input.body.data}};}'
+        r#"targets:
+  - origins: [https://borrowed.example]
+    rules:
+      - name: reject-after-input-mutation
+        match: {path-exact: /path}
+        request:
+          js:
+            body: bytes
+            source: 'function rewrite(input){input.body.data[0]=90;return {type:"modify",headers:[{op:"set",name:"host",values:["rejected.example"]}],body:{kind:"bytes",data:input.body.data}};}'
 "#,
     )
     .unwrap();
@@ -175,9 +175,15 @@ async fn borrowed_input_mutation_then_invalid_result_keeps_the_original_entity()
     assert_eq!(original_owner.as_ref(), input);
 }
 
-#[cfg(target_vendor = "apple")]
-#[test]
-fn static_plan_admission_pays_real_output_without_a_jsc_bridge() {
+#[cfg(any(
+    target_vendor = "apple",
+    all(
+        any(target_os = "linux", target_os = "android"),
+        feature = "http-js-quickjs"
+    ),
+))]
+#[tokio::test(flavor = "current_thread")]
+async fn static_plan_admission_pays_real_output_without_an_engine_bridge() {
     const LENGTH: usize = 65536;
     let budget = Budget::default();
     let entity = Entity::identity(BudgetedBytes::copy(&budget, &vec![b'-'; LENGTH]).unwrap());
@@ -193,8 +199,15 @@ fn static_plan_admission_pays_real_output_without_a_jsc_bridge() {
     assert!(
         CallBuffers::with_output_bound(&budget, entity.logical(), BodyMode::Text, LENGTH).is_err()
     );
-    let buffers =
-        CallBuffers::for_backend(&budget, entity.logical(), BodyMode::Text, backend).unwrap();
+    let pending =
+        PendingPlanOutput::new(&budget, entity.logical(), BodyMode::Text, backend).unwrap();
+    let _lane = super::super::scripts::InvocationLane::acquire(
+        &CancellationToken::new(),
+        Instant::now() + Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
+    let buffers = pending.materialize().unwrap();
     assert!(buffers.bridge_workspace.is_none());
     assert_eq!(buffers.output.remaining(), LENGTH);
     assert_eq!(budget.used(), super::super::body_budget::WORKSPACE);

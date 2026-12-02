@@ -2,9 +2,10 @@
 use super::{
     Policy,
     body::{self, Budget, BudgetedBytes, Entity, MAX_BODY},
+    body_budget::Reservation,
     headers::{self, Fields},
-    rules::{self, Phase},
-    script_config::BodyMode,
+    rules::{self, Phase, RequestMatch, StaticResponse},
+    script_config::{BodyMode, CompiledScript},
 };
 use bytes::Bytes;
 use serde::{Deserialize, Deserializer};
@@ -47,12 +48,70 @@ pub(crate) struct Message {
     pub(crate) crossed_origin: bool,
     protected: BTreeSet<String>,
     partial_response: bool,
+    conditions: (u64, u64),
 }
 
 pub(crate) struct LocalResponse {
     pub(crate) status: u16,
     pub(crate) headers: Fields,
     pub(crate) body: Bytes,
+}
+
+struct StaticBodyOwner {
+    body: Bytes,
+    _reservation: Reservation,
+}
+
+impl AsRef<[u8]> for StaticBodyOwner {
+    fn as_ref(&self) -> &[u8] {
+        &self.body
+    }
+}
+
+impl LocalResponse {
+    pub(crate) fn from_static(
+        response: &StaticResponse,
+        head: bool,
+        identity_allowed: bool,
+        budget: &Budget,
+    ) -> Self {
+        let empty = |status| Self {
+            status,
+            headers: (!head)
+                .then(|| ("content-length".into(), "0".into()))
+                .into_iter()
+                .collect(),
+            body: Bytes::new(),
+        };
+        let mut headers = response.headers.clone();
+        let mut body = Bytes::new();
+        if !head && !matches!(response.status, 204 | 304) {
+            let length = response.body.len();
+            if length > 0 {
+                if !identity_allowed {
+                    return empty(406);
+                }
+                let Some(reservation) = budget.reserve(length) else {
+                    return empty(503);
+                };
+                // Retain the reservation until even H2's queued slices have
+                // released the immutable configuration bytes.
+                body = Bytes::from_owner(StaticBodyOwner {
+                    body: response.body.clone(),
+                    _reservation: reservation,
+                });
+            }
+            headers.push(("content-length".into(), length.to_string()));
+        }
+        if headers::check(&headers).is_err() {
+            return empty(503);
+        }
+        Self {
+            status: response.status,
+            headers,
+            body,
+        }
+    }
 }
 
 pub(crate) enum Outcome {
@@ -154,6 +213,7 @@ impl Message {
             crossed_origin,
             protected: nominated(wire_headers),
             partial_response: false,
+            conditions: (0, 0),
         }
     }
 
@@ -177,7 +237,18 @@ impl Message {
             crossed_origin: false,
             protected: nominated(wire_headers),
             partial_response,
+            conditions: (0, 0),
         }
+    }
+
+    pub(crate) fn with_conditions(mut self, request: u64, response: u64) -> Self {
+        self.conditions = (request, response);
+        self
+    }
+
+    fn selection(&self) -> RequestMatch<'_> {
+        RequestMatch::from((&self.original.url, self.original.method.as_str()))
+            .with_conditions(self.conditions.0, self.conditions.1)
     }
 
     pub(crate) fn phase(&self) -> Phase {
@@ -238,11 +309,22 @@ impl Message {
     }
 
     /// Validation and representation repair happen before replacing any input.
+    #[cfg(any(test, all(feature = "http-diagnostics", target_vendor = "apple")))]
     pub(crate) fn apply(
         &mut self,
         output: ScriptOutput,
         output_body: BudgetedBytes,
         mode: BodyMode,
+    ) -> io::Result<Outcome> {
+        self.apply_checked(output, output_body, mode, |_, _| true)
+    }
+
+    fn apply_checked(
+        &mut self,
+        output: ScriptOutput,
+        output_body: BudgetedBytes,
+        mode: BodyMode,
+        allows_upstream: impl FnOnce(&Url, &Url) -> bool,
     ) -> io::Result<Outcome> {
         match output {
             ScriptOutput::Pass {} => {
@@ -277,6 +359,11 @@ impl Message {
                     return Err(invalid());
                 }
                 let next_url = url.as_deref().map(rules::checked_url).transpose()?;
+                if let Some(url) = &next_url
+                    && !allows_upstream(&self.request.url, url)
+                {
+                    return Err(invalid());
+                }
                 let origin_changed = next_url
                     .as_ref()
                     .is_some_and(|url| !same_origin(&self.request.url, url));
@@ -528,17 +615,14 @@ fn readable_text(fields: &Fields, bytes: &[u8]) -> bool {
 
 // Preserve the existing per-invocation output-owner charge while queued;
 // only its not-yet-allocated payload is deferred until the same lane is held.
-#[cfg(target_vendor = "apple")]
 struct PendingPlanOutput<'a> {
     budget: &'a Budget,
     reservation: super::body_budget::Reservation,
     bound: usize,
 }
-#[cfg(target_vendor = "apple")]
 const _: () = assert!(
     std::mem::size_of::<PendingPlanOutput<'static>>() <= std::mem::size_of::<BudgetedBytes>()
 );
-#[cfg(target_vendor = "apple")]
 impl<'a> PendingPlanOutput<'a> {
     fn new(
         budget: &'a Budget,
@@ -598,73 +682,50 @@ struct CallBuffers {
     bridge_workspace: Option<super::body_budget::Reservation>,
 }
 impl CallBuffers {
-    fn for_backend(
-        budget: &Budget,
-        bytes: Option<&[u8]>,
-        mode: BodyMode,
-        backend: super::scripts::Backend<'_>,
-    ) -> io::Result<Self> {
-        let bound = backend.output_bound(bytes.map_or(0, <[u8]>::len));
-        if !backend.is_plan() {
-            return Self::with_output_bound(budget, bytes, mode, bound);
-        }
-        // Selection is final: a refusal skips this invocation, never JSC.
-        if mode != BodyMode::Text
-            || bytes.is_none_or(|bytes| bytes.len() > MAX_BODY)
-            || bound > MAX_BODY
-        {
-            return Err(invalid());
-        }
-        let output_cost = BudgetedBytes::allocation_cost(bound).ok_or_else(exhausted)?;
-        super::diagnostics::call_buffers_requested(0, output_cost, 0);
-        let permit = budget.reserve(output_cost).ok_or_else(|| {
-            super::diagnostics::increment(super::diagnostics::Counter::CallBuffersBudgetRejected);
-            exhausted()
-        })?;
-        let output = BudgetedBytes::from_reserved(permit, bound).ok_or_else(|| {
-            super::diagnostics::increment(
-                super::diagnostics::Counter::CallBuffersAllocationRejected,
-            );
-            exhausted()
-        })?;
-        super::diagnostics::increment(super::diagnostics::Counter::CallBuffersAdmitted);
-        Ok(Self {
-            output,
-            bridge_workspace: None,
-        })
-    }
-    #[cfg(test)]
-    fn new(budget: &Budget, bytes: Option<&[u8]>, mode: BodyMode) -> io::Result<Self> {
-        Self::with_output_bound(budget, bytes, mode, MAX_BODY)
-    }
     fn with_output_bound(
         budget: &Budget,
         bytes: Option<&[u8]>,
         mode: BodyMode,
         output_bound: usize,
     ) -> io::Result<Self> {
+        let bridge_cost = super::scripts::bridge_cost(
+            bytes.map(<[u8]>::len),
+            mode == BodyMode::Text,
+            output_bound,
+        )
+        .ok_or_else(exhausted)?;
         let Some(bytes) = bytes else {
-            super::diagnostics::call_buffers_requested(0, 0, 0);
+            super::diagnostics::call_buffers_requested(0, 0, bridge_cost);
+            let bridge_workspace = if bridge_cost == 0 {
+                None
+            } else {
+                Some(budget.reserve(bridge_cost).ok_or_else(|| {
+                    super::diagnostics::increment(
+                        super::diagnostics::Counter::CallBuffersBudgetRejected,
+                    );
+                    exhausted()
+                })?)
+            };
             super::diagnostics::increment(super::diagnostics::Counter::CallBuffersAdmitted);
             return Ok(Self {
                 output: BudgetedBytes::empty(budget),
-                bridge_workspace: None,
+                bridge_workspace,
             });
         };
         if bytes.len() > MAX_BODY || output_bound > MAX_BODY {
             return Err(invalid());
         }
-        // The immutable Entity remains borrowed through the real owner join.
-        // JSC still creates its independently paid string/typed-array copy.
-        // One prepaid terminator byte preserves the ASCII public export API.
-        // Actual result bytes remain limited by output_bound in the adapter.
-        let output_capacity =
-            super::body_budget::output_capacity(output_bound).ok_or_else(exhausted)?;
+        // QuickJS validates the actual UTF-8 length before reserving output.
+        // Let the bytes retained by the sender own that exact allocation.
+        let output_capacity = if cfg!(all(target_os = "android", feature = "http-js-quickjs"))
+            && mode == BodyMode::Text
+        {
+            0
+        } else {
+            // JSC's ASCII export can use one prepaid terminator byte.
+            super::body_budget::output_capacity(output_bound).ok_or_else(exhausted)?
+        };
         let output_cost = BudgetedBytes::allocation_cost(output_capacity).ok_or_else(exhausted)?;
-        let bridge_cost =
-            super::body_budget::BridgePlan::new(bytes.len(), mode == BodyMode::Text, output_bound)
-                .and_then(super::body_budget::BridgePlan::cost)
-                .ok_or_else(exhausted)?;
         super::diagnostics::call_buffers_requested(0, output_cost, bridge_cost);
         let mut all = budget
             .reserve(output_cost.checked_add(bridge_cost).ok_or_else(exhausted)?)
@@ -691,6 +752,15 @@ impl CallBuffers {
     }
 }
 
+fn script_metadata(message: &Message, script: &CompiledScript) -> io::Result<Value> {
+    let mut metadata = message.metadata(script.body)?;
+    if !script.parameters.is_empty() {
+        metadata["parameters"] =
+            serde_json::to_value(script.parameters.as_ref()).map_err(|_| invalid())?;
+    }
+    Ok(metadata)
+}
+
 pub(crate) async fn run(
     policy: &Policy,
     original: &Url,
@@ -703,6 +773,28 @@ pub(crate) async fn run(
         message,
         cancellation,
         Instant::now() + Duration::from_secs(1),
+    )
+    .await
+}
+
+type ScriptObserver<'a> =
+    dyn FnMut(&CompiledScript, &'static str, Option<&'static str>) + Send + 'a;
+
+#[cfg(feature = "invoke")]
+pub(crate) async fn run_observed(
+    policy: &Policy,
+    message: &mut Message,
+    cancellation: &CancellationToken,
+    observe: &mut ScriptObserver<'_>,
+) -> io::Result<Outcome> {
+    let original = message.original.url.clone();
+    run_until_observed(
+        policy,
+        &original,
+        message,
+        cancellation,
+        Instant::now() + Duration::from_secs(1),
+        Some(observe),
     )
     .await
 }
@@ -742,6 +834,22 @@ async fn run_until(
     cancellation: &CancellationToken,
     deadline: Instant,
 ) -> io::Result<Outcome> {
+    run_until_observed(policy, original, message, cancellation, deadline, None).await
+}
+
+async fn run_until_observed(
+    policy: &Policy,
+    original: &Url,
+    message: &mut Message,
+    cancellation: &CancellationToken,
+    deadline: Instant,
+    mut observe: Option<&mut ScriptObserver<'_>>,
+) -> io::Result<Outcome> {
+    let mut record = |script: &CompiledScript, outcome, reason| {
+        if let Some(observe) = &mut observe {
+            observe(script, outcome, reason);
+        }
+    };
     if &message.original.url != original {
         return Err(invalid());
     }
@@ -750,8 +858,11 @@ async fn run_until(
     for script in policy
         .scripts()
         .iter()
-        .filter(|script| script.phase == phase && script.matches(original))
+        .filter(|script| script.phase == phase)
     {
+        if !script.matches(message.selection()) {
+            continue;
+        }
         check_stage(cancellation, deadline)?;
         super::diagnostics::increment(super::diagnostics::Counter::ScriptMatched);
         if message.phase() == Phase::Request
@@ -759,6 +870,7 @@ async fn run_until(
             && script.body != BodyMode::None
         {
             super::diagnostics::increment(super::diagnostics::Counter::SkipAsteriskBody);
+            record(script, "skipped", Some("asterisk-body"));
             tracing::debug!(target: "vole::http_processing::script", script = %script.name, phase = ?phase, reason = "asterisk-body", "HTTP script skipped");
             continue;
         }
@@ -767,6 +879,7 @@ async fn run_until(
         } else {
             let Some(bytes) = message.body.as_ref().and_then(Entity::logical) else {
                 super::diagnostics::increment(super::diagnostics::Counter::SkipBodyUnavailable);
+                record(script, "skipped", Some("body-unavailable"));
                 tracing::debug!(target: "vole::http_processing::script", script = %script.name, phase = ?phase, reason = "body-unavailable", "HTTP script skipped");
                 continue;
             };
@@ -779,13 +892,50 @@ async fn run_until(
             });
             if script.body == BodyMode::Text && !text_readable {
                 super::diagnostics::increment(super::diagnostics::Counter::SkipTextUnavailable);
+                record(script, "skipped", Some("text-unavailable"));
                 tracing::debug!(target: "vole::http_processing::script", script = %script.name, phase = ?phase, reason = "text-unavailable", "HTTP script skipped");
                 continue;
             }
             Some(bytes)
         };
-        let Ok(metadata) = message.metadata(script.body) else {
+        #[cfg(not(target_vendor = "apple"))]
+        let mut acquired_lane = if script.body == BodyMode::Bytes
+            && cfg!(all(
+                feature = "http-js-quickjs",
+                any(target_os = "android", target_os = "linux")
+            )) {
+            // Queue with the already collected input. Only an active
+            // invocation needs a metadata snapshot, output and bridge copies.
+            match super::scripts::InvocationLane::acquire_engine(cancellation, deadline).await {
+                Ok(lane) => Some(lane),
+                Err(error) => {
+                    check_stage(cancellation, deadline)?;
+                    let failure = report_backend_error(error, &script.name, phase);
+                    if failure.is_err() {
+                        record(script, "failed", Some("backend-fatal"));
+                    } else {
+                        record(script, "rolled-back", Some("invocation-timeout"));
+                    }
+                    failure?;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let parameter_work = script.parameter_work_bytes();
+        let _parameters_owner = if parameter_work == 0 {
+            None
+        } else if let Some(owner) = policy.body_budget().reserve(parameter_work) {
+            Some(owner)
+        } else {
+            super::diagnostics::increment(super::diagnostics::Counter::SkipCallBuffers);
+            record(script, "skipped", Some("body-budget"));
+            continue;
+        };
+        let Ok(metadata) = script_metadata(message, script) else {
             super::diagnostics::increment(super::diagnostics::Counter::SkipInputUnrepresentable);
+            record(script, "skipped", Some("input-unrepresentable"));
             tracing::debug!(target: "vole::http_processing::script", script = %script.name, phase = ?phase, reason = "input-unrepresentable", "HTTP script skipped");
             continue;
         };
@@ -795,115 +945,150 @@ async fn run_until(
         let backend = script.compiled.backend(&metadata, borrowed);
         #[cfg(target_vendor = "apple")]
         let mut acquired_lane = None;
-        let prepared_buffers = {
-            #[cfg(target_vendor = "apple")]
-            if backend.is_plan() {
-                match PendingPlanOutput::new(policy.body_budget(), bytes, script.body, backend) {
-                    Err(error) => Err(error),
-                    Ok(pending) => {
-                        let lane =
-                            match super::scripts::InvocationLane::acquire(cancellation, deadline)
-                                .await
-                            {
-                                Ok(lane) => lane,
-                                Err(error) => {
-                                    super::diagnostics::increment(
-                                        super::diagnostics::Counter::PlanOutputQueueFailed,
-                                    );
-                                    check_stage(cancellation, deadline)?;
-                                    report_backend_error(error, &script.name, phase)?;
-                                    continue;
-                                }
-                            };
-                        acquired_lane = Some(lane);
-                        pending.materialize()
+        let prepared_buffers = if backend.is_plan() {
+            match PendingPlanOutput::new(policy.body_budget(), bytes, script.body, backend) {
+                Err(error) => Err(error),
+                Ok(pending) => {
+                    let queued =
+                        super::scripts::InvocationLane::acquire_plan(cancellation, deadline).await;
+                    let lane = match queued {
+                        Ok(lane) => lane,
+                        Err(error) => {
+                            super::diagnostics::increment(
+                                super::diagnostics::Counter::PlanOutputQueueFailed,
+                            );
+                            check_stage(cancellation, deadline)?;
+                            let failure = report_backend_error(error, &script.name, phase);
+                            if failure.is_err() {
+                                record(script, "failed", Some("backend-fatal"));
+                            } else {
+                                record(script, "rolled-back", Some("invocation-timeout"));
+                            }
+                            failure?;
+                            continue;
+                        }
+                    };
+                    acquired_lane = Some(lane);
+                    pending.materialize()
+                }
+            }
+        } else {
+            #[cfg(all(target_os = "android", feature = "http-js-quickjs"))]
+            if script.body == BodyMode::Text {
+                // Wait with the collected input. Only the active QuickJS
+                // invocation needs to reserve its output and bridge workspace.
+                match super::scripts::InvocationLane::acquire_engine(cancellation, deadline).await {
+                    Ok(lane) => acquired_lane = Some(lane),
+                    Err(error) => {
+                        check_stage(cancellation, deadline)?;
+                        let failure = report_backend_error(error, &script.name, phase);
+                        if failure.is_err() {
+                            record(script, "failed", Some("backend-fatal"));
+                        } else {
+                            record(script, "rolled-back", Some("invocation-timeout"));
+                        }
+                        failure?;
+                        continue;
                     }
                 }
-            } else {
-                CallBuffers::for_backend(policy.body_budget(), bytes, script.body, backend)
             }
-            #[cfg(not(target_vendor = "apple"))]
-            {
-                CallBuffers::for_backend(policy.body_budget(), bytes, script.body, backend)
-            }
+            CallBuffers::with_output_bound(
+                policy.body_budget(),
+                bytes,
+                script.body,
+                backend.output_bound(bytes.map_or(0, <[u8]>::len)),
+            )
         };
         let Ok(mut buffers) = prepared_buffers else {
             if backend.is_plan() {
                 super::diagnostics::increment(super::diagnostics::Counter::PlanBuffersRejected);
             }
             super::diagnostics::increment(super::diagnostics::Counter::SkipCallBuffers);
+            record(script, "skipped", Some("body-budget"));
             tracing::debug!(target: "vole::http_processing::script", script = %script.name, phase = ?phase, reason = "body-budget", "HTTP script skipped");
             continue;
         };
-        let result = {
-            #[cfg(target_vendor = "apple")]
-            if let Some(lane) = acquired_lane {
-                if super::scripts::plan_can_run_direct() {
-                    // Keep this exact paid output and acquired lane/deadline.
-                    // One scheduling opportunity, not an IO-poll guarantee.
-                    tokio::task::yield_now().await;
-                }
-                super::scripts::evaluate_plan_in_lane(
-                    backend,
-                    &metadata,
-                    borrowed,
-                    &mut buffers.output,
-                    cancellation,
-                    lane,
-                )
-            } else {
-                super::scripts::evaluate_backend_until(
-                    backend,
-                    &metadata,
-                    // The typed witness borrows the actual sender-owned Bytes, through
-                    // the same actual backend owner/TLS join. No raw slice retagging.
-                    borrowed,
-                    &mut buffers.output,
-                    buffers.bridge_workspace.as_ref(),
-                    cancellation,
-                    deadline,
-                )
-                .await
-            }
-            #[cfg(not(target_vendor = "apple"))]
-            {
-                super::scripts::evaluate_backend_until(
-                    backend,
-                    &metadata,
-                    // The typed witness borrows the actual sender-owned Bytes, through
-                    // the same actual backend owner/TLS join. No raw slice retagging.
-                    borrowed,
-                    &mut buffers.output,
-                    buffers.bridge_workspace.as_ref(),
-                    cancellation,
-                    deadline,
-                )
-                .await
-            }
+        let result = if let Some(lane) = &acquired_lane {
+            super::scripts::evaluate_backend_in_lane(
+                backend,
+                &metadata,
+                borrowed,
+                &mut buffers.output,
+                buffers.bridge_workspace.as_ref(),
+                cancellation,
+                lane,
+            )
+        } else {
+            super::scripts::evaluate_backend_until(
+                backend,
+                &metadata,
+                // The typed witness borrows the actual sender-owned Bytes, through
+                // the same actual backend owner/TLS join. No raw slice retagging.
+                borrowed,
+                &mut buffers.output,
+                buffers.bridge_workspace.as_ref(),
+                cancellation,
+                deadline,
+            )
+            .await
         };
         drop(buffers.bridge_workspace.take());
+        drop(acquired_lane);
         check_stage(cancellation, deadline)?;
         let metadata = match result {
             Ok(metadata) => metadata,
             Err(error) => {
-                report_backend_error(error, &script.name, phase)?;
+                let reason = if error.kind() == io::ErrorKind::TimedOut {
+                    "invocation-timeout"
+                } else {
+                    "execution-error"
+                };
+                let failure = report_backend_error(error, &script.name, phase);
+                if failure.is_err() {
+                    record(script, "failed", Some("backend-fatal"));
+                } else {
+                    record(script, "rolled-back", Some(reason));
+                }
+                failure?;
                 continue;
             }
         };
+        let mut accepted = "accepted";
         let result = serde_json::from_value::<ScriptOutput>(metadata)
             .map_err(|_| invalid())
-            .and_then(|output| message.apply(output, buffers.output, script.body));
+            .and_then(|output| {
+                if matches!(&output, ScriptOutput::Pass {}) {
+                    accepted = "passed";
+                }
+                message.apply_checked(
+                    output,
+                    buffers.output,
+                    script.body,
+                    |previous, candidate| script.allows_upstream(previous, candidate),
+                )
+            });
         check_stage(cancellation, deadline)?;
         match result {
             Ok(Outcome::Forward) => {
                 super::diagnostics::increment(super::diagnostics::Counter::OutputAccepted);
+                record(script, accepted, None);
             }
             Ok(terminal) => {
                 super::diagnostics::increment(super::diagnostics::Counter::OutputTerminal);
+                record(
+                    script,
+                    if matches!(&terminal, Outcome::Abort) {
+                        "abort"
+                    } else {
+                        "respond"
+                    },
+                    None,
+                );
                 return Ok(terminal);
             }
             Err(error) => {
                 super::diagnostics::increment(super::diagnostics::Counter::OutputRejected);
+                record(script, "rolled-back", Some("invalid-result"));
                 tracing::warn!(target: "vole::http_processing::script", script = %script.name, phase = ?phase, error_kind = ?error.kind(), error = %error, "HTTP script result rejected")
             }
         }
@@ -915,6 +1100,57 @@ async fn run_until(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_local_reply_keeps_queued_bytes_charged_and_omits_head_entities() {
+        let budget = Budget::default();
+        let response = StaticResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "text/plain".into())],
+            body: Bytes::from_static(b"local"),
+        };
+        let head = LocalResponse::from_static(&response, true, false, &budget);
+        assert_eq!(head.status, 200);
+        assert_eq!(head.headers, response.headers);
+        assert!(head.body.is_empty());
+        assert_eq!(budget.used(), 0);
+        for (status, fields) in [
+            (204, vec![]),
+            (205, vec![("content-length".to_owned(), "0".to_owned())]),
+            (304, vec![]),
+        ] {
+            let configured = StaticResponse {
+                status,
+                headers: vec![],
+                body: Bytes::new(),
+            };
+            let reply = LocalResponse::from_static(&configured, false, false, &budget);
+            assert_eq!(reply.status, status);
+            assert_eq!(reply.headers, fields);
+            assert!(reply.body.is_empty());
+        }
+        let rejected = LocalResponse::from_static(&response, false, false, &budget);
+        assert_eq!(rejected.status, 406);
+        assert!(rejected.body.is_empty());
+
+        let reply = LocalResponse::from_static(&response, false, true, &budget);
+        let chunk = reply.body.slice(1..);
+        assert_eq!(budget.used(), 5);
+        drop(reply);
+        assert_eq!(budget.used(), 5);
+        assert_eq!(chunk.as_ref(), b"ocal");
+        drop(chunk);
+        assert_eq!(budget.used(), 0);
+
+        let full = budget
+            .reserve(super::super::body_budget::WORKSPACE)
+            .unwrap();
+        let unavailable = LocalResponse::from_static(&response, false, true, &budget);
+        assert_eq!(unavailable.status, 503);
+        assert!(unavailable.body.is_empty());
+        drop(full);
+        assert_eq!(budget.used(), 0);
+    }
 
     fn request(budget: &Budget) -> Message {
         let url = Url::parse("https://a.example/path").unwrap();
@@ -1401,21 +1637,21 @@ mod tests {
     #[cfg(target_vendor = "apple")]
     #[tokio::test(flavor = "current_thread")]
     async fn bounded_output_arena_production_run_rolls_back_one_call_and_runs_the_next() {
-        let policy=Policy::compile(r#"http-scripts:
-  enabled: true
-  scripts:
-    - name: reject-protected-header
-      phase: request
-      match: exact
-      url: https://a.example/path
-      body: text
-      source: 'function rewrite(input){return {type:"modify",headers:[{op:"set",name:"host",values:["invalid.example"]}],body:{kind:"text",data:"bad"}};}'
-    - name: accepted-after-rollback
-      phase: request
-      match: exact
-      url: https://a.example/path
-      body: text
-      source: 'function rewrite(input){return {type:"modify",headers:[{op:"add",name:"x-bridge",values:["done"]}],body:{kind:"text",data:input.body.data.replaceAll("i","I")}};}'
+        let policy=Policy::compile(r#"targets:
+  - origins: [https://a.example]
+    rules:
+      - name: reject-protected-header
+        match: {path-exact: /path}
+        request:
+          js:
+            body: text
+            source: 'function rewrite(input){return {type:"modify",headers:[{op:"set",name:"host",values:["invalid.example"]}],body:{kind:"text",data:"bad"}};}'
+      - name: accepted-after-rollback
+        match: {path-exact: /path}
+        request:
+          js:
+            body: text
+            source: 'function rewrite(input){return {type:"modify",headers:[{op:"add",name:"x-bridge",values:["done"]}],body:{kind:"text",data:input.body.data.replaceAll("i","I")}};}'
 "#).unwrap();
         let budget = policy.body_budget();
         let mut message = request(budget);
@@ -1486,14 +1722,14 @@ mod tests {
         let held = budget
             .reserve(super::super::body_budget::WORKSPACE)
             .unwrap();
-        let buffers = CallBuffers::new(&budget, None, BodyMode::None).unwrap();
+        let buffers = CallBuffers::with_output_bound(&budget, None, BodyMode::None, 0).unwrap();
         message.apply(output(json!({"type":"modify","headers":[{"op":"set","name":"x-meta","values":["yes"]}]})), buffers.output, BodyMode::None).unwrap();
         assert_eq!(
             message.request.headers,
             vec![("x-meta".into(), "yes".into())]
         );
         assert!(
-            CallBuffers::new(&budget, None, BodyMode::None)
+            CallBuffers::with_output_bound(&budget, None, BodyMode::None, 0)
                 .unwrap()
                 .output
                 .prepare_output(1)
@@ -1538,14 +1774,14 @@ mod tests {
     #[tokio::test]
     async fn expired_stage_never_enters_backend_or_accepts_a_terminal_result() {
         let policy = Policy::compile(
-            r#"http-scripts:
-  enabled: true
-  scripts:
-    - name: must-not-execute
-      phase: request
-      url: https://a.example/path
-      match: exact
-      source: 'function rewrite(input) { return {type:"abort"}; }'
+            r#"targets:
+  - origins: [https://a.example]
+    rules:
+      - name: must-not-execute
+        match: {path-exact: /path}
+        request:
+          js:
+            source: 'function rewrite(input) { return {type:"abort"}; }'
 "#,
         )
         .unwrap();

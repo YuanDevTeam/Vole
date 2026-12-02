@@ -51,6 +51,15 @@ fn xhttp(reality_security: bool, version: &str, mode: &str) -> Value {
     node
 }
 
+#[cfg(all(target_vendor = "apple", feature = "tun"))]
+fn plain_xhttp(version: &str, mode: &str) -> Value {
+    let mut node = xhttp(false, version, mode);
+    let fields = node.as_object_mut().unwrap();
+    fields.remove("tls");
+    fields.remove("servername");
+    node
+}
+
 fn config(node: Value) -> VlessOutboundConfig {
     let config = Config::parse_yaml(json!({"proxies":[node]}).to_string().as_bytes()).unwrap();
     let ProxyProtocol::Vless(config) = &config.proxies[0].protocol else {
@@ -76,6 +85,473 @@ fn node(raw: Value, upstream: UpstreamPath) -> VlessOutbound {
 
 fn capable(node: &VlessOutbound) -> bool {
     OutboundConnector::permits_http_tcp_reuse(node)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn static_plain_mptcp_reuse_stays_at_the_routed_vless_leaf() {
+    use crate::outbound::connector::{ConnectorDispatcher, IpVersionConnector};
+
+    let mptcp = Dialer::default().with_mptcp(true);
+    let bare = Arc::new(node(base(), path(mptcp.clone())));
+    let wrapped = |version| {
+        Arc::new(IpVersionConnector {
+            inner: bare.clone(),
+            version,
+        })
+    };
+
+    assert!(!capable(&bare));
+    let dual = wrapped(IpVersion::Dual);
+    assert!(!UpstreamPath::proxy(dual.clone()).permits_static_http_reuse(&bare.upload.server));
+    assert!(Dispatcher::permits_http_tcp_reuse(
+        &ConnectorDispatcher::new(dual)
+    ));
+    assert!(!Dispatcher::permits_http_tcp_reuse(
+        &ConnectorDispatcher::new(wrapped(IpVersion::Ipv4))
+    ));
+
+    let mut named = base();
+    named["server"] = json!("proxy.invalid");
+    let mut tls = base();
+    tls["tls"] = json!(true);
+    tls["servername"] = json!("proxy.invalid");
+    for rejected in [
+        node(named, path(mptcp.clone())),
+        node(tls, path(mptcp.clone())),
+        node(base(), path(mptcp.clone().with_tfo(true))),
+        node(
+            base(),
+            path(mptcp.with_source_ip("192.0.2.20".parse().unwrap())),
+        ),
+    ] {
+        assert!(!rejected.permits_http_tcp_reuse_as_route_leaf());
+    }
+
+    OutboundConnector::begin_shutdown(bare.as_ref());
+    assert!(!bare.permits_http_tcp_reuse_as_route_leaf());
+}
+
+#[cfg(all(target_vendor = "apple", feature = "tun"))]
+fn apple_bound_dialer() -> Dialer {
+    Dialer::default().with_egress(&crate::config::EgressOptions {
+        interface: Some("lo0".into()),
+        ..Default::default()
+    })
+}
+
+#[cfg(all(target_vendor = "apple", feature = "tun"))]
+fn tun_http_target() -> StreamSession {
+    use crate::session::InboundKind;
+    StreamSession {
+        inbound: InboundKind::Tun,
+        source: "198.18.0.2:31000".parse().unwrap(),
+        destination: Destination::Ip("192.0.2.20:443".parse().unwrap()),
+        metadata: crate::session::InboundMetadata::new(443),
+        sniffed_domain: None,
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "tun"))]
+async fn assert_split_xhttp_reuse(
+    route: &crate::outbound::connector::ConnectorDispatcher,
+    outbound: &VlessOutbound,
+    dialer: &Dialer,
+    target: &StreamSession,
+) {
+    use crate::dispatch::HttpTcpReuseKey;
+
+    let plan = route
+        .prepare_http_tcp(target.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let upload = "192.0.2.10:443".parse().unwrap();
+    let download: std::net::SocketAddr = "192.0.2.11:8443".parse().unwrap();
+    let index = dialer.prepare_bound_http_direct(upload).unwrap().1;
+    let key = plan.reuse_key().unwrap();
+    assert!(key.same(&HttpTcpReuseKey::new(((upload, index), (download, index)))));
+    assert!(!key.same(&HttpTcpReuseKey::new(((download, index), (upload, index)))));
+    outbound.download.as_ref().unwrap().xhttp.begin_stop();
+    assert!(
+        route
+            .prepare_http_tcp(target.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[cfg(all(target_vendor = "apple", feature = "tun"))]
+#[tokio::test]
+async fn apple_bound_vless_reuse_stays_at_the_routed_leaf() {
+    use crate::outbound::connector::{ConnectorDispatcher, IpVersionConnector};
+
+    let dialer = apple_bound_dialer();
+    let raw = xhttp(true, "h2", "stream-one");
+    let lazy_path = UpstreamPath::LazyDirect {
+        dialer: dialer.clone(),
+    };
+    let leaf = Arc::new(node(raw.clone(), lazy_path.clone()));
+    let dispatcher = |inner: Arc<dyn OutboundConnector>, version| {
+        ConnectorDispatcher::new(Arc::new(IpVersionConnector { inner, version }))
+    };
+    let target = tun_http_target();
+    let dual = dispatcher(leaf.clone(), IpVersion::Dual);
+    let first = dual
+        .prepare_http_tcp(target.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = dual
+        .prepare_http_tcp(target.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.reuse_key().unwrap().same(second.reuse_key().unwrap()));
+    assert!(!capable(&leaf));
+    assert!(
+        dispatcher(leaf.clone(), IpVersion::Ipv4)
+            .prepare_http_tcp(target.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let direct = dispatcher(
+        Arc::new(node(raw.clone(), path(dialer.clone()))),
+        IpVersion::Dual,
+    );
+    assert!(
+        direct
+            .prepare_http_tcp(target.clone())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let plain = Arc::new(node(base(), lazy_path.clone()));
+    let plain_route = dispatcher(plain.clone(), IpVersion::Dual);
+    assert!(
+        plain_route
+            .prepare_http_tcp(target.clone())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(!capable(&plain));
+    plain.begin_shutdown();
+    assert!(
+        plain_route
+            .prepare_http_tcp(target.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let mut cover = base();
+    cover["network"] = json!("http");
+    cover["http-opts"] =
+        json!({"method": "GET", "path": ["/cover"], "headers": {"Host": ["cover.invalid"]}});
+    let cover_route = dispatcher(
+        Arc::new(node(cover.clone(), lazy_path.clone())),
+        IpVersion::Dual,
+    );
+    let first = cover_route
+        .prepare_http_tcp(target.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = cover_route
+        .prepare_http_tcp(target.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.reuse_key().unwrap().same(second.reuse_key().unwrap()));
+    let mut multiple_cover_paths = cover.clone();
+    multiple_cover_paths["http-opts"]["path"] = json!(["/cover", "/different"]);
+    let mut multiple_cover_hosts = cover;
+    multiple_cover_hosts["http-opts"]["headers"]["Host"] =
+        json!(["cover.invalid", "other.invalid"]);
+    let packet_up = plain_xhttp("http/1.1", "packet-up");
+    let h1_leaf = Arc::new(node(packet_up.clone(), lazy_path.clone()));
+    assert!(!capable(&h1_leaf));
+    let h1_route = dispatcher(h1_leaf, IpVersion::Dual);
+    let first = h1_route
+        .prepare_http_tcp(target.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = h1_route
+        .prepare_http_tcp(target.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.reuse_key().unwrap().same(second.reuse_key().unwrap()));
+
+    let mut h1_reuse = packet_up.clone();
+    h1_reuse["xhttp-opts"]["reuse-settings"] = json!({});
+
+    let h3 = xhttp(false, "h3", "auto");
+    let mut packetaddr = xhttp(false, "h3", "packet-up");
+    packetaddr["packet-encoding"] = json!("packetaddr");
+    let mut h3_inherited_download = h3.clone();
+    h3_inherited_download["xhttp-opts"]["download-settings"] = json!({});
+    for config in [h3.clone(), packetaddr, h3_inherited_download] {
+        let h3_leaf = Arc::new(node(config, lazy_path.clone()));
+        assert!(!capable(&h3_leaf));
+        let route = dispatcher(h3_leaf.clone(), IpVersion::Dual);
+        assert!(
+            route
+                .prepare_http_tcp(target.clone())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        h3_leaf.begin_shutdown();
+        assert!(
+            route
+                .prepare_http_tcp(target.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let mut h3_split = xhttp(false, "h3", "packet-up");
+    h3_split["xhttp-opts"]["download-settings"] = json!({"server":"192.0.2.11","port":8443});
+    let split = Arc::new(node(h3_split, lazy_path.clone()));
+    let split_route = dispatcher(split.clone(), IpVersion::Dual);
+    assert_split_xhttp_reuse(&split_route, &split, &dialer, &target).await;
+
+    let mut h3_pool = h3.clone();
+    h3_pool["xhttp-opts"]["reuse-settings"] = json!({});
+    let mut h3_download_pool = h3.clone();
+    h3_download_pool["xhttp-opts"]["download-settings"] = json!({"reuse-settings":{}});
+    let mut h3_mixed_download = h3.clone();
+    h3_mixed_download["xhttp-opts"]["download-settings"] = json!({"alpn":["h2"]});
+    let mut dynamic_ech = h3.clone();
+    dynamic_ech["ech-opts"] = json!({"enable":true});
+    let mut h3_header = h3;
+    h3_header["xhttp-opts"]["uplink-data-placement"] = json!("header");
+    h3_header["xhttp-opts"]["uplink-data-key"] = json!("upload-body");
+    let mut explicit_pool = raw.clone();
+    explicit_pool["xhttp-opts"]["reuse-settings"] = json!({"max-concurrency":"4"});
+    let mut named_peer = raw.clone();
+    named_peer["server"] = json!("proxy.invalid");
+    let mut dynamic_tls = xhttp(false, "h2", "packet-up");
+    dynamic_tls["ech-opts"] = json!({"enable":true});
+    for (config, upstream) in [
+        (dynamic_tls, lazy_path.clone()),
+        (h1_reuse, lazy_path.clone()),
+        (xhttp(false, "h3", "stream-one"), lazy_path.clone()),
+        (xhttp(false, "h3", "stream-up"), lazy_path.clone()),
+        (h3_pool, lazy_path.clone()),
+        (h3_download_pool, lazy_path.clone()),
+        (h3_mixed_download, lazy_path.clone()),
+        (dynamic_ech, lazy_path.clone()),
+        (h3_header, lazy_path.clone()),
+        (explicit_pool, lazy_path.clone()),
+        (multiple_cover_paths, lazy_path.clone()),
+        (multiple_cover_hosts, lazy_path.clone()),
+        (named_peer, lazy_path),
+        (raw.clone(), UpstreamPath::proxy(Arc::new(Unknown))),
+    ] {
+        assert!(
+            dispatcher(Arc::new(node(config, upstream)), IpVersion::Dual)
+                .prepare_http_tcp(target.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    leaf.begin_shutdown();
+    assert!(dual.prepare_http_tcp(target).await.unwrap().is_none());
+}
+
+#[cfg(all(target_vendor = "apple", feature = "tun"))]
+#[tokio::test]
+async fn apple_bound_exclusive_streams_require_static_security() {
+    use crate::outbound::connector::ConnectorDispatcher;
+
+    let dialer = apple_bound_dialer();
+    let target = tun_http_target();
+    let plan = |raw| {
+        let outbound = Arc::new(node(raw, path(dialer.clone())));
+        assert!(!capable(&outbound));
+        let target = target.clone();
+        async move {
+            ConnectorDispatcher::new(outbound)
+                .prepare_http_tcp(target)
+                .await
+                .unwrap()
+        }
+    };
+
+    let mut tls = base();
+    tls["tls"] = json!(true);
+    tls["servername"] = json!("proxy.invalid");
+    let mut ws = base();
+    ws["network"] = json!("ws");
+    ws["ws-opts"] = json!({"path":"/memory/?ed=4096"});
+    let mut ws_tls = ws.clone();
+    ws_tls["tls"] = json!(true);
+    ws_tls["servername"] = json!("proxy.invalid");
+    let mut upgrade = ws_tls.clone();
+    upgrade["ws-opts"] = json!({"path":"/memory/","v2ray-http-upgrade":true,
+        "v2ray-http-upgrade-fast-open":true});
+    let mut grpc = tls.clone();
+    grpc["network"] = json!("grpc");
+    let mut dynamic_ech = tls.clone();
+    dynamic_ech["ech-opts"] = json!({"enable":true});
+    let mut tls_vision = tls.clone();
+    tls_vision["flow"] = json!("xtls-rprx-vision");
+    let encrypted_ws = with_owned_encryption(ws.clone(), "native", "1rtt");
+    let encrypted = with_owned_encryption(base(), "native", "1rtt");
+    let mut encrypted_vision = with_owned_encryption(base(), "random", "0rtt");
+    encrypted_vision["flow"] = json!("xtls-rprx-vision");
+
+    for raw in [
+        tls,
+        tls_vision,
+        vision(),
+        encrypted,
+        encrypted_vision,
+        reality(base()),
+        jls(base()),
+        ws,
+        ws_tls,
+        upgrade,
+    ] {
+        assert!(plan(raw).await.is_some());
+    }
+    for raw in [grpc, dynamic_ech, encrypted_ws] {
+        assert!(plan(raw).await.is_none());
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "tun"))]
+#[tokio::test]
+async fn apple_bound_plain_h1_pair_proves_each_download_and_upload_leg() {
+    use crate::outbound::connector::ConnectorDispatcher;
+
+    let dialer = apple_bound_dialer();
+    let bound = UpstreamPath::LazyDirect {
+        dialer: dialer.clone(),
+    };
+    let target = tun_http_target();
+    let route = |config, download_path| {
+        Arc::new(
+            VlessOutbound::new_with_paths(&config, bound.clone(), Some(download_path)).unwrap(),
+        )
+    };
+    let mut split = plain_xhttp("http/1.1", "packet-up");
+    split["xhttp-opts"]["download-settings"] = json!({});
+    let inherited = ConnectorDispatcher::new(route(config(split.clone()), bound.clone()));
+    assert!(
+        inherited
+            .prepare_http_tcp(target.clone())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    split["xhttp-opts"]["download-settings"] = json!({"server":"192.0.2.11","port":8443});
+    let outbound = route(config(split.clone()), bound.clone());
+    let pair = ConnectorDispatcher::new(outbound.clone());
+    assert_split_xhttp_reuse(&pair, &outbound, &dialer, &target).await;
+
+    for download_path in [
+        UpstreamPath::LazyDirect {
+            dialer: Dialer::default(),
+        },
+        UpstreamPath::proxy(Arc::new(Unknown)),
+        path(dialer.clone()),
+    ] {
+        let pair = ConnectorDispatcher::new(route(config(split.clone()), download_path));
+        assert!(
+            pair.prepare_http_tcp(target.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    for settings in [
+        json!({"server":"download.invalid"}),
+        json!({"reuse-settings":{}}),
+        json!({"tls":true,"servername":"download.invalid","ech-opts":{"enable":true}}),
+        json!({"tls":true,"servername":"download.invalid","alpn":["h3"]}),
+    ] {
+        split["xhttp-opts"]["download-settings"] = settings;
+        let pair = ConnectorDispatcher::new(route(config(split.clone()), bound.clone()));
+        assert!(
+            pair.prepare_http_tcp(target.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "tun"))]
+#[tokio::test]
+async fn apple_bound_xhttp_tcp_reuse_accepts_exclusive_modes_and_static_security() {
+    use crate::outbound::connector::ConnectorDispatcher;
+
+    let bound = UpstreamPath::LazyDirect {
+        dialer: apple_bound_dialer(),
+    };
+    let target = tun_http_target();
+    let plan = |outbound: VlessOutbound| {
+        let target = target.clone();
+        async move {
+            ConnectorDispatcher::new(Arc::new(outbound))
+                .prepare_http_tcp(target)
+                .await
+                .unwrap()
+        }
+    };
+
+    for version in ["http/1.1", "h2"] {
+        for mode in ["packet-up", "stream-up", "stream-one"] {
+            for (security, mut raw) in [
+                ("plain", plain_xhttp(version, mode)),
+                ("TLS", xhttp(false, version, mode)),
+                ("REALITY", xhttp(true, version, mode)),
+                ("JLS", jls(xhttp(false, version, mode))),
+            ] {
+                assert!(
+                    plan(node(raw.clone(), bound.clone())).await.is_some(),
+                    "{version} {mode} {security}"
+                );
+                if mode != "stream-one" {
+                    raw["xhttp-opts"]["download-settings"] = json!({});
+                    assert!(
+                        plan(node(raw, bound.clone())).await.is_some(),
+                        "{version} {mode} {security} with a separate download leg"
+                    );
+                }
+            }
+        }
+    }
+    let mut mixed = plain_xhttp("http/1.1", "packet-up");
+    mixed["xhttp-opts"]["uplink-data-placement"] = json!("header");
+    mixed["xhttp-opts"]["uplink-data-key"] = json!("upload-body");
+    mixed["xhttp-opts"]["download-settings"] =
+        json!({"tls":true,"servername":"download.invalid","alpn":["h2"]});
+    assert!(plan(node(mixed, bound.clone())).await.is_some());
+
+    let mut raw = xhttp(false, "h2", "packet-up");
+    raw["xhttp-opts"]["download-settings"] = json!({});
+    for pool_on_download in [false, true] {
+        let mut outbound = node(raw.clone(), bound.clone());
+        let carrier = if pool_on_download {
+            &mut outbound.download.as_mut().unwrap().xhttp
+        } else {
+            outbound.xhttp.as_mut().unwrap()
+        };
+        carrier.enable_active_h2_reuse();
+        assert!(carrier.uses_active_h2_reuse());
+        assert!(plan(outbound).await.is_none());
+    }
 }
 
 struct Unknown;
@@ -116,7 +592,6 @@ fn static_vless_actual_constructors_cover_three_matrix_paths_and_stop() {
         .unwrap();
         assert!(capable(&node));
         assert!(Dispatcher::permits_http_tcp_reuse(&node));
-        assert_eq!(node.tasks.len(), 0);
         if matches!(&config.security, crate::config::SecurityConfig::Reality(_)) {
             assert!(
                 !node.upload.security.permits_static_http_reuse(),
@@ -158,7 +633,6 @@ fn actual_xhttp_versions_cover_implicit_and_explicit_download_legs() {
             let implicit = node(raw.clone(), path(Dialer::default()));
             assert!(capable(&implicit));
             assert!(implicit.download.is_none());
-            assert_eq!(implicit.tasks.len(), 0);
 
             raw["xhttp-opts"]["download-settings"] = json!({});
             let config = config(raw);
@@ -170,7 +644,6 @@ fn actual_xhttp_versions_cover_implicit_and_explicit_download_legs() {
             .unwrap();
             assert!(capable(&explicit));
             assert!(explicit.download.is_some());
-            assert_eq!(explicit.tasks.len(), 0);
         }
     }
 }
@@ -344,7 +817,6 @@ fn static_encrypted_vless_actual_clients_qualify_without_io() {
         assert!(client.permits_http_tcp_reuse());
         assert!(capable(&outbound));
         assert!(Dispatcher::permits_http_tcp_reuse(&outbound));
-        assert_eq!(outbound.tasks.len(), 0);
     }
 }
 
@@ -359,16 +831,13 @@ fn static_encrypted_vless_actual_client_and_node_stop_revoke_qualification() {
         }
         let node_still_open = !stopped_client.cancellation.is_cancelled();
         let after_client = capable(&stopped_client);
-        let client_tasks = stopped_client.tasks.len();
         drop(stopped_client);
         let stopped_node = node(raw, path(Dialer::default()));
         let before_node = capable(&stopped_node);
         OutboundConnector::begin_shutdown(&stopped_node);
         let after_node = capable(&stopped_node);
-        let node_tasks = stopped_node.tasks.len();
         drop(stopped_node);
         assert!(actual_client && node_still_open);
-        assert_eq!((client_tasks, node_tasks), (0, 0));
         assert!(before_client && before_node);
         assert!(!after_client && !after_node);
     }
@@ -384,7 +853,7 @@ fn static_encrypted_vless_keeps_all_physical_and_dependency_restrictions() {
         for dialer in [
             Dialer::default().with_ip_version(IpVersion::Ipv4),
             Dialer::default().with_source_ip("192.0.2.20".parse().unwrap()),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(target_vendor = "apple"))]
             Dialer::default().with_mptcp(true),
         ] {
             let outbound = node(raw.clone(), path(dialer));
@@ -445,7 +914,6 @@ fn static_random_vless_each_actual_upstream_dependency_stop_revokes_child_proof(
                 let child_owner_open = !child.cancellation.is_cancelled();
                 let client_close_keeps_parent_owner_open =
                     !stop_client || !stopped.cancellation.is_cancelled();
-                let tasks = child.tasks.len() + upload.tasks.len() + download.tasks.len();
                 drop(child);
                 drop(upload);
                 drop(download);
@@ -454,7 +922,6 @@ fn static_random_vless_each_actual_upstream_dependency_stop_revokes_child_proof(
                     "invalid control: actual Random dependency did not qualify"
                 );
                 assert!(child_owner_open && client_close_keeps_parent_owner_open);
-                assert_eq!(tasks, 0);
                 assert!(dependency_revoked && child_revoked);
             }
         }
@@ -521,7 +988,7 @@ fn static_vless_preserves_upstream_and_physical_restrictions() {
         for dialer in [
             Dialer::default().with_ip_version(IpVersion::Ipv4),
             Dialer::default().with_source_ip("192.0.2.20".parse().unwrap()),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(target_vendor = "apple"))]
             Dialer::default().with_mptcp(true),
         ] {
             assert!(!capable(&node(raw.clone(), path(dialer))));
@@ -614,7 +1081,6 @@ fn static_vless_jls_actual_factories_keep_shared_security_keyless_and_stop() {
             if let Some(download) = &outbound.download {
                 assert!(!download.transport.security.permits_static_http_reuse());
             }
-            assert_eq!(outbound.tasks.len(), 0);
             OutboundConnector::begin_shutdown(&outbound);
             assert!(!capable(&outbound));
         }
@@ -721,7 +1187,7 @@ fn static_vless_jls_checks_each_download_path_and_owner() {
         for restricted_dialer in [
             Dialer::default().with_ip_version(IpVersion::Ipv4),
             Dialer::default().with_source_ip("192.0.2.20".parse().unwrap()),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(target_vendor = "apple"))]
             Dialer::default().with_mptcp(true),
         ] {
             let upload = path(if restricted_download {
@@ -799,7 +1265,7 @@ fn static_vless_jls_invalid_credentials_never_construct_a_capable_node() {
 }
 
 #[test]
-fn macos_mptcp_preference_preserves_the_actual_vless_static_tcp_proof() {
+fn apple_mptcp_preference_preserves_the_actual_vless_static_tcp_proof() {
     let mut raw = base();
     raw["mptcp"] = json!(true);
     let parsed =
@@ -813,7 +1279,6 @@ fn macos_mptcp_preference_preserves_the_actual_vless_static_tcp_proof() {
     let configured = VlessOutbound::new_with_path(config, path(dialer.clone())).unwrap();
     let before = capable(&configured);
     let dispatcher_before = Dispatcher::permits_http_tcp_reuse(&configured);
-    let tasks = configured.tasks.len();
     dialer.begin_shutdown();
     let after = capable(&configured);
     drop(configured);
@@ -822,8 +1287,7 @@ fn macos_mptcp_preference_preserves_the_actual_vless_static_tcp_proof() {
     drop(ordinary);
     assert!(requested && parsed.proxies[0].mptcp);
     assert!(ordinary_permitted);
-    assert_eq!(tasks, 0);
-    assert_eq!(before, cfg!(target_os = "macos"));
+    assert_eq!(before, cfg!(target_vendor = "apple"));
     assert_eq!(dispatcher_before, before);
     assert!(!after);
 
@@ -838,9 +1302,7 @@ fn macos_mptcp_preference_preserves_the_actual_vless_static_tcp_proof() {
     ] {
         let outbound = node(raw.clone(), path(restricted.with_mptcp(true)));
         let permitted = capable(&outbound);
-        let tasks = outbound.tasks.len();
         drop(outbound);
-        assert_eq!(tasks, 0);
         assert!(
             !permitted,
             "a configured MPTCP preference must not bypass physical restrictions"

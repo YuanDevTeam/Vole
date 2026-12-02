@@ -30,6 +30,7 @@ HTTP 与 SOCKS5 共用一个混合入口，并和 TUN 共用 Dispatcher、规则
   使用自己的可选 Bearer 认证，不随共享开关改变地址或认证。
 - 不设置全局业务连接/关联准入数。Stop 取消并等待全部连接、relay 和接收任务，
   返回后端口可重新绑定。
+- TCP 监听器因系统文件描述符耗尽无法接受新连接时，每隔 100 毫秒重试，已有连接和 UDP 接收继续运行。停止可取消等待，其他监听错误仍按运行时故障处理。
 - 接收的 TCP 连接启用 `TCP_NODELAY`，小包应答不等待 Nagle 聚合。
 
 ## 选路元数据
@@ -57,7 +58,7 @@ SOCKS5 CONNECT、普通 HTTP、HTTP CONNECT 和 TUN TCP 共用主配置的 sniff
 同时替换目标。普通 HTTP 使用已解析的原始 authority 应用同一策略，不为嗅探读取正文。
 
 四类 TCP 入口也共用独立 [HTTP 处理](http-processing.md)。主 sniffer 的关闭、排除或
-目标覆盖不改变独立 HTTP/MITM 授权：明文按原始目标端口的 `http-ports` 准入，TLS
+目标覆盖不改变独立 HTTP/MITM 授权：明文按 HTTP origin 的端口准入并核对原始 origin，TLS
 按 MITM 端口、SNI 允许/排除与 CA 准入。普通 HTTP 代理请求不会因为端口在 MITM
 列表就变成 CONNECT。未认领的业务字节完整回放后继续原嗅探/选路；已有 HTTP
 上下文的连接使用其固定代际 Dispatcher，入口类型、来源、本地端口和认证身份保留。

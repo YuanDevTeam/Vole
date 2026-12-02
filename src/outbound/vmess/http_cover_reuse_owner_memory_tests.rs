@@ -412,7 +412,7 @@ async fn vmess_http_cover_actual_prepare_stop_before_finish_never_polls_raw_agai
         let (node, upstream, states) = fixture(cipher, 1, false);
         let weak = Arc::downgrade(&states[0]);
         let context = EstablishContext::with_timeout(Duration::from_secs(1));
-        let prepared = match node.prepare(session(), &context).await {
+        let prepared = match node.prepare(&node.upstream, session(), &context).await {
             Ok(prepared) => prepared,
             Err(error) => {
                 OutboundConnector::shutdown(&node).await;

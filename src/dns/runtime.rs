@@ -17,6 +17,10 @@ mod ech_tests;
 #[path = "refresh.rs"]
 mod refresh;
 
+#[cfg(target_os = "linux")]
+#[path = "udp.rs"]
+mod udp;
+
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -157,6 +161,8 @@ pub struct RuntimeDns {
     hints_writable: AtomicBool,
     singleflight: Arc<SingleflightRegistry>,
     tcp_pool: Arc<TcpConnectionPool>,
+    #[cfg(target_os = "linux")]
+    udp_pool: udp::Pool,
     next_id: AtomicU16,
     resource_stats: RuntimeResourceStats,
     refresh: OnceLock<RefreshBinding>,
@@ -971,6 +977,13 @@ impl fmt::Debug for RuntimeDns {
 }
 
 impl RuntimeDns {
+    /// A TUN reader can skip coalescing during a DNS network update.
+    #[cfg(any(target_os = "android", all(unix, test)))]
+    #[cfg(feature = "tun")]
+    pub(crate) fn try_tun_query_epoch(&self) -> Option<tokio::sync::RwLockReadGuard<'_, u64>> {
+        self.cache_epoch.try_read().ok()
+    }
+
     pub(crate) fn network_sources(&self) -> Arc<super::source::NetworkSources> {
         self.sources.clone()
     }
@@ -1276,6 +1289,8 @@ impl RuntimeDns {
             #[cfg(feature = "dns-quic")]
             resolver.tcp_pool.http_tcp_choices.lock().unwrap().clear();
             resolver.tcp_pool.reaper_cancel.cancel();
+            #[cfg(target_os = "linux")]
+            resolver.udp_pool.close();
             pending.extend(
                 [
                     resolver.bootstrap.as_deref(),
@@ -1301,6 +1316,8 @@ impl RuntimeDns {
                 binding.owner.shutdown().await;
             }
             resolver.tcp_pool.http2.shutdown().await;
+            #[cfg(target_os = "linux")]
+            resolver.udp_pool.shutdown().await;
             #[cfg(feature = "dns-quic")]
             resolver.tcp_pool.quic.shutdown().await;
             let idle = {
@@ -1695,6 +1712,8 @@ impl RuntimeDns {
             hints_writable: AtomicBool::new(true),
             singleflight: SingleflightRegistry::new(resource_stats.clone()),
             tcp_pool: TcpConnectionPool::new(security),
+            #[cfg(target_os = "linux")]
+            udp_pool: udp::Pool::default(),
             next_id: AtomicU16::new(1),
             resource_stats,
             refresh: OnceLock::new(),
@@ -2969,6 +2988,20 @@ impl RuntimeDns {
         F: Fn(&[u8]) -> Result<bool, AttemptError>,
     {
         let endpoint = nameserver.endpoint();
+        #[cfg(target_os = "linux")]
+        if nameserver.options.udp_reuse
+            && nameserver.route == DnsRoute::Direct
+            && matches!(nameserver.address, DnsAddress::Ip(IpAddr::V4(ip)) if ip.is_private() || ip.is_loopback())
+            && nameserver.physical.is_none()
+            && matches!(self.egress, DnsEgress::Routed { .. })
+            && let Some(dialer) = self.source_dialer.as_ref()
+            && dialer.permits_dns_udp_reuse()
+        {
+            return self
+                .udp_pool
+                .exchange(dialer, &self.sources, endpoint, query)
+                .await;
+        }
         let mut transport = egress
             .open_datagram(DatagramSession::new(
                 InboundKind::InternalDns,

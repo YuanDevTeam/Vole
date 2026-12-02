@@ -10,19 +10,22 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 use crate::{
-    dialer::Dialer,
+    dialer::{Dialer, UdpSocketOptions},
     dispatch::{BoxStream, DatagramTransport, DispatchError, Dispatcher},
     session::{Datagram, DatagramSession, Destination, StreamSession},
 };
 
 use super::{ConnectedStream, DatagramRequest, EstablishContext, OutboundConnector};
 
-#[cfg(target_os = "macos")]
-#[path = "direct_macos_batch.rs"]
-mod macos_batch;
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+use crate::dispatch::{HttpTcpPlan, HttpTcpReuseKey};
+
+#[cfg(target_vendor = "apple")]
+#[path = "direct_apple_batch.rs"]
+mod apple_batch;
 
 #[cfg(all(
-    target_os = "macos",
+    target_vendor = "apple",
     any(
         feature = "outbound-masque",
         feature = "outbound-wireguard",
@@ -42,12 +45,29 @@ pub struct DirectOutbound {
 impl DirectOutbound {
     #[must_use]
     pub const fn new(dialer: Dialer) -> Self {
+        #[cfg(target_os = "android")]
+        let dialer = dialer.with_bound_direct_tcp();
         Self { dialer }
+    }
+
+    fn unconnected_datagram(
+        &self,
+        request: &DatagramRequest,
+        options: UdpSocketOptions,
+    ) -> Box<dyn DatagramTransport> {
+        crate::dispatch::bound_datagram(
+            Box::new(DirectDatagramTransport::new(
+                self.dialer.clone(),
+                usize::from(request.max_response_payload_size()),
+                options,
+            )),
+            request.budget(),
+        )
     }
 
     /// Prepare one dedicated fixed-peer UDP path, without opening a socket.
     #[cfg(all(
-        target_os = "macos",
+        target_vendor = "apple",
         any(
             feature = "outbound-masque",
             feature = "outbound-wireguard",
@@ -72,12 +92,55 @@ impl DirectOutbound {
     }
 }
 
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+struct BoundDirectHttpPlan {
+    outbound: DirectOutbound,
+    session: StreamSession,
+    key: HttpTcpReuseKey,
+}
+
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[async_trait]
+impl HttpTcpPlan for BoundDirectHttpPlan {
+    fn reuse_key(&self) -> Option<&HttpTcpReuseKey> {
+        Some(&self.key)
+    }
+
+    async fn connect(self: Box<Self>) -> Result<BoxStream, DispatchError> {
+        let Self {
+            outbound, session, ..
+        } = *self;
+        outbound.connect_tcp(session).await
+    }
+}
+
 #[async_trait]
 impl Dispatcher for DirectOutbound {
     #[cfg(feature = "inbound-http")]
     fn permits_http_tcp_reuse(&self) -> bool {
-        self.dialer.permits_static_http_reuse() && !self.dialer.http_reuse_cancelled()
+        self.dialer.permits_static_direct_http_reuse() && !self.dialer.http_reuse_cancelled()
     }
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    async fn prepare_http_tcp(
+        &self,
+        session: StreamSession,
+    ) -> Result<Option<Box<dyn HttpTcpPlan>>, DispatchError> {
+        if session.inbound != crate::session::InboundKind::Tun {
+            return Ok(None);
+        }
+        let Destination::Ip(address) = session.destination else {
+            return Ok(None);
+        };
+        let Some((dialer, index)) = self.dialer.prepare_bound_http_direct(address) else {
+            return Ok(None);
+        };
+        Ok(Some(Box::new(BoundDirectHttpPlan {
+            outbound: Self::new(dialer),
+            session,
+            key: HttpTcpReuseKey::new(index),
+        })))
+    }
+
     async fn connect_tcp(&self, session: StreamSession) -> Result<BoxStream, DispatchError> {
         OutboundConnector::connect_stream(self, session, &EstablishContext::default())
             .await
@@ -88,12 +151,23 @@ impl Dispatcher for DirectOutbound {
         &self,
         session: DatagramSession,
     ) -> Result<Box<dyn DatagramTransport>, DispatchError> {
-        OutboundConnector::open_datagram(
-            self,
-            DatagramRequest::new(session),
-            &EstablishContext::default(),
-        )
-        .await
+        let request = DatagramRequest::new(session);
+        #[cfg(target_os = "android")]
+        let request = if request.session.inbound == crate::session::InboundKind::Tun {
+            request.with_udp_receive_buffer_size(512 * 1024)
+        } else {
+            request
+        };
+        let options = request.udp_socket_options();
+        // Scope the hint to routed DIRECT business and keep protocol carriers
+        // on OutboundConnector::open_datagram and open_fixed_datagram unchanged.
+        #[cfg(target_vendor = "apple")]
+        let options = UdpSocketOptions {
+            min_receive_buffer: (request.session.inbound == crate::session::InboundKind::Tun)
+                .then_some(512 * 1024),
+            ..options
+        };
+        Ok(self.unconnected_datagram(&request, options))
     }
 }
 
@@ -111,10 +185,16 @@ impl OutboundConnector for DirectOutbound {
             .run_io("direct TCP connect", self.dialer.connect_address(address))
             .await?;
         let effective_peer = Destination::Ip(stream.peer_addr().map_err(DispatchError::from)?);
-        Ok(ConnectedStream {
-            io: Box::new(stream),
-            effective_peer,
-        })
+        let io: BoxStream = Box::new(stream);
+        #[cfg(target_os = "android")]
+        let io: BoxStream = match self.dialer.bound_android_network() {
+            Some((_, revoked)) => Box::new(super::owned_stream::OwnedStream::new(
+                io,
+                revoked.child_token(),
+            )),
+            None => io,
+        };
+        Ok(ConnectedStream { io, effective_peer })
     }
 
     async fn open_datagram(
@@ -122,14 +202,7 @@ impl OutboundConnector for DirectOutbound {
         request: DatagramRequest,
         _context: &EstablishContext,
     ) -> Result<Box<dyn DatagramTransport>, DispatchError> {
-        Ok(crate::dispatch::bound_datagram(
-            Box::new(DirectDatagramTransport::new(
-                self.dialer.clone(),
-                usize::from(request.max_response_payload_size()),
-                request.udp_socket_options(),
-            )),
-            request.budget(),
-        ))
+        Ok(self.unconnected_datagram(&request, request.udp_socket_options()))
     }
 }
 
@@ -141,7 +214,7 @@ struct DirectDatagramTransport {
     receive_buffer: Vec<u8>,
     receive_cursor: usize,
     #[cfg(all(
-        target_os = "macos",
+        target_vendor = "apple",
         any(
             feature = "outbound-masque",
             feature = "outbound-wireguard",
@@ -171,7 +244,7 @@ impl DirectDatagramTransport {
             receive_buffer: Vec::new(),
             receive_cursor: 0,
             #[cfg(all(
-                target_os = "macos",
+                target_vendor = "apple",
                 any(
                     feature = "outbound-masque",
                     feature = "outbound-wireguard",
@@ -212,7 +285,7 @@ impl DirectDatagramTransport {
     }
 
     #[cfg(all(
-        target_os = "macos",
+        target_vendor = "apple",
         any(
             feature = "outbound-masque",
             feature = "outbound-wireguard",
@@ -292,7 +365,7 @@ impl DirectDatagramTransport {
 impl DatagramTransport for DirectDatagramTransport {
     fn supports_shared_destinations(&self) -> bool {
         #[cfg(all(
-            target_os = "macos",
+            target_vendor = "apple",
             any(
                 feature = "outbound-masque",
                 feature = "outbound-wireguard",
@@ -347,7 +420,7 @@ impl DatagramTransport for DirectDatagramTransport {
         };
         let address = *address;
         #[cfg(all(
-            target_os = "macos",
+            target_vendor = "apple",
             any(
                 feature = "outbound-masque",
                 feature = "outbound-wireguard",
@@ -376,7 +449,7 @@ impl DatagramTransport for DirectDatagramTransport {
         }))
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn send_batch_owned(
         &mut self,
         datagrams: Vec<Datagram>,
@@ -393,7 +466,7 @@ impl DatagramTransport for DirectDatagramTransport {
             let Ok(Some(socket)) = path.ready(peer) else {
                 return Err(datagrams);
             };
-            return macos_batch::send_connected_owned(socket, peer, datagrams);
+            return apple_batch::send_connected_owned(socket, peer, datagrams);
         }
         let class = UdpSocketClass {
             ipv6: peer.is_ipv6(),
@@ -403,7 +476,7 @@ impl DatagramTransport for DirectDatagramTransport {
             // Only the existing ordinary first send may initialize protected IO.
             return Err(datagrams);
         };
-        macos_batch::send_owned(socket.clone(), datagrams)
+        apple_batch::send_owned(socket.clone(), datagrams)
     }
 
     async fn send(&mut self, datagram: Datagram) -> Result<(), DispatchError> {
@@ -411,7 +484,7 @@ impl DatagramTransport for DirectDatagramTransport {
             return Err(DispatchError::HostUnreachable);
         };
         #[cfg(all(
-            target_os = "macos",
+            target_vendor = "apple",
             any(
                 feature = "outbound-masque",
                 feature = "outbound-wireguard",
@@ -488,7 +561,7 @@ impl DatagramTransport for DirectDatagramTransport {
 
     async fn close(&mut self) -> Result<(), DispatchError> {
         #[cfg(all(
-            target_os = "macos",
+            target_vendor = "apple",
             any(
                 feature = "outbound-masque",
                 feature = "outbound-wireguard",

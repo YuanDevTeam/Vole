@@ -144,9 +144,9 @@ secret: "vole-runtime-secret"
 # iproute2-table-index/iproute2-rule-index、strict-route、输入接口和 UID/端口排除。
 # 借用 fd、Apple/Android/Windows 仍由宿主应用这些网络设置；改动需要宿主重配/重连。
 # auto-redirect、stack、offload 等字段仍严格拒绝。
-# file-descriptor 缺省或 0 时由 core 打开本机平台 TUN；正数为当前进程已有 fd。
+# file-descriptor 为正数时优先借用当前进程已有 fd，借用失败时启动返回错误。
+# Linux / macOS 缺省或 0 时由 core 打开本机 TUN；Android / iOS / tvOS 要求宿主提供 fd。
 # Unix 借用 fd 必须已 nonblocking，核心仅复制并关闭副本；帧格式由平台固定处理。
-# Linux / macOS 支持原生打开；Android / iOS / tvOS 仍要求宿主提供 fd。
 # device 缺省为空：Linux / Wintun 使用 Vole，macOS 自动选择 utun；
 # 借用 fd 时以真实接口为准，device 不重命名已有接口。
 # mtu 缺省或 0 为 9000，范围 1280–65535，贯通设备、netstack 和 UDP 回包预算。
@@ -229,14 +229,15 @@ sniffer:
 # 仍拒绝解析到回环的服务器域名，本机服务器可使用 IP 字面量。
 #
 # VLESS 子集：
-# - type 固定 vless，network 默认 tcp，支持 tcp/ws/grpc/http/h2/xhttp，tls 默认 false；
+# - type 固定 vless，network 默认 tcp，支持 tcp/ws/grpc/http/xhttp，tls 默认 false；
+#   http 使用 TCP 首包伪装。旧 network: h2 和 h2-opts 拒绝。
 #   TCP 支持明文或 TLS 1.2/1.3；XHTTP H1/H2 支持明文、TLS1.3 或 REALITY。
 # - encryption 省略/空/none，或 mlkem768x25519plus.{native,xorpub,random}.{1rtt,0rtt}.<key>…；
 #   key/padding 链、上限和恢复规则见 vless.md；该层独立于外层 TLS/传输。
 #   flow 省略/null/空串/xtls-rprx-vision；Vision 仅 TCP + TLS1.3/REALITY 或 Encryption，
 #   packet-encoding 省略、xudp 或 none 均使用 XUDP；packetaddr 不可与 Vision 组合（即使 udp=false）；
 # - servername 可省略（WS Host 去端口后优先于 server）；TCP alpn 默认空，
-#   WS 默认 [http/1.1]，gRPC/H2 默认 [h2]；XHTTP [http/1.1] 选择 H1，
+#   WS 默认 [http/1.1]，gRPC 默认 [h2]；XHTTP [http/1.1] 选择 H1，
 #   空或 H1/H2 列表选择 H2，仅 [h3] 选择 H3。H3 必须标准 TLS1.3 与受控 UDP，
 #   不回退 H2。明文 XHTTP 的 alpn 仅选择版本，其余 TLS 专属字段仍拒绝。
 #   详细语义见 docs/vless.md 和 docs/xhttp.md。
@@ -263,12 +264,14 @@ sniffer:
 #   上传最多等待 1 秒。需要完整响应的应用须在关闭前读完响应。
 # - 标准 TLS 支持 skip-cert-verify/fingerprint/name-cert-verify，以及配对的
 #   内联 PEM 或文件路径 certificate/private-key；不能混用 REALITY。完整策略见 vless.md。
-# - WS/gRPC/HTTP/H2 复用共享传输。WS 可 v2ray-http-upgrade 及其 fast-open；
+# - WS/gRPC/HTTP 复用共享传输。WS 的 max-early-data 或 path 中的 ?ed=N 启用标准头早数据；
+#   early-data-header-name 可省略或指定 Sec-WebSocket-Protocol（大小写不敏感）。
+#   WS 可 v2ray-http-upgrade 及其 fast-open；
 #   gRPC 与 Trojan/VMess 共用 UA、空闲 PING、max-connections/min-streams/max-streams 池阈值。
 # - 公共节点 smux 支持 h2mux/smux/yamux、padding/only-tcp 与池阈值；与 Vision 互斥。
 # - random 在进程首次按 Chrome/Safari/iOS/Firefox = 6:3:2:1 选定后稳定复用。
 # - client-fingerprint 接受 none/chrome/firefox/safari/ios/android/edge/"360"/qq/random；
-#   chrome=Chrome133，firefox=Firefox120，safari=Safari16.0；android/360只有TLS1.2能力；节点缺省关闭。
+#   chrome=Chrome155，firefox=Firefox148，safari=Safari26.3；android/360只有TLS1.2能力；节点缺省关闭。
 #   适用于标准 TCP TLS/REALITY，不改变证书 fingerprint；下载腿缺省继承、
 #   显式名称覆盖、none/空串清除，转 H3/明文必须清除指纹。
 #   不声明TLS ALPS，H2沿标准SETTINGS/ACK；意外协商的非空设置仍拒绝，见docs/tls-client-fingerprint.md。
@@ -902,6 +905,8 @@ hosts:
 # ECS/过滤适用于 system、DHCP、RCODE 及各 resolver 角色，DHCP 接口名不含 fragment。
 # skip-cert-verify=true、name-cert-verify 用于 DoT/DoH/DoQ；显式名称验证优先且不改变 SNI。
 # disable-reuse=true 仅禁用指定 DoT 复用；HTTPS 仍可复用，未知键值参数拒绝。
+# Linux 可对可信直连 UDP DNS 显式启用单 socket 复用，例如
+# "udp://192.168.1.53:53#DIRECT&udp-reuse=true"。仅接受私网或环回 IPv4 字面量；默认 false。
 # proxy-server-nameserver 专门解析节点，direct-nameserver
 # 专门解析 DIRECT 业务目标；未配置时复用 nameserver。两者不隐式开启 respect-rules。
 # direct-nameserver-follow-policy 默认 false；true 让直连解析遵循 nameserver-policy。

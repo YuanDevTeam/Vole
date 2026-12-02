@@ -1,9 +1,11 @@
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+use super::BoundIpGeneration;
 use super::{ConnectionFactory, datagram::Registry, packet, resolver};
 use crate::{
     config::{MasqueNetwork, MasqueOutboundConfig},
     dispatch::DispatchError,
     dns::resolution::ResolutionContext,
-    outbound::EstablishContext,
+    outbound::{ConnectedStream, EstablishContext, owned_stream::OwnedStream},
     resources::observation,
     security::SecurityContext,
     session::{Destination, StreamSession},
@@ -47,6 +49,8 @@ pub(super) struct Engine {
     pub tx: mpsc::Sender<Packet>,
     pub registry: Arc<Registry>,
     ready: watch::Receiver<Ready>,
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    bound_http: Option<Arc<BoundIpGeneration>>,
     control: NetStackControl,
     job: AsyncMutex<Option<JoinHandle<()>>>,
     stop: AsyncMutex<()>,
@@ -91,7 +95,7 @@ impl Engine {
                 } else {
                     128 * 1024
                 },
-                map_tcp_recv_buffer: cfg!(target_os = "macos")
+                map_tcp_recv_buffer: cfg!(target_vendor = "apple")
                     && config.network == MasqueNetwork::Quic,
                 tcp_send_buffer: if config.network == MasqueNetwork::H2 {
                     64 * 1024
@@ -118,6 +122,8 @@ impl Engine {
             tx,
             registry: registry.clone(),
             ready,
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            bound_http: factory.bound_ip.clone(),
             control: control.clone(),
             job: AsyncMutex::new(None),
             stop: AsyncMutex::new(()),
@@ -156,6 +162,13 @@ impl Engine {
     pub(super) fn initializing(&self) -> bool {
         *self.ready.borrow() == Ready::Pending
     }
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    pub(super) fn ready_bound_http(&self) -> Option<&Arc<BoundIpGeneration>> {
+        if self.cancel.is_cancelled() || *self.ready.borrow() != Ready::Open {
+            return None;
+        }
+        self.bound_http.as_ref()
+    }
     #[cfg(test)]
     pub(super) async fn job_is_joined(&self) -> bool {
         self.job.lock().await.is_none()
@@ -173,6 +186,25 @@ impl Engine {
     ) -> Result<SocketAddr, DispatchError> {
         resolver::resolve_ip(self, target, resolution, deadline).await
     }
+
+    pub(super) async fn connect_tcp(
+        self: &Arc<Self>,
+        target: &Destination,
+        context: &EstablishContext,
+    ) -> Result<ConnectedStream, DispatchError> {
+        let remote = self
+            .resolve(target, &context.resolution(), context.deadline())
+            .await?;
+        let io = tokio::select! {biased;
+            ()=self.cancel.cancelled()=>return Err(DispatchError::ConnectionRefused),
+            result=context.run_io("MASQUE IP TCP",self.tcp.connect(remote,context.deadline()))=>result?,
+        };
+        Ok(ConnectedStream {
+            io: Box::new(OwnedStream::new(Box::new(io), self.cancel.child_token())),
+            effective_peer: Destination::Ip(remote),
+        })
+    }
+
     pub async fn stop(&self) {
         let _stop = self.stop.lock().await;
         self.cancel.cancel();
@@ -302,11 +334,11 @@ async fn run(
         let request = request(&config.uri)?;
         let mut tunnel = pool
             .open_ip_connect(request, context.deadline(), move || async move {
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 {
                     factory.connect_ip(session, &setup).await
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(target_vendor = "apple"))]
                 {
                     factory.connect(session, &setup).await
                 }
@@ -650,6 +682,8 @@ pub(super) mod tests {
         });
         let engine = Engine {
             config: test_config(),
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            bound_http: None,
             security: SecurityContext::default(),
             resolution: ResolutionContext::default(),
             remote: OnceLock::new(),
@@ -727,6 +761,12 @@ pub(super) mod tests {
                 let (_, ready) = watch::channel(Ready::Open);
                 let engine = Arc::new(Engine {
                     config: test_config(),
+                    #[cfg(all(
+                        target_vendor = "apple",
+                        feature = "inbound-http",
+                        feature = "tun"
+                    ))]
+                    bound_http: None,
                     security: SecurityContext::default(),
                     resolution: ResolutionContext::default(),
                     remote: OnceLock::new(),

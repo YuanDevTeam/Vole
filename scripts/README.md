@@ -23,28 +23,40 @@ Windows 需先安装本架构的 Python 并加入 `PATH`；为上述 `uv run` �
 
 | 目标 | 工具链与输出 |
 | --- | --- |
-| CLI | Linux/macOS/Windows amd64、arm64；`target/<triple>/<profile>/vole[.exe]` |
+| CLI | Linux GNU／musl、macOS、Windows 的 amd64、arm64，输出到 `target/<triple>/<profile>/vole[.exe]` |
 | Apple FFI | macOS/Xcode；`dist/apple/LibVole.xcframework`，iOS/tvOS ARM64 真机及模拟器、macOS universal 共五切片 |
 | Android FFI | macOS/Linux + NDK 30；`dist/android/<abi>`，ARM64、x86_64 的 `libvole.so` 与匹配的 `libc++_shared.so` |
 | Linux FFI | 原生 GNU 工具链；`dist/linux/<architecture>` 的静态库、动态库和头文件 |
 | Windows FFI | 原生 Visual Studio C++；`dist/windows/<architecture>/<backend>` 的 DLL/import library 和头文件；UWP 另含两个 host 程序 |
 
-Apple 最低版本为 iOS 13、macOS 10.15、tvOS 17；ARM64 iOS 模拟器/macOS 分别至少
-14/11。原生消费者需链接 libc++，module map 已声明。Windows ARM64 还需要 LLVM 与 Ninja。
+Apple 构建的部署目标为 iOS 13、macOS 10.15、tvOS 17。ARM64 iOS 模拟器和 macOS 的部署目标
+分别为 14 和 11。旧系统运行支持需用相应系统版本验证。原生消费者需链接 libc++，module map
+已声明。Windows ARM64 还需要 LLVM 与 Ninja。
 Android 优先使用 `ANDROID_NDK_HOME`，否则在 `ANDROID_HOME/ndk` 中选择 NDK 30 的最新已安装正式版。
 `VOLE_ANDROID_NDK_VERSION` 可指定版本，`VOLE_ANDROID_API` 默认 24。
 `CARGO_TARGET_DIR` 按 Cargo 约定覆盖中间产物目录；其余本地覆盖见 `builds.py`。
 
-所有编译入口自动准备官方 BLAKE3 1.8.7 C 静态库。依赖通过
-`native/blake3/vcpkg.json` 锁定正式 vcpkg registry/port，正常 bootstrap 和 install
-使用宿主网络及用户缓存；首次构建需要联网。默认缓存位于 macOS 的
+Android FFI、Linux CLI 和 FFI、Windows CLI、Wintun FFI 和 UWP FFI 启用 `http-js-quickjs`，
+通过 `libquickjs-ng-sys` 0.14.0 从源码编译 QuickJS-NG 0.18.0 静态库。
+Android 使用 NDK Clang 编译 C 源码，宿主需要 `libclang` 生成 Rust 绑定。
+本地 Android 构建可通过 `VOLE_FEATURES` 指定完整的 Cargo feature 列表，例如
+`VOLE_FEATURES=ffi` 可构建无 JS 引擎的 FFI。发布归档使用默认 feature。
+Linux 需要 `clang` 和 `libclang`。Windows 需要同架构 LLVM 的 `clang-cl.exe` 和
+`libclang.dll`，可将 `LIBCLANG_PATH` 指向包含这两个文件的 LLVM 目录。
+UWP 的 C 编译与绑定生成使用 `WINAPI_FAMILY=WINAPI_FAMILY_APP` 和
+`_WIN32_WINNT=0x0A00`。
+
+所有编译入口自动准备官方 BLAKE3 1.8.7 C 静态库。`native/blake3/vcpkg.json`
+锁定正式 vcpkg registry/port 和 BLAKE3 版本。Linux musl 构建校验同版本官方源码的
+SHA-512，直接运行上游 CMake。其他目标使用 vcpkg bootstrap 和 install。
+首次准备使用宿主网络及用户缓存。默认缓存位于 macOS 的
 `~/Library/Caches/vole/native`、Linux 的 `$XDG_CACHE_HOME/vole/native`
 （未设置时为 `~/.cache/vole/native`）、Windows 的 `%LOCALAPPDATA%/vole/native`，
 可用 `VOLE_NATIVE_CACHE_DIR` 覆盖。第三方源、工具、头文件和静态库留在依赖缓存，
 不加入仓库或发布归档。自有 triplet 为 C 符号设置 `vole_c_` 编译宏；官方 port 和源码不改。
 Apple 使用对应 SDK 和上述最低版本，Android 使用同一 NDK/API，Windows 区分
-Windows/WindowsStore；Wintun 使用静态 CRT，UWP 的 Rust、BoringSSL 和 BLAKE3
-统一使用动态 CRT，BLAKE3 本身仍为静态库。UWP 宿主安装包负责声明并部署对应架构的
+Windows/WindowsStore；Wintun 使用静态 CRT，UWP 的 Rust、BoringSSL、BLAKE3 和
+QuickJS-NG 统一使用动态 CRT。UWP 宿主安装包负责声明并部署对应架构的
 Visual C++ Runtime 依赖；各目标安装目录独立。
 
 直接执行 Cargo 时可先准备宿主依赖：
@@ -54,8 +66,10 @@ uv run --project scripts --locked vole-scripts deps
 ```
 
 该命令打印两个目标后缀环境变量；在当前 shell 中设置后执行 Cargo。
-Windows UWP 使用 `deps --backend uwp`，还需设置输出的 `CARGO_ENCODED_RUSTFLAGS`，
-使 Rust 和原生依赖使用相同的动态 CRT。
+Windows 在原生 MSVC 开发者 shell 中按目标选择 `deps --backend uwp` 或
+`deps --backend wintun`，将全部输出变量设到同一 shell 再执行 Cargo。
+LLVM 路径和带目标后缀的参数用于 QuickJS-NG C 编译和绑定生成。UWP 还通过
+`CARGO_ENCODED_RUSTFLAGS` 选择动态 CRT。
 CI 使用 `deps --github-env "$GITHUB_ENV"` 自动传给后续步骤。
 显式提供 `VOLE_BLAKE3_INCLUDE_DIR_<TARGET>` 与 `VOLE_BLAKE3_LIB_DIR_<TARGET>`
 可复用已准备的同目标 namespaced 静态包；`<TARGET>` 为大写 Rust target，连字符改成下划线。
@@ -64,28 +78,33 @@ CI 使用 `deps --github-env "$GITHUB_ENV"` 自动传给后续步骤。
 
 ## 发布
 
-`main` 上的 [Tests workflow](../.github/workflows/test.yml) 直接调用只读的
-[Release build](../.github/workflows/release-build.yml)，构建和汇总全部十四个归档。
+`main` push 运行 [Tests workflow](../.github/workflows/test.yml) 的 Linux Debug、Release 和 Quality 三项检查。
+[Release workflow](../.github/workflows/release.yml) 通过手动运行或推送 `vX.Y.Z` 标签触发
+[Release build](../.github/workflows/release-build.yml)，构建和汇总全部十六个归档。
+手动运行的归档可从 Artifacts 下载。标签必须与 Cargo 包版本完全匹配，全部归档通过校验后发布到 GitHub Releases。
 
-[Release workflow](../.github/workflows/release.yml) 在手动运行或推送 `vX.Y.Z` 标签时
-也调用 Release build。手动运行完成后可从该运行的 Artifacts 下载同一套归档。标签必须与
-Cargo 包版本完全匹配，全部归档通过校验后发布到 GitHub Releases。
-
-[PR workflow](../.github/workflows/test.yml) 运行 Linux Debug 和 Quality，并在 macOS ARM64 和
-Windows ARM64 上构建原生 CLI 和 FFI。iOS、tvOS 和 Android 按相关文件改动触发。
-CI 中的 Python 均由 `actions/setup-python` 安装，选择最新稳定 Python 3；uv 仅使用系统解释器，
-禁止自动下载 Python，不使用脚本安装或特定解释器发行版请求。
+PR 最多运行五个 job。Linux 运行 Debug 和 Quality。普通 PR 执行代表性 feature 检查，依赖或 feature 合约变更以及
+`main` push 执行全量检查。Apple 在同一台 ARM64 runner 上构建 macOS CLI 和 FFI，并在相关文件改动时编译
+iOS、tvOS 真机 FFI。Windows ARM64 单独构建 Wintun CLI 和 FFI、UWP FFI 和宿主，并检查 UWP COM 生命周期。
+Android 按相关文件改动独立构建两种 ABI。
+CI 使用最新稳定 Python 3 和 uv。`actions/setup-python` 安装系统解释器，
+`astral-sh/setup-uv` 使用默认版本选择。脚本通过系统解释器运行锁定的项目依赖。
 CLI 构建后执行 `-h/-v/-t` 检查。发布矩阵的 Windows CLI、Wintun FFI、UWP FFI 分别使用独立的
 x64/ARM64 job，每个 job 的 runner、Python、工具链和验证产物必须同架构；
 UWP 的 COM 回归只加载当前 job 构建的 DLL。ARM64 MSVC 使用原生 `vcvarsall arm64`，
 不使用 `amd64_arm64` 交叉工具链。
-Apple FFI 的六个 Rust 目标分别在独立 job 并行编译并缓存；`FFI Apple` 等待全部目标
-成功后合并 macOS 双架构、生成五切片 XCFramework 并打包。
+Linux musl CLI 在对应架构的 Linux runner 上通过 Docker Buildx Actions 构建，每次拉取官方 `rust:1-alpine`。
+打包前检查 ELF 没有动态解释器和共享库依赖，再执行 CLI 冒烟检查。
+Apple 发布使用四个 Apple Silicon job。macOS job 按架构相邻编译 CLI 和 FFI，共享依赖缓存，
+其中 x86_64 CLI 通过 Rosetta 执行冒烟检查。iOS 和 tvOS 各自在一个 job 内编译真机与模拟器
+目标。`FFI Apple` 汇总六个静态库，将 macOS 两个架构合并为一个切片，生成并打包五切片
+XCFramework。Apple CI 通过 `setup-xcode` 在 `xcode-27` 镜像上选择最新正式版。
 CI 的依赖来源检查见 [TLS 依赖](../docs/tls-dependencies.md)。
 
 | 归档 | 内容 |
 | --- | --- |
 | `vole-{linux,darwin}-{amd64,arm64}.gz` | 单个 CLI 可执行文件 |
+| `vole-linux-{amd64,arm64}-musl.gz` | 静态链接 musl 的 Linux CLI |
 | `vole-windows-{amd64,arm64}.zip` | `vole.exe`，Wintun 后端 |
 | `vole-ffi-apple.tar.gz` | XCFramework，含 headers/module maps |
 | `vole-ffi-android.tar.gz` | 两种 ABI 的核心库、C++ runtime 和 C 头文件 |
@@ -105,9 +124,18 @@ chmod +x vole
 ./vole -v
 ```
 
+本地可在包含 `.git` 目录的克隆中复用 Linux musl 发布构建。示例为 ARM64。
+
+```sh
+docker buildx build --pull --platform linux/arm64 --file scripts/musl-release.Dockerfile \
+  --build-arg RUST_TARGET=aarch64-unknown-linux-musl \
+  --output type=local,dest=dist/release/cli-linux-arm64-musl .
+```
+
 发布入口为 `python -m vole_scripts.release`，参数见 `--help`；
 `build-apple-target` 构建单个 Apple 静态库，`assemble-apple --inputs <目录> --output <目录>`
 从 `<inputs>/<Rust target>/libvole.a` 汇总六个目标并打包，不重复编译。
-省略 `--tag` 可在本地验证打包。`builds.py` 负责平台编译，`release.py` 负责打包与汇总。
+`--tag` 省略时读取 `VOLE_RELEASE_TAG`。本地可在不设置 tag 的情况下验证打包。
+`builds.py` 负责平台编译，`release.py` 负责打包与汇总。
 
 CLI 参数见 [CLI](../docs/cli.md)，测试命令见 [tests](../tests/README.md)。

@@ -20,10 +20,17 @@ use crate::{
     resources::observation,
     session::{DatagramSession, Destination, StreamSession},
 };
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+use crate::{
+    dispatch::{HttpTcpPlan, HttpTcpReuseKey},
+    outbound::connector::BoundHttpTcpPlan,
+    session::InboundKind,
+};
 use async_trait::async_trait;
 use engine::Engine;
 use std::{
     io,
+    net::SocketAddr,
     sync::{Arc, Mutex},
 };
 use tokio::sync::Mutex as AsyncMutex;
@@ -89,6 +96,26 @@ impl WireGuardOutbound {
         Ok(engine)
     }
 }
+
+async fn connect_tcp(
+    engine: &Engine,
+    channel: &channel::Channel,
+    remote: SocketAddr,
+    context: &EstablishContext,
+) -> Result<ConnectedStream, DispatchError> {
+    let stream = tokio::select! {biased;
+        ()=channel.cancel.cancelled()=>return Err(DispatchError::ConnectionRefused),
+        result=context.run_io("WireGuard TCP",engine.tcp.connect(remote,context.deadline()))=>result?,
+    };
+    Ok(ConnectedStream {
+        io: Box::new(OwnedStream::new(
+            Box::new(stream),
+            channel.cancel.child_token(),
+        )),
+        effective_peer: Destination::Ip(remote),
+    })
+}
+
 #[async_trait]
 impl OutboundConnector for WireGuardOutbound {
     #[cfg(feature = "inbound-http")]
@@ -123,6 +150,41 @@ impl OutboundConnector for WireGuardOutbound {
         fixed && !self.cancel.is_cancelled()
     }
 
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    fn prepare_bound_http_tcp(
+        self: Arc<Self>,
+        session: StreamSession,
+        context: EstablishContext,
+    ) -> Option<Box<dyn HttpTcpPlan>> {
+        let Destination::Ip(target) = &session.destination else {
+            return None;
+        };
+        if session.inbound != InboundKind::Tun || !target.is_ipv4() {
+            return None;
+        }
+        let engine = self.current.try_lock().ok()?.as_ref()?.clone();
+        let (_, binding) = engine.ready_bound_http(target.ip())?;
+        let key = HttpTcpReuseKey::new(*binding).with_generation(binding.clone());
+        Some(Box::new(BoundHttpTcpPlan::new(key, move || async move {
+            let remote = resolver::resolve(
+                &engine,
+                &session.destination,
+                &context.resolution(),
+                context.deadline(),
+            )
+            .await?;
+            let (channel, current) = engine
+                .ready_bound_http(remote.ip())
+                .ok_or(DispatchError::NotAllowed)?;
+            if !Arc::ptr_eq(&current, &binding) {
+                return Err(DispatchError::NotAllowed);
+            }
+            connect_tcp(&engine, &channel, remote, &context)
+                .await
+                .map(|connected| connected.io)
+        })))
+    }
+
     async fn connect_stream(
         &self,
         session: StreamSession,
@@ -140,17 +202,7 @@ impl OutboundConnector for WireGuardOutbound {
         .await?;
         let channel = engine.peer(remote.ip(), datagram, context).await?;
         engine.local(remote.ip())?;
-        let stream = tokio::select! {biased;
-            ()=channel.cancel.cancelled()=>return Err(DispatchError::ConnectionRefused),
-            result=context.run_io("WireGuard TCP",engine.tcp.connect(remote,context.deadline()))=>result?,
-        };
-        Ok(ConnectedStream {
-            io: Box::new(OwnedStream::new(
-                Box::new(stream),
-                channel.cancel.child_token(),
-            )),
-            effective_peer: Destination::Ip(remote),
-        })
+        connect_tcp(&engine, &channel, remote, context).await
     }
     async fn open_datagram(
         &self,

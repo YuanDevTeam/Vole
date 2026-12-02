@@ -315,7 +315,19 @@ impl GrpcPool {
             .max_header_list_size(super::STREAM_CHUNK_BYTES as u32)
             .max_concurrent_streams(0)
             .max_send_buffer_size(super::STREAM_CHUNK_BYTES);
-        if empty.is_some() {
+        let retain_recent_resets = match self.response_policy {
+            ResponsePolicy::SetupDeadline => empty.is_some(),
+            #[cfg(any(
+                feature = "outbound-vmess",
+                feature = "outbound-vless",
+                feature = "outbound-trojan"
+            ))]
+            ResponsePolicy::ClientFirst => cfg!(target_vendor = "apple") || empty.is_some(),
+        };
+        // A burst of completed Gun exchanges can leave valid peer frames in
+        // flight after local cancellation. Retain bounded reset history so
+        // those frames do not turn into new connection-level errors.
+        if retain_recent_resets {
             builder.max_concurrent_reset_streams(super::h2_empty::RECENT_RESET_STREAMS);
         }
         #[cfg(any(

@@ -82,7 +82,7 @@ fn static_http_path_preserves_physical_restrictions_and_stop() {
         ..Default::default()
     };
     for dialer in [
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         Dialer::default().with_mptcp(true),
         Dialer::default().with_ip_version(IpVersion::Ipv4),
         Dialer::default().with_source_ip("192.0.2.20".parse().unwrap()),
@@ -207,6 +207,74 @@ fn static_socks5_plain_and_tls_share_the_connector_proof() {
     }
 }
 
+#[cfg(all(
+    target_vendor = "apple",
+    feature = "tun",
+    feature = "outbound-http",
+    feature = "outbound-socks5"
+))]
+#[tokio::test]
+async fn apple_bound_connect_reuse_preserves_leaf_and_ingress() {
+    let dialer = Dialer::default().with_egress(&EgressOptions {
+        interface: Some("lo0".into()),
+        ..Default::default()
+    });
+    let path = UpstreamPath::direct(endpoint(), dialer.clone());
+    let Destination::Ip(peer) = server() else {
+        unreachable!()
+    };
+    let (_, index) = dialer.prepare_bound_http_direct(peer).unwrap();
+    let expected = crate::dispatch::HttpTcpReuseKey::new((peer, index));
+    let mut session = StreamSession {
+        inbound: crate::session::InboundKind::Tun,
+        source: "198.18.0.2:31000".parse().unwrap(),
+        destination: Destination::domain("origin.invalid", 443).unwrap(),
+        metadata: crate::session::InboundMetadata::new(443),
+        sniffed_domain: None,
+    };
+    for tls in [false, true] {
+        let config = crate::config::Socks5OutboundConfig {
+            address: "192.0.2.10".into(),
+            port: 8443,
+            username: None,
+            password: None,
+            tls: tls.then(Default::default),
+        };
+        let socks = Arc::new(
+            crate::outbound::Socks5Outbound::new_with_path(&config, path.clone()).unwrap(),
+        );
+        for leaf in [http(path.clone(), tls), socks] {
+            let route = ConnectorDispatcher::new(leaf);
+            let plan = route
+                .prepare_http_tcp(session.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(plan.reuse_key().unwrap().same(&expected));
+            let proxy_session = StreamSession {
+                inbound: crate::session::InboundKind::Http,
+                ..session.clone()
+            };
+            assert!(
+                route
+                    .prepare_http_tcp(proxy_session)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+    session.destination = server();
+    dialer.begin_shutdown();
+    assert!(
+        ConnectorDispatcher::new(http(path, false))
+            .prepare_http_tcp(session)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[cfg(feature = "outbound-shadowsocks")]
 #[test]
 fn static_shadowsocks_all_ciphers_preserve_obfs_path_and_stop_guards() {
@@ -255,15 +323,15 @@ fn static_shadowsocks_all_ciphers_preserve_obfs_path_and_stop_guards() {
 }
 
 #[test]
-fn macos_mptcp_preference_only_removes_its_own_static_path_restriction() {
+fn apple_mptcp_preference_only_removes_its_own_static_path_restriction() {
     let dialer = Dialer::default().with_mptcp(true);
     assert_eq!(
         UpstreamPath::direct(endpoint(), dialer.clone()).permits_static_http_reuse(&server()),
-        cfg!(target_os = "macos")
+        cfg!(target_vendor = "apple")
     );
     assert_eq!(
         UpstreamPath::LazyDirect { dialer }.permits_static_http_reuse(&server()),
-        cfg!(target_os = "macos")
+        cfg!(target_vendor = "apple")
     );
     let egress = EgressOptions {
         interface: Some("memory-interface".into()),
@@ -417,7 +485,7 @@ fn static_ss2022_obfs_actual_config_requires_owned_http_reuse() {
                 ..Default::default()
             };
             for dialer in [
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(target_vendor = "apple"))]
                 Dialer::default().with_mptcp(true),
                 Dialer::default().with_ip_version(IpVersion::Ipv4),
                 Dialer::default().with_source_ip("192.0.2.20".parse().unwrap()),
@@ -546,7 +614,7 @@ fn static_ss2022_v2ray_mux_plain_actual_config_requires_owned_http_reuse() {
             ..Default::default()
         };
         for dialer in [
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(target_vendor = "apple"))]
             Dialer::default().with_mptcp(true),
             Dialer::default().with_ip_version(IpVersion::Ipv4),
             Dialer::default().with_source_ip("192.0.2.20".parse().unwrap()),
@@ -858,7 +926,7 @@ fn static_vmess_http_cover_keeps_tls_choice_and_complete_path_exclusions() {
         ..Default::default()
     };
     for dialer in [
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         Dialer::default().with_mptcp(true),
         Dialer::default().with_ip_version(IpVersion::Ipv4),
         Dialer::default().with_source_ip("192.0.2.20".parse().unwrap()),
@@ -875,4 +943,92 @@ fn static_vmess_http_cover_keeps_tls_choice_and_complete_path_exclusions() {
     dialer.begin_shutdown();
     assert!(!OutboundConnector::permits_http_tcp_reuse(node.as_ref()));
     assert!(!vmess_http_cover_memory_dispatch(&node));
+}
+
+#[cfg(all(target_vendor = "apple", feature = "tun", feature = "outbound-vmess"))]
+#[test]
+fn apple_bound_vmess_requires_an_exclusive_fixed_tcp_transport() {
+    use crate::{
+        config::{Config, ProxyProtocol},
+        dispatch::HttpTcpReuseKey,
+        session::{InboundKind, InboundMetadata},
+    };
+    use serde_json::json;
+
+    let dialer = Dialer::default().with_egress(&EgressOptions {
+        interface: Some("lo0".into()),
+        ..Default::default()
+    });
+    let peer = endpoint().addresses[0];
+    let index = dialer.prepare_bound_http_direct(peer).unwrap().1;
+    let path = UpstreamPath::direct(endpoint(), dialer);
+    let session = StreamSession {
+        inbound: InboundKind::Tun,
+        source: "198.18.0.2:31000".parse().unwrap(),
+        destination: Destination::Ip("192.0.2.20:443".parse().unwrap()),
+        metadata: InboundMetadata::new(443),
+        sniffed_domain: None,
+    };
+    let context = EstablishContext::with_timeout(DEFAULT_ESTABLISH_TIMEOUT);
+    let expected_key = HttpTcpReuseKey::new((peer, index));
+    for (transport, qualifies) in [
+        (json!({"network":"tcp"}), true),
+        (json!({"network":"tcp", "tls":true}), true),
+        (json!({"network":"ws", "ws-opts":{"path":"/memory"}}), true),
+        (
+            json!({"network":"ws", "tls":true, "ws-opts":{"path":"/memory",
+                "v2ray-http-upgrade":true, "v2ray-http-upgrade-fast-open":true}}),
+            true,
+        ),
+        (json!({"network":"h2"}), true),
+        (json!({"network":"h2", "tls":true}), true),
+        (json!({"network":"http"}), true),
+        (json!({"network":"http", "tls":true}), false),
+        (json!({"network":"grpc"}), false),
+        (
+            json!({"network":"tcp", "server":"proxy.memory.invalid"}),
+            false,
+        ),
+        (
+            json!({"network":"h2", "h2-opts":{"host":["one.invalid","two.invalid"]}}),
+            false,
+        ),
+        (
+            json!({"network":"http", "http-opts":{"headers":{"Host":["one.invalid","two.invalid"]}}}),
+            false,
+        ),
+        (
+            json!({"network":"tcp", "tls":true, "servername":"proxy.memory.invalid",
+                "ech-opts":{"enable":true}}),
+            false,
+        ),
+    ] {
+        let mut proxy = json!({"name":"memory", "type":"vmess", "server":"192.0.2.10",
+            "port":8443, "uuid":"07070707-0707-0707-0707-070707070707", "cipher":"aes-128-gcm"});
+        proxy
+            .as_object_mut()
+            .unwrap()
+            .extend(transport.as_object().unwrap().clone());
+        let input = json!({"proxies":[proxy], "rules":["MATCH,memory"]});
+        let mut parsed = Config::parse_yaml(&serde_json::to_vec(&input).unwrap()).unwrap();
+        let ProxyProtocol::Vmess(config) = parsed.proxies.remove(0).protocol else {
+            panic!("expected normalized VMess config");
+        };
+        let node = vmess_http_cover_memory_node(&config, path.clone());
+        assert!(!vmess_http_cover_memory_dispatch(&node));
+        let plan = node
+            .clone()
+            .prepare_bound_http_tcp(session.clone(), context.clone());
+        assert_eq!(
+            plan.as_ref()
+                .map(|plan| plan.reuse_key().unwrap().same(&expected_key)),
+            qualifies.then_some(true),
+            "{transport}"
+        );
+        OutboundConnector::begin_shutdown(node.as_ref());
+        assert!(
+            node.prepare_bound_http_tcp(session.clone(), context.clone())
+                .is_none()
+        );
+    }
 }

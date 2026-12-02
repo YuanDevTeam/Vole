@@ -812,6 +812,11 @@ impl Driver {
     }
 
     fn handle_packet_batch(&mut self, first: Packet) -> usize {
+        let batch_limit = if cfg!(target_os = "android") && self.client.is_none() {
+            32
+        } else {
+            RAW_INGRESS_BATCH
+        };
         let mut packet = first;
         let mut count = 0;
         loop {
@@ -831,7 +836,7 @@ impl Driver {
                     &mut self.sockets,
                 );
             }
-            if count == RAW_INGRESS_BATCH
+            if count == batch_limit
                 || self.cancellation.is_cancelled()
                 || self.device.tx_is_full()
                 || !self.device.rx_is_empty()
@@ -1012,7 +1017,17 @@ impl Driver {
         );
         socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(28)));
         socket.set_timeout(Some(self.config.tcp_idle_timeout.into()));
-        socket.set_ack_delay(Some(smoltcp::time::Duration::from_millis(10)));
+        let ack_delay_ms = if cfg!(target_os = "android")
+            && self.client.is_none()
+            && self.udp_outbound.is_none()
+        {
+            // The passive VpnService TUN peer is in the same kernel. Return
+            // credit promptly for a short burst's last segment.
+            2
+        } else {
+            10
+        };
+        socket.set_ack_delay(Some(smoltcp::time::Duration::from_millis(ack_delay_ms)));
         socket.set_nagle_enabled(false);
         socket.set_congestion_control(tcp::CongestionControl::Cubic);
         if self.client.is_some() {

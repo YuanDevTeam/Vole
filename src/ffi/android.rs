@@ -6,18 +6,23 @@
 //! socket file descriptors before they connect.
 
 use std::{
+    cell::Cell,
     ffi::{c_char, c_void},
     io,
     mem::transmute,
     ptr,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicI64, Ordering},
+    },
 };
 
 use crate::dialer::SocketProtector;
+use tokio_util::sync::CancellationToken;
 
 use crate::invoke::{
-    MAX_INVOKE_BYTES, invoke_bytes_admitted, is_runtime_thread, replace_android_socket_protector,
-    runtime_thread_response,
+    MAX_INVOKE_BYTES, invalidate_bound_android_socket_protector, invoke_bytes_admitted,
+    is_runtime_thread, replace_android_socket_protector, runtime_thread_response,
 };
 
 type JniEnv = *mut c_void;
@@ -57,6 +62,42 @@ const JVM_DETACH_CURRENT_THREAD: usize = 5;
 const JVM_GET_ENV: usize = 6;
 
 static JAVA_VM: OnceLock<usize> = OnceLock::new();
+static NEXT_BOUND_REGISTRATION: AtomicI64 = AtomicI64::new(1);
+
+#[derive(Clone, Copy)]
+enum WorkerAttachment {
+    OutsideRuntime,
+    Unattached,
+    Attached(usize),
+}
+
+thread_local! {
+    static WORKER_ATTACHMENT: Cell<WorkerAttachment> = const { Cell::new(WorkerAttachment::OutsideRuntime) };
+}
+
+pub(crate) fn enter_runtime_worker() {
+    WORKER_ATTACHMENT.with(|state| state.set(WorkerAttachment::Unattached));
+}
+
+pub(crate) fn exit_runtime_worker() {
+    if let WorkerAttachment::Attached(vm) =
+        WORKER_ATTACHMENT.with(|state| state.replace(WorkerAttachment::OutsideRuntime))
+    {
+        // SAFETY: This is the same worker that attached to the live VM.
+        let _ = unsafe { detach_current_thread(vm as JavaVm) };
+    }
+}
+
+fn retain_worker_attachment(vm: JavaVm) -> bool {
+    WORKER_ATTACHMENT.with(|state| {
+        if matches!(state.get(), WorkerAttachment::Unattached) {
+            state.set(WorkerAttachment::Attached(vm as usize));
+            true
+        } else {
+            false
+        }
+    })
+}
 
 #[repr(C)]
 union JValue {
@@ -80,9 +121,50 @@ struct JniSocketProtector {
     vm: usize,
     controller: usize,
     protect_method: usize,
+    network: Option<BoundNetwork>,
+}
+
+struct BoundNetwork {
+    registration_id: JLong,
+    handle: u64,
+    revoked: CancellationToken,
+}
+
+impl BoundNetwork {
+    fn new(network_handle: JLong) -> Result<Self, ()> {
+        if network_handle == 0 {
+            return Err(());
+        }
+        let registration_id = NEXT_BOUND_REGISTRATION
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| ())?;
+        Ok(Self {
+            registration_id,
+            // Android NDK net_handle_t is the u64 bit pattern of the Java long.
+            handle: network_handle as u64,
+            revoked: CancellationToken::new(),
+        })
+    }
 }
 
 impl SocketProtector for JniSocketProtector {
+    fn bound_android_network(&self) -> Option<(u64, &CancellationToken)> {
+        self.network
+            .as_ref()
+            .map(|network| (network.handle, &network.revoked))
+    }
+
+    fn invalidate_bound_android_network(&self, registration_id: JLong) -> bool {
+        if let Some(network) = self.network.as_ref()
+            && network.registration_id == registration_id
+        {
+            network.revoked.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
     fn protect(&self, socket_fd: i32) -> io::Result<()> {
         let vm = self.vm as JavaVm;
         let Some((env, attached)) = (unsafe { current_env(vm) }) else {
@@ -103,7 +185,9 @@ impl SocketProtector for JniSocketProtector {
         // An exception must never be mistaken for a successful protect call,
         // even if a broken Java implementation returned true before throwing.
         let had_exception = unsafe { clear_pending_exception(env) };
-        if attached {
+        // Only native workers with an explicit exit hook retain an attachment.
+        // Java-owned and other calling threads keep their existing ownership.
+        if attached && !retain_worker_attachment(vm) {
             let _ = unsafe { detach_current_thread(vm) };
         }
 
@@ -207,10 +291,51 @@ pub unsafe extern "system" fn Java_io_github_yuandevteam_vole_NativeVole_nativeR
     if is_runtime_thread() {
         return JNI_FALSE;
     }
-    let result = std::panic::catch_unwind(|| unsafe { register_controller(env, controller) });
+    let result = std::panic::catch_unwind(|| unsafe { register_controller(env, controller, None) });
     match result {
         Ok(Ok(())) => JNI_TRUE,
         Ok(Err(())) | Err(_) => JNI_FALSE,
+    }
+}
+
+/// Registers the controller and immutable physical Network for one TUN lease.
+/// Zero indicates failure; the nonzero identifier is required for revocation.
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub unsafe extern "system" fn Java_io_github_yuandevteam_vole_NativeVole_nativeRegisterBoundProtectController(
+    env: JniEnv,
+    _receiver: JObject,
+    controller: JObject,
+    network_handle: JLong,
+) -> JLong {
+    if is_runtime_thread() {
+        return 0;
+    }
+    let result = std::panic::catch_unwind(|| {
+        let network = BoundNetwork::new(network_handle)?;
+        let id = network.registration_id;
+        unsafe { register_controller(env, controller, Some(network)) }?;
+        Ok::<_, ()>(id)
+    });
+    result.ok().and_then(Result::ok).unwrap_or(0)
+}
+
+/// Revokes only the matching registration. The host still runs normal Stop.
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub extern "system" fn Java_io_github_yuandevteam_vole_NativeVole_nativeInvalidateBoundProtectController(
+    _env: JniEnv,
+    _receiver: JObject,
+    registration_id: JLong,
+) -> JBoolean {
+    if registration_id <= 0 || is_runtime_thread() {
+        return JNI_FALSE;
+    }
+    let result =
+        std::panic::catch_unwind(|| invalidate_bound_android_socket_protector(registration_id));
+    match result {
+        Ok(true) => JNI_TRUE,
+        Ok(false) | Err(_) => JNI_FALSE,
     }
 }
 
@@ -231,7 +356,11 @@ pub extern "system" fn Java_io_github_yuandevteam_vole_NativeVole_nativeUnregist
     }
 }
 
-unsafe fn register_controller(env: JniEnv, controller: JObject) -> Result<(), ()> {
+unsafe fn register_controller(
+    env: JniEnv,
+    controller: JObject,
+    network: Option<BoundNetwork>,
+) -> Result<(), ()> {
     if env.is_null() || controller.is_null() {
         return Err(());
     }
@@ -258,6 +387,7 @@ unsafe fn register_controller(env: JniEnv, controller: JObject) -> Result<(), ()
         vm,
         controller: global_controller as usize,
         protect_method: protect_method as usize,
+        network,
     });
     replace_android_socket_protector(Some(protector)).map_err(|_| ())
 }
@@ -308,6 +438,10 @@ unsafe fn detach_current_thread(vm: JavaVm) -> JInt {
 }
 
 unsafe fn copy_byte_array(env: JniEnv, array: JByteArray) -> Option<Vec<u8>> {
+    unsafe { copy_byte_array_bounded(env, array, MAX_INVOKE_BYTES) }
+}
+
+unsafe fn copy_byte_array_bounded(env: JniEnv, array: JByteArray, limit: usize) -> Option<Vec<u8>> {
     if env.is_null() || array.is_null() {
         return None;
     }
@@ -316,13 +450,13 @@ unsafe fn copy_byte_array(env: JniEnv, array: JByteArray) -> Option<Vec<u8>> {
     let get_length: unsafe extern "system" fn(JniEnv, JByteArray) -> JSize =
         unsafe { transmute(length_pointer) };
     let length = usize::try_from(unsafe { get_length(env, array) }).ok()?;
-    // Enforce the Invoke limit before allocating or copying untrusted Java
-    // input. Returning None is dispatched as a normal invalid-request
-    // envelope by nativeInvoke.
-    if length > MAX_INVOKE_BYTES {
+    // Enforce the caller's bound before allocating or copying Java input.
+    if length > limit || unsafe { clear_pending_exception(env) } {
         return None;
     }
-    let mut output = vec![0_u8; length];
+    let mut output = Vec::new();
+    output.try_reserve_exact(length).ok()?;
+    output.resize(length, 0);
     if length != 0 {
         let region_pointer = unsafe { env_function(env, JNI_GET_BYTE_ARRAY_REGION) }?;
         // SAFETY: function-table slot is specified by JNINativeInterface.

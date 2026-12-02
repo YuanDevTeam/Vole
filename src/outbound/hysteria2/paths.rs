@@ -1,12 +1,22 @@
 //! Bounded physical paths for one authenticated QUIC connection.
+#[cfg(all(
+    any(target_os = "linux", target_vendor = "apple"),
+    feature = "interop-test-hy2-hop"
+))]
+use super::hop_observer::{Generation, PathDriver};
 use super::{bandwidth::Bandwidth, salamander, socket::WindowSocket};
+#[cfg(not(all(
+    any(target_os = "linux", target_vendor = "apple"),
+    feature = "interop-test-hy2-hop"
+)))]
+use crate::transport::quic::DatagramDriver as PathDriver;
 use crate::{
     config::Hysteria2OutboundConfig,
     dispatch::{DatagramBudget, DatagramTransport, DispatchError},
     outbound::{DatagramRequest, EstablishContext, UpstreamPath},
     security::StandardTlsClient,
     session::{DatagramSession, Destination},
-    transport::quic::{self, DatagramDriver, DatagramSocket},
+    transport::quic::{self, DatagramSocket},
 };
 use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::time::Instant;
@@ -28,11 +38,17 @@ pub(super) struct Paths {
     bandwidth: Arc<Bandwidth>,
     pub peer: SocketAddr,
     pub mtu: u16,
-    current: Option<DatagramDriver>,
-    retiring: Option<DatagramDriver>,
+    current: Option<PathDriver>,
+    retiring: Option<PathDriver>,
     current_socket: Option<Arc<DatagramSocket>>,
+    #[cfg(all(
+        any(target_os = "linux", target_vendor = "apple"),
+        feature = "interop-test-hy2-hop"
+    ))]
+    observer: Option<Generation>,
 }
 impl Paths {
+    #[allow(clippy::too_many_arguments)]
     pub async fn open(
         config: Arc<Hysteria2OutboundConfig>,
         upstream: UpstreamPath,
@@ -41,6 +57,11 @@ impl Paths {
         context: EstablishContext,
         bandwidth: Arc<Bandwidth>,
         realm: RealmSetup<'_>,
+        #[cfg(all(
+            any(target_os = "linux", target_vendor = "apple"),
+            feature = "interop-test-hy2-hop"
+        ))]
+        observer: Option<Generation>,
     ) -> Result<(Self, Arc<WindowSocket>), DispatchError> {
         let peer = if config.realm.is_some() {
             SocketAddr::from(([0, 0, 0, 0], config.port))
@@ -59,6 +80,11 @@ impl Paths {
             current: None,
             retiring: None,
             current_socket: None,
+            #[cfg(all(
+                any(target_os = "linux", target_vendor = "apple"),
+                feature = "interop-test-hy2-hop"
+            ))]
+            observer,
         };
         let (socket, driver) = if let Some(options) = &paths.config.realm {
             let wire_mtu = paths.wire_mtu();
@@ -99,7 +125,7 @@ impl Paths {
     async fn attach(
         &self,
         context: &EstablishContext,
-    ) -> Result<(Arc<DatagramSocket>, DatagramDriver), DispatchError> {
+    ) -> Result<(Arc<DatagramSocket>, PathDriver), DispatchError> {
         let wire_mtu = self.wire_mtu();
         let request = DatagramRequest::new(self.datagram.clone())
             .with_budget(DatagramBudget::new(wire_mtu, wire_mtu))
@@ -119,12 +145,37 @@ impl Paths {
                 }
         }
     }
+    fn uses_unpaced_ready_batch(&self) -> bool {
+        #[cfg(all(target_vendor = "apple", feature = "tun"))]
+        {
+            let SocketAddr::V4(peer) = self.peer else {
+                return false;
+            };
+            self.datagram.inbound == crate::session::InboundKind::Tun
+                && self.config.hopping.is_some()
+                && self.config.realm.is_none()
+                && self.config.gecko.is_none()
+                && self.config.obfs_password.is_none()
+                && self.config.up == 0
+                && !peer.ip().is_loopback()
+                && self.config.address.parse::<std::net::Ipv4Addr>().ok() == Some(*peer.ip())
+                && self.upstream.literal_direct_dialer(&self.peer).is_some()
+        }
+        #[cfg(not(all(target_vendor = "apple", feature = "tun")))]
+        false
+    }
     fn attach_transport(
         &self,
         raw: Box<dyn DatagramTransport>,
         physical_peer: SocketAddr,
-    ) -> Result<(Arc<DatagramSocket>, DatagramDriver), DispatchError> {
-        let raw = self.bandwidth.wrap(raw, self.wire_mtu());
+    ) -> Result<(Arc<DatagramSocket>, PathDriver), DispatchError> {
+        let raw = if self.uses_unpaced_ready_batch() {
+            // A configured up of zero cannot negotiate a positive wire rate.
+            // Keep the underlying Dialer's ready-packet batch available to QUIC.
+            raw
+        } else {
+            self.bandwidth.wrap(raw, self.wire_mtu())
+        };
         let raw = if let Some(options) = &self.config.gecko {
             super::gecko::wrap(
                 raw,
@@ -137,12 +188,25 @@ impl Paths {
         } else {
             raw
         };
-        Ok(quic::attach_mapped(
+        #[cfg(all(
+            any(target_os = "linux", target_vendor = "apple"),
+            feature = "interop-test-hy2-hop"
+        ))]
+        let path = self
+            .observer
+            .and_then(|observer| observer.path_start(self.peer, physical_peer));
+        let attached = quic::attach_mapped(
             raw,
             self.peer,
             physical_peer,
             DatagramBudget::new(QUIC_PAYLOAD, QUIC_PAYLOAD),
-        )?)
+        );
+        #[cfg(all(
+            any(target_os = "linux", target_vendor = "apple"),
+            feature = "interop-test-hy2-hop"
+        ))]
+        let attached = PathDriver::attach(attached, path);
+        Ok(attached?)
     }
     pub async fn hopping(&mut self, endpoint: &quinn::Endpoint) -> Result<(), DispatchError> {
         if self.config.hopping.is_none() {

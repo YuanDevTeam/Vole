@@ -102,6 +102,8 @@ mod trojan;
 pub use trojan::{TrojanOutboundConfig, TrojanTransport, WebSocketHandshake};
 mod vless;
 pub use vless::VlessStreamOptions;
+#[cfg(feature = "outbound-vless")]
+pub(crate) use vless::vless_ws_early_data_header_supported;
 pub(crate) mod xhttp;
 pub use xhttp::{XHttpHeaders, XHttpRequestOptions, XHttpReuseConfig, XHttpVersion};
 mod vmess;
@@ -500,6 +502,7 @@ pub struct DnsNameserverOptions {
     pub skip_cert_verify: bool,
     pub verification_name: Option<String>,
     pub disable_reuse: bool,
+    pub udp_reuse: bool,
     pub force_h3: bool,
 }
 
@@ -513,6 +516,7 @@ impl std::fmt::Debug for DnsNameserverOptions {
             .field("skip_cert_verify", &self.skip_cert_verify)
             .field("explicit_name", &self.verification_name.is_some())
             .field("disable_reuse", &self.disable_reuse)
+            .field("udp_reuse", &self.udp_reuse)
             .field("force_h3", &self.force_h3)
             .finish()
     }
@@ -931,9 +935,9 @@ pub struct TlsClientPolicy {
 /// A version-pinned ClientHello profile, independent of certificate pins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientFingerprint {
-    Chrome133,
-    Firefox120,
-    Safari16,
+    Chrome155,
+    Firefox148,
+    Safari263,
     Ios14,
     Android11,
     Edge85,
@@ -961,10 +965,10 @@ fn process_random_fingerprint() -> ClientFingerprint {
 
 fn weighted_fingerprint(value: u8) -> ClientFingerprint {
     match value {
-        0..=5 => ClientFingerprint::Chrome133,
-        6..=8 => ClientFingerprint::Safari16,
+        0..=5 => ClientFingerprint::Chrome155,
+        6..=8 => ClientFingerprint::Safari263,
         9..=10 => ClientFingerprint::Ios14,
-        11 => ClientFingerprint::Firefox120,
+        11 => ClientFingerprint::Firefox148,
         _ => unreachable!("fingerprint weight outside its bounded random range"),
     }
 }
@@ -975,9 +979,9 @@ fn parse_client_fingerprint(value: Option<&str>) -> Result<Option<ClientFingerpr
         Some(_) if !cfg!(feature = "tls-fingerprint") => {
             invalid("client-fingerprint is not compiled in")
         }
-        Some("chrome") => Ok(Some(ClientFingerprint::Chrome133)),
-        Some("firefox") => Ok(Some(ClientFingerprint::Firefox120)),
-        Some("safari") => Ok(Some(ClientFingerprint::Safari16)),
+        Some("chrome") => Ok(Some(ClientFingerprint::Chrome155)),
+        Some("firefox") => Ok(Some(ClientFingerprint::Firefox148)),
+        Some("safari") => Ok(Some(ClientFingerprint::Safari263)),
         Some("ios") => Ok(Some(ClientFingerprint::Ios14)),
         Some("android") => Ok(Some(ClientFingerprint::Android11)),
         Some("edge") => Ok(Some(ClientFingerprint::Edge85)),
@@ -2410,10 +2414,6 @@ impl Config {
         self.providers
             .as_ref()
             .and_then(|template| template.http_policy.clone())
-    }
-    pub(crate) fn set_http_config(&mut self, input: Option<&str>) -> Result<()> {
-        let policy = crate::http_processing::Policy::compile_optional(input)?;
-        self.set_http_policy(policy)
     }
     pub(crate) fn set_http_policy(
         &mut self,

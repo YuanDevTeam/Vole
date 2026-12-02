@@ -141,7 +141,7 @@ impl Registry {
             sent: false,
             closed: false,
             closing: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             tun_owned_send: _tun_owned_send,
         })))
     }
@@ -196,7 +196,7 @@ struct Transport {
     sent: bool,
     closed: bool,
     closing: Option<oneshot::Receiver<()>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     tun_owned_send: bool,
 }
 
@@ -303,7 +303,7 @@ impl DatagramTransport for Transport {
         send_packets(&self.connection, &self.cancel, self.registry.mode, packets).await
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn try_begin_tun_send(
         &mut self,
         datagram: Datagram,
@@ -515,12 +515,11 @@ pub(super) async fn receive(
             _=expiry.tick()=>registry.expire(),
             result=connection.read_datagram()=>{
                 let raw=result.map_err(|_|DispatchError::ConnectionRefused)?;
-                // A peer's fragmentation is independent of our send frame
-                // limit. The physical adapter already enforces its RX budget.
+                // A peer may reply with DATAGRAM even when we send on UNI.
+                // Its fragmentation is independent of our send frame limit.
                 // Reject unknown associations and excess declared payload
                 // before allocating an address or reassembly state.
-                if registry.mode==TuicUdpMode::Native
-                    && raw.len()<=crate::limits::TUIC_QUIC_PAYLOAD
+                if raw.len()<=crate::limits::TUIC_QUIC_PAYLOAD
                     && let Some(header)=raw.get(..10)
                     && let Some(budget)=registry.budget(u16::from_be_bytes([header[2],header[3]]))
                     && u16::from_be_bytes([header[8],header[9]])<=budget

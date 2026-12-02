@@ -129,6 +129,13 @@ impl Owner {
                     if client.permits_ss_shadowtls_http_reuse()))
     }
 
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    pub(super) fn permits_bound_http_tcp_reuse(&self) -> bool {
+        (matches!(&self.kind, Kind::Obfs { .. } | Kind::ShadowTls(_))
+            || self.has_static_v2ray_mux_kind())
+            && self.permits_http_tcp_reuse()
+    }
+
     pub(super) fn bind_stream(&self, stream: BoxStream) -> BoxStream {
         if matches!(&self.kind, Kind::ShadowTls(_))
             || (cfg!(feature = "inbound-http")
@@ -389,6 +396,15 @@ mod shadowtls_reuse_owner_tests {
         )
         .unwrap()
     }
+    #[cfg(all(target_vendor = "apple", feature = "tun"))]
+    #[test]
+    fn apple_bound_shadowtls_proof_follows_owner_liveness() {
+        let owner = owner();
+        assert!(owner.permits_bound_http_tcp_reuse());
+        owner.begin_shutdown();
+        assert!(!owner.permits_bound_http_tcp_reuse());
+    }
+
     #[test]
     fn shadowtls_owner_stop_wakes_independent_pending_callers_across_raw_operations() {
         // 0: flush pending then read ready; 1/2: read pending then raw
