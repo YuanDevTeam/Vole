@@ -43,6 +43,7 @@ type InvokeTun = (TunFd, TunFraming, u16);
 #[cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "linux")))]
 type InvokeTun = ();
 
+mod age;
 mod foreground;
 pub(crate) mod http;
 mod measure_delay;
@@ -418,20 +419,36 @@ struct InitializePayload {
 #[serde(deny_unknown_fields)]
 struct EmptyPayload {}
 
-#[derive(Debug, serde::Serialize)]
+#[derive(serde::Serialize)]
 pub(crate) struct InvokeResponse {
     success: bool,
-    data: Value,
+    data: ResponseData,
     error: String,
     #[serde(skip)]
     _http_test: Option<http::TestResources>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum ResponseData {
+    Public(Value),
+    Sensitive(age::SensitiveResponse),
 }
 
 impl InvokeResponse {
     fn success(data: Value) -> Self {
         Self {
             success: true,
-            data,
+            data: ResponseData::Public(data),
+            error: String::new(),
+            _http_test: None,
+        }
+    }
+
+    fn sensitive(data: age::SensitiveResponse) -> Self {
+        Self {
+            success: true,
+            data: ResponseData::Sensitive(data),
             error: String::new(),
             _http_test: None,
         }
@@ -440,7 +457,7 @@ impl InvokeResponse {
     pub(crate) fn failure(error: impl Into<String>) -> Self {
         Self {
             success: false,
-            data: Value::Null,
+            data: ResponseData::Public(Value::Null),
             error: bounded_error(error.into()),
             _http_test: None,
         }
@@ -779,13 +796,28 @@ struct RawRequestEnvelope<'a> {
     method: &'a serde_json::value::RawValue,
     #[serde(borrow)]
     payload: &'a serde_json::value::RawValue,
-    #[serde(rename = "instanceId", default, borrow)]
-    _instance_id: Option<&'a serde_json::value::RawValue>,
+    #[serde(
+        rename = "instanceId",
+        default,
+        borrow,
+        deserialize_with = "deserialize_present_raw_instance_id"
+    )]
+    instance_id: Option<&'a serde_json::value::RawValue>,
 }
 
-fn check_dns_network_envelope(request: &str) -> Result<(), InvokeFailure> {
-    let raw: RawRequestEnvelope<'_> =
-        serde_json::from_str(request).map_err(InvokeFailure::invalid_request)?;
+fn deserialize_present_raw_instance_id<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<&'de serde_json::value::RawValue>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <&serde_json::value::RawValue>::deserialize(deserializer).map(Some)
+}
+
+fn check_dns_network_envelope(
+    raw: &RawRequestEnvelope<'_>,
+    envelope_len: usize,
+) -> Result<(), InvokeFailure> {
     // An ASCII method's JSON spelling can use at most six bytes per letter.
     // Decode only that bounded scalar; never search request/config contents.
     if raw.method.get().len() > 6 * "updateDnsNetwork".len() + 2 {
@@ -803,7 +835,7 @@ fn check_dns_network_envelope(request: &str) -> Result<(), InvokeFailure> {
         ));
     }
     const MAX_DNS_ENVELOPE_OVERHEAD: usize = 64 * 1024;
-    if request.len() - bytes > MAX_DNS_ENVELOPE_OVERHEAD {
+    if envelope_len - bytes > MAX_DNS_ENVELOPE_OVERHEAD {
         return Err(InvokeFailure::invalid_request(
             "DNS network envelope overhead exceeds 64 KiB",
         ));
@@ -827,9 +859,12 @@ fn dispatch_config_update(request: &str) -> Result<Option<InvokeResponse>, Invok
             "configuration envelope overhead exceeds 64 KiB",
         ));
     }
-    let id = raw._instance_id.ok_or_else(|| {
-        InvokeFailure::invalid_request("instanceId is required for method `updateConfig`")
-    })?;
+    let id = raw
+        .instance_id
+        .filter(|id| id.get() != "null")
+        .ok_or_else(|| {
+            InvokeFailure::invalid_request("instanceId is required for method `updateConfig`")
+        })?;
     if id.get().len() > 128 {
         return Err(InvokeFailure::invalid_request("invalid instanceId"));
     }
@@ -1028,6 +1063,7 @@ fn bounded_json_string_len(raw: &str, limit: usize) -> Result<usize, InvokeFailu
 }
 
 enum DecodedRequest {
+    Age(age::Request),
     Complete(InvokeResponse),
     Envelope(RequestEnvelope, Option<http::TestResources>),
 }
@@ -1044,7 +1080,13 @@ fn decode_request(request: &[u8]) -> Result<DecodedRequest, InvokeFailure> {
     }
     let request = str::from_utf8(request)
         .map_err(|_| InvokeFailure::invalid_request("request is not valid UTF-8"))?;
-    check_dns_network_envelope(request)?;
+    // Malformed envelopes may contain secrets even in unknown field names.
+    let raw: RawRequestEnvelope<'_> = serde_json::from_str(request)
+        .map_err(|_| InvokeFailure::invalid_request("invalid Invoke envelope"))?;
+    if let Some(request) = age::decode_request(&raw, request.len())? {
+        return Ok(DecodedRequest::Age(request));
+    }
+    check_dns_network_envelope(&raw, request.len())?;
     let http_test = http::check_envelope(request)?;
     foreground::check_envelope(request)?;
     if let Some(response) = dispatch_config_update(request)? {
@@ -1061,6 +1103,7 @@ fn decode_request(request: &[u8]) -> Result<DecodedRequest, InvokeFailure> {
 
 fn dispatch_request(request: DecodedRequest) -> Result<InvokeResponse, InvokeFailure> {
     let (envelope, http_test) = match request {
+        DecodedRequest::Age(request) => return request.execute(),
         DecodedRequest::Complete(response) => return Ok(response),
         DecodedRequest::Envelope(envelope, http_test) => (envelope, http_test),
     };
@@ -2089,10 +2132,24 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub(crate) fn serialize_response(response: InvokeResponse) -> Vec<u8> {
-    serde_json::to_vec(&response).unwrap_or_else(|_| {
+    fn serialization_failure() -> Vec<u8> {
         b"{\"success\":false,\"data\":null,\"error\":\"internal error: response serialization failed\"}"
             .to_vec()
-    })
+    }
+
+    if let ResponseData::Sensitive(data) = &response.data {
+        // AGE result strings consist of unescaped ASCII. Allocate once so no
+        // intermediate serialized response buffers are abandoned during growth.
+        let mut buffer = Vec::with_capacity(data.text_bytes() + 128);
+        return match serde_json::to_writer(&mut buffer, &response) {
+            Ok(()) => buffer,
+            Err(_) => {
+                drop(zeroize::Zeroizing::new(buffer));
+                serialization_failure()
+            }
+        };
+    }
+    serde_json::to_vec(&response).unwrap_or_else(|_| serialization_failure())
 }
 
 fn bounded_error(mut message: String) -> String {
@@ -2467,18 +2524,19 @@ rules:
     fn envelope_and_payload_are_strict() {
         let _guard = TEST_LOCK.lock().unwrap();
         reset_registry();
-        for request in [
-            r#"{"method":"version","payload":{},"extra":true}"#,
-            r#"{"method":"version","payload":{"extra":true}}"#,
+        for (request, reason) in [
+            (
+                r#"{"method":"version","payload":{},"extra":true}"#,
+                "invalid Invoke envelope",
+            ),
+            (
+                r#"{"method":"version","payload":{"extra":true}}"#,
+                "unknown field `extra`",
+            ),
         ] {
             let response = invoke(request);
             assert_failure(&response);
-            assert!(
-                response["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("unknown field `extra`")
-            );
+            assert!(response["error"].as_str().unwrap().contains(reason));
         }
         for request in [
             r#"{"method":"version"}"#,
@@ -2816,9 +2874,11 @@ rules:
             r#"{{"method":"updateDnsNetwork","payload":{{}},"instanceId":"{}"}}"#,
             "x".repeat(64 * 1024)
         );
-        assert!(check_dns_network_envelope(&overhead).is_err());
+        let raw = serde_json::from_str(&overhead).unwrap();
+        assert!(check_dns_network_envelope(&raw, overhead.len()).is_err());
         let unrelated = json!({"method":"validateConfig","payload":{"configYaml":"updateDnsNetwork".repeat(8192)}}).to_string();
-        assert!(check_dns_network_envelope(&unrelated).is_ok());
+        let raw = serde_json::from_str(&unrelated).unwrap();
+        assert!(check_dns_network_envelope(&raw, unrelated.len()).is_ok());
     }
 
     #[test]

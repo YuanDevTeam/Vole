@@ -16,7 +16,7 @@ void VoleFree(char *response);
 ```
 
 - 请求必须是以 NUL 结尾的 UTF-8 JSON。
-- 非空响应由 Vole 分配，调用方必须使用同一库中的 `VoleFree` 释放。
+- 非空响应由 Vole 分配，调用方必须使用同一库中的 `VoleFree` 清零并释放。
 - 非法输入、未知方法、状态错误和 panic 返回合法失败 JSON；只有灾难性分配失败可以返回 `NULL`。
 - 业务运行时线程不能重入 Invoke；Debug 和 Release 构建都立即返回失败 JSON，包括 `version` 等只读请求。
 - 请求正文、响应正文、完整配置、UUID、密钥、short ID 和凭据不得写入日志。
@@ -243,6 +243,21 @@ stopped -> preparing -> prepared -> starting -> running
 ```
 
 无需 `initialize`，完成大小、YAML、结构、共享 route-target 命名空间、引用和字段组合校验。节点的 `dialer-proxy` 可指定 DIRECT 或引用节点、组；全部上游和组成员边（包括未选成员）统一做无环校验。不创建实例、不解析远端域名、不联网，也不读取 GeoData。资产缺失不影响纯配置校验。显式引用的客户端证书与密钥文件在校验时读取；相对路径使用已初始化的 dataDir，未初始化时使用当前工作目录。
+
+### AGE
+
+以下宿主操作仅处理调用方提交的数据。三个方法均省略 `instanceId`，无需 `initialize`，也不会访问文件、网络或运行中的实例。
+
+| 方法 | `payload` | 成功 `data` |
+| --- | --- | --- |
+| `generateAgeIdentity` | `{}` | `{"privateKey":"…","recipient":"…"}` |
+| `deriveAgeRecipient` | `{"privateKey":"…"}` | `{"recipient":"…"}` |
+| `decryptAge` | `{"privateKey":"…","ciphertextBase64":"…","maximumPlaintextBytes":8388608}` | `{"plaintextBase64":"…"}` |
+
+身份为单个标准 AGE X25519 私钥。`privateKey` 接受最多 200 UTF-8 字节并去除首尾空白。
+`decryptAge` 接受标准二进制或 ASCII armor 文件，密文最多 16 MiB。密文和明文使用带 padding 的标准 Base64。
+`maximumPlaintextBytes` 为必填整数，允许范围是 1–8388608。解密受五秒处理期限约束，最多尝试解包 64 个对应类型的 stanza，并在解析 AGE 头部时最多读取 64 KiB 的原始二进制数据。
+解密先验证认证信息，再返回非空明文。错误不包含密钥、密文或明文。Core 不保存这些数据，宿主负责清理自己持有的请求及结果副本。
 
 ### `start`
 

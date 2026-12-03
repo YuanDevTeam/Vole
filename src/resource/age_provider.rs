@@ -20,6 +20,8 @@ const SECRET_BYTES: usize = 16 * 1024;
 const IDENTITIES: usize = 128;
 const HEADER_BYTES: usize = 64 * 1024;
 const UNWRAP_ATTEMPTS: usize = 1024;
+#[cfg(feature = "invoke")]
+const HOST_UNWRAP_ATTEMPTS: usize = 64;
 const HYBRID_TAG: &str = "mlkem768x25519";
 const HYBRID_INFO: &[u8] = b"age-encryption.org/mlkem768x25519";
 
@@ -104,6 +106,7 @@ pub(crate) struct DecodeControl<'a> {
     deadline: Instant,
     header: Cell<bool>,
     attempts: Cell<usize>,
+    max_unwrap_attempts: usize,
 }
 impl<'a> DecodeControl<'a> {
     pub(crate) fn new(cancellation: Option<&'a CancellationToken>, deadline: Instant) -> Self {
@@ -112,6 +115,7 @@ impl<'a> DecodeControl<'a> {
             deadline,
             header: Cell::new(true),
             attempts: Cell::new(0),
+            max_unwrap_attempts: UNWRAP_ATTEMPTS,
         }
     }
     pub(crate) fn check(&self) -> Result<()> {
@@ -127,7 +131,7 @@ impl<'a> DecodeControl<'a> {
         Ok(())
     }
     fn unwrap(&self) -> std::result::Result<(), age::DecryptError> {
-        if self.check().is_err() || self.attempts.get() >= UNWRAP_ATTEMPTS {
+        if self.check().is_err() || self.attempts.get() >= self.max_unwrap_attempts {
             return Err(age::DecryptError::DecryptionFailed);
         }
         self.attempts.set(self.attempts.get() + 1);
@@ -246,6 +250,27 @@ pub(crate) fn decode<'a>(
     }
     let identities =
         identities.ok_or_else(|| invalid("AGE provider requires a matching identity"))?;
+    decrypt(bytes, &identities.entries, control, output_limit).map(Decoded::Decrypted)
+}
+
+#[cfg(feature = "invoke")]
+pub(crate) fn decrypt_x25519(
+    bytes: &[u8],
+    key: age::x25519::Identity,
+    deadline: Instant,
+    output_limit: usize,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let mut control = DecodeControl::new(None, deadline);
+    control.max_unwrap_attempts = HOST_UNWRAP_ATTEMPTS;
+    decrypt(bytes, &[Identity::X25519(key)], &control, output_limit)
+}
+
+fn decrypt(
+    bytes: &[u8],
+    identities: &[Identity],
+    control: &DecodeControl<'_>,
+    output_limit: usize,
+) -> Result<Zeroizing<Vec<u8>>> {
     control.header.set(true);
     let input = CheckedReader {
         inner: age::armor::ArmoredReader::new(bytes),
@@ -256,7 +281,6 @@ pub(crate) fn decode<'a>(
         age::Decryptor::new(input).map_err(|_| invalid("invalid AGE provider content"))?;
     control.header.set(false);
     let checked: Vec<_> = identities
-        .entries
         .iter()
         .map(|identity| CheckedIdentity { identity, control })
         .collect();
@@ -297,15 +321,17 @@ pub(crate) fn decode<'a>(
                 .saturating_mul(2)
                 .max(required)
                 .min(output_limit);
-            let additional = capacity - output.len();
-            output
-                .try_reserve_exact(additional)
+            let mut grown = Zeroizing::new(Vec::new());
+            grown
+                .try_reserve_exact(capacity)
                 .map_err(|_| invalid("AGE provider output allocation failed"))?;
+            grown.extend_from_slice(&output);
+            output = grown;
         }
         output.extend_from_slice(&buffer[..count]);
     }
     control.check()?;
-    Ok(Decoded::Decrypted(output))
+    Ok(output)
 }
 
 #[cfg(test)]

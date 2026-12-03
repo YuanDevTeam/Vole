@@ -36,7 +36,7 @@ pub unsafe extern "C" fn VoleInvoke(request_json: *const c_char) -> *mut c_char 
     allocate_response(response)
 }
 
-/// Releases a response returned by `VoleInvoke` or `VoleWindowsVpnInvoke`.
+/// Clears and releases a response returned by `VoleInvoke` or `VoleWindowsVpnInvoke`.
 /// A null pointer is ignored.
 ///
 /// # Safety
@@ -47,7 +47,8 @@ pub unsafe extern "C" fn VoleInvoke(request_json: *const c_char) -> *mut c_char 
 pub unsafe extern "C" fn VoleFree(response: *mut c_char) {
     if !response.is_null() {
         // SAFETY: ownership is returned by the caller under the contract above.
-        drop(unsafe { CString::from_raw(response) });
+        let response = unsafe { CString::from_raw(response) };
+        drop(zeroize::Zeroizing::new(response.into_bytes_with_nul()));
     }
 }
 
@@ -69,9 +70,12 @@ unsafe fn read_request<'a>(request_json: *const c_char) -> Result<&'a [u8], Invo
 }
 
 fn allocate_response(json: Vec<u8>) -> *mut c_char {
+    // The original allocation may contain a key or plaintext. Borrow its
+    // bytes so conversion cannot move or shrink the unwiped allocation.
+    let json = zeroize::Zeroizing::new(json);
     // JSON escapes control characters, so serialization cannot introduce an
     // interior NUL. Keep a defensive fallback to preserve the C contract.
-    CString::new(json).unwrap_or_else(|_| {
+    CString::new(json.as_slice()).unwrap_or_else(|_| {
         CString::new(
             "{\"success\":false,\"data\":null,\"error\":\"internal error: invalid response string\"}",
         )

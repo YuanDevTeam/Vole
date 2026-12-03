@@ -21,7 +21,7 @@ use crate::dialer::SocketProtector;
 use tokio_util::sync::CancellationToken;
 
 use crate::invoke::{
-    MAX_INVOKE_BYTES, invalidate_bound_android_socket_protector, invoke_bytes_admitted,
+    MAX_INVOKE_BYTES, invalidate_bound_android_socket_protector, invoke_owned_bytes,
     is_runtime_thread, replace_android_socket_protector, runtime_thread_response,
 };
 
@@ -267,13 +267,14 @@ pub unsafe extern "system" fn Java_io_github_yuandevteam_vole_NativeVole_nativeI
     // still receive the standard failure envelope whenever JNI can allocate
     // the response array.
     let request = unsafe { copy_byte_array(env, request) }.unwrap_or_default();
-    let response = match std::panic::catch_unwind(|| invoke_bytes_admitted(&request)) {
+    let response = match std::panic::catch_unwind(|| invoke_owned_bytes(request)) {
         Ok(response) => response,
         Err(_) => {
             br#"{"success":false,"data":null,"error":"panic caught at the Android JNI boundary"}"#
                 .to_vec()
         }
     };
+    let response = zeroize::Zeroizing::new(response);
     unsafe { new_byte_array(env, &response) }.unwrap_or(ptr::null_mut())
 }
 
