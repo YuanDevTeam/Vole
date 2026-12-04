@@ -447,11 +447,19 @@ impl ProviderTemplate {
             .transpose()
             .map_err(|error| VoleError::InvalidConfig(error.to_string()))?
             .unwrap_or_default();
-        let mut omitted_nodes = HashSet::new();
+        let mut omitted_nodes = OmittedNodeNames::new();
         // As with expanded YAML, bound output that can grow far beyond the input.
         let mut omitted_name_budget = MAX_CONFIG_BYTES * 4;
-        let declared_static_count = proxies.len();
-        proxies.retain(|node| !omit_unsupported_node(node, &mut omitted_nodes));
+        let mut static_omissions = Vec::new();
+        proxies.retain(|node| {
+            if !unsupported_node(node) {
+                return true;
+            }
+            let omitted = OmittedMember::from_node(node, &omitted_nodes);
+            omitted.record_name(&mut omitted_nodes);
+            static_omissions.push(omitted);
+            false
+        });
         let static_count = proxies.len();
         let mut provider_ranges = Vec::with_capacity(self.proxies.len());
         for (name, spec) in &self.proxies {
@@ -462,25 +470,39 @@ impl ProviderTemplate {
                 return invalid("provider content kind mismatch");
             };
             let filter = Filter::new(&spec.filter, &spec.exclude_filter, &spec.exclude_type)?;
-            let mut omitted = false;
+            let mut omissions = Vec::new();
             let mut candidates = Vec::with_capacity(nodes.len());
             for node in nodes {
                 budget.check()?;
-                if unsupported_node(node) {
+                if unsupported_node(node)
+                    && (spec.compiled_override_exprs.is_empty()
+                        || node_name_if_present(node).is_none())
+                {
                     let name = node_name_if_present(node);
-                    if spec.compiled_override_exprs.is_empty() || name.is_none() {
-                        omitted = true;
-                        // References use the materialized name, including ordinary renames.
-                        if let Some(name) = name {
-                            omitted_nodes.insert(override_node_name(
+                    let kind = node_kind(node);
+                    let selected = filter.matches_omission(name, kind, &mut budget)?;
+                    // References and group filters use the name after provider overrides.
+                    let name = name
+                        .map(|name| {
+                            override_node_name(
                                 name.to_owned(),
                                 &spec.overrides,
                                 &mut budget,
                                 Some(&mut omitted_name_budget),
-                            )?);
-                        }
-                        continue;
+                            )
+                        })
+                        .transpose()?
+                        .as_deref()
+                        .map(|name| shared_omitted_name(&omitted_nodes, name));
+                    let omitted = OmittedMember {
+                        name,
+                        kind: kind.to_owned(),
+                    };
+                    omitted.record_name(&mut omitted_nodes);
+                    if selected {
+                        omissions.push(omitted);
                     }
+                    continue;
                 }
                 candidates.push(node.clone());
             }
@@ -498,13 +520,15 @@ impl ProviderTemplate {
                 for expression in spec.compiled_override_exprs.iter() {
                     expression.apply(&mut node, &mut expression_budget)?;
                 }
-                if omit_unsupported_node(&node, &mut omitted_nodes) {
-                    omitted = true;
+                if unsupported_node(&node) {
+                    let omitted = OmittedMember::from_node(&node, &omitted_nodes);
+                    omitted.record_name(&mut omitted_nodes);
+                    omissions.push(omitted);
                 } else {
                     proxies.push(node);
                 }
             }
-            provider_ranges.push((name, start..proxies.len(), omitted));
+            provider_ranges.push((name, start..proxies.len(), omissions));
         }
         let mut group_names: HashSet<String> = base
             .get("proxy-groups")
@@ -518,23 +542,26 @@ impl ProviderTemplate {
         group_names.insert("GLOBAL".to_owned());
         let omitted_indexes =
             omit_dialer_dependents(&proxies, &group_names, &mut omitted_nodes, &budget)?;
-        let names = |range: std::ops::Range<usize>| {
-            range
-                .filter(|index| !omitted_indexes.contains(index))
-                .map(|index| node_name(&proxies[index]))
-                .collect::<Result<Vec<_>>>()
-        };
-        let static_names = names(0..static_count)?;
-        let static_omissions = static_names.len() < declared_static_count;
-        let mut providers = HashMap::with_capacity(provider_ranges.len());
-        let mut providers_with_omissions = HashSet::new();
-        for (name, range, omitted) in provider_ranges {
-            let candidate_count = range.len();
-            let members = names(range)?;
-            if omitted || members.len() < candidate_count {
-                providers_with_omissions.insert(name.as_str());
+        let names = |range: std::ops::Range<usize>, omissions: &mut Vec<OmittedMember>| {
+            let mut names = Vec::new();
+            for index in range {
+                let node = &proxies[index];
+                if omitted_indexes.contains(&index) {
+                    omissions.push(OmittedMember::from_node(node, &omitted_nodes));
+                } else {
+                    names.push(node_name(node)?);
+                }
             }
-            providers.insert(name.clone(), members);
+            Ok::<_, VoleError>(names)
+        };
+        let static_names = names(0..static_count, &mut static_omissions)?;
+        let mut providers = HashMap::with_capacity(provider_ranges.len());
+        let mut provider_omissions = HashMap::new();
+        for (name, range, mut omissions) in provider_ranges {
+            providers.insert(name.clone(), names(range, &mut omissions)?);
+            if !omissions.is_empty() {
+                provider_omissions.insert(name.as_str(), omissions);
+            }
         }
         if !omitted_indexes.is_empty() {
             let mut index = 0;
@@ -596,7 +623,7 @@ impl ProviderTemplate {
                     return invalid("proxy group requires proxies or use");
                 }
                 let mut names = declared;
-                let mut missing_member = all_proxies && static_omissions;
+                let mut missing_member = false;
                 if all_proxies {
                     for name in &static_names {
                         if filter.includes(name, &mut budget)? {
@@ -606,7 +633,6 @@ impl ProviderTemplate {
                 }
                 let mut dynamic_names = Vec::new();
                 for provider in &used {
-                    missing_member |= providers_with_omissions.contains(provider.as_str());
                     let members = providers.get(provider).ok_or_else(|| {
                         VoleError::InvalidConfig(format!("unknown proxy provider `{provider}`"))
                     })?;
@@ -643,6 +669,24 @@ impl ProviderTemplate {
                     return invalid("empty-fallback must be a proxy node or built-in target");
                 }
                 if names.is_empty() {
+                    if valid_fallback && !explicit_fallback && !missing_member {
+                        let omitted_static = all_proxies.then_some(&static_omissions);
+                        let omitted_provided = used
+                            .iter()
+                            .filter_map(|provider| provider_omissions.get(provider.as_str()))
+                            .flatten();
+                        for omitted in omitted_static.into_iter().flatten().chain(omitted_provided)
+                        {
+                            if filter.matches_omission(
+                                omitted.name.as_deref(),
+                                &omitted.kind,
+                                &mut budget,
+                            )? {
+                                missing_member = true;
+                                break;
+                            }
+                        }
+                    }
                     if valid_fallback && (explicit_fallback || !missing_member) {
                         names.push(fallback);
                     } else {
@@ -826,18 +870,41 @@ fn unsupported_node(node: &Value) -> bool {
         .is_some_and(|kind| !super::outbound_type_supported(kind))
 }
 
-fn omit_unsupported_node(node: &Value, omitted: &mut HashSet<String>) -> bool {
-    let unsupported = unsupported_node(node);
-    if unsupported && let Some(name) = node_name_if_present(node) {
-        omitted.insert(name.to_owned());
+fn node_kind(node: &Value) -> &str {
+    node.get("type").and_then(Value::as_str).unwrap_or_default()
+}
+
+fn shared_omitted_name(omitted_nodes: &OmittedNodeNames, name: &str) -> Arc<str> {
+    omitted_nodes
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| Arc::from(name))
+}
+
+struct OmittedMember {
+    name: Option<Arc<str>>,
+    kind: String,
+}
+
+impl OmittedMember {
+    fn from_node(node: &Value, omitted_nodes: &OmittedNodeNames) -> Self {
+        Self {
+            name: node_name_if_present(node).map(|name| shared_omitted_name(omitted_nodes, name)),
+            kind: node_kind(node).to_owned(),
+        }
     }
-    unsupported
+
+    fn record_name(&self, omitted_nodes: &mut OmittedNodeNames) {
+        if let Some(name) = &self.name {
+            omitted_nodes.insert(Arc::clone(name));
+        }
+    }
 }
 
 fn omit_dialer_dependents(
     proxies: &[Value],
     group_names: &HashSet<String>,
-    omitted: &mut HashSet<String>,
+    omitted: &mut OmittedNodeNames,
     budget: &Budget<'_>,
 ) -> Result<HashSet<usize>> {
     let mut omitted_indexes = HashSet::new();
@@ -860,12 +927,12 @@ fn omit_dialer_dependents(
         }
     }
     let can_be_omitted = |name: &str| !is_builtin_group_member(name) && !group_names.contains(name);
-    omitted.retain(|name| can_be_omitted(name) && !remaining_names.contains_key(name.as_str()));
+    omitted.retain(|name| can_be_omitted(name) && !remaining_names.contains_key(name.as_ref()));
     let mut pending: Vec<_> = omitted.iter().cloned().collect();
     while let Some(omitted_dialer) = pending.pop() {
         budget.check()?;
         for index in dependents
-            .remove(omitted_dialer.as_str())
+            .remove(omitted_dialer.as_ref())
             .into_iter()
             .flatten()
         {
@@ -873,8 +940,11 @@ fn omit_dialer_dependents(
             if let Some(name) = node_name_if_present(&proxies[index]) {
                 let remaining = remaining_names.get_mut(name).expect("counted proxy name");
                 *remaining -= 1;
-                if *remaining == 0 && can_be_omitted(name) && omitted.insert(name.to_owned()) {
-                    pending.push(name.to_owned());
+                if *remaining == 0 && can_be_omitted(name) {
+                    let name: Arc<str> = Arc::from(name);
+                    if omitted.insert(Arc::clone(&name)) {
+                        pending.push(name);
+                    }
                 }
             }
         }
@@ -919,16 +989,30 @@ impl Filter {
     fn includes(&self, name: &str, budget: &mut Budget<'_>) -> Result<bool> {
         Ok(self.match_index(name, budget)?.is_some())
     }
+    fn matches_omission(
+        &self,
+        name: Option<&str>,
+        kind: &str,
+        budget: &mut Budget<'_>,
+    ) -> Result<bool> {
+        budget.check()?;
+        match name.filter(|name| !name.is_empty()) {
+            Some(name) => Ok(self.includes(name, budget)? && !self.excludes(name, kind, budget)?),
+            None => Ok(self.include.is_empty() && !self.excludes_type(kind)),
+        }
+    }
     fn excludes(&self, name: &str, kind: &str, budget: &mut Budget<'_>) -> Result<bool> {
         for regex in &self.exclude {
             if regex.is_match(name, budget)? {
                 return Ok(true);
             }
         }
-        Ok(self
-            .types
+        Ok(self.excludes_type(kind))
+    }
+    fn excludes_type(&self, kind: &str) -> bool {
+        self.types
             .iter()
-            .any(|ty| ty.eq_ignore_ascii_case(protocol_type(kind))))
+            .any(|ty| ty.eq_ignore_ascii_case(protocol_type(kind)))
     }
     fn sort_matches(&self, names: &mut Vec<String>, budget: &mut Budget<'_>) -> Result<()> {
         if self.include.len() > 1 {
@@ -1238,7 +1322,7 @@ proxy-providers:
       - {type: future-protocol}
   rewritten:
     type: inline
-    override: {override-expr: ['.type = "future-protocol"']}
+    override: {override-expr: ['.name = "transformed" | .type = "future-protocol"']}
     payload: [{name: overridden, type: direct}]
   recovered:
     type: inline
@@ -1248,8 +1332,10 @@ proxy-groups:
   - {name: mixed, type: select, proxies: [unavailable, usable, missing, PASS, nested], use: [nodes], default-selected: unavailable}
   - {name: nested, type: select, proxies: [unavailable]}
   - {name: explicit, type: select, proxies: [unavailable], empty-fallback: DIRECT}
-  - {name: dynamic, type: select, use: [rewritten]}
+  - {name: dynamic, type: select, use: [rewritten], filter: '^transformed$'}
   - {name: filtered, type: select, proxies: [from-discarded], exclude-filter: from-}
+  - {name: dynamic-filtered, type: select, use: [rewritten], exclude-type: Future-Protocol}
+  - {name: dynamic-original, type: select, use: [rewritten], filter: '^overridden$'}
 "#,
         )
         .unwrap();
@@ -1287,6 +1373,8 @@ proxy-groups:
         assert_eq!(members(2), ["DIRECT"]);
         assert_eq!(members(3), ["REJECT"]);
         assert_eq!(members(4), ["REJECT"]);
+        assert_eq!(members(5), ["COMPATIBLE"]);
+        assert_eq!(members(6), ["COMPATIBLE"]);
         assert_eq!(config.provider_members["nodes"], ["from-provider-node"]);
         assert!(config.provider_members["rewritten"].is_empty());
         assert_eq!(config.provider_members["recovered"], ["restored"]);
@@ -1328,13 +1416,22 @@ proxy-groups:
         let config = Config::parse_yaml(
             br#"
 proxy-providers:
-  live: {type: file, path: nodes.yaml}
+  live:
+    type: file
+    path: nodes.yaml
+    filter: '^live-'
+    exclude-filter: '^live-provider-excluded$'
+    exclude-type: ignored-protocol
+    override: {additional-prefix: from-}
   empty: {type: inline, payload: []}
 proxy-groups:
-  - {name: selected, type: select, use: [live]}
+  - {name: selected, type: select, use: [live], filter: '^from-live-node$'}
   - {name: explicit, type: select, use: [live], empty-fallback: DIRECT}
   - {name: unrelated, type: select, use: [empty]}
   - {name: all, type: select, include-all-providers: true}
+  - {name: original, type: select, use: [live], filter: '^live-node$'}
+  - {name: excluded-name, type: select, use: [live], exclude-filter: '^from-live-node$'}
+  - {name: excluded-type, type: select, include-all-providers: true, exclude-type: Future-Protocol}
 "#,
         )
         .unwrap();
@@ -1346,10 +1443,16 @@ proxy-groups:
                 .map(|group| group.members[0].name.clone())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(
-            group_members(&config),
-            ["COMPATIBLE", "DIRECT", "COMPATIBLE", "COMPATIBLE"]
-        );
+        let empty_groups = [
+            "COMPATIBLE",
+            "DIRECT",
+            "COMPATIBLE",
+            "COMPATIBLE",
+            "COMPATIBLE",
+            "COMPATIBLE",
+            "COMPATIBLE",
+        ];
+        assert_eq!(group_members(&config), empty_groups);
         let template = config.providers.as_ref().unwrap();
         let update = |source: &str| {
             template
@@ -1361,16 +1464,36 @@ proxy-groups:
         };
         assert_eq!(
             group_members(&update("[{name: live-node, type: direct}]")),
-            ["live-node", "live-node", "COMPATIBLE", "live-node"]
+            [
+                "from-live-node",
+                "from-live-node",
+                "COMPATIBLE",
+                "from-live-node",
+                "COMPATIBLE",
+                "COMPATIBLE",
+                "from-live-node",
+            ]
         );
         assert_eq!(
             group_members(&update("[{name: live-node, type: future-protocol}]")),
-            ["REJECT", "DIRECT", "COMPATIBLE", "REJECT"]
+            [
+                "REJECT",
+                "DIRECT",
+                "COMPATIBLE",
+                "REJECT",
+                "COMPATIBLE",
+                "COMPATIBLE",
+                "COMPATIBLE",
+            ]
         );
-        assert_eq!(
-            group_members(&update("[]")),
-            ["COMPATIBLE", "DIRECT", "COMPATIBLE", "COMPATIBLE"]
-        );
+        for source in [
+            "[]",
+            "[{name: other, type: future-protocol}]",
+            "[{name: live-provider-excluded, type: future-protocol}]",
+            "[{name: live-node, type: ignored-protocol}]",
+        ] {
+            assert_eq!(group_members(&update(source)), empty_groups, "{source}");
+        }
     }
 
     #[cfg(feature = "outbound-socks5")]
@@ -1390,6 +1513,10 @@ proxy-groups:
   - {name: only-leaf, type: select, proxies: [leaf], empty-fallback: unavailable}
   - {name: provider-leaf, type: select, use: [nodes]}
   - {name: static-middle, type: select, include-all-proxies: true, filter: '^middle$'}
+  - {name: provider-excluded, type: select, use: [nodes], exclude-type: Socks5}
+  - {name: static-excluded, type: select, include-all-proxies: true, filter: '^middle$', exclude-filter: '^middle$'}
+  - {name: static-unmatched, type: select, include-all-proxies: true, filter: '^other$'}
+  - {name: static-type-excluded, type: select, include-all-proxies: true, exclude-type: 'Socks5|Future-Protocol'}
 "#;
         let config = Config::parse_yaml(yaml).unwrap();
         assert_eq!(config.proxies.len(), 1);
@@ -1398,6 +1525,9 @@ proxy-groups:
         assert_eq!(config.proxy_groups[0].members[0].name, "REJECT");
         assert_eq!(config.proxy_groups[1].members[0].name, "REJECT");
         assert_eq!(config.proxy_groups[2].members[0].name, "REJECT");
+        for group in &config.proxy_groups[3..7] {
+            assert_eq!(group.members[0].name, "COMPATIBLE", "{}", group.name);
+        }
 
         let unrelated = String::from_utf8(yaml.to_vec())
             .unwrap()

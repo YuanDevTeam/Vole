@@ -38,6 +38,9 @@ fn trojan_tcp_defaults_preserve_credentials_and_address_policy() {
         node.security.as_tls().unwrap().certificate.fingerprint,
         None
     );
+    let compatible =
+        Config::parse_yaml(&document(json!({"tls":false,"extra-option":true}))).unwrap();
+    assert_eq!(compatible.proxies, parsed.proxies);
     for server in ["127.0.0.1", "::1", "example.com"] {
         assert!(Config::parse_yaml(&document(json!({"server":server, "network":"tcp"}))).is_ok());
     }
@@ -67,7 +70,6 @@ fn trojan_invalid_configuration_is_rejected_without_exposing_credentials() {
         json!({"password":123}),
         json!({"udp":null}),
         json!({"udp":"true"}),
-        json!({"tls":true}),
         json!({"port":0}),
         json!({"port":65536}),
         json!({"port":null}),
@@ -95,7 +97,6 @@ fn trojan_invalid_configuration_is_rejected_without_exposing_credentials() {
         json!({"dialer-proxy":"edge"}),
         json!({"ws-opts":{}}),
         json!({"grpc-opts":{}}),
-        json!({"extra-option":true}),
     ] {
         let error =
             Config::parse_yaml(&document(extra.clone())).expect_err(&format!("accepted {extra}"));

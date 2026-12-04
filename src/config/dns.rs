@@ -195,7 +195,7 @@ fn parse_dns_nameserver_with_route(
             "RULES" => DnsRoute::Rules,
             _ => match targets.active.get(&route_name).copied() {
                 Some(id) => DnsRoute::Route(id),
-                None if targets.omitted.contains(&route_name) => DnsRoute::Reject,
+                None if targets.omitted.contains(route_name.as_str()) => DnsRoute::Reject,
                 None => {
                     options.interface = EgressOptions::normalize(route_name, 0)?.interface;
                     DnsRoute::Direct

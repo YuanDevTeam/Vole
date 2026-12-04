@@ -64,7 +64,6 @@ fn httpupgrade_rejects_ambiguous_modes_and_early_data_before_io() {
             json!({"headers":{"Upgrade":"override"}}),
             json!({"headers":{"Host":"one.invalid","host":"two.invalid"}}),
             json!({"path":"relative"}),
-            json!({"unexpected":true}),
         ] {
             let mut opts = json!({"v2ray-http-upgrade":true});
             opts.as_object_mut()
@@ -93,7 +92,8 @@ async fn httpupgrade_configuration_selects_raw_upgrade_and_commits_prefix_once()
                 protocol,
                 json!({
                     "path":"/upgrade?q=1#client-only","headers":{"Host":"cover.invalid:443"},
-                    "v2ray-http-upgrade":true,"v2ray-http-upgrade-fast-open":fast
+                    "v2ray-http-upgrade":true,"v2ray-http-upgrade-fast-open":fast,
+                    "unexpected":true
                 }),
             );
             let (io, mut peer) = tokio::io::duplex(4096);

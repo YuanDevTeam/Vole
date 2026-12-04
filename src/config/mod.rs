@@ -726,11 +726,12 @@ pub enum RouteTargetId {
 }
 
 type RouteTargetsByName = HashMap<String, RouteTargetId>;
+type OmittedNodeNames = HashSet<std::sync::Arc<str>>;
 
 #[derive(Clone, Copy)]
 struct RouteTargetLookup<'a> {
     active: &'a RouteTargetsByName,
-    omitted: &'a HashSet<String>,
+    omitted: &'a OmittedNodeNames,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2053,23 +2054,39 @@ enum RawProtocol {
 }
 
 fn outbound_type_supported(kind: &str) -> bool {
-    match kind {
-        "direct" | "dns" | "rematch" | "reject" => true,
-        "masque" => cfg!(feature = "outbound-masque"),
-        "trusttunnel" => cfg!(feature = "outbound-trusttunnel"),
-        "mieru" => cfg!(feature = "outbound-mieru"),
-        "wireguard" => cfg!(feature = "outbound-wireguard"),
-        "http" => cfg!(feature = "outbound-http"),
-        "tuic" => cfg!(feature = "outbound-tuic"),
-        "hysteria2" => cfg!(feature = "outbound-hysteria2"),
-        "vmess" => cfg!(feature = "outbound-vmess"),
-        "trojan" => cfg!(feature = "outbound-trojan"),
-        "ss" => cfg!(feature = "outbound-shadowsocks"),
-        "vless" => cfg!(feature = "outbound-vless"),
-        "socks5" => cfg!(feature = "outbound-socks5"),
-        "anytls" => cfg!(feature = "outbound-anytls"),
-        _ => false,
-    }
+    const SUPPORTED: &[&str] = &[
+        "direct",
+        "dns",
+        "rematch",
+        "reject",
+        #[cfg(feature = "outbound-masque")]
+        "masque",
+        #[cfg(feature = "outbound-trusttunnel")]
+        "trusttunnel",
+        #[cfg(feature = "outbound-mieru")]
+        "mieru",
+        #[cfg(feature = "outbound-wireguard")]
+        "wireguard",
+        #[cfg(feature = "outbound-http")]
+        "http",
+        #[cfg(feature = "outbound-tuic")]
+        "tuic",
+        #[cfg(feature = "outbound-hysteria2")]
+        "hysteria2",
+        #[cfg(feature = "outbound-vmess")]
+        "vmess",
+        #[cfg(feature = "outbound-trojan")]
+        "trojan",
+        #[cfg(feature = "outbound-shadowsocks")]
+        "ss",
+        #[cfg(feature = "outbound-vless")]
+        "vless",
+        #[cfg(feature = "outbound-socks5")]
+        "socks5",
+        #[cfg(feature = "outbound-anytls")]
+        "anytls",
+    ];
+    SUPPORTED.contains(&kind)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2484,7 +2501,7 @@ impl Config {
 }
 
 impl RawVoleConfig {
-    fn normalize(self, omitted_nodes: &HashSet<String>) -> Result<Config> {
+    fn normalize(self, omitted_nodes: &OmittedNodeNames) -> Result<Config> {
         if self.global_ua.len() > 1024
             || !self
                 .global_ua

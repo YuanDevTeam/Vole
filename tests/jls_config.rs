@@ -13,7 +13,7 @@ fn public_jls_builds_an_authenticated_security_client_without_exposing_credentia
             "mixed-port":1080,
             "proxies":[{"name":"edge", "type":"vless", "server":"example.invalid", "port":443,
                 "uuid":"07070707-0707-0707-0707-070707070707", "tls":true,
-                "jls-opts":{"username":"synthetic-jls-user", "password":"synthetic-jls-password"}}],
+                "jls-opts":{"username":"synthetic-jls-user", "password":"synthetic-jls-password", "extra":true}}],
             "rules":["MATCH,edge"]
         }))
         .unwrap(),
@@ -71,7 +71,7 @@ fn download_jls_credentials_are_replaced_as_a_whole_or_explicitly_cleared() {
     let mut input = node();
     input["network"] = json!("xhttp");
     input["xhttp-opts"] = json!({"mode":"stream-up", "download-settings":{
-        "jls-opts":{"username":"download-user", "password":"download-password"}
+        "jls-opts":{"username":"download-user", "password":"download-password", "extra":true}
     }});
     let config = parse(input.clone()).unwrap();
     let SecurityConfig::Jls(download) = &config.download().unwrap().security else {
@@ -105,7 +105,6 @@ fn malformed_or_partial_credentials_never_inherit_a_missing_secret() {
         json!({"username":null, "password":"synthetic-jls-password"}),
         json!({"username":"synthetic-jls-user", "password":null}),
         json!({"username":123, "password":"synthetic-jls-password"}),
-        json!({"username":"synthetic-jls-user", "password":"synthetic-jls-password", "extra":true}),
         json!({"username":"u".repeat(65_536), "password":"synthetic-jls-password"}),
         json!({"username":"synthetic-jls-user", "password":"密".repeat(21_846)}),
     ] {
@@ -146,7 +145,7 @@ fn invalid_jls_objects_do_not_echo_credentials_in_public_configuration_errors() 
     }
     for replacement in [
         json!("synthetic-object-secret"),
-        json!({"synthetic-object-secret":true}),
+        json!({"synthetic-object-secret":true, "username":"synthetic-jls-user"}),
         json!({"username":"synthetic-jls-user", "password":98765432198765_u64}),
     ] {
         for download in [false, true] {
