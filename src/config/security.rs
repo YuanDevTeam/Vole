@@ -64,7 +64,6 @@ impl RawSecurityModes {
 /// Generic ShadowTLS options take the cover name/policy from their TLS node.
 /// SS plugins have their own `host` and policy fields and use a separate decoder.
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct RawShadowTlsMode {
     #[serde(default)]
     version: u8,

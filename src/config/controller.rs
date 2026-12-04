@@ -3,7 +3,6 @@ use std::sync::Arc;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ControllerCors {
     #[serde(rename = "allow-origins", default)]
     pub allow_origins: Vec<String>,
@@ -25,7 +24,6 @@ impl Default for ControllerCors {
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ControllerTls {
     #[serde(default)]
     pub certificate: Arc<str>,

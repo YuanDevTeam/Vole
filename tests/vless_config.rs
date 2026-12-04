@@ -122,7 +122,6 @@ fn tcp_and_existing_xhttp_reject_mismatched_and_future_options() {
         json!({"flow":"invalid-flow"}),
         json!({"flow":false}),
         json!({"encryption":"auto"}),
-        json!({"future":true}),
     ] {
         assert!(Config::parse_yaml(&document(fields)).is_err());
     }
@@ -148,16 +147,16 @@ fn tcp_and_existing_xhttp_reject_mismatched_and_future_options() {
         );
     }
     Config::parse_yaml(&document(
-        json!({"network":"xhttp","tls":true,"alpn":["h2"],"xhttp-opts":{"mode":"auto"}}),
+        json!({"network":"xhttp","tls":true,"alpn":["h2"],"xhttp-opts":{"mode":"auto"},"future":true}),
     ))
     .expect("existing XHTTP");
 }
 
 #[test]
-fn stream_transports_and_explicit_tls_policy_have_strict_public_fields() {
+fn stream_transports_and_explicit_tls_policy_validate_supported_fields() {
     for transport in [
         json!({"network":"ws","ws-opts":{"path":"/vless","headers":{"Host":"localhost:443"},"max-early-data":64}}),
-        json!({"network":"grpc","grpc-opts":{"grpc-service-name":"vless"}}),
+        json!({"network":"grpc","grpc-opts":{"grpc-service-name":"vless","future":1}}),
         json!({"network":"http","http-opts":{"method":"POST","path":["/one","/two"]}}),
     ] {
         for tls in [false, true] {
@@ -192,7 +191,6 @@ fn stream_transports_and_explicit_tls_policy_have_strict_public_fields() {
         json!({"tls":true,"certificate":"bad"}),
         json!({"tls":true,"certificate":"bad","private-key":"bad"}),
         json!({"network":"tcp","ws-opts":{}}),
-        json!({"network":"grpc","grpc-opts":{"grpc-service-name":"vless","future":1}}),
     ] {
         assert!(Config::parse_yaml(&document(fields)).is_err());
     }
@@ -288,7 +286,9 @@ fn legacy_h2_is_rejected_with_or_without_options() {
             fields["h2-opts"] = options;
             let error = Config::parse_yaml(&document(fields)).unwrap_err();
             assert!(
-                error.to_string().contains("unknown field `h2-opts`"),
+                error
+                    .to_string()
+                    .contains("VLESS network h2 is unsupported"),
                 "{error}"
             );
         }

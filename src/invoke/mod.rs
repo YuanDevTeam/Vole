@@ -3055,6 +3055,29 @@ rules:
     }
 
     #[test]
+    fn validate_and_start_accept_the_same_compatible_clash_yaml() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_registry();
+        let payload = json!({"configYaml": "
+port: 7890
+dns: {enable: false, listen: '127.0.0.1:1053'}
+proxies: [{name: unsupported, type: future-protocol}]
+proxy-groups: [{name: selected, type: select, proxies: [unsupported, missing]}]
+rules: ['MATCH,selected']
+"});
+        let validated = request("validateConfig", None, payload.clone());
+        assert_eq!(validated["success"], true, "{validated}");
+
+        let _directory = initialize_test_data_directory();
+        let instance_id = create_instance();
+        let started = request("start", Some(&instance_id), payload);
+        assert_eq!(started["success"], true, "{started}");
+        assert_eq!(state(&instance_id)["data"]["state"], "running");
+        destroy_instance(&instance_id);
+        assert_registry_is_idle();
+    }
+
+    #[test]
     fn validate_config_allows_referenced_geodata_assets_to_be_missing() {
         let _guard = TEST_LOCK.lock().unwrap();
         reset_registry();

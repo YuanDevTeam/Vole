@@ -24,7 +24,6 @@ impl std::fmt::Debug for TlsTrustConfig {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawTrust {
     #[serde(rename = "custom-certifactes", default)]
     certificates: Vec<String>,
@@ -127,14 +126,16 @@ mod tests {
     }
 
     #[test]
-    fn trust_is_strict_certificate_content_not_a_path_or_alias() {
+    fn trust_validates_certificates_and_ignores_unknown_fields() {
         for value in [
-            "custom-certificates: []",
             "custom-certifactes: [./ca.pem]",
             "custom-certifactes: [null]",
         ] {
             assert!(serde_yaml_ng::from_str::<TlsTrustConfig>(value).is_err());
         }
-        assert!(serde_yaml_ng::from_str::<TlsTrustConfig>("custom-certifactes: []").is_ok());
+        let trust: TlsTrustConfig =
+            serde_yaml_ng::from_str("custom-certifactes: []\ncustom-certificates: [./ignored.pem]")
+                .unwrap();
+        assert!(trust.certificates.is_empty());
     }
 }

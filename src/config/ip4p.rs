@@ -108,11 +108,12 @@ mod tests {
             .connections
             .dialer_ip4p_convert
         );
-        for input in [
-            "experimental: {dialer-ip4p-convert: 'true'}",
-            "experimental: {unknown: true}",
-        ] {
-            assert!(Config::parse_yaml(input.as_bytes()).is_err(), "{input}");
-        }
+        assert!(Config::parse_yaml(b"experimental: {dialer-ip4p-convert: 'true'}").is_err());
+        assert!(
+            !Config::parse_yaml(b"experimental: {unknown: true}")
+                .unwrap()
+                .connections
+                .dialer_ip4p_convert
+        );
     }
 }

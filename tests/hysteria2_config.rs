@@ -1,16 +1,23 @@
-use vole::config::Config;
+use vole::config::{Config, ProxyId, RouteTargetId, RuleAction};
 
 #[test]
 fn hysteria2_configuration_follows_its_protocol_feature() {
     let yaml = b"mixed-port: 1080\nproxies: [{name: edge, type: hysteria2, server: localhost, port: 443}]\nrules: ['MATCH,edge']\n";
-    let result = Config::parse_yaml(yaml);
-    assert_eq!(result.is_ok(), cfg!(feature = "outbound-hysteria2"));
-    if let Ok(config) = result {
+    let config = Config::parse_yaml(yaml).unwrap();
+    if cfg!(feature = "outbound-hysteria2") {
+        assert_eq!(config.proxies.len(), 1);
         assert_eq!(
             config.proxies[0].server_endpoint(),
             Some(("localhost", 443))
         );
         assert!(config.proxies[0].udp);
+        assert_eq!(
+            config.rules[0].action,
+            RuleAction::Route(RouteTargetId::Proxy(ProxyId::new(0).unwrap()))
+        );
+    } else {
+        assert!(config.proxies.is_empty());
+        assert_eq!(config.rules[0].action, RuleAction::Reject);
     }
 }
 
@@ -217,6 +224,12 @@ fn hysteria2_fields_are_strict_normalized_and_credentials_are_not_trimmed() {
         ("tls", json!(false)),
         ("network", json!("tcp")),
         ("client-fingerprint", json!("chrome")),
+    ] {
+        let mut raw = base.clone();
+        raw[field] = value;
+        assert_eq!(normalized(raw), defaults, "{field}");
+    }
+    for (field, value) in [
         ("certificate", json!("bad")),
         ("private-key", json!("bad")),
         ("obfs", json!("salamander")),

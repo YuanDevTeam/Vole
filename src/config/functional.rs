@@ -2,30 +2,26 @@
 use super::*;
 use std::sync::Arc;
 
-pub(super) fn validate_fields(mapping: &serde_yaml_ng::Mapping) -> Result<()> {
-    let Some(kind) = mapping.get("type").and_then(serde_yaml_ng::Value::as_str) else {
-        return Ok(());
+pub(super) fn retain_supported_fields(mapping: &mut serde_yaml_ng::Mapping) {
+    let options: &[&str] = match mapping.get("type").and_then(serde_yaml_ng::Value::as_str) {
+        Some("direct") => &[
+            "interface-name",
+            "routing-mark",
+            "ip-version",
+            "tfo",
+            "mptcp",
+        ],
+        Some("rematch") => &["target-rematch-name", "target-sub-rule"],
+        Some("dns" | "reject") => &[],
+        _ => return,
     };
-    if !matches!(kind, "direct" | "dns" | "reject" | "rematch") {
-        return Ok(());
-    }
-    for key in mapping.keys().filter_map(serde_yaml_ng::Value::as_str) {
-        let accepted = matches!(key, "name" | "type")
-            || (kind == "direct"
-                && matches!(
-                    key,
-                    "interface-name" | "routing-mark" | "ip-version" | "tfo" | "mptcp"
-                ))
-            || (kind == "rematch" && matches!(key, "target-rematch-name" | "target-sub-rule"));
-        if !accepted {
-            return invalid("unsupported functional outbound field");
-        }
-    }
-    Ok(())
+    mapping.retain(|key, _| {
+        key.as_str()
+            .is_some_and(|key| matches!(key, "name" | "type") || options.contains(&key))
+    });
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct RawFunctional {
     name: String,
 }
@@ -55,7 +51,6 @@ impl std::fmt::Debug for RematchConfig {
     }
 }
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct RawRematch {
     name: String,
     #[serde(rename = "target-rematch-name", default)]
@@ -121,10 +116,6 @@ mod tests {
             "target-rematch-name: null",
             "target-rematch-name: null, target-sub-rule: null",
             "target-sub-rule: 1",
-            "target-sub-rule: child, udp: true",
-            "target-sub-rule: child, dialer-proxy: DIRECT",
-            "target-sub-rule: child, smux: {enabled: false}",
-            "target-sub-rule: child, mptcp: true",
         ] {
             assert!(
                 Config::parse_yaml(
@@ -159,6 +150,7 @@ rules: ['REMATCH-NAME,blue/Green,DIRECT', 'MATCH,selected']
     }
 
     #[test]
+    #[cfg(feature = "outbound-socks5")]
     fn node_tfo_is_explicit_and_does_not_inherit_across_proxy_chain() {
         let config = Config::parse_yaml(
             br#"proxies:
@@ -174,6 +166,7 @@ rules: ['REMATCH-NAME,blue/Green,DIRECT', 'MATCH,selected']
     }
 
     #[test]
+    #[cfg(feature = "outbound-socks5")]
     fn node_mptcp_preserves_explicit_policy_across_proxy_chain() {
         let config = Config::parse_yaml(
             br#"proxies:
@@ -223,8 +216,11 @@ rules: ['DST-PORT,53,resolver', 'DOMAIN,blocked.test,blocked', 'MATCH,local']
     }
 
     #[test]
-    fn functional_schema_rejects_endpoint_and_unconsumed_options() {
-        for kind in ["direct", "dns", "reject"] {
+    fn functional_schema_ignores_endpoint_and_unconsumed_options() {
+        for kind in ["direct", "dns", "reject", "rematch, target-sub-rule: child"] {
+            let baseline =
+                Config::parse_yaml(format!("proxies: [{{name: edge, type: {kind}}}]").as_bytes())
+                    .unwrap();
             let mut fields = vec![
                 "server: example.test",
                 "port: 443",
@@ -243,8 +239,9 @@ rules: ['DST-PORT,53,resolver', 'DOMAIN,blocked.test,blocked', 'MATCH,local']
             }
             for field in fields {
                 let input = format!("proxies: [{{name: edge, type: {kind}, {field}}}]");
-                assert!(
-                    Config::parse_yaml(input.as_bytes()).is_err(),
+                assert_eq!(
+                    Config::parse_yaml(input.as_bytes()).unwrap().proxies,
+                    baseline.proxies,
                     "{kind}: {field}"
                 );
             }

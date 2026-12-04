@@ -1,8 +1,10 @@
 # Vole 配置的完整示例。
 #
-# 配置只接受本文列出的结构；未知或已移除的字段和自定义 tag 都会失败。支持 anchor、alias 和 YAML merge。
+# 本文列出 Vole 消费的主配置字段。校验和运行时忽略无法识别或已移除的字段，
+# 跳过不支持的代理协议，并从代理组中删除不存在的成员。有效成员保留原有顺序。
+# 支持 anchor、alias 和 YAML merge。有语法问题的 YAML、自定义 tag 和已支持字段的非法值仍会失败。
 # 原始配置上限 8 MiB，展开预算 32 MiB，嵌套最多 64 层；递归 alias 失败。
-# 顶层 port、socks-port、udp 和 listeners 都不接受；代理节点的 port / udp 仍有效。
+# 顶层 port、socks-port、udp 和 listeners 会忽略；代理节点的 port / udp 仍有效。
 #
 # 库宿主先通过 Invoke API 调用 initialize({dataDir})，再通过 configYaml 内联
 # 传入配置；CLI 使用 -f 指定文件，-d 指定数据目录，省略时读取数据目录下的 config.yaml。
@@ -143,7 +145,7 @@ secret: "vole-runtime-secret"
 # Linux 自建 auto-route 消费 inet6-address、route-address/route-exclude-address、
 # iproute2-table-index/iproute2-rule-index、strict-route、输入接口和 UID/端口排除。
 # 借用 fd、Apple/Android/Windows 仍由宿主应用这些网络设置；改动需要宿主重配/重连。
-# auto-redirect、stack、offload 等字段仍严格拒绝。
+# auto-redirect、stack、offload 等字段会忽略。
 # file-descriptor 为正数时优先借用当前进程已有 fd，借用失败时启动返回错误。
 # Linux / macOS 缺省或 0 时由 core 打开本机 TUN；Android / iOS / tvOS 要求宿主提供 fd。
 # Unix 借用 fd 必须已 nonblocking，核心仅复制并关闭副本；帧格式由平台固定处理。
@@ -159,7 +161,7 @@ secret: "vole-runtime-secret"
 # 精确 IP:port 匹配指定目标；any/未指定地址匹配任何地址族的 53 端口。
 # udp-timeout 单位秒，缺省或 0 为 300；控制源关联及各目的流的空闲失效。
 # Linux 专属 ICMP：真实 Echo 走共享 Dialer 的 DIRECT；真实 TUN 前缀、启用的 fake-IP 池或
-# disable-icmp-forwarding:true 使用本地合成，不代表真实 RTT。其他平台拒绝这两个字段。
+# disable-icmp-forwarding:true 使用本地合成，不代表真实 RTT。其他平台忽略这两个字段。
 # icmp-timeout 为非负 int64 秒，缺省/0 为 10；超出本机单调时钟范围明确拒绝。
 # 运行组须由安装器/宿主在出口 namespace 预先授权 ping_group_range；Core 不改 sysctl、不提权、无 IP raw fallback。
 # 最多两个物理 ping socket、64 个许可、入/出各 8 项，真实包限 min(mtu,2048)；Stop 清理全部所有者。
@@ -195,7 +197,8 @@ tun:
   udp-timeout: 300
 
 # TCP 嗅探用于 TUN 和 mixed；QUIC 多包嗅探用于 TUN UDP。
-# 省略或 enable: false 关闭；未列出协议时不嗅探。协议 ports 省略/为空表示全部端口。
+# 省略或 enable: false 关闭。只嗅探下列已配置的受支持协议，其他协议项会忽略。
+# 协议 ports 省略/为空表示全部端口。
 # HTTP/TLS 重叠端口共享有界预读，按 TLS、HTTP 顺序识别；每协议最多 64 个端口/区间。
 sniffer:
   enable: true
@@ -217,11 +220,12 @@ sniffer:
 
 # proxies 可省略或设为 []，允许仅使用 DIRECT、REJECT 或只包含内置动作的代理组。
 # VLESS/VMess uuid 支持标准、紧凑、花括号和 URN；其他字符串按 UUIDv5(nil, 原始UTF-8)映射。
-# 引用的节点和代理组必须存在。节点和代理组定义名共享同一大小写敏感的命名空间，
+# 节点和代理组定义名共享同一大小写敏感的命名空间，
 # 引用精确匹配且不做 Unicode normalization 或大小写折叠。名称必须为非空字符串；
 # DIRECT、REJECT、REJECT-DROP、COMPATIBLE、PASS、PASS-RULE 为保留定义名。
 # 路径与 URL 中的保留字符由调用方按相应协议编码，不限制节点本身的名称。
 # dialer-proxy 可指定 DIRECT、COMPATIBLE 或引用具体节点、策略组。全部上游和组成员（包括未选成员）须无环。
+# 如果节点的上游因协议不受支持而被删除，该节点也会删除。规则和 DNS 直接指向已删除的节点时拒绝该流量。
 # 代理数量和链深没有独立上限，仍受 YAML 大小与名称唯一约束。
 # 实际建立物理首跳时才通过节点 resolver 解析主端点和独立下载端点。
 # 未选节点的 DNS 失败不阻塞准备；DNS 关闭时才使用系统 resolver。
@@ -230,7 +234,7 @@ sniffer:
 #
 # VLESS 子集：
 # - type 固定 vless，network 默认 tcp，支持 tcp/ws/grpc/http/xhttp，tls 默认 false；
-#   http 使用 TCP 首包伪装。旧 network: h2 和 h2-opts 拒绝。
+#   http 使用 TCP 首包伪装。network: h2 不受支持，旧 h2-opts 字段会忽略。
 #   TCP 支持明文或 TLS 1.2/1.3；XHTTP H1/H2 支持明文、TLS1.3 或 REALITY。
 # - encryption 省略/空/none，或 mlkem768x25519plus.{native,xorpub,random}.{1rtt,0rtt}.<key>…；
 #   key/padding 链、上限和恢复规则见 vless.md；该层独立于外层 TLS/传输。
@@ -322,7 +326,7 @@ sniffer:
 # bbr/bbr_meta_v1/bbr_meta_v2 均映射到 quiche 原生 Bbr2Gcongestion，省略/未知使用 cubic。
 # H2 不消费 congestion-controller。
 proxies:
-  # 功能出站没有 server/port；不接受 udp、smux 或 dialer-proxy。
+  # 功能出站忽略 server、port、udp、smux 和 dialer-proxy。
   # direct 另接受 interface-name/routing-mark/ip-version/tfo/mptcp，域名使用 direct-nameserver。
   - {name: direct-local, type: direct}
   # dns 仅接受 name/type，复用当前会话解析器，可由普通规则接管任意端口的 TCP/UDP DNS。
@@ -740,8 +744,10 @@ proxies:
 # 反引号分隔的多表达式按匹配顺序排列。节点改名另支持 ${name} / $$ 等 .NET replacement。
 # 重复命名、显式数字组和递归/条件/平衡组不支持，不宣称完整.NET方言。
 # 复杂表达式有内部编译/执行预算；失败候选保留旧资源，不静默当不匹配。
-# 静态成员保留顺序与重复项。
-# 过滤后组成员为空时使用 empty-fallback（缺省 COMPATIBLE，即 DIRECT），可指定节点或内置目标。
+# 删除不存在的成员后，保留其他静态成员的顺序与重复项。
+# 组成员为空时优先使用显式指定且有效的 empty-fallback，可指定节点或内置目标。
+# 组因成员不存在、协议不支持或上游节点被删除而变空时，缺省使用 REJECT。
+# 动态来源原本为空或仅被筛选器筛空时，缺省为 COMPATIBLE（即 DIRECT）。
 # disable-udp 缺省 false；true 禁用该组的业务 UDP。规则模式跳过不支持 UDP 的目标，
 # 继续匹配后续规则；global 模式及显式 DNS 出口仍会拒绝。hidden/icon 为 Controller 元数据。
 # 节点与组的完整混合图必须无环。资源更新后保留仍存在的当前选择，否则使用默认/首成员。
@@ -795,7 +801,7 @@ proxy-groups:
 # proxy 指定当前运行配置中的出口；缺省按规则选路。不会等待新资源才能建立下载连接。
 # header 值为字符串数组；size-limit 单位字节，0 不设下载上限，解析仍有容量边界。
 # proxy provider 支持 {proxies: [...]} YAML、URI 列表及标准 Base64 编码的 URI 列表。
-# URI 转换后仍执行原名称过滤、override 与完整严格节点/依赖图校验。
+# URI 转换后仍执行原名称过滤与 override，并校验保留的节点和依赖图。
 # 支持当前协议范围内的 vless/vmess/trojan/ss/anytls/hy2/hysteria2/tuic/mierus，
 # 以及 socks/socks5/socks5h/http/https；SS 仍只允许 SS2022，TUIC 仅 v5。
 # URI HTTPS 节点保持默认验证证书，不复制参考转换器的隐式 skip-cert-verify。
@@ -807,9 +813,9 @@ proxy-groups:
 # 它只控制节点上游，资源下载仍使用独立的 proxy 字段。
 # override 支持 tfo、mptcp、udp、udp-over-tcp、up/down、dialer-proxy、ip-version、interface-name、routing-mark、skip-cert-verify、name-cert-verify、
 # additional-prefix/suffix、proxy-name: [{pattern: '表达式', target: '替换文本'}]、override-expr 字符串数组；
-# 协议专属覆盖只用于支持该字段的节点。未实现的覆盖字段严格拒绝。
+# 协议专属覆盖只用于支持该字段的节点。未实现的覆盖字段会忽略。
 # override-expr 为原生有限 yq 方言，校验时预编译：原名称过滤 → 结构化 override / 改名 / 前后缀
-# → 表达式按列表顺序执行 → 严格节点及引用图校验。每项须产出一个 mapping，失败保留旧资源。
+# → 表达式按列表顺序执行 → 校验保留的节点及引用图。每项须产出一个 mapping，失败保留旧资源。
 # 支持根/字段/引号字段、正负数组索引、[] 通配、select 目标、= / |= / += / -= / *=、del、
 # pipeline / 逗号流 / 数组收集 / mapping / 插值、标量、算术/比较/and/or/默认值 //。
 # 函数：length/keys/has/contains/select；reverse/sort/unique/flatten/any/all；

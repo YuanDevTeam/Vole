@@ -201,7 +201,7 @@ Core 不修改借用接口或将跨平台解析成功视为系统网络配置完
 
 Linux 的真实 Echo 在公共 TUN reader 进入 netstack 前分流，复用共享 Dialer 的受控物理出口，
 只走 DIRECT，不解释 TCP/UDP 代理图。`tun.icmp-timeout` 缺省或 0 为 10 秒；
-`disable-icmp-forwarding` 缺省 false。两个字段只在 Linux 配置中存在，其他平台拒绝未知字段并保留原本地合成行为。
+`disable-icmp-forwarding` 缺省 false。其他平台忽略这两个字段，继续在本地合成 Echo 回复。
 归一化后的 timeout 或 disable 变化由整个 TunConfig 的现有重连门禁处理。
 
 真实 TUN 地址前缀在启动时从实际接口及其 network namespace 读取；这些前缀、启用的 fake-IP 池

@@ -2493,28 +2493,26 @@ mod tests {
             let yaml = format!(
                 "mixed-port: 1080\nproxies:\n  - {{name: peer, type: {protocol}, server: 127.0.0.1, port: 443{fields}}}\nrules: ['MATCH,peer']\n"
             );
-            let result = match PreparedCore::prepare(
-                yaml.as_bytes(),
-                &FixedResolver,
-                ResourceLimits::default(),
-            )
-            .await
-            {
-                Ok(core) => core
-                    .build_proxy_graph(Dialer::default())
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                Err(error) => Err(error.to_string()),
-            };
-            if enabled {
-                assert!(result.is_ok(), "{protocol}: {result:?}");
+            let core =
+                PreparedCore::prepare(yaml.as_bytes(), &FixedResolver, ResourceLimits::default())
+                    .await
+                    .unwrap_or_else(|error| panic!("{protocol} configuration: {error}"));
+            let graph = core
+                .build_proxy_graph(Dialer::default())
+                .unwrap_or_else(|error| panic!("{protocol} graph: {error}"));
+            assert_eq!(graph.len(), usize::from(enabled), "{protocol}");
+            let action = if enabled {
+                crate::config::RuleAction::Route(crate::config::RouteTargetId::Proxy(
+                    ProxyId::new(0).unwrap(),
+                ))
             } else {
-                let error = result.unwrap_err();
-                assert!(
-                    error.contains("disabled") || error.contains("not enabled"),
-                    "{protocol}: {error}"
-                );
-            }
+                crate::config::RuleAction::Reject
+            };
+            assert_eq!(
+                core.rules.rule(0).map(|rule| rule.action),
+                Some(action),
+                "{protocol}"
+            );
         }
     }
 

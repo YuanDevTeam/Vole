@@ -16,7 +16,7 @@ impl std::fmt::Debug for HttpOutboundConfig {
     }
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub(super) struct RawHttp {
     name: String,
     server: String,

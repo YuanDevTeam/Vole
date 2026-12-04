@@ -20,7 +20,7 @@ impl GroupKind {
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub struct ProfileConfig {
     pub store_fake_ip: bool,
     pub store_selected: bool,
@@ -34,7 +34,7 @@ impl Default for ProfileConfig {
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub struct HealthCheckConfig {
     pub enable: bool,
     pub url: String,

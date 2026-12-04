@@ -10,7 +10,7 @@ pub struct DnsFallbackConfig {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub(super) struct RawFallbackFilter {
     geoip: bool,
     geoip_code: String,

@@ -78,8 +78,8 @@ VLESS/Vision/Encryption/JLS/ECH 见 [VLESS](vless.md)，XHTTP/sing-mux 见[专�
   字段及模板详见 [TLS 证书与指纹](tls-client-fingerprint.md)。
   SNI/servername 空串使用协议默认名称；pin/name-cert-verify 空串关闭对应覆盖。
   certificate/private-key 均省略或为空时不启用客户端身份；非空身份仍须成对且有效。
-- 未知字段、错型、非法枚举或不适用的传输选项在网络 IO 前拒绝；显式 null 通常也拒绝，
-  HTTP 出站已有的可选 TLS 字段保留 null 等同省略的行为。
+- 出站节点忽略其协议未识别的 YAML 字段。已支持字段的错型、非法枚举及不适用的传输组合在网络 IO 前拒绝。
+  显式 null 通常也拒绝，HTTP 出站已有的可选 TLS 字段保留 null 等同省略的行为。
   凭据、UUID、业务目标和完整请求不进入 Debug/错误；资源与 Stop 见[公共策略](runtime-resource-policy.md)。
 
 `experimental.quic-go-disable-gso` 缺省 false，`quic-go-disable-ecn` 缺省 true。
@@ -100,7 +100,7 @@ Apple 平台的 DIRECT QUIC 适配器可提交当前就绪的最多 4 个独立�
 
 VMess + TLS、Trojan、AnyTLS、TrustTunnel、VLESS 和 Hysteria2 支持 `ech-opts.enable/config/query-server-name`，
 静态优先和动态节点 DNS 来源、后端算法及失败边界见 [ECH](vless.md#ech)。
-TUIC 的固定参考未消费 ECH，因此不接受该字段。
+TUIC 忽略 `ech-opts`。
 
 ## 流式安全身份
 
@@ -125,7 +125,7 @@ mTLS 或 ECH，沿用 [REALITY](reality-wire-protocol.md) 的无回退身份与�
 具名 `direct`、`dns`、`reject` 只需 `name/type`，没有代理服务器端点，均提供 UDP。
 `direct` 另接受 `ip-version/interface-name/routing-mark/tfo/mptcp`，通过共享 Dialer 直连业务目标，
 域名使用当前会话的 `direct-nameserver` 角色，并保留其取消和地址族策略。
-`dns/reject` 不接受未被其实际消费的节点出口参数。
+`dns/reject` 忽略节点出口参数。
 
 `type: dns` 将普通规则选中的 TCP/UDP DNS 查询交给当前会话的共享解析器；目标端口不限于 53，
 不新增 DNS 监听端口或解析引擎。TCP 与 TUN DNS 接管共用有界的长度帧处理，支持连续查询及半关闭；
@@ -163,7 +163,7 @@ Stop 立即取消等待；UDP 逐包丢弃，沿用关联的正常空闲清理�
 `type: http` 提供 TCP CONNECT；`tls: true` 在代理链路使用共享 TLS 与证书策略。
 支持 `username/password`、`headers`、`sni`、`skip-cert-verify`、`name-cert-verify`、
 `fingerprint` 及成对的 `certificate/private-key`（PEM 或文件路径）。用户名和密码均非空时发送 Basic 认证。
-HTTP CONNECT 本身不提供 UDP，也不接受 `udp` 字段。公共 smux 可承载 UDP。
+HTTP CONNECT 只承载 TCP，并忽略节点的 `udp` 字段。公共 smux 可承载 UDP。
 握手沿用原期限，失败关闭，
 成功后保留响应头后的业务字节。启用此协议需要 `outbound-http` feature。
 
@@ -354,8 +354,8 @@ Controller 跟踪的同源、同具体节点和同代际的未改写 IP 目标�
 逐目标统计与关闭保持独立；目标退出使关联退役，新目标使用新关联，旧回复不能进入重建目标。
 上游为 select 组时，控制连接和后续 UDP 数据报使用同次建链快照。
 `tls: true` 使用共享 TLS、`skip-cert-verify`、`name-cert-verify`、`fingerprint` 和
-成对的 `certificate/private-key`（PEM 或文件路径）。TLS 名称固定使用 server；不接受 sni、alpn
-或 ClientHello 模板。TLS 保护 CONNECT / UDP ASSOCIATE 控制连接，普通 UDP relay
+成对的 `certificate/private-key`（PEM 或文件路径）。TLS 名称固定使用 server。节点忽略 `sni`、`alpn` 和 `client-fingerprint`。
+TLS 保护 CONNECT / UDP ASSOCIATE 控制连接，普通 UDP relay
 数据不经过 TLS；预算独立于 TUN MTU。TLS 关闭时不能配置证书字段。
 
 ## AnyTLS
@@ -507,7 +507,7 @@ gRPC 池与 legacy H2 driver 由节点拥有并同步退出，无全局会话额
 
 ## Hysteria2
 
-始终 QUIC/TLS 1.3，使用官方 rustls；不接受 tls/network/client-fingerprint/REALITY。
+始终使用官方 rustls 的 QUIC/TLS 1.3，忽略 `tls`、`network`、`client-fingerprint` 和 `reality-opts`。
 port 为 1–65535，仅提供 ports 时可省略；显式非法 port 仍拒绝。password 默认空、
 保留原值，须为最长 8192 字节的合法 HTTP 头值。SNI 默认 server；ALPN 省略/空为 h3。
 支持共享证书 pin/skip、独立 `name-cert-verify` 和成对内联 PEM 或文件路径 mTLS；
@@ -740,7 +740,8 @@ TCP 使用官方 `CryptoStream` 的加解密与记录分帧，Vole 构造目标�
   节点 `client-fingerprint` 作用于 JLS 握手；不增加标准证书策略或客户端证书字段。
 
 `client-fingerprint` 仅 ShadowTLS/JLS 插件消费，其余插件不接受该字段。
-插件参数只接受对应模式的字段；队列、窗口、连接池和配置范围均有界，取消/Stop 不等待远端回包。
+YAML 中的 `plugin-opts` 忽略所选插件未识别的字段。已支持的选项仍按配置模式校验。
+队列、窗口、连接池和配置范围均有界，取消/Stop 不等待远端回包。
 
 启用 `inbound-http` 时，三种 SS2022 cipher 的固定 `obfs` HTTP/TLS cover 可与完整静态物理路径一起提供同 origin 业务 HTTP 复用资格；实际代理端点须为字面 IP，未知路径、上游策略组、受约束或停止的依赖仍不参与。HTTP 实体完成后保留同一 SS／cover 流，不重发目标前导、首 cover 或重置 SS AEAD 状态；已关闭、EOF 或不完整的连接按原 HTTP 规则退役，失败请求不自动重放。simple-obfs TLS 仍只是报文外观，不提供标准 TLS 身份证明。
 
@@ -847,7 +848,7 @@ reserved 缺省为空（全零），否则接受三字节数组或解码后恰�
 WireGuard 消息头的保留字节，接收时清零后验证 Noise。MTU 省略/0 为 1408，范围
 1280–65503；外层实际双向 UDP 预算必须至少为 MTU+32，不足时关闭上游，不静默缩小。
 udp 缺省 false，只控制业务 UDP；外层始终需要双向数据报。persistent-keepalive 为
-uint16 秒，0 关闭定期保活。当前不接受 Amnezia、workers、ip-stack 或系统接口模式字段。
+uint16 秒，0 关闭定期保活。Amnezia、workers、ip-stack 或系统接口模式字段会被忽略。
 
 每节点、资源代际按需拥有一套 TCP 栈；每个实际使用的 peer 独立拥有 Noise、外层会话
 和驱动，未使用的 peer 不启动网络任务。内层 UDP 使用真实临时端口。外层经过共享

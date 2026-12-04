@@ -73,7 +73,7 @@ impl ShadowTlsConfig {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub(super) struct RawShadowTls {
     version: u8,
     host: String,
@@ -266,16 +266,16 @@ mod tests {
                 assert_eq!(ss.password, password);
                 assert!(!format!("{ss:?}").contains(&password));
                 assert!(!format!("{ss:?}").contains("fixture.invalid"));
-                for field in [
-                    "plugin: obfs",
-                    "tls: true",
-                    "sni: fixture.invalid",
-                    "username: secret",
-                    "alpn: [h2]",
-                ] {
-                    let invalid = yaml.replace("udp: true", &format!("udp: true, {field}"));
-                    assert!(Config::parse_yaml(invalid.as_bytes()).is_err());
-                }
+                let invalid = yaml.replace("udp: true", "udp: true, plugin: obfs");
+                assert!(Config::parse_yaml(invalid.as_bytes()).is_err());
+                let legacy = yaml.replace(
+                    "udp: true",
+                    "udp: true, tls: true, sni: fixture.invalid, username: user, alpn: [h2]",
+                );
+                assert_eq!(
+                    Config::parse_yaml(legacy.as_bytes()).unwrap().proxies.len(),
+                    1
+                );
             }
             let chain = format!("{}:{key}", STANDARD.encode(vec![9; cipher.key_len()]));
             let result = normalize(

@@ -21,8 +21,11 @@ impl Default for DnsConfig {
     fn default() -> Self {
         // Empty targets are sufficient for the built-in DIRECT upstreams.
         let raw: RawDnsConfig = serde_yaml_ng::from_str("{}").expect("DNS defaults");
-        raw.normalize(&RouteTargetsByName::new())
-            .expect("valid DNS defaults")
+        raw.normalize(RouteTargetLookup {
+            active: &RouteTargetsByName::new(),
+            omitted: &HashSet::new(),
+        })
+        .expect("valid DNS defaults")
     }
 }
 impl DnsConfig {
@@ -32,7 +35,7 @@ impl DnsConfig {
 }
 
 impl RawDnsConfig {
-    pub(super) fn normalize(self, targets: &RouteTargetsByName) -> Result<DnsConfig> {
+    pub(super) fn normalize(self, targets: RouteTargetLookup<'_>) -> Result<DnsConfig> {
         if self.prefer_h3 && !cfg!(feature = "dns-quic") {
             return invalid("DNS HTTP/3 support is disabled at build time");
         }
@@ -121,7 +124,7 @@ impl RawDnsConfig {
 
 pub(super) fn parse_dns_nameserver(
     input: &str,
-    targets: &RouteTargetsByName,
+    targets: RouteTargetLookup<'_>,
     default_route: DnsRoute,
 ) -> Result<DnsNameserver> {
     parse_dns_nameserver_with_route(input, Some(targets), default_route)
@@ -135,7 +138,7 @@ pub(super) fn parse_node_dns_nameserver(input: &str) -> Result<DnsNameserver> {
 
 fn parse_dns_nameserver_with_route(
     input: &str,
-    targets: Option<&RouteTargetsByName>,
+    targets: Option<RouteTargetLookup<'_>>,
     default_route: DnsRoute,
 ) -> Result<DnsNameserver> {
     let bad = || {
@@ -190,8 +193,9 @@ fn parse_dns_nameserver_with_route(
             "REJECT" => DnsRoute::Reject,
             "REJECT-DROP" => DnsRoute::RejectDrop,
             "RULES" => DnsRoute::Rules,
-            _ => match targets.get(&route_name).copied() {
+            _ => match targets.active.get(&route_name).copied() {
                 Some(id) => DnsRoute::Route(id),
+                None if targets.omitted.contains(&route_name) => DnsRoute::Reject,
                 None => {
                     options.interface = EgressOptions::normalize(route_name, 0)?.interface;
                     DnsRoute::Direct
@@ -401,6 +405,21 @@ fn valid_disabled_type(kind: u16) -> bool {
 mod upstream_options_tests {
     use super::*;
 
+    fn parse_dns_nameserver(
+        input: &str,
+        active: &RouteTargetsByName,
+        default_route: DnsRoute,
+    ) -> Result<DnsNameserver> {
+        super::parse_dns_nameserver(
+            input,
+            RouteTargetLookup {
+                active,
+                omitted: &HashSet::new(),
+            },
+            default_route,
+        )
+    }
+
     #[test]
     fn udp_reuse_requires_an_explicit_trusted_linux_endpoint() {
         let targets = RouteTargetsByName::new();
@@ -481,7 +500,10 @@ mod upstream_options_tests {
             DnsRoute::Direct,
         );
         let raw: RawDnsConfig = serde_yaml_ng::from_str("prefer-h3: true").unwrap();
-        let preferred = raw.normalize(&targets);
+        let preferred = raw.normalize(RouteTargetLookup {
+            active: &targets,
+            omitted: &HashSet::new(),
+        });
         if cfg!(feature = "dns-quic") {
             let quic = quic.unwrap();
             assert_eq!(quic.port, 853);

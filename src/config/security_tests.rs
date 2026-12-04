@@ -116,13 +116,12 @@ fn vless_websocket_and_both_upgrade_modes_do_not_admit_reality() {
 }
 
 #[test]
-fn incompatible_identities_and_unconsumed_fields_fail_before_io() {
+fn incompatible_identities_fail_before_io() {
     for protocol in ["vmess", "vless", "trojan", "anytls"] {
         for value in [
             json!({}),
             json!({"version":2,"password":"synthetic-cover-password"}),
             json!({"version":3,"password":""}),
-            json!({"version":3,"password":"synthetic-cover-password", "host":"unused.invalid"}),
             Value::Null,
         ] {
             let mut input = node(protocol);
@@ -130,6 +129,11 @@ fn incompatible_identities_and_unconsumed_fields_fail_before_io() {
             let error = parse(input).unwrap_err().to_string();
             assert!(!error.contains("synthetic-cover-password"));
         }
+        let mut compatible = node(protocol);
+        compatible["shadow-tls-opts"] = shadow();
+        let baseline = parse(compatible.clone()).unwrap();
+        compatible["shadow-tls-opts"]["host"] = json!("unused.invalid");
+        assert_eq!(parse(compatible).unwrap().proxies, baseline.proxies);
         let mut conflict = node(protocol);
         conflict["shadow-tls-opts"] = shadow();
         conflict["jls-opts"] = jls();

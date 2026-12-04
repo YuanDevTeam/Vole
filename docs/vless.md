@@ -5,9 +5,9 @@
 
 ## 配置与传输
 
-`type: vless`，`server`、非零 `port` 和字符串 `uuid` 必填。UUID 接受标准、紧凑、花括号或 URN 表示；其他字符串按 UUIDv5(nil, 原始 UTF-8) 映射，不 trim，与 VMess 共用转换。`udp` 默认 false；`network` 默认 `tcp`，`tls` 默认 false。`encryption` 省略、空或 `none` 关闭该层；其他值见下文。`flow` 省略、null 或空串时关闭，也接受 `xtls-rprx-vision`。其余不接受 null 的字段、未知字段、错型或不匹配的传输选项失败，不隐式迁移配置。
+`type: vless`，`server`、非零 `port` 和字符串 `uuid` 必填。UUID 接受标准、紧凑、花括号或 URN 表示；其他字符串按 UUIDv5(nil, 原始 UTF-8) 映射，不 trim，与 VMess 共用转换。`udp` 默认 false；`network` 默认 `tcp`，`tls` 默认 false。`encryption` 省略、空或 `none` 关闭该层；其他值见下文。`flow` 省略、null 或空串时关闭，也接受 `xtls-rprx-vision`。未知 YAML 字段会被忽略。已支持字段的错型、不允许的 null 和不匹配的传输选项仍使校验失败。
 
-- `tcp`、`ws`、`grpc` 和 `http`（首包伪装）可用明文或标准 TLS。TLS 支持 1.2/1.3，TCP 默认不发送 ALPN，WS 默认 `[http/1.1]`，gRPC 默认 `[h2]`。有序 ALPN 保留且必须包含传输要求值；标准 TLS 检查协商结果。`servername` 优先显式值、WS Host 去端口、server；不会改变拨号地址。TLS 关闭时禁止安全选项。VLESS 配置拒绝旧 `network: h2` 和 `h2-opts`。
+- `tcp`、`ws`、`grpc` 和 `http`（首包伪装）可用明文或标准 TLS。TLS 支持 1.2/1.3，TCP 默认不发送 ALPN，WS 默认 `[http/1.1]`，gRPC 默认 `[h2]`。有序 ALPN 保留且必须包含传输要求值；标准 TLS 检查协商结果。`servername` 优先显式值、WS Host 去端口、server；不会改变拨号地址。TLS 关闭时禁止安全选项。VLESS 拒绝旧的 `network: h2` 取值，并忽略已移除的 `h2-opts` 字段。
 - 标准 TLS 支持 `skip-cert-verify`、SHA-256 `fingerprint`、独立 `name-cert-verify`；沿用共享证书验证器的叶 pin / 非叶信任锚优先级。`certificate` / `private-key` 接受配对的内联 PEM 或文件路径，相对路径从数据目录解析，解析或密钥不匹配在网络 IO 前失败。REALITY 不能混用这些标准证书策略。
 - `client-fingerprint` 使用 [TLS 指纹](tls-client-fingerprint.md)的命名模板，适用于 TCP 上的标准 TLS/REALITY（含 Vision 和 XHTTP H1/H2），与证书 pin 独立；`none` / 空串关闭，H3 拒绝已启用的 profile。
 - WS 的 `max-early-data` 为正时启用 `Sec-WebSocket-Protocol` 早数据。`early-data-header-name` 可省略或指定同名头（大小写不敏感）。`path` 的 `?ed=N` 覆盖显式早数据设置，并从请求 URI 删除 `ed` 参数。归一化后启用早数据且头名为空或为自定义名称时拒绝配置。实际早数据按当前请求剩余的 16 KiB 头预算限制，不按配置上限预分配。`v2ray-http-upgrade` 开启升级后裸流；`v2ray-http-upgrade-fast-open` 必须与前者一起启用。fast-open 提前发协议首包但仍等待合法 101，拒绝不返回连接成功。
@@ -35,13 +35,13 @@
 ### 配置
 
 - 对象出现即启用，两项必须都是非空字符串，各 1–65,535 个 UTF-8 字节，不 trim。
-  主连接不接受空对象；未知字段、null、错型、缺项及超限在 IO 前拒绝。
+  未知字段会被忽略。主连接的空对象、null、凭据错型、缺项及超限在 IO 前拒绝。
 - 必须 `tls: true`。同一腿不能混用 REALITY、标准证书策略或客户端证书；
   ECH、其他安全封装、Vision 和 HTTP/3 也不属于此组合。
 - `servername`、有序 ALPN、传输必需 ALPN 与具备 TLS1.3 能力的命名模板
   `client-fingerprint` 沿用共享配置，不增加全局默认或别名。
-- `download-settings.jls-opts` 缺省继承整个身份；非空对象必须完整替换两项，
-  `{}` 清除，不能按叶继承另一个身份的密码。其他下载字段独立覆盖。
+- `download-settings.jls-opts` 缺省继承整个身份。未指定 username/password 的对象（如 `{}`）清除身份，
+  否则必须完整替换两项。其他下载字段独立覆盖。
 - 切换下载安全模式须显式清除旧身份及冲突证书策略；设置新对象不会自动删除旧对象。
   两腿仍必须汇入同一个原生 XHTTP handler 的会话表。
 
@@ -96,7 +96,7 @@ ech-opts:
   保留其原始编码；下载腿切换后端时按完整来源重新选择。未知版本或不兼容条目可跳过，
   无兼容条目、畸形长度、非法 public_name 或不支持的必需扩展失败，不能依赖 BoringSSL 静默忽略。
 - public_name 要求多标签 LDH 名称，每标签至多 63 字节。Rustls 和 Boring 均拒绝纯数字末段和形似十六进制 IP 的末段。
-- `{}` / `{enable: false}` 清除 ECH。null、未知字段、错型均拒绝；诊断不回显配置或查询名。
+- `{}` / `{enable: false}` 清除 ECH。未知字段会被忽略，null 与已支持字段的错型仍拒绝。诊断不回显配置或查询名。
 
 `xhttp-opts.download-settings.ech-opts` 缺省继承整个主腿对象；出现时整对象替换，
 不逐字段合并，替换密钥须同时写 `enable: true`。显式 `{}` 可仅清除下载腿 ECH。

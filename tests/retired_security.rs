@@ -27,36 +27,38 @@ fn retired_values() -> [Value; 4] {
 }
 
 #[test]
-fn restls_is_rejected_but_jls_remains_valid_on_the_primary_leg() {
-    parse(node()).expect("ordinary TLS remains valid");
-    let mut baseline = node();
-    baseline["jls-opts"] = json!({"username":"retained-user", "password":"retained-password"});
-    parse(baseline.clone()).expect("JLS remains supported");
-    for original in [node(), baseline] {
+fn restls_is_ignored_on_the_primary_leg() {
+    let mut jls = node();
+    jls["jls-opts"] = json!({"username":"retained-user", "password":"retained-password"});
+    for baseline in [node(), jls] {
+        let expected = parse(baseline.clone()).unwrap().proxies;
         for value in retired_values() {
-            let mut input = original.clone();
+            let mut input = baseline.clone();
             input["restls-opts"] = value;
-            let error = parse(input).expect_err("Restls must not be silently ignored");
-            assert!(!error.to_string().contains("retired-secret-marker"));
+            assert_eq!(parse(input.clone()).unwrap().proxies, expected);
+
+            input["skip-cert-verify"] = Value::Null;
+            assert!(parse(input).is_err());
         }
     }
 }
 
 #[test]
-fn restls_is_rejected_but_jls_remains_valid_on_the_download_leg() {
+fn restls_is_ignored_on_the_download_leg() {
     let mut ordinary = node();
     ordinary["network"] = json!("xhttp");
     ordinary["xhttp-opts"] = json!({"mode":"stream-up", "download-settings":{}});
-    parse(ordinary.clone()).expect("independent ordinary TLS remains valid");
     let mut jls = ordinary.clone();
     jls["jls-opts"] = json!({"username":"retained-user", "password":"retained-password"});
-    parse(jls.clone()).expect("inherited JLS remains supported");
     for baseline in [ordinary, jls] {
+        let expected = parse(baseline.clone()).unwrap().proxies;
         for value in retired_values() {
             let mut input = baseline.clone();
             input["xhttp-opts"]["download-settings"]["restls-opts"] = value;
-            let error = parse(input).expect_err("retired download option must be rejected");
-            assert!(!error.to_string().contains("retired-secret-marker"));
+            assert_eq!(parse(input.clone()).unwrap().proxies, expected);
+
+            input["xhttp-opts"]["download-settings"]["skip-cert-verify"] = Value::Null;
+            assert!(parse(input).is_err());
         }
     }
 }

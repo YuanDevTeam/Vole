@@ -135,7 +135,7 @@ fn shadowtls_preserves_policy_values_and_shared_profiles() {
 
 #[cfg(feature = "shadow-tls-v3")]
 #[test]
-fn shadowtls_rejects_invalid_types_bounds_unknown_fields_and_nulls_without_secrets() {
+fn shadowtls_rejects_invalid_types_bounds_and_nulls_without_secrets() {
     let assert_rejected = |n, case: &str| {
         let error = parse(n).expect_err(case).to_string();
         assert!(!error.contains("synthetic-private-marker"), "{error}");
@@ -198,8 +198,6 @@ fn shadowtls_rejects_invalid_types_bounds_unknown_fields_and_nulls_without_secre
             vec![json!("ff"), json!("z".repeat(64)), json!(true)],
         ),
         ("name-cert-verify", vec![json!("bad name"), json!(false)]),
-        ("strict-mode", vec![json!(true), json!(false)]),
-        ("unknown", vec![json!("synthetic-private-marker")]),
     ] {
         for value in values {
             let mut n = node();

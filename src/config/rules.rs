@@ -112,12 +112,19 @@ fn parse_in_users(payload: &str) -> Result<Vec<String>> {
 }
 
 pub(super) fn parse_rule(input: &str, targets: &RouteTargetsByName) -> Result<RuleSpec> {
-    parse(input, Some(targets), 0)
+    parse(
+        input,
+        Some(RouteTargetLookup {
+            active: targets,
+            omitted: &HashSet::new(),
+        }),
+        0,
+    )
 }
 
 pub(super) fn parse_program_rule(
     input: &str,
-    targets: &RouteTargetsByName,
+    targets: RouteTargetLookup<'_>,
     sub_rules: &HashMap<String, SubRuleId>,
 ) -> Result<RuleSpec> {
     let (kind, rest) = input
@@ -281,7 +288,7 @@ pub(super) fn parse_predicate(input: &str) -> Result<RuleSpec> {
     parse(input, None, 0)
 }
 
-fn parse(input: &str, targets: Option<&RouteTargetsByName>, depth: usize) -> Result<RuleSpec> {
+fn parse(input: &str, targets: Option<RouteTargetLookup<'_>>, depth: usize) -> Result<RuleSpec> {
     if depth > 32 {
         return invalid("logical rules exceed 32 nesting levels");
     }
