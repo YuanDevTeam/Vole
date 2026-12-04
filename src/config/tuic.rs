@@ -53,7 +53,7 @@ impl std::fmt::Debug for TuicOutboundConfig {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub(super) struct RawTuic {
     name: String,
     server: String,

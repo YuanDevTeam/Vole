@@ -147,7 +147,6 @@ pub(super) fn websocket_options(
     }
 }
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawWebSocket {
     #[serde(rename = "v2ray-http-upgrade", default)]
     http_upgrade: bool,
@@ -197,7 +196,6 @@ impl std::fmt::Debug for TrojanOutboundConfig {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct RawTrojan {
     name: String,
     server: String,

@@ -19,7 +19,7 @@ Linux 的 `tun.disable-icmp-forwarding` 缺省 false。合法 Echo Request 按�
 
 `tun.icmp-timeout` 单位为整数秒，缺省或 0 使用 10 秒，控制请求准入至物理答复匹配的期限。
 负值、超出有符号 64 位的整数及本机单调时钟无法表示的期限均拒绝，不复制 Duration 溢出。
-这两个字段仅 Linux 接受；其他平台将其视为未知字段，保持原本地合成行为。
+其他平台忽略这两个字段，继续在本地合成 Echo 回复。
 运行中改变归一化后的值须显式重连，沿用现有配置应用门禁，不增加独立控制 API。
 
 真实请求先经过 IP 长度、单播地址、IPv4 头及 ICMP 校验和验证；IPv6 校验包含实际地址的伪头。
@@ -152,7 +152,8 @@ dns:
 - 无 fragment 时默认 DIRECT；`respect-rules: true` 改为 RULES，要求非空 `proxy-server-nameserver`。
 - Fragment 使用 `#出口或接口&参数=值`；出口接受 `DIRECT`、`COMPATIBLE`、`REJECT`、`REJECT-DROP`、`RULES`、实际代理节点名或支持的代理组名。
   仅提供参数时沿用默认出口；整个 fragment 先百分号解码，再按 `&` 和首个 `=` 拆分，
-  同名参数和出口 token 以后项为准。节点/组名称优先，没有同名目标时作为物理接口名。
+  同名参数和出口 token 以后项为准。已保留的节点/组名称优先。若出口名称指向兼容性过滤时省略的节点，
+  且没有同名的有效目标，该出口按 `REJECT` 处理。其他无匹配目标的名称按物理接口名处理。
   指定接口直接连接该 DNS 上游，覆盖全局接口、沿用全局 mark；接口失效时失败，不回退。
   DoT/DoH/DoQ 的连接池身份包含接口，不能跨接口复用。未知键值参数拒绝。
   system/DHCP 来源始终使用物理出口，忽略出口 token；节点私有 DNS 也忽略出口 token。
@@ -275,7 +276,8 @@ Apple 使用宿主快照和 `IP_BOUND_IF`/`IPV6_BOUND_IF`；App 负责取得真�
 
 `fallback` 只作用于主 resolver 的 A/AAAA。先应用 nameserver-policy；命中的 policy
 独立查询自己的上游，不再进入 fallback。否则，`fallback-filter.domain` 的 Clash 通配
-命中时直接查询 fallback，不启动主组。GeoSite 分流使用 `nameserver-policy` 配置。
+命中时直接查询 fallback，不启动主组。旧的 `fallback-filter.geosite` 字段会被忽略。
+GeoSite 分流使用 `nameserver-policy` 配置。
 
 其余查询先取主组结果。主组失败、没有地址，或任一地址命中 `ipcidr` / GeoIP 条件时
 使用 fallback 的结果。`geoip` 默认 true、`geoip-code` 默认 CN：非本地且不属于该分类的

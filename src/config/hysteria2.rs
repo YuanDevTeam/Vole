@@ -55,7 +55,6 @@ impl std::fmt::Debug for Hysteria2OutboundConfig {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct RawHysteria2 {
     name: String,
     server: String,

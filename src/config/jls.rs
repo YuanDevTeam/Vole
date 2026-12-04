@@ -36,7 +36,6 @@ impl JlsConfig {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct RawJls {
     #[serde(default, deserialize_with = "deserialize_present_option")]
     username: Option<String>,
@@ -73,9 +72,8 @@ pub(super) fn deserialize<'de, D>(deserializer: D) -> std::result::Result<Option
 where
     D: Deserializer<'de>,
 {
-    // Serde's type/unknown-field errors can echo a supplied numeric secret or
-    // an entire malformed credential object. Keep the strict map decoder but
-    // do not expose its input-bearing error through Config or Invoke.
+    // Serde's type errors can echo a supplied numeric secret or an entire
+    // malformed credential object. Keep that input out of Config and Invoke errors.
     deserialize_present_map(deserializer)
         .map_err(|_| serde::de::Error::custom("invalid JLS credential object"))
 }

@@ -22,7 +22,7 @@ impl std::fmt::Debug for Hysteria2Realm {
     }
 }
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub(super) struct RawRealm {
     #[serde(default)]
     enable: bool,

@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use vole::config::Config;
+use vole::config::{Config, RuleAction};
 
 fn node() -> Value {
     json!({"name":"tuic","type":"tuic","server":"peer.invalid","port":443,
@@ -16,11 +16,12 @@ fn parse(node: Value) -> vole::Result<Config> {
 
 #[test]
 fn v5_identity_defaults_password_and_keeps_business_udp_enabled() {
+    let c = parse(node()).unwrap();
     if !cfg!(feature = "outbound-tuic") {
-        assert!(parse(node()).is_err());
+        assert!(c.proxies.is_empty());
+        assert_eq!(c.rules[0].action, RuleAction::Reject);
         return;
     }
-    let c = parse(node()).unwrap();
     assert!(c.proxies[0].udp);
     assert_eq!(c.proxies[0].server_endpoint(), Some(("peer.invalid", 443)));
     for enabled in [false, true] {
@@ -41,6 +42,7 @@ fn v5_identity_defaults_password_and_keeps_business_udp_enabled() {
     assert!(parse(n).is_err());
 }
 
+#[cfg(feature = "outbound-tuic")]
 #[test]
 fn malformed_tuic_values_do_not_leak_input_in_errors() {
     for field in ["uuid", "port", "alpn", "congestion-controller"] {
@@ -90,6 +92,11 @@ fn strict_v5_tls_and_identity_bounds_preserve_values() {
     assert_eq!(t.tls.alpn, [b"h3".to_vec()]);
     assert!(t.tls.tls13_only);
     assert_eq!(t.congestion, TuicCongestion::Cubic);
+    let mut compatible = node();
+    compatible["client-fingerprint"] = json!("none");
+    compatible["reduce-rtt"] = json!(true);
+    compatible["version"] = json!(4);
+    assert_eq!(extract(compatible), t);
     let mut n = node();
     n["sni"] = json!("");
     n["name-cert-verify"] = json!("");
@@ -147,9 +154,6 @@ fn strict_v5_tls_and_identity_bounds_preserve_values() {
         ("alpn", json!(vec!["x".repeat(255); 256])),
         ("congestion-controller", json!("reno")),
         ("fingerprint", json!("bad-pin")),
-        ("client-fingerprint", json!("none")),
-        ("reduce-rtt", json!(true)),
-        ("version", json!(4)),
         ("certificate", json!("unsupported")),
         ("private-key", json!("unsupported")),
     ] {

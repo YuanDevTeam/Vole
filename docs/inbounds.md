@@ -8,8 +8,8 @@ HTTP 与 SOCKS5 共用一个混合入口，并和 TUN 共用 Dispatcher、规则
 - `mixed-port` 省略或 0 关闭，启用时为 1–65535；关闭混合入口和 TUN 的配置仍可启动。
   同一 TCP 端口接入 HTTP 转发、CONNECT、Upgrade 和 SOCKS5 CONNECT、UDP ASSOCIATE。
   SOCKS5 UDP 随入口启用并绑定同地址、同端口，不提供独立入站 UDP 开关。
-- 顶层 `port`、`socks-port`、`udp` 和 `listeners` 均拒绝，不迁移或忽略旧字段。
-  代理节点的 `port` 和 `udp` 保留各自的出站含义，不控制混合入站。
+- 顶层 `port`、`socks-port`、`udp` 和 `listeners` 会被忽略。混合入站只读取 `mixed-port`。
+  代理节点的 `port` 和 `udp` 仍控制各自的出站行为。
 - 启用混合入口要求同时编译 `inbound-http` 与 `inbound-socks5`；缺少任一 feature
   均无法启动入口。两个协议模块仍可分别编译，但单独启用其 feature 不能提供混合入口。
 - `allow-lan: false` 绑定 IPv4 回环，true 绑定通配地址。`ipv6: true` 增加独立

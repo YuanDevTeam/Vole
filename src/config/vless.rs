@@ -15,7 +15,6 @@ pub(crate) fn vless_ws_early_data_header_supported(maximum: u16, header: Option<
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawVlessWs {
     #[serde(default, deserialize_with = "deserialize_present_option")]
     path: Option<String>,
@@ -35,7 +34,6 @@ struct RawVlessWs {
     fast_open: bool,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct RawVless {
     name: String,
     server: String,

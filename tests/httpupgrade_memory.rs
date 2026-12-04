@@ -23,24 +23,50 @@ async fn head(peer: &mut tokio::io::DuplexStream) -> Vec<u8> {
     head
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn httpupgrade_early_data_partial_writes_and_response_tail_keep_byte_order() {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     tokio::time::timeout(Duration::from_secs(5), async {
         for fast in [false, true] {
             for early in [0, 1, 2048] {
-                let options = WebSocketOptions::new("ws://cover.invalid/edge?q=1", Default::default(), (early > 0).then(|| WebSocketEarlyData::Header {name:"Sec-WebSocket-Protocol".parse().unwrap(),max_bytes:early})).unwrap().with_http_upgrade(fast).unwrap();
+                let headers = http::HeaderMap::from_iter([(
+                    http::header::HOST,
+                    "cover.invalid:443".parse().unwrap(),
+                )]);
+                let early_data = (early > 0).then(|| WebSocketEarlyData::Header {
+                    name: "Sec-WebSocket-Protocol".parse().unwrap(),
+                    max_bytes: early,
+                });
+                let options = WebSocketOptions::new(
+                    "ws://cover.invalid/edge?q=1",
+                    headers,
+                    early_data,
+                )
+                .unwrap()
+                .with_http_upgrade(fast)
+                .unwrap();
                 let prefix: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
                 let expected = prefix.clone();
                 let (io, mut peer) = tokio::io::duplex(17);
                 let remote = tokio::spawn(async move {
                     let request = String::from_utf8(head(&mut peer).await).unwrap();
-                    let ed = request.lines().find_map(|l| l.strip_prefix("sec-websocket-protocol: "));
+                    assert!(request.starts_with("GET /edge?q=1 HTTP/1.1\r\n"));
+                    let lowercase = request.to_ascii_lowercase();
+                    assert!(lowercase.contains("\r\nhost: cover.invalid:443\r\n"));
+                    assert!(!lowercase.contains("\r\nsec-websocket-key:"));
+                    let ed = request.lines().find_map(|line| {
+                        let (name, value) = line.split_once(": ")?;
+                        name.eq_ignore_ascii_case("sec-websocket-protocol").then_some(value)
+                    });
                     let mut received = ed.map(|s| URL_SAFE_NO_PAD.decode(s).unwrap()).unwrap_or_default();
                     assert_eq!(received.len(), early);
                     assert_eq!(&received, &expected[..early]);
                     let mut remainder = vec![0; expected.len() - early];
-                    if fast { peer.read_exact(&mut remainder).await.unwrap(); }
+                    if fast {
+                        peer.read_exact(&mut remainder).await.unwrap();
+                    } else {
+                        assert!(tokio::time::timeout(Duration::from_millis(1), peer.read_u8()).await.is_err());
+                    }
                     peer.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\n\r\ntail").await.unwrap();
                     if !fast { peer.read_exact(&mut remainder).await.unwrap(); }
                     received.extend(remainder);

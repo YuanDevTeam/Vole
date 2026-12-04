@@ -7,15 +7,17 @@ Vole Core 的性能优化综合评估**吞吐、CPU、内存和丢包率的实�
 TUIC v5 的 native／quic 服务端互通目标为官方 [Itsusinn/tuic](https://github.com/Itsusinn/tuic)。
 官方服务端未提供的 UoT v2 与服务端 mTLS 客户端证书认证使用 Mihomo 验证，分别保留对应对端的验收范围。
 
-实现策略、默认值、窗口、缓冲区、定时器和资源生命周期可按 Vole 的性能目标取舍；差异必须在对应契约中明确说明，并保持协议数据正确性、认证和安全边界。字段名称继续参考 Mihomo，当前接受的配置仍以 Vole 文档为准。
+实现策略、默认值、窗口、缓冲区、定时器和资源生命周期可按 Vole 的性能目标取舍。差异必须在对应契约中明确说明，并保持协议数据正确性、认证和安全边界。字段名称继续参考 Mihomo，Vole 消费的配置字段以自身文档为准。
 
 兼容验收以真实对端的握手、认证、数据传输和关闭验证为依据；内存与吞吐通过相同输入和目标负载的压力测试验证。逐字段对照用于确认支持范围和说明差异，不以字段行为相等作为验收门槛。性能对照客户端固定为 Vole 和 Mihomo；兼容问题独立记录，实际收发吞吐包含错误数据，CPU、内存和丢包率照常比较。逐指标判据与测量边界见[验收边界](acceptance.md#性能采纳标准)，服务端互通目标保持。
 
 ## 当前支持范围
 
 配置名称以 [Mihomo v1.19.32](https://github.com/MetaCubeX/mihomo/tree/88dcbf7f1614a67c3b36b848ee3592dfa92ada36) 为参考。
-Vole 接受的字段与限制以 [config.yaml](config.yaml) 为准；兼容配置子集不等于完整替代 Mihomo。
-未知字段和不支持的组合明确拒绝，不静默修改输入。已废弃的 dns.fallback-filter.geosite 不接受，使用 nameserver-policy 的 geosite 选择器。
+Vole 消费的字段与限制以 [config.yaml](config.yaml) 为准。
+校验和启动忽略主 YAML 中的未知或已移除字段，跳过不支持的代理协议，再删除不存在的代理组成员。
+保留对有效配置结构、已支持字段取值和剩余依赖图的校验。旧版 `dns.fallback-filter.geosite` 会被忽略，
+`nameserver-policy` 支持 geosite 选择器。
 
 | 范围 | 当前支持 |
 | --- | --- |
@@ -63,7 +65,7 @@ Vole 接受的字段与限制以 [config.yaml](config.yaml) 为准；兼容配�
   与 Mihomo 在读取响应头时更新的时点不同。数值仅接受有限且可表示的十进制数，
   不保留非有限/溢出浮点转换的参考行为。
 - URI 转换接受 SIP003 的 obfs、v2ray-plugin 参数，不把插件 URI 参数通透转为 YAML。空 host 沿严格插件的默认值，
-  WebSocket TLS 仅由明确的 `tls` 标记启用。转换仍受当前严格节点/版本范围限制；HTTPS URI 节点默认校验证书，不复制参考
+  WebSocket TLS 仅由明确的 `tls` 标记启用。URI 转换仍受支持的节点和协议版本范围限制；HTTPS URI 节点默认校验证书，不复制参考
   转换器的隐式跳过校验。Provider 缓存按精确 URL 与实际 header/UA 摘要隔离，
   GeoData 按精确 URL 摘要隔离；凭据不写入来源元数据或 Debug。
 - WireGuard 使用标准用户态单/多 peer、最长前缀选择、reserved（数组或 Base64）、节点远端 DNS 与按需端点更新；

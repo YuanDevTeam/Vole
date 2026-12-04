@@ -439,7 +439,7 @@ pub struct XHttpReuseConfig {
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub(super) struct RawReuseConfig {
     #[serde(default, deserialize_with = "super::deserialize_present_option")]
     max_concurrency: Option<String>,

@@ -17,7 +17,7 @@ fn parse(options: serde_json::Value, vision: bool) -> bool {
 }
 
 #[test]
-fn sing_mux_accepts_three_protocols_and_rejects_invalid_or_ignored_options() {
+fn sing_mux_accepts_three_protocols_and_validates_supported_options() {
     for protocol in ["", "h2mux", "smux", "yamux"] {
         for enabled in [false, true] {
             assert!(parse(
@@ -29,6 +29,7 @@ fn sing_mux_accepts_three_protocols_and_rejects_invalid_or_ignored_options() {
     }
     assert!(parse(json!({"enabled":true,"max-streams":3}), false));
     assert!(parse(json!({}), false));
+    assert!(parse(json!({"enabled":true,"brutal":true}), false));
     assert!(parse(
         json!({"enabled":true,"max-connections":2,"max-streams":3}),
         false
@@ -58,7 +59,7 @@ fn sing_mux_accepts_three_protocols_and_rejects_invalid_or_ignored_options() {
         json!({"protocol":"mux"}),
         json!({"padding":1}),
         json!({"only-tcp":null}),
-        json!({"enabled":true,"brutal":true}),
+        json!({"enabled":true,"brutal-opts":true}),
     ] {
         assert!(!parse(options, false));
     }

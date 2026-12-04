@@ -147,7 +147,7 @@ impl<'a> IdentityFiles<'a> {
         self.origins.push(NodeOrigins::default());
         let index = self.origins.len() - 1;
         let Some(map) = node.as_mapping_mut() else {
-            return Ok(()); // The strict node parser reports the invalid shape.
+            return Ok(()); // The node parser reports the invalid shape.
         };
         if map.get("type").and_then(Value::as_str) == Some("ss")
             && matches!(
@@ -183,11 +183,12 @@ impl<'a> IdentityFiles<'a> {
         {
             self.origins[index].realm = self.inline_pair(realm)?;
         }
-        if let Some(download) = map
-            .get_mut("xhttp-opts")
-            .and_then(Value::as_mapping_mut)
-            .and_then(|xhttp| xhttp.get_mut("download-settings"))
-            .and_then(Value::as_mapping_mut)
+        if map.get("type").and_then(Value::as_str) == Some("vless")
+            && let Some(download) = map
+                .get_mut("xhttp-opts")
+                .and_then(Value::as_mapping_mut)
+                .and_then(|xhttp| xhttp.get_mut("download-settings"))
+                .and_then(Value::as_mapping_mut)
         {
             self.origins[index].download_inherits =
                 !download.contains_key("certificate") && !download.contains_key("private-key");
@@ -201,7 +202,7 @@ impl<'a> IdentityFiles<'a> {
             map.get("certificate").and_then(Value::as_str),
             map.get("private-key").and_then(Value::as_str),
         ) else {
-            return Ok(None); // Pair presence and types remain strict-schema checks.
+            return Ok(None); // The owning protocol validates pair presence and types.
         };
         if certificate.is_empty() || private_key.is_empty() {
             return Ok(None);

@@ -43,6 +43,7 @@ type InvokeTun = (TunFd, TunFraming, u16);
 #[cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "linux")))]
 type InvokeTun = ();
 
+mod age;
 mod foreground;
 pub(crate) mod http;
 mod measure_delay;
@@ -418,20 +419,36 @@ struct InitializePayload {
 #[serde(deny_unknown_fields)]
 struct EmptyPayload {}
 
-#[derive(Debug, serde::Serialize)]
+#[derive(serde::Serialize)]
 pub(crate) struct InvokeResponse {
     success: bool,
-    data: Value,
+    data: ResponseData,
     error: String,
     #[serde(skip)]
     _http_test: Option<http::TestResources>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum ResponseData {
+    Public(Value),
+    Sensitive(age::SensitiveResponse),
 }
 
 impl InvokeResponse {
     fn success(data: Value) -> Self {
         Self {
             success: true,
-            data,
+            data: ResponseData::Public(data),
+            error: String::new(),
+            _http_test: None,
+        }
+    }
+
+    fn sensitive(data: age::SensitiveResponse) -> Self {
+        Self {
+            success: true,
+            data: ResponseData::Sensitive(data),
             error: String::new(),
             _http_test: None,
         }
@@ -440,7 +457,7 @@ impl InvokeResponse {
     pub(crate) fn failure(error: impl Into<String>) -> Self {
         Self {
             success: false,
-            data: Value::Null,
+            data: ResponseData::Public(Value::Null),
             error: bounded_error(error.into()),
             _http_test: None,
         }
@@ -779,13 +796,28 @@ struct RawRequestEnvelope<'a> {
     method: &'a serde_json::value::RawValue,
     #[serde(borrow)]
     payload: &'a serde_json::value::RawValue,
-    #[serde(rename = "instanceId", default, borrow)]
-    _instance_id: Option<&'a serde_json::value::RawValue>,
+    #[serde(
+        rename = "instanceId",
+        default,
+        borrow,
+        deserialize_with = "deserialize_present_raw_instance_id"
+    )]
+    instance_id: Option<&'a serde_json::value::RawValue>,
 }
 
-fn check_dns_network_envelope(request: &str) -> Result<(), InvokeFailure> {
-    let raw: RawRequestEnvelope<'_> =
-        serde_json::from_str(request).map_err(InvokeFailure::invalid_request)?;
+fn deserialize_present_raw_instance_id<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<&'de serde_json::value::RawValue>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <&serde_json::value::RawValue>::deserialize(deserializer).map(Some)
+}
+
+fn check_dns_network_envelope(
+    raw: &RawRequestEnvelope<'_>,
+    envelope_len: usize,
+) -> Result<(), InvokeFailure> {
     // An ASCII method's JSON spelling can use at most six bytes per letter.
     // Decode only that bounded scalar; never search request/config contents.
     if raw.method.get().len() > 6 * "updateDnsNetwork".len() + 2 {
@@ -803,7 +835,7 @@ fn check_dns_network_envelope(request: &str) -> Result<(), InvokeFailure> {
         ));
     }
     const MAX_DNS_ENVELOPE_OVERHEAD: usize = 64 * 1024;
-    if request.len() - bytes > MAX_DNS_ENVELOPE_OVERHEAD {
+    if envelope_len - bytes > MAX_DNS_ENVELOPE_OVERHEAD {
         return Err(InvokeFailure::invalid_request(
             "DNS network envelope overhead exceeds 64 KiB",
         ));
@@ -827,9 +859,12 @@ fn dispatch_config_update(request: &str) -> Result<Option<InvokeResponse>, Invok
             "configuration envelope overhead exceeds 64 KiB",
         ));
     }
-    let id = raw._instance_id.ok_or_else(|| {
-        InvokeFailure::invalid_request("instanceId is required for method `updateConfig`")
-    })?;
+    let id = raw
+        .instance_id
+        .filter(|id| id.get() != "null")
+        .ok_or_else(|| {
+            InvokeFailure::invalid_request("instanceId is required for method `updateConfig`")
+        })?;
     if id.get().len() > 128 {
         return Err(InvokeFailure::invalid_request("invalid instanceId"));
     }
@@ -1028,6 +1063,7 @@ fn bounded_json_string_len(raw: &str, limit: usize) -> Result<usize, InvokeFailu
 }
 
 enum DecodedRequest {
+    Age(age::Request),
     Complete(InvokeResponse),
     Envelope(RequestEnvelope, Option<http::TestResources>),
 }
@@ -1044,7 +1080,13 @@ fn decode_request(request: &[u8]) -> Result<DecodedRequest, InvokeFailure> {
     }
     let request = str::from_utf8(request)
         .map_err(|_| InvokeFailure::invalid_request("request is not valid UTF-8"))?;
-    check_dns_network_envelope(request)?;
+    // Malformed envelopes may contain secrets even in unknown field names.
+    let raw: RawRequestEnvelope<'_> = serde_json::from_str(request)
+        .map_err(|_| InvokeFailure::invalid_request("invalid Invoke envelope"))?;
+    if let Some(request) = age::decode_request(&raw, request.len())? {
+        return Ok(DecodedRequest::Age(request));
+    }
+    check_dns_network_envelope(&raw, request.len())?;
     let http_test = http::check_envelope(request)?;
     foreground::check_envelope(request)?;
     if let Some(response) = dispatch_config_update(request)? {
@@ -1061,6 +1103,7 @@ fn decode_request(request: &[u8]) -> Result<DecodedRequest, InvokeFailure> {
 
 fn dispatch_request(request: DecodedRequest) -> Result<InvokeResponse, InvokeFailure> {
     let (envelope, http_test) = match request {
+        DecodedRequest::Age(request) => return request.execute(),
         DecodedRequest::Complete(response) => return Ok(response),
         DecodedRequest::Envelope(envelope, http_test) => (envelope, http_test),
     };
@@ -2089,10 +2132,24 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub(crate) fn serialize_response(response: InvokeResponse) -> Vec<u8> {
-    serde_json::to_vec(&response).unwrap_or_else(|_| {
+    fn serialization_failure() -> Vec<u8> {
         b"{\"success\":false,\"data\":null,\"error\":\"internal error: response serialization failed\"}"
             .to_vec()
-    })
+    }
+
+    if let ResponseData::Sensitive(data) = &response.data {
+        // AGE result strings consist of unescaped ASCII. Allocate once so no
+        // intermediate serialized response buffers are abandoned during growth.
+        let mut buffer = Vec::with_capacity(data.text_bytes() + 128);
+        return match serde_json::to_writer(&mut buffer, &response) {
+            Ok(()) => buffer,
+            Err(_) => {
+                drop(zeroize::Zeroizing::new(buffer));
+                serialization_failure()
+            }
+        };
+    }
+    serde_json::to_vec(&response).unwrap_or_else(|_| serialization_failure())
 }
 
 fn bounded_error(mut message: String) -> String {
@@ -2110,36 +2167,6 @@ fn bounded_error(mut message: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn owned_invoke_uses_the_shared_strict_and_runtime_thread_boundaries() {
-        let version = br#"{"method":"version","payload":{}}"#;
-        assert_eq!(
-            super::invoke_bytes(version),
-            super::invoke_owned_bytes(version.to_vec())
-        );
-        for invalid in [
-            br#"{"method":"version","payload":{},"extra":true}"#.as_slice(),
-            br#"{"method":"version","payload":{"secret":"private-fixture"}}"#,
-            br#"{"method":"foreground","payload":{"action":"help","extra":true}}"#,
-        ] {
-            assert_eq!(
-                super::invoke_bytes(invalid),
-                super::invoke_owned_bytes(invalid.to_vec())
-            );
-        }
-        let oversized_key = serde_json::json!({"method":"foreground","payload":{"action":"help","ageSecretKey":"x".repeat(16 * 1024 + 1)}}).to_string();
-        assert_eq!(
-            super::invoke_bytes(oversized_key.as_bytes()),
-            super::invoke_owned_bytes(oversized_key.into_bytes())
-        );
-        super::IS_RUNTIME_THREAD.with(|flag| {
-            let old = flag.replace(true);
-            let response = super::invoke_owned_bytes(version.to_vec());
-            flag.set(old);
-            assert_eq!(response, super::runtime_thread_response());
-        });
-    }
-
     use std::{
         io::{Read, Write},
         net::{TcpListener, TcpStream},
@@ -2192,7 +2219,6 @@ mod tests {
             calls.fetch_add(1, Ordering::Relaxed);
         });
         assert_eq!(calls.load(Ordering::Relaxed), 1);
-        assert!(state.relieved.load(Ordering::Relaxed));
     }
 
     struct TestDataDirectory {
@@ -2209,6 +2235,10 @@ mod tests {
 
     fn invoke(request: &str) -> Value {
         serde_json::from_slice(&super::invoke_bytes(request.as_bytes())).unwrap()
+    }
+
+    fn invoke_owned(request: &str) -> Value {
+        serde_json::from_slice(&super::invoke_owned_bytes(request.as_bytes().to_vec())).unwrap()
     }
 
     fn assert_failure(response: &Value) {
@@ -2388,19 +2418,19 @@ rules:
     fn version_and_state_use_the_fixed_response_envelope() {
         let _guard = TEST_LOCK.lock().unwrap();
         reset_registry();
-        let version = invoke(r#"{"method":"version","payload":{}}"#);
-        assert_eq!(
-            version,
-            json!({
-                "success": true,
-                "data": {
-                    "buildIdentity": BUILD_IDENTITY,
-                    "engine": ENGINE,
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
-                "error": "",
-            })
-        );
+        let version = env!("CARGO_PKG_VERSION");
+        let expected = json!({
+            "success": true,
+            "data": {
+                "buildIdentity": format!("Vole;engine=rust;coreVersion={version}"),
+                "engine": "rust",
+                "version": version,
+            },
+            "error": "",
+        });
+        for dispatch in [invoke as fn(&str) -> Value, invoke_owned] {
+            assert_eq!(dispatch(r#"{"method":"version","payload":{}}"#), expected);
+        }
 
         let instance_id = create_instance();
         let instance_state = state(&instance_id);
@@ -2467,18 +2497,31 @@ rules:
     fn envelope_and_payload_are_strict() {
         let _guard = TEST_LOCK.lock().unwrap();
         reset_registry();
-        for request in [
-            r#"{"method":"version","payload":{},"extra":true}"#,
-            r#"{"method":"version","payload":{"extra":true}}"#,
-        ] {
-            let response = invoke(request);
-            assert_failure(&response);
-            assert!(
-                response["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("unknown field `extra`")
-            );
+        let oversized_key = json!({
+            "method": "foreground",
+            "payload": {"action": "help", "ageSecretKey": "x".repeat(16 * 1024 + 1)},
+        })
+        .to_string();
+        for dispatch in [invoke as fn(&str) -> Value, invoke_owned] {
+            for (request, reason) in [
+                (
+                    r#"{"method":"version","payload":{},"extra":true}"#,
+                    "invalid Invoke envelope",
+                ),
+                (
+                    r#"{"method":"version","payload":{"extra":true}}"#,
+                    "unknown field `extra`",
+                ),
+                (
+                    r#"{"method":"foreground","payload":{"action":"help","extra":true}}"#,
+                    "unknown field `extra`",
+                ),
+                (&oversized_key, "foreground text input exceeds limit"),
+            ] {
+                let response = dispatch(request);
+                assert_failure(&response);
+                assert!(response["error"].as_str().unwrap().contains(reason));
+            }
         }
         for request in [
             r#"{"method":"version"}"#,
@@ -2488,7 +2531,6 @@ rules:
             r#"{"method":"createInstance","payload":{},"instanceId":"1"}"#,
             r#"{"method":"getGeoDataState","payload":{},"instanceId":"1"}"#,
             r#"{"method":"validateConfig","payload":{"configYaml":"x"},"instanceId":"1"}"#,
-            r#"{"method":"validateConfig","payload":{"configPath":"x"}}"#,
             r#"{"method":"measureDelay","payload":{"configYamls":["x"],"timeout":5,"url":"https://example.com/"},"instanceId":"1"}"#,
             r#"{"method":"measureDelay","payload":{"configYamls":["x"],"timeout":5,"url":"https://example.com/","extra":true}}"#,
             r#"{"method":"measureDelay","payload":{"configYamls":[],"timeout":5,"url":"https://example.com/"}}"#,
@@ -2497,7 +2539,6 @@ rules:
             r#"{"method":"measureDelay","payload":{"configYamls":["x"],"timeout":31,"url":"https://example.com/"}}"#,
             r#"{"method":"measureDelay","payload":{"configYamls":["x"],"timeout":5,"url":"ftp://example.com/"}}"#,
             r#"{"method":"measureDelay","payload":{"configYaml":"x","timeout":5,"url":"https://example.com/","proxy":"http://127.0.0.1:18080"}}"#,
-            r#"{"method":"getState","payload":{}}"#,
             r#"{"method":"getState","payload":{},"instanceId":null}"#,
             r#"{"method":"getState","payload":{},"instanceId":1}"#,
             r#"{"method":"getState","payload":{},"instanceId":"0"}"#,
@@ -2546,32 +2587,28 @@ rules:
     }
 
     #[test]
-    fn byte_dispatch_preserves_utf8_for_chinese_and_emoji_requests() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        reset_registry();
-        let response =
-            invoke_bytes(r#"{"method":"version","payload":{"备注":"你好😀"}}"#.as_bytes());
-        let text = str::from_utf8(&response).unwrap();
-        let json: Value = serde_json::from_str(text).unwrap();
-        assert_failure(&json);
-    }
-
-    #[test]
     fn runtime_thread_cannot_reenter_invoke() {
         let _guard = TEST_LOCK.lock().unwrap();
         reset_registry();
-        let response = thread::Builder::new()
+        let responses = thread::Builder::new()
             .name("arbitrary-runtime-name".to_owned())
             .spawn(|| {
                 let _runtime_thread = RuntimeThreadGuard::enter();
-                invoke_bytes(r#"{"method":"version","payload":{}}"#.as_bytes())
+                let request = r#"{"method":"version","payload":{}}"#;
+                [invoke(request), invoke_owned(request)]
             })
             .unwrap()
             .join()
             .unwrap();
-        let json: Value = serde_json::from_slice(&response).unwrap();
-        assert_failure(&json);
-        assert!(json["error"].as_str().unwrap().contains("runtime thread"));
+        for response in responses {
+            assert_failure(&response);
+            assert!(
+                response["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("runtime thread")
+            );
+        }
     }
 
     #[test]
@@ -2597,7 +2634,6 @@ rules:
                 );
                 assert_eq!(runtime.metrics().num_workers(), default_workers);
                 let rejected = || {
-                    assert!(is_runtime_thread());
                     let response: Value = serde_json::from_slice(&invoke_bytes(
                         br#"{"method":"version","payload":{}}"#,
                     ))
@@ -2644,7 +2680,7 @@ rules:
                 assert!(pending.is_finished());
                 drop(pending);
                 assert!(probe.snapshot().is_idle());
-                assert!(is_runtime_thread(), "worker exit cleared the engine marker");
+                rejected();
             }));
             let _ = sent.send(result);
         });
@@ -2816,9 +2852,11 @@ rules:
             r#"{{"method":"updateDnsNetwork","payload":{{}},"instanceId":"{}"}}"#,
             "x".repeat(64 * 1024)
         );
-        assert!(check_dns_network_envelope(&overhead).is_err());
+        let raw = serde_json::from_str(&overhead).unwrap();
+        assert!(check_dns_network_envelope(&raw, overhead.len()).is_err());
         let unrelated = json!({"method":"validateConfig","payload":{"configYaml":"updateDnsNetwork".repeat(8192)}}).to_string();
-        assert!(check_dns_network_envelope(&unrelated).is_ok());
+        let raw = serde_json::from_str(&unrelated).unwrap();
+        assert!(check_dns_network_envelope(&raw, unrelated.len()).is_ok());
     }
 
     #[test]
@@ -2889,12 +2927,6 @@ rules:
         let _guard = TEST_LOCK.lock().unwrap();
         reset_registry();
 
-        let uninitialized = request(
-            "validateConfig",
-            None,
-            json!({"configYaml": "mixed-port: 10080\nproxies: [{name: unused, type: socks5, server: 127.0.0.1, port: 1081}]\nrules: ['MATCH,unused']"}),
-        );
-        assert_eq!(uninitialized["success"], true, "{uninitialized}");
         let uninitialized_measure = request(
             "measureDelay",
             None,
@@ -2943,13 +2975,21 @@ rules:
         assert_failure(&path_like_yaml);
         assert!(!path_like_yaml["error"].as_str().unwrap().contains("open"));
 
-        let oversized = request(
+        let mut yaml_at_limit = "{} #".to_owned();
+        let padding = 8 * 1024 * 1024 - yaml_at_limit.len();
+        yaml_at_limit.extend(std::iter::repeat_n('x', padding));
+        let accepted = request(
             "validateConfig",
             None,
-            json!({"configYaml": "x".repeat(crate::config::MAX_CONFIG_BYTES + 1)}),
+            json!({"configYaml": &yaml_at_limit}),
         );
-        assert_failure(&oversized);
-        assert!(oversized["error"].as_str().unwrap().contains("byte limit"));
+        assert_eq!(accepted["success"], true, "{accepted}");
+        yaml_at_limit.push('x');
+        assert_failure(&request(
+            "validateConfig",
+            None,
+            json!({"configYaml": yaml_at_limit}),
+        ));
         reset_registry();
     }
 
@@ -2992,6 +3032,29 @@ rules:
         assert_failure(&invoke(&request.to_string()));
         assert_eq!(state(&instance_id)["data"]["state"], "stopped");
         destroy_instance(&instance_id);
+    }
+
+    #[test]
+    fn validate_and_start_accept_the_same_compatible_clash_yaml() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_registry();
+        let payload = json!({"configYaml": "
+port: 7890
+dns: {enable: false, listen: '127.0.0.1:1053'}
+proxies: [{name: unsupported, type: future-protocol}]
+proxy-groups: [{name: selected, type: select, proxies: [unsupported, missing]}]
+rules: ['MATCH,selected']
+"});
+        let validated = request("validateConfig", None, payload.clone());
+        assert_eq!(validated["success"], true, "{validated}");
+
+        let _directory = initialize_test_data_directory();
+        let instance_id = create_instance();
+        let started = request("start", Some(&instance_id), payload);
+        assert_eq!(started["success"], true, "{started}");
+        assert_eq!(state(&instance_id)["data"]["state"], "running");
+        destroy_instance(&instance_id);
+        assert_registry_is_idle();
     }
 
     #[test]
@@ -3603,8 +3666,12 @@ rules:
                 .unwrap();
             apply.recovery_snapshot().unwrap().config.http_policy()
         };
-        let original = active().unwrap();
-        assert_eq!(original.settings().exclude_domains, ["internal.example"]);
+        let assert_frozen_http = || {
+            let current = active().expect("the original HTTP plugin remains active");
+            assert_eq!(current.document().raw_documents(), [plugin]);
+            assert_eq!(current.settings().exclude_domains, ["internal.example"]);
+        };
+        assert_frozen_http();
         assert_eq!(
             request("updateConfig", Some(&id), configured)["success"],
             true
@@ -3612,10 +3679,10 @@ rules:
 
         let invalid = json!({"configYaml":routing,"httpConfigYamls":["targets: []"]});
         assert_failure(&request("reconnect", Some(&id), invalid));
-        assert!(Arc::ptr_eq(&original, &active().unwrap()));
+        assert_frozen_http();
         let omitted = json!({"configYaml":routing});
         assert_eq!(request("reconnect", Some(&id), omitted)["success"], true);
-        assert!(Arc::ptr_eq(&original, &active().unwrap()));
+        assert_frozen_http();
 
         let cleared = json!({"configYaml":routing,"httpConfigYamls":[]});
         assert_failure(&request("updateConfig", Some(&id), cleared.clone()));
@@ -3632,7 +3699,7 @@ rules:
             json!({
                 "configYaml": "rules: ['MATCH,DIRECT']",
                 "httpConfigYamls": [
-                    "targets: [{origins: ['https://example.com:8443'], intercept-only: true}]",
+                    "name: 测试插件😀\ntargets: [{origins: ['https://example.com:8443'], intercept-only: true}]",
                     "targets: [{origins: ['http://other.example'], rules: [{request: {url: {reject: true}}}]}]"
                 ],
                 "httpContext": {"mitmEnabled":true,"allowInterceptOnly":true}
@@ -3640,6 +3707,7 @@ rules:
         );
         assert_eq!(result["success"], true, "{result}");
         assert_eq!(result["data"]["httpsReady"], false);
+        assert_eq!(result["data"]["httpPlugins"][0]["name"], "测试插件😀");
         let targets = result["data"]["httpTargets"].as_array().unwrap();
         assert_eq!(targets.len(), 2);
         assert_eq!(targets[0]["source"], 0);

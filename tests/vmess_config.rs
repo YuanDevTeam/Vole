@@ -130,6 +130,17 @@ fn vmess_transport_and_security_combinations_are_strict() {
     }
 }
 
+#[test]
+fn vmess_ignores_unknown_node_and_websocket_fields() {
+    let baseline = json!({"network":"ws","ws-opts":{"path":"/edge/"}});
+    let expected = Config::parse_yaml(&document(baseline.clone())).unwrap();
+    let mut compatible = baseline;
+    compatible["future"] = json!(true);
+    compatible["ws-opts"]["unknown"] = json!(1);
+    let parsed = Config::parse_yaml(&document(compatible)).unwrap();
+    assert_eq!(parsed.proxies, expected.proxies);
+}
+
 #[tokio::test]
 async fn vmess_field_boundaries_and_normalized_transport_values() {
     use vole::config::{ProxyProtocol, VmessTransport};
@@ -145,11 +156,9 @@ async fn vmess_field_boundaries_and_normalized_transport_values() {
         json!({"tls":true,"fingerprint":"secret-not-a-fingerprint"}),
         json!({"tls":true,"alpn":[""]}),
         json!({"network":"http","http-opts":{"path":["relative"]}}),
-        json!({"network":"ws","ws-opts":{"unknown":1}}),
         json!({"network":"grpc","grpc-opts":{"grpc-service-name":null}}),
         json!({"network":"h2","h2-opts":{"host":null}}),
         json!({"network":"http","http-opts":{"headers":{"X-Foo":["value\r\nInjected:1"]}}}),
-        json!({"future":true}),
     ] {
         let result = Config::parse_yaml(&document(fields.clone()));
         assert!(result.is_err(), "accepted {fields}");

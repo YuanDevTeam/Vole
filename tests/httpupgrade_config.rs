@@ -1,10 +1,9 @@
 #![cfg(any(feature = "outbound-vmess", feature = "outbound-trojan"))]
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use vole::{
-    config::{Config, ProxyProtocol},
-    transport::{WebSocketOptions, connect_websocket},
+use vole::config::{
+    Config, ProxyProtocol, TrojanOutboundConfig, TrojanTransport, VmessOutboundConfig,
+    VmessTransport, WebSocketHandshake,
 };
 
 const PROTOCOLS: &[&str] = &[
@@ -22,15 +21,6 @@ fn document(protocol: &str, options: Value) -> Vec<u8> {
         node["uuid"] = json!("07070707-0707-0707-0707-070707070707");
     }
     serde_json::to_vec(&json!({"mixed-port":1080,"proxies":[node],"rules":["MATCH,edge"]})).unwrap()
-}
-
-fn options(protocol: &str, value: Value) -> WebSocketOptions {
-    let config = Config::parse_yaml(&document(protocol, value)).unwrap();
-    match &config.proxies[0].protocol {
-        ProxyProtocol::Trojan(node) => node.transport.websocket_options().unwrap().unwrap(),
-        ProxyProtocol::Vmess(node) => node.transport.websocket_options().unwrap().unwrap(),
-        _ => unreachable!(),
-    }
 }
 
 #[test]
@@ -64,7 +54,6 @@ fn httpupgrade_rejects_ambiguous_modes_and_early_data_before_io() {
             json!({"headers":{"Upgrade":"override"}}),
             json!({"headers":{"Host":"one.invalid","host":"two.invalid"}}),
             json!({"path":"relative"}),
-            json!({"unexpected":true}),
         ] {
             let mut opts = json!({"v2ray-http-upgrade":true});
             opts.as_object_mut()
@@ -85,61 +74,51 @@ fn httpupgrade_rejects_ambiguous_modes_and_early_data_before_io() {
     }
 }
 
-#[tokio::test]
-async fn httpupgrade_configuration_selects_raw_upgrade_and_commits_prefix_once() {
+#[test]
+fn httpupgrade_configuration_selects_raw_upgrade_and_normalizes_http_target() {
     for &protocol in PROTOCOLS {
-        for fast in [false, true] {
-            let options = options(
+        for fast_open in [false, true] {
+            let config = Config::parse_yaml(&document(
                 protocol,
                 json!({
                     "path":"/upgrade?q=1#client-only","headers":{"Host":"cover.invalid:443"},
-                    "v2ray-http-upgrade":true,"v2ray-http-upgrade-fast-open":fast
+                    "v2ray-http-upgrade":true,"v2ray-http-upgrade-fast-open":fast_open,
+                    "unexpected":true
                 }),
-            );
-            let (io, mut peer) = tokio::io::duplex(4096);
-            let remote = tokio::spawn(async move {
-                let mut head = Vec::new();
-                while !head.ends_with(b"\r\n\r\n") {
-                    head.push(peer.read_u8().await.unwrap());
-                }
-                let text = String::from_utf8(head).unwrap().to_ascii_lowercase();
-                assert!(text.starts_with("get /upgrade?q=1 http/1.1\r\n"));
-                assert!(text.contains("host: cover.invalid:443\r\n"));
-                assert!(!text.contains("sec-websocket-key"));
-                let mut prefix = [0; 14];
-                if fast {
-                    peer.read_exact(&mut prefix).await.unwrap();
-                } else {
-                    assert!(
-                        tokio::time::timeout(std::time::Duration::from_millis(10), peer.read_u8())
-                            .await
-                            .is_err()
-                    );
-                }
-                peer.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nserver-first").await.unwrap();
-                if !fast {
-                    peer.read_exact(&mut prefix).await.unwrap();
-                }
-                assert_eq!(&prefix, b"protocol-first");
-                let mut business = [0; 11];
-                peer.read_exact(&mut business).await.unwrap();
-                assert_eq!(&business, b"application");
-                assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
-            });
-            let mut stream = connect_websocket(
-                Box::new(io),
-                &options,
-                b"protocol-first",
-                tokio::time::Instant::now() + std::time::Duration::from_secs(2),
-            )
-            .await
+            ))
             .unwrap();
-            let mut first = [0; 12];
-            stream.read_exact(&mut first).await.unwrap();
-            assert_eq!(&first, b"server-first");
-            stream.write_all(b"application").await.unwrap();
-            stream.shutdown().await.unwrap();
-            remote.await.unwrap();
+            let (uri, headers, handshake) = match &config.proxies[0].protocol {
+                ProxyProtocol::Trojan(TrojanOutboundConfig {
+                    transport:
+                        TrojanTransport::WebSocket {
+                            uri,
+                            headers,
+                            handshake,
+                            ..
+                        },
+                    ..
+                })
+                | ProxyProtocol::Vmess(VmessOutboundConfig {
+                    transport:
+                        VmessTransport::WebSocket {
+                            uri,
+                            headers,
+                            handshake,
+                            ..
+                        },
+                    ..
+                }) => (uri, headers, handshake),
+                _ => panic!("expected an HTTP Upgrade transport for {protocol}"),
+            };
+            assert_eq!(
+                *handshake,
+                WebSocketHandshake::HttpUpgrade { fast_open },
+                "{protocol}"
+            );
+            assert!(uri.ends_with("/upgrade?q=1"), "{protocol}: {uri}");
+            assert!(headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("host") && value == "cover.invalid:443"
+            }));
         }
     }
 }

@@ -195,7 +195,6 @@ impl<'a> Reader<'a> {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct RawEch {
     #[serde(default)]
     enable: bool,

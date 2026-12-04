@@ -69,7 +69,7 @@ impl std::fmt::Debug for WireGuardOutboundConfig {
     }
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 struct RawPeer {
     server: String,
     port: u16,
@@ -82,7 +82,7 @@ struct RawPeer {
     allowed_ips: Vec<String>,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub(super) struct RawWireGuard {
     name: String,
     #[serde(default)]

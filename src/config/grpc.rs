@@ -29,7 +29,6 @@ impl Default for GrpcOptions {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct RawGrpc {
     #[serde(rename = "grpc-service-name", default)]
     service: String,

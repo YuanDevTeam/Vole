@@ -52,7 +52,7 @@ impl Default for TrustTunnelPoolOptions {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub(super) struct RawTrustTunnel {
     name: String,
     server: String,
@@ -333,10 +333,12 @@ mod tests {
     }
 
     #[test]
-    fn removed_quic_tuning_fields_are_rejected_in_both_modes() {
+    fn removed_quic_tuning_fields_are_ignored_in_both_modes() {
         for quic in [false, true] {
+            let baseline = parse(&format!("    quic: {quic}\n")).unwrap();
             for field in ["cwnd: 16", "bbr-profile: standard"] {
-                assert!(parse(&format!("    quic: {quic}\n    {field}\n")).is_err());
+                let config = parse(&format!("    quic: {quic}\n    {field}\n")).unwrap();
+                assert_eq!(config.proxies, baseline.proxies);
             }
         }
     }

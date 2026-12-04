@@ -32,7 +32,7 @@ pub enum RuleFormat {
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub struct ProviderSpec {
     #[serde(skip)]
     pub(crate) age_identities: Option<crate::resource::age_provider::Identities>,
@@ -81,7 +81,28 @@ impl std::fmt::Debug for ProviderSpec {
     }
 }
 impl ProviderSpec {
-    fn validate(&self, is_rule: bool) -> Result<()> {
+    fn validate(&mut self, is_rule: bool) -> Result<()> {
+        self.overrides.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "ip-version"
+                    | "tfo"
+                    | "mptcp"
+                    | "interface-name"
+                    | "routing-mark"
+                    | "udp"
+                    | "udp-over-tcp"
+                    | "up"
+                    | "down"
+                    | "dialer-proxy"
+                    | "skip-cert-verify"
+                    | "name-cert-verify"
+                    | "additional-prefix"
+                    | "additional-suffix"
+                    | "proxy-name"
+                    | "override-expr"
+            )
+        });
         if is_rule != self.behavior.is_some() {
             return invalid(
                 "rule providers require behavior; proxy providers do not accept behavior",
@@ -102,15 +123,6 @@ impl ProviderSpec {
         }
         if !is_rule && self.format != RuleFormat::Yaml {
             return invalid("proxy providers use YAML");
-        }
-        if is_rule
-            && (!self.filter.is_empty()
-                || !self.exclude_filter.is_empty()
-                || !self.exclude_type.is_empty()
-                || !self.dialer_proxy.is_empty()
-                || !self.overrides.is_empty())
-        {
-            return invalid("rule providers do not accept proxy filters or overrides");
         }
         if !self.dialer_proxy.is_empty() {
             validate_route_target_name(&self.dialer_proxy, "provider dialer-proxy")?;
@@ -134,34 +146,7 @@ impl ProviderSpec {
             _ => {}
         }
         self.health_check.validate()?;
-        if is_rule && self.health_check != HealthCheckConfig::default() {
-            return invalid("rule providers do not support health-check");
-        }
         Filter::new(&self.filter, &self.exclude_filter, &self.exclude_type)?;
-        for key in self.overrides.keys() {
-            if ![
-                "ip-version",
-                "tfo",
-                "mptcp",
-                "interface-name",
-                "routing-mark",
-                "udp",
-                "udp-over-tcp",
-                "up",
-                "down",
-                "dialer-proxy",
-                "skip-cert-verify",
-                "name-cert-verify",
-                "additional-prefix",
-                "additional-suffix",
-                "proxy-name",
-                "override-expr",
-            ]
-            .contains(&key.as_str())
-            {
-                return invalid(format!("unsupported provider override `{key}`"));
-            }
-        }
         validate_overrides(&self.overrides)?;
         // Validate request metadata even when the initial content comes from cache.
         crate::resource::http::validate_options(&crate::resource::http::HttpOptions {
@@ -323,6 +308,18 @@ impl ProviderTemplate {
                         .map(crate::resource::age_provider::Identities::from_value)
                         .transpose()?
                         .flatten();
+                    if is_rule && let Some(fields) = spec.as_mapping_mut() {
+                        for field in [
+                            "dialer-proxy",
+                            "exclude-filter",
+                            "exclude-type",
+                            "filter",
+                            "health-check",
+                            "override",
+                        ] {
+                            fields.remove(field);
+                        }
+                    }
                     let mut spec: ProviderSpec = serde_yaml_ng::from_value(spec)
                         .map_err(|error| VoleError::InvalidConfig(error.to_string()))?;
                     spec.age_identities = identities;
@@ -450,8 +447,21 @@ impl ProviderTemplate {
             .transpose()
             .map_err(|error| VoleError::InvalidConfig(error.to_string()))?
             .unwrap_or_default();
-        let static_names = proxies.iter().map(node_name).collect::<Result<Vec<_>>>()?;
-        let mut providers = HashMap::new();
+        let mut omitted_nodes = OmittedNodeNames::new();
+        // As with expanded YAML, bound output that can grow far beyond the input.
+        let mut omitted_name_budget = MAX_CONFIG_BYTES * 4;
+        let mut static_omissions = Vec::new();
+        proxies.retain(|node| {
+            if !unsupported_node(node) {
+                return true;
+            }
+            let omitted = OmittedMember::from_node(node, &omitted_nodes);
+            omitted.record_name(&mut omitted_nodes);
+            static_omissions.push(omitted);
+            false
+        });
+        let static_count = proxies.len();
+        let mut provider_ranges = Vec::with_capacity(self.proxies.len());
         for (name, spec) in &self.proxies {
             let fallback = self.bundled(spec)?;
             let ProviderContent::Proxies(nodes) =
@@ -460,8 +470,44 @@ impl ProviderTemplate {
                 return invalid("provider content kind mismatch");
             };
             let filter = Filter::new(&spec.filter, &spec.exclude_filter, &spec.exclude_type)?;
-            let nodes = filter.select(nodes.clone(), &mut budget)?;
-            let mut names = Vec::new();
+            let mut omissions = Vec::new();
+            let mut candidates = Vec::with_capacity(nodes.len());
+            for node in nodes {
+                budget.check()?;
+                if unsupported_node(node)
+                    && (spec.compiled_override_exprs.is_empty()
+                        || node_name_if_present(node).is_none())
+                {
+                    let name = node_name_if_present(node);
+                    let kind = node_kind(node);
+                    let selected = filter.matches_omission(name, kind, &mut budget)?;
+                    // References and group filters use the name after provider overrides.
+                    let name = name
+                        .map(|name| {
+                            override_node_name(
+                                name.to_owned(),
+                                &spec.overrides,
+                                &mut budget,
+                                Some(&mut omitted_name_budget),
+                            )
+                        })
+                        .transpose()?
+                        .as_deref()
+                        .map(|name| shared_omitted_name(&omitted_nodes, name));
+                    let omitted = OmittedMember {
+                        name,
+                        kind: kind.to_owned(),
+                    };
+                    omitted.record_name(&mut omitted_nodes);
+                    if selected {
+                        omissions.push(omitted);
+                    }
+                    continue;
+                }
+                candidates.push(node.clone());
+            }
+            let nodes = filter.select(candidates, &mut budget)?;
+            let start = proxies.len();
             for mut node in nodes {
                 if !spec.dialer_proxy.is_empty() {
                     node.as_mapping_mut()
@@ -474,10 +520,56 @@ impl ProviderTemplate {
                 for expression in spec.compiled_override_exprs.iter() {
                     expression.apply(&mut node, &mut expression_budget)?;
                 }
-                names.push(node_name(&node)?);
-                proxies.push(node);
+                if unsupported_node(&node) {
+                    let omitted = OmittedMember::from_node(&node, &omitted_nodes);
+                    omitted.record_name(&mut omitted_nodes);
+                    omissions.push(omitted);
+                } else {
+                    proxies.push(node);
+                }
             }
-            providers.insert(name.clone(), names);
+            provider_ranges.push((name, start..proxies.len(), omissions));
+        }
+        let mut group_names: HashSet<String> = base
+            .get("proxy-groups")
+            .and_then(Value::as_sequence)
+            .into_iter()
+            .flatten()
+            .filter_map(|group| group.get("name").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect();
+        // Normalization generates GLOBAL in every mode unless it is declared.
+        group_names.insert("GLOBAL".to_owned());
+        let omitted_indexes =
+            omit_dialer_dependents(&proxies, &group_names, &mut omitted_nodes, &budget)?;
+        let names = |range: std::ops::Range<usize>, omissions: &mut Vec<OmittedMember>| {
+            let mut names = Vec::new();
+            for index in range {
+                let node = &proxies[index];
+                if omitted_indexes.contains(&index) {
+                    omissions.push(OmittedMember::from_node(node, &omitted_nodes));
+                } else {
+                    names.push(node_name(node)?);
+                }
+            }
+            Ok::<_, VoleError>(names)
+        };
+        let static_names = names(0..static_count, &mut static_omissions)?;
+        let mut providers = HashMap::with_capacity(provider_ranges.len());
+        let mut provider_omissions = HashMap::new();
+        for (name, range, mut omissions) in provider_ranges {
+            providers.insert(name.clone(), names(range, &mut omissions)?);
+            if !omissions.is_empty() {
+                provider_omissions.insert(name.as_str(), omissions);
+            }
+        }
+        if !omitted_indexes.is_empty() {
+            let mut index = 0;
+            proxies.retain(|_| {
+                let keep = !omitted_indexes.contains(&index);
+                index += 1;
+                keep
+            });
         }
         let types = proxies
             .iter()
@@ -504,6 +596,7 @@ impl ProviderTemplate {
                 let all = take_or(map, "include-all", false)?;
                 let all_proxies = take_or(map, "include-all-proxies", false)? || all;
                 let all_providers = take_or(map, "include-all-providers", false)? || all;
+                let explicit_fallback = map.contains_key("empty-fallback");
                 let fallback: String = take_or(map, "empty-fallback", "COMPATIBLE".to_owned())?;
                 let filter = Filter::new(
                     &take_or(map, "filter", String::new())?,
@@ -530,6 +623,7 @@ impl ProviderTemplate {
                     return invalid("proxy group requires proxies or use");
                 }
                 let mut names = declared;
+                let mut missing_member = false;
                 if all_proxies {
                     for name in &static_names {
                         if filter.includes(name, &mut budget)? {
@@ -552,17 +646,53 @@ impl ProviderTemplate {
                 names.extend(dynamic_names);
                 let mut selected = Vec::with_capacity(names.len());
                 for name in names {
-                    if !filter.excludes(
-                        &name,
-                        types.get(&name).map(String::as_str).unwrap_or("Selector"),
-                        &mut budget,
-                    )? {
+                    validate_route_target_name(&name, "proxy group member")?;
+                    let kind = types.get(&name).map(String::as_str);
+                    if kind.is_none()
+                        && !is_builtin_group_member(&name)
+                        && !group_names.contains(&name)
+                    {
+                        missing_member = true;
+                        continue;
+                    }
+                    if !filter.excludes(&name, kind.unwrap_or("Selector"), &mut budget)? {
                         selected.push(name);
                     }
                 }
                 let mut names = selected;
+                // An empty fallback cannot itself be a group, avoiding hidden dependency cycles.
+                let valid_fallback = matches!(
+                    fallback.as_str(),
+                    "COMPATIBLE" | "DIRECT" | "REJECT" | "REJECT-DROP"
+                ) || types.contains_key(&fallback);
+                if !valid_fallback && group_names.contains(&fallback) {
+                    return invalid("empty-fallback must be a proxy node or built-in target");
+                }
                 if names.is_empty() {
-                    names.push(fallback.clone());
+                    if valid_fallback && !explicit_fallback && !missing_member {
+                        let omitted_static = all_proxies.then_some(&static_omissions);
+                        let omitted_provided = used
+                            .iter()
+                            .filter_map(|provider| provider_omissions.get(provider.as_str()))
+                            .flatten();
+                        for omitted in omitted_static.into_iter().flatten().chain(omitted_provided)
+                        {
+                            if filter.matches_omission(
+                                omitted.name.as_deref(),
+                                &omitted.kind,
+                                &mut budget,
+                            )? {
+                                missing_member = true;
+                                break;
+                            }
+                        }
+                    }
+                    if valid_fallback && (explicit_fallback || !missing_member) {
+                        names.push(fallback);
+                    } else {
+                        // A removed route must not turn a proxy group into a direct route.
+                        names.push("REJECT".to_owned());
+                    }
                 }
                 if let Some(default) = map.get("default-selected").and_then(Value::as_str)
                     && dynamic
@@ -574,15 +704,6 @@ impl ProviderTemplate {
                     "proxies".into(),
                     serde_yaml_ng::to_value(names).expect("string sequence"),
                 );
-                // An empty fallback cannot itself be a group, avoiding hidden dependency cycles.
-                if fallback != "COMPATIBLE"
-                    && fallback != "DIRECT"
-                    && fallback != "REJECT"
-                    && fallback != "REJECT-DROP"
-                    && !types.contains_key(&fallback)
-                {
-                    return invalid("empty-fallback must be a proxy node or built-in target");
-                }
             }
         }
         let mut identities =
@@ -599,7 +720,7 @@ impl ProviderTemplate {
                 VoleError::InvalidConfig(error.to_string())
             }
         })?;
-        let mut config = raw.normalize().map_err(|error| {
+        let mut config = raw.normalize(&omitted_nodes).map_err(|error| {
             if has_expressions {
                 VoleError::InvalidConfig("invalid provider override candidate graph".into())
             } else {
@@ -724,12 +845,111 @@ fn take_or<T: serde::de::DeserializeOwned>(map: &mut Mapping, key: &str, default
         .unwrap_or(Ok(default))
 }
 fn node_name(value: &Value) -> Result<String> {
+    node_name_if_present(value)
+        .map(str::to_owned)
+        .ok_or_else(|| VoleError::InvalidConfig("provider node requires name".into()))
+}
+
+fn node_name_if_present(value: &Value) -> Option<&str> {
     value
         .get("name")
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| VoleError::InvalidConfig("provider node requires name".into()))
+}
+
+fn is_builtin_group_member(name: &str) -> bool {
+    matches!(
+        name,
+        "DIRECT" | "COMPATIBLE" | "REJECT" | "REJECT-DROP" | "PASS" | "PASS-RULE"
+    )
+}
+
+fn unsupported_node(node: &Value) -> bool {
+    node.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| !super::outbound_type_supported(kind))
+}
+
+fn node_kind(node: &Value) -> &str {
+    node.get("type").and_then(Value::as_str).unwrap_or_default()
+}
+
+fn shared_omitted_name(omitted_nodes: &OmittedNodeNames, name: &str) -> Arc<str> {
+    omitted_nodes
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| Arc::from(name))
+}
+
+struct OmittedMember {
+    name: Option<Arc<str>>,
+    kind: String,
+}
+
+impl OmittedMember {
+    fn from_node(node: &Value, omitted_nodes: &OmittedNodeNames) -> Self {
+        Self {
+            name: node_name_if_present(node).map(|name| shared_omitted_name(omitted_nodes, name)),
+            kind: node_kind(node).to_owned(),
+        }
+    }
+
+    fn record_name(&self, omitted_nodes: &mut OmittedNodeNames) {
+        if let Some(name) = &self.name {
+            omitted_nodes.insert(Arc::clone(name));
+        }
+    }
+}
+
+fn omit_dialer_dependents(
+    proxies: &[Value],
+    group_names: &HashSet<String>,
+    omitted: &mut OmittedNodeNames,
+    budget: &Budget<'_>,
+) -> Result<HashSet<usize>> {
+    let mut omitted_indexes = HashSet::new();
+    if omitted.is_empty() {
+        return Ok(omitted_indexes);
+    }
+    let mut remaining_names = HashMap::<&str, usize>::new();
+    let mut dependents = HashMap::<&str, Vec<usize>>::new();
+    for (index, node) in proxies.iter().enumerate() {
+        budget.check()?;
+        if let Some(name) = node_name_if_present(node) {
+            *remaining_names.entry(name).or_default() += 1;
+        }
+        let kind = node.get("type").and_then(Value::as_str);
+        if kind.is_some_and(|kind| !matches!(kind, "direct" | "dns" | "reject" | "rematch"))
+            && let Some(dialer) = node.get("dialer-proxy").and_then(Value::as_str)
+            && !dialer.is_empty()
+        {
+            dependents.entry(dialer).or_default().push(index);
+        }
+    }
+    let can_be_omitted = |name: &str| !is_builtin_group_member(name) && !group_names.contains(name);
+    omitted.retain(|name| can_be_omitted(name) && !remaining_names.contains_key(name.as_ref()));
+    let mut pending: Vec<_> = omitted.iter().cloned().collect();
+    while let Some(omitted_dialer) = pending.pop() {
+        budget.check()?;
+        for index in dependents
+            .remove(omitted_dialer.as_ref())
+            .into_iter()
+            .flatten()
+        {
+            omitted_indexes.insert(index);
+            if let Some(name) = node_name_if_present(&proxies[index]) {
+                let remaining = remaining_names.get_mut(name).expect("counted proxy name");
+                *remaining -= 1;
+                if *remaining == 0 && can_be_omitted(name) {
+                    let name: Arc<str> = Arc::from(name);
+                    if omitted.insert(Arc::clone(&name)) {
+                        pending.push(name);
+                    }
+                }
+            }
+        }
+    }
+    Ok(omitted_indexes)
 }
 
 struct Filter {
@@ -769,16 +989,30 @@ impl Filter {
     fn includes(&self, name: &str, budget: &mut Budget<'_>) -> Result<bool> {
         Ok(self.match_index(name, budget)?.is_some())
     }
+    fn matches_omission(
+        &self,
+        name: Option<&str>,
+        kind: &str,
+        budget: &mut Budget<'_>,
+    ) -> Result<bool> {
+        budget.check()?;
+        match name.filter(|name| !name.is_empty()) {
+            Some(name) => Ok(self.includes(name, budget)? && !self.excludes(name, kind, budget)?),
+            None => Ok(self.include.is_empty() && !self.excludes_type(kind)),
+        }
+    }
     fn excludes(&self, name: &str, kind: &str, budget: &mut Budget<'_>) -> Result<bool> {
         for regex in &self.exclude {
             if regex.is_match(name, budget)? {
                 return Ok(true);
             }
         }
-        Ok(self
-            .types
+        Ok(self.excludes_type(kind))
+    }
+    fn excludes_type(&self, kind: &str) -> bool {
+        self.types
             .iter()
-            .any(|ty| ty.eq_ignore_ascii_case(protocol_type(kind))))
+            .any(|ty| ty.eq_ignore_ascii_case(protocol_type(kind)))
     }
     fn sort_matches(&self, names: &mut Vec<String>, budget: &mut Budget<'_>) -> Result<()> {
         if self.include.len() > 1 {
@@ -824,7 +1058,6 @@ fn protocol_type(kind: &str) -> &str {
     }
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Replacement {
     pattern: String,
     target: String,
@@ -862,11 +1095,10 @@ fn apply_overrides(
     overrides: &BTreeMap<String, Value>,
     budget: &mut Budget<'_>,
 ) -> Result<()> {
-    let original_name = node_name(node)?;
+    let name = override_node_name(node_name(node)?, overrides, budget, None)?;
     let map = node
         .as_mapping_mut()
         .ok_or_else(|| VoleError::InvalidConfig("provider node must be a mapping".into()))?;
-    let mut name = original_name;
     for (key, value) in overrides {
         if [
             "additional-prefix",
@@ -902,6 +1134,16 @@ fn apply_overrides(
             map.insert(Value::String(key.clone()), value.clone());
         }
     }
+    map.insert("name".into(), name.into());
+    Ok(())
+}
+
+fn override_node_name(
+    mut name: String,
+    overrides: &BTreeMap<String, Value>,
+    budget: &mut Budget<'_>,
+    output_budget: Option<&mut usize>,
+) -> Result<String> {
     if let Some(replacements) = overrides.get("proxy-name") {
         let replacements: Vec<Replacement> = serde_yaml_ng::from_value(replacements.clone())
             .map_err(|error| VoleError::InvalidConfig(error.to_string()))?;
@@ -920,17 +1162,23 @@ fn apply_overrides(
             })
             .unwrap_or(Ok(""))
     };
-    map.insert(
-        "name".into(),
-        format!(
-            "{}{}{}",
-            text("additional-prefix")?,
-            name,
-            text("additional-suffix")?
-        )
-        .into(),
-    );
-    Ok(())
+    let prefix = text("additional-prefix")?;
+    let suffix = text("additional-suffix")?;
+    if let Some(remaining) = output_budget
+        && (!prefix.is_empty() || !suffix.is_empty() || overrides.contains_key("proxy-name"))
+    {
+        *remaining = remaining
+            .checked_sub(prefix.len() + name.len() + suffix.len())
+            .ok_or_else(|| {
+                VoleError::InvalidConfig(
+                    "omitted provider names exceed the configuration memory limit".into(),
+                )
+            })?;
+    }
+    if prefix.is_empty() && suffix.is_empty() {
+        return Ok(name);
+    }
+    Ok(format!("{prefix}{name}{suffix}"))
 }
 
 #[cfg(test)]
@@ -1008,11 +1256,7 @@ proxy-groups: [{name: choice, type: select, use: [nodes]}]
                 .is_err()
         );
 
-        for expression in [
-            ".port = .password",
-            ".dialer-proxy = .name",
-            ".type = .password",
-        ] {
+        for expression in [".port = .password", ".dialer-proxy = .name"] {
             let source = format!(
                 "proxy-providers:\n  nodes:\n    type: inline\n    override:\n      override-expr: ['{expression}']\n    payload: [{{name: original, type: socks5, server: 192.0.2.1, port: 1080, username: account, password: private-node-value}}]\n"
             );
@@ -1023,6 +1267,272 @@ proxy-groups: [{name: choice, type: select, use: [nodes]}]
             assert!(!error.contains(expression));
         }
         assert!(Config::parse_yaml(b"proxy-providers: {nodes: {type: inline, payload: [], override: {override-expr: ['.port = (']}}}").is_err());
+    }
+
+    #[test]
+    fn rule_providers_ignore_proxy_only_settings() {
+        let config = Config::parse_yaml(
+            br#"
+rule-providers:
+  domains:
+    type: inline
+    behavior: domain
+    payload: [example.org]
+    proxy: DIRECT
+    size-limit: 1234
+    dialer-proxy: [unused]
+    exclude-filter: [unused]
+    exclude-type: [unused]
+    filter: '['
+    health-check: [unused]
+    override: {override-expr: ['.port = (']}
+rules: ['RULE-SET,domains,REJECT']
+"#,
+        )
+        .unwrap();
+        let template = config.providers.as_ref().unwrap();
+        let (_, spec) = &template.rules[0];
+        assert_eq!(spec.behavior, Some(RuleBehavior::Domain));
+        assert_eq!(spec.proxy, "DIRECT");
+        assert_eq!(spec.size_limit, 1234);
+        assert_eq!(spec.health_check, HealthCheckConfig::default());
+        assert!(spec.compiled_override_exprs.is_empty());
+    }
+
+    #[test]
+    fn materialization_prunes_unsupported_nodes_from_groups_and_providers() {
+        let config = Config::parse_yaml(
+            br#"
+proxies:
+  - {name: usable, type: direct}
+  - {name: unavailable, type: future-protocol}
+dns: {nameserver: ['1.1.1.1#unavailable', '1.1.1.1#from-discarded']}
+rules: ['DOMAIN,unavailable.example,unavailable', 'DOMAIN,provider.example,from-discarded', 'MATCH,mixed']
+proxy-providers:
+  nodes:
+    type: inline
+    ignored-provider-field: [anything]
+    override:
+      ignored-override: {arbitrary: true}
+      additional-prefix: 'from-'
+      proxy-name: [{pattern: '^incompatible$', target: discarded}]
+    payload:
+      - {name: provider-node, type: direct}
+      - {name: incompatible, type: future-protocol, port: [ignored]}
+      - {type: future-protocol}
+  rewritten:
+    type: inline
+    override: {override-expr: ['.name = "transformed" | .type = "future-protocol"']}
+    payload: [{name: overridden, type: direct}]
+  recovered:
+    type: inline
+    override: {override-expr: ['.type = "direct"']}
+    payload: [{name: restored, type: future-protocol}, {type: future-protocol}]
+proxy-groups:
+  - {name: mixed, type: select, proxies: [unavailable, usable, missing, PASS, nested], use: [nodes], default-selected: unavailable}
+  - {name: nested, type: select, proxies: [unavailable]}
+  - {name: explicit, type: select, proxies: [unavailable], empty-fallback: DIRECT}
+  - {name: dynamic, type: select, use: [rewritten], filter: '^transformed$'}
+  - {name: filtered, type: select, proxies: [from-discarded], exclude-filter: from-}
+  - {name: dynamic-filtered, type: select, use: [rewritten], exclude-type: Future-Protocol}
+  - {name: dynamic-original, type: select, use: [rewritten], filter: '^overridden$'}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config
+                .proxies
+                .iter()
+                .map(|node| node.tag.as_str())
+                .collect::<Vec<_>>(),
+            ["usable", "from-provider-node", "restored"]
+        );
+        let members = |index: usize| {
+            config.proxy_groups[index]
+                .members
+                .iter()
+                .map(|member| member.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            members(0),
+            ["usable", "PASS", "nested", "from-provider-node"]
+        );
+        assert_eq!(config.proxy_groups[0].initial_member, 0);
+        assert_eq!(config.rules[0].action, super::super::RuleAction::Reject);
+        assert_eq!(config.rules[1].action, super::super::RuleAction::Reject);
+        assert_eq!(
+            config.dns.nameservers[0].route,
+            super::super::DnsRoute::Reject
+        );
+        assert_eq!(
+            config.dns.nameservers[1].route,
+            super::super::DnsRoute::Reject
+        );
+        assert_eq!(members(1), ["REJECT"]);
+        assert_eq!(members(2), ["DIRECT"]);
+        assert_eq!(members(3), ["REJECT"]);
+        assert_eq!(members(4), ["REJECT"]);
+        assert_eq!(members(5), ["COMPATIBLE"]);
+        assert_eq!(members(6), ["COMPATIBLE"]);
+        assert_eq!(config.provider_members["nodes"], ["from-provider-node"]);
+        assert!(config.provider_members["rewritten"].is_empty());
+        assert_eq!(config.provider_members["recovered"], ["restored"]);
+
+        let updated = config
+            .providers
+            .as_ref()
+            .unwrap()
+            .materialize(&ProviderContents::from([(
+                ProviderTemplate::key(false, "nodes"),
+                ProviderContent::Proxies(vec![
+                    serde_yaml_ng::from_str("{name: incompatible, type: future-protocol}").unwrap(),
+                ]),
+            )]))
+            .unwrap();
+        assert!(updated.provider_members["nodes"].is_empty());
+        assert_eq!(updated.proxy_groups[0].members.len(), 3);
+    }
+
+    #[test]
+    fn omitted_provider_names_respect_expansion_budget() {
+        let prefix = "x".repeat(256 * 1024);
+        let nodes = (0..129)
+            .map(|index| format!("      - {{name: node-{index}, type: future-protocol}}\n"))
+            .collect::<String>();
+        let yaml = format!(
+            "proxy-providers:\n  nodes:\n    type: inline\n    override:\n      additional-prefix: '{prefix}'\n    payload:\n{nodes}"
+        );
+        let error = Config::parse_yaml(yaml.as_bytes()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("omitted provider names exceed the configuration memory limit")
+        );
+    }
+
+    #[test]
+    fn dynamic_groups_distinguish_unsupported_updates_from_empty_sources() {
+        let config = Config::parse_yaml(
+            br#"
+proxy-providers:
+  live:
+    type: file
+    path: nodes.yaml
+    filter: '^live-'
+    exclude-filter: '^live-provider-excluded$'
+    exclude-type: ignored-protocol
+    override: {additional-prefix: from-}
+  empty: {type: inline, payload: []}
+proxy-groups:
+  - {name: selected, type: select, use: [live], filter: '^from-live-node$'}
+  - {name: explicit, type: select, use: [live], empty-fallback: DIRECT}
+  - {name: unrelated, type: select, use: [empty]}
+  - {name: all, type: select, include-all-providers: true}
+  - {name: original, type: select, use: [live], filter: '^live-node$'}
+  - {name: excluded-name, type: select, use: [live], exclude-filter: '^from-live-node$'}
+  - {name: excluded-type, type: select, include-all-providers: true, exclude-type: Future-Protocol}
+"#,
+        )
+        .unwrap();
+        let group_members = |config: &Config| {
+            config
+                .proxy_groups
+                .iter()
+                .filter(|group| group.name != "GLOBAL")
+                .map(|group| group.members[0].name.clone())
+                .collect::<Vec<_>>()
+        };
+        let empty_groups = [
+            "COMPATIBLE",
+            "DIRECT",
+            "COMPATIBLE",
+            "COMPATIBLE",
+            "COMPATIBLE",
+            "COMPATIBLE",
+            "COMPATIBLE",
+        ];
+        assert_eq!(group_members(&config), empty_groups);
+        let template = config.providers.as_ref().unwrap();
+        let update = |source: &str| {
+            template
+                .materialize(&ProviderContents::from([(
+                    ProviderTemplate::key(false, "live"),
+                    ProviderContent::Proxies(serde_yaml_ng::from_str(source).unwrap()),
+                )]))
+                .unwrap()
+        };
+        assert_eq!(
+            group_members(&update("[{name: live-node, type: direct}]")),
+            [
+                "from-live-node",
+                "from-live-node",
+                "COMPATIBLE",
+                "from-live-node",
+                "COMPATIBLE",
+                "COMPATIBLE",
+                "from-live-node",
+            ]
+        );
+        assert_eq!(
+            group_members(&update("[{name: live-node, type: future-protocol}]")),
+            [
+                "REJECT",
+                "DIRECT",
+                "COMPATIBLE",
+                "REJECT",
+                "COMPATIBLE",
+                "COMPATIBLE",
+                "COMPATIBLE",
+            ]
+        );
+        for source in [
+            "[]",
+            "[{name: other, type: future-protocol}]",
+            "[{name: live-provider-excluded, type: future-protocol}]",
+            "[{name: live-node, type: ignored-protocol}]",
+        ] {
+            assert_eq!(group_members(&update(source)), empty_groups, "{source}");
+        }
+    }
+
+    #[cfg(feature = "outbound-socks5")]
+    #[test]
+    fn unsupported_dialers_remove_dependents_instead_of_disabling_upstream() {
+        let yaml = br#"
+proxies:
+  - {name: unavailable, type: future-protocol}
+  - {name: middle, type: socks5, server: 192.0.2.1, port: 1080, dialer-proxy: unavailable}
+  - {name: safe, type: socks5, server: 192.0.2.2, port: 1080, dialer-proxy: DIRECT}
+proxy-providers:
+  nodes:
+    type: inline
+    payload:
+      - {name: leaf, type: socks5, server: 192.0.2.3, port: 1080, dialer-proxy: middle}
+proxy-groups:
+  - {name: only-leaf, type: select, proxies: [leaf], empty-fallback: unavailable}
+  - {name: provider-leaf, type: select, use: [nodes]}
+  - {name: static-middle, type: select, include-all-proxies: true, filter: '^middle$'}
+  - {name: provider-excluded, type: select, use: [nodes], exclude-type: Socks5}
+  - {name: static-excluded, type: select, include-all-proxies: true, filter: '^middle$', exclude-filter: '^middle$'}
+  - {name: static-unmatched, type: select, include-all-proxies: true, filter: '^other$'}
+  - {name: static-type-excluded, type: select, include-all-proxies: true, exclude-type: 'Socks5|Future-Protocol'}
+"#;
+        let config = Config::parse_yaml(yaml).unwrap();
+        assert_eq!(config.proxies.len(), 1);
+        assert_eq!(config.proxies[0].tag, "safe");
+        assert!(config.provider_members["nodes"].is_empty());
+        assert_eq!(config.proxy_groups[0].members[0].name, "REJECT");
+        assert_eq!(config.proxy_groups[1].members[0].name, "REJECT");
+        assert_eq!(config.proxy_groups[2].members[0].name, "REJECT");
+        for group in &config.proxy_groups[3..7] {
+            assert_eq!(group.members[0].name, "COMPATIBLE", "{}", group.name);
+        }
+
+        let unrelated = String::from_utf8(yaml.to_vec())
+            .unwrap()
+            .replace("dialer-proxy: DIRECT", "dialer-proxy: never-declared");
+        assert!(Config::parse_yaml(unrelated.as_bytes()).is_err());
     }
 
     #[cfg(feature = "outbound-vless")]
@@ -1137,58 +1647,33 @@ proxy-groups:
     }
 
     #[test]
-    fn provider_tfo_override_preserves_false_and_materializes_exact_node_policy() {
-        for enabled in [false, true] {
+    fn provider_socket_overrides_replace_tcp_fast_open_and_mptcp_flags() {
+        for (tfo, mptcp) in [(false, true), (true, false)] {
             let yaml = format!(
                 r#"proxy-providers:
   nodes:
     type: inline
-    override: {{tfo: {enabled}}}
+    override: {{tfo: {tfo}, mptcp: {mptcp}}}
     payload:
-      - {{name: local, type: direct, tfo: true}}
-      - {{name: remote, type: socks5, server: 192.0.2.1, port: 1080}}
+      - {{name: explicit, type: direct, tfo: true, mptcp: true}}
+      - {{name: default, type: direct}}
 "#,
             );
             let config = Config::parse_yaml(yaml.as_bytes()).unwrap();
-            assert!(config.proxies.iter().all(|node| node.tfo == enabled));
-            let fresh = config
-                .providers
-                .as_ref()
-                .unwrap()
-                .materialize(&ProviderContents::new())
-                .unwrap();
-            assert_eq!(config.proxies, fresh.proxies);
+            assert_eq!(config.proxies.len(), 2);
+            for node in &config.proxies {
+                assert_eq!(node.tfo, tfo, "{}", node.tag);
+                assert_eq!(node.mptcp, mptcp, "{}", node.tag);
+            }
         }
-    }
-
-    #[test]
-    fn provider_mptcp_override_survives_rematerialization_with_explicit_false() {
-        for enabled in [false, true] {
+        for (field, value) in [("tfo", "'true'"), ("mptcp", "null"), ("mptcp", "1")] {
             let yaml = format!(
-                r#"proxy-providers:
-  nodes:
-    type: inline
-    override: {{mptcp: {enabled}}}
-    payload:
-      - {{name: local, type: direct, mptcp: true}}
-      - {{name: remote, type: socks5, server: 192.0.2.1, port: 1080}}
-"#,
+                "proxy-providers: {{nodes: {{type: inline, override: {{{field}: {value}}}, payload: []}}}}"
             );
-            let config = Config::parse_yaml(yaml.as_bytes()).unwrap();
-            assert!(config.proxies.iter().all(|node| node.mptcp == enabled));
-            let fresh = config
-                .providers
-                .as_ref()
-                .unwrap()
-                .materialize(&ProviderContents::new())
-                .unwrap();
-            assert_eq!(config.proxies, fresh.proxies);
-        }
-        for value in ["null", "'true'", "1"] {
-            let yaml = format!(
-                "proxy-providers: {{nodes: {{type: inline, override: {{mptcp: {value}}}, payload: []}}}}"
+            assert!(
+                Config::parse_yaml(yaml.as_bytes()).is_err(),
+                "{field}: {value}"
             );
-            assert!(Config::parse_yaml(yaml.as_bytes()).is_err());
         }
     }
 

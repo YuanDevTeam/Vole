@@ -1,4 +1,4 @@
-//! One strict transport plugin below the official Shadowsocks 2022 codec.
+//! One transport plugin below the official Shadowsocks 2022 codec.
 use super::*;
 use serde::de::DeserializeOwned;
 use serde_yaml_ng::Value;
@@ -59,7 +59,6 @@ fn decode<T: DeserializeOwned>(value: Value) -> Result<T> {
         .map_err(|_| VoleError::InvalidConfig("invalid Shadowsocks plugin options".into()))
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Obfs {
     mode: String,
     #[serde(default = "default_host")]
@@ -69,7 +68,6 @@ fn default_host() -> String {
     "bing.com".into()
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Jls {
     host: String,
     username: String,
@@ -78,7 +76,7 @@ struct Jls {
     alpn: Option<Vec<String>>,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 struct WebSocket {
     mode: String,
     #[serde(default = "default_host")]
@@ -253,9 +251,9 @@ mod tests {
         Config::parse_yaml(&serde_json::to_vec(&json!({"proxies":[{"name":"edge","type":"ss","server":"proxy.invalid","port":443,"cipher":"2022-blake3-aes-128-gcm","password":base64::engine::general_purpose::STANDARD.encode([7;16]),"udp":true,"plugin":plugin,"plugin-opts":options}],"rules":["MATCH,edge"]})).unwrap())
     }
     #[test]
-    fn strict_plugins_construct_their_actual_transport() {
+    fn plugins_construct_their_actual_transport() {
         for (plugin, options) in [
-            ("obfs", json!({"mode":"http"})),
+            ("obfs", json!({"mode":"http","tls":true})),
             ("obfs", json!({"mode":"tls","host":"cover.invalid"})),
             (
                 "v2ray-plugin",
@@ -264,7 +262,7 @@ mod tests {
             ("gost-plugin", json!({"mode":"websocket","mux":true})),
             (
                 "jls",
-                json!({"host":"cover.invalid","username":"synthetic-user","password":"synthetic-password"}),
+                json!({"host":"cover.invalid","username":"synthetic-user","password":"synthetic-password","unused-option":true}),
             ),
         ] {
             let config = parse(plugin, options).unwrap();
@@ -284,7 +282,6 @@ mod tests {
     #[test]
     fn unused_security_flags_and_unbounded_options_fail_before_io() {
         for (plugin, options) in [
-            ("obfs", json!({"mode":"http","tls":true})),
             (
                 "v2ray-plugin",
                 json!({"mode":"websocket","tls":false,"skip-cert-verify":false}),
@@ -292,10 +289,6 @@ mod tests {
             (
                 "gost-plugin",
                 json!({"mode":"websocket","v2ray-http-upgrade":true}),
-            ),
-            (
-                "jls",
-                json!({"host":"cover.invalid","username":"synthetic-user","password":"synthetic-password","certificate":"unused"}),
             ),
         ] {
             let error = parse(plugin, options).unwrap_err().to_string();

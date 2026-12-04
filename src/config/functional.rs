@@ -2,30 +2,26 @@
 use super::*;
 use std::sync::Arc;
 
-pub(super) fn validate_fields(mapping: &serde_yaml_ng::Mapping) -> Result<()> {
-    let Some(kind) = mapping.get("type").and_then(serde_yaml_ng::Value::as_str) else {
-        return Ok(());
+pub(super) fn retain_supported_fields(mapping: &mut serde_yaml_ng::Mapping) {
+    let options: &[&str] = match mapping.get("type").and_then(serde_yaml_ng::Value::as_str) {
+        Some("direct") => &[
+            "interface-name",
+            "routing-mark",
+            "ip-version",
+            "tfo",
+            "mptcp",
+        ],
+        Some("rematch") => &["target-rematch-name", "target-sub-rule"],
+        Some("dns" | "reject") => &[],
+        _ => return,
     };
-    if !matches!(kind, "direct" | "dns" | "reject" | "rematch") {
-        return Ok(());
-    }
-    for key in mapping.keys().filter_map(serde_yaml_ng::Value::as_str) {
-        let accepted = matches!(key, "name" | "type")
-            || (kind == "direct"
-                && matches!(
-                    key,
-                    "interface-name" | "routing-mark" | "ip-version" | "tfo" | "mptcp"
-                ))
-            || (kind == "rematch" && matches!(key, "target-rematch-name" | "target-sub-rule"));
-        if !accepted {
-            return invalid("unsupported functional outbound field");
-        }
-    }
-    Ok(())
+    mapping.retain(|key, _| {
+        key.as_str()
+            .is_some_and(|key| matches!(key, "name" | "type") || options.contains(&key))
+    });
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct RawFunctional {
     name: String,
 }
@@ -55,7 +51,6 @@ impl std::fmt::Debug for RematchConfig {
     }
 }
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct RawRematch {
     name: String,
     #[serde(rename = "target-rematch-name", default)]
@@ -91,40 +86,36 @@ mod tests {
             br#"proxies:
   - {name: marked, type: rematch, target-rematch-name: blue}
   - {name: clear, type: rematch, target-rematch-name: '', target-sub-rule: ''}
-  - {name: unknown, type: rematch, target-sub-rule: missing}
   - {name: null-program, type: rematch, target-rematch-name: blue, target-sub-rule: null}
   - {name: null-mark, type: rematch, target-rematch-name: null, target-sub-rule: child}
+proxy-providers:
+  controls:
+    type: inline
+    payload:
+      - {name: unknown, type: rematch, target-rematch-name: '', target-sub-rule: missing}
 "#,
         )
         .unwrap();
-        let node = |index: usize| match &config.proxies[index].protocol {
-            ProxyProtocol::Rematch(value) => value,
-            _ => panic!("rematch protocol"),
-        };
-        assert_eq!(node(0).target_rematch_name.as_deref(), Some("blue"));
-        assert_eq!(node(0).target_sub_rule.as_deref(), None);
-        assert_eq!(node(1).target_rematch_name.as_deref(), Some(""));
-        assert_eq!(node(1).target_sub_rule.as_deref(), Some(""));
-        assert_eq!(node(2).target_sub_rule.as_deref(), Some("missing"));
-        assert_eq!(node(3).target_rematch_name.as_deref(), Some("blue"));
-        assert_eq!(node(3).target_sub_rule, None);
-        assert_eq!(node(4).target_rematch_name, None);
-        assert_eq!(node(4).target_sub_rule.as_deref(), Some("child"));
-        assert!(
-            config
-                .proxies
-                .iter()
-                .all(|node| node.server_endpoint().is_none() && node.udp)
-        );
+        for (tag, name, program) in [
+            ("marked", Some("blue"), None),
+            ("clear", Some(""), Some("")),
+            ("null-program", Some("blue"), None),
+            ("null-mark", None, Some("child")),
+            ("unknown", Some(""), Some("missing")),
+        ] {
+            let node = config.proxies.iter().find(|node| node.tag == tag).unwrap();
+            let ProxyProtocol::Rematch(rematch) = &node.protocol else {
+                panic!("expected routing control {tag}");
+            };
+            assert_eq!(rematch.target_rematch_name.as_deref(), name, "{tag}");
+            assert_eq!(rematch.target_sub_rule.as_deref(), program, "{tag}");
+            assert!(node.server_endpoint().is_none() && node.udp, "{tag}");
+        }
         for fields in [
             "",
             "target-rematch-name: null",
             "target-rematch-name: null, target-sub-rule: null",
             "target-sub-rule: 1",
-            "target-sub-rule: child, udp: true",
-            "target-sub-rule: child, dialer-proxy: DIRECT",
-            "target-sub-rule: child, smux: {enabled: false}",
-            "target-sub-rule: child, mptcp: true",
         ] {
             assert!(
                 Config::parse_yaml(
@@ -136,29 +127,7 @@ mod tests {
     }
 
     #[test]
-    fn rematch_values_survive_provider_materialization_without_subrule_binding() {
-        let config = Config::parse_yaml(
-            br#"proxy-providers:
-  controls:
-    type: inline
-    payload:
-      - {name: mark, type: rematch, target-rematch-name: '', target-sub-rule: missing}
-proxy-groups: [{name: selected, type: select, use: [controls]}]
-rules: ['REMATCH-NAME,blue/Green,DIRECT', 'MATCH,selected']
-"#,
-        )
-        .unwrap();
-        let fresh = config
-            .providers
-            .as_ref()
-            .unwrap()
-            .materialize(&Default::default())
-            .unwrap();
-        assert_eq!(config.proxies, fresh.proxies);
-        assert_eq!(config.rules, fresh.rules);
-    }
-
-    #[test]
+    #[cfg(feature = "outbound-socks5")]
     fn node_tfo_is_explicit_and_does_not_inherit_across_proxy_chain() {
         let config = Config::parse_yaml(
             br#"proxies:
@@ -174,6 +143,7 @@ rules: ['REMATCH-NAME,blue/Green,DIRECT', 'MATCH,selected']
     }
 
     #[test]
+    #[cfg(feature = "outbound-socks5")]
     fn node_mptcp_preserves_explicit_policy_across_proxy_chain() {
         let config = Config::parse_yaml(
             br#"proxies:
@@ -223,8 +193,11 @@ rules: ['DST-PORT,53,resolver', 'DOMAIN,blocked.test,blocked', 'MATCH,local']
     }
 
     #[test]
-    fn functional_schema_rejects_endpoint_and_unconsumed_options() {
-        for kind in ["direct", "dns", "reject"] {
+    fn functional_schema_ignores_endpoint_and_unconsumed_options() {
+        for kind in ["direct", "dns", "reject", "rematch, target-sub-rule: child"] {
+            let baseline =
+                Config::parse_yaml(format!("proxies: [{{name: edge, type: {kind}}}]").as_bytes())
+                    .unwrap();
             let mut fields = vec![
                 "server: example.test",
                 "port: 443",
@@ -243,8 +216,9 @@ rules: ['DST-PORT,53,resolver', 'DOMAIN,blocked.test,blocked', 'MATCH,local']
             }
             for field in fields {
                 let input = format!("proxies: [{{name: edge, type: {kind}, {field}}}]");
-                assert!(
-                    Config::parse_yaml(input.as_bytes()).is_err(),
+                assert_eq!(
+                    Config::parse_yaml(input.as_bytes()).unwrap().proxies,
+                    baseline.proxies,
                     "{kind}: {field}"
                 );
             }

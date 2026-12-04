@@ -33,7 +33,7 @@ pub struct SingMuxBrutalConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 struct RawBrutal {
     #[serde(default)]
     enabled: bool,
@@ -91,7 +91,7 @@ impl Bandwidth {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub(super) struct RawSingMux {
     #[serde(default)]
     enabled: bool,

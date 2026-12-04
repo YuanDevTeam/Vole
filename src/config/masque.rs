@@ -56,7 +56,7 @@ impl std::fmt::Debug for MasqueOutboundConfig {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 struct RawIpStack {
     #[serde(default)]
     mode: String,
@@ -83,7 +83,7 @@ impl RawIpStack {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub(super) struct RawMasque {
     name: String,
     server: String,
@@ -343,14 +343,15 @@ mod tests {
     }
 
     #[test]
-    fn removed_quic_tuning_fields_are_rejected_in_all_modes() {
+    fn removed_quic_tuning_fields_are_ignored_in_all_modes() {
         for network in ["h2", "quic", "h3-l4proxy"] {
             for (field, value) in [("cwnd", json!(16)), ("bbr-profile", json!("standard"))] {
                 let mut raw = node();
                 raw["network"] = json!(network);
                 raw["ip"] = json!("192.0.2.10");
+                let baseline = parse(raw.clone()).unwrap();
                 raw[field] = value;
-                assert!(parse(raw).is_err());
+                assert_eq!(parse(raw).unwrap().proxies, baseline.proxies);
             }
         }
     }
@@ -405,14 +406,16 @@ mod tests {
             ("ip-stack", json!({"mode": "mips"})),
             ("ip-stack", json!({"congestion-controller": "bbr3"})),
             ("private-key", json!("invalid-private-key")),
-            ("certificate", json!("must not be a TLS identity field")),
-            ("client-fingerprint", json!("chrome")),
-            ("ip-stack", json!({"hidden-field": true})),
         ] {
             let mut raw = node();
             raw[field] = value;
             assert!(parse(raw).is_err());
         }
+        let mut raw = node();
+        raw["certificate"] = json!("unknown TLS identity field for MASQUE");
+        raw["client-fingerprint"] = json!("chrome");
+        raw["ip-stack"] = json!({"hidden-field": true});
+        assert!(parse(raw).is_ok());
     }
 
     #[test]

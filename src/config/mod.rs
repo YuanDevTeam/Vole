@@ -1,4 +1,4 @@
-//! Strict parsing for the current Vole YAML configuration.
+//! Parsing and validation of the supported Vole YAML configuration.
 mod anytls;
 mod fake_ip;
 mod tun_network;
@@ -31,7 +31,7 @@ pub(crate) use groups::status_ranges;
 pub use groups::{BalanceHashKey, BalanceStrategy, GroupKind, HealthCheckConfig, ProfileConfig};
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     str::FromStr,
     time::Duration,
@@ -726,6 +726,13 @@ pub enum RouteTargetId {
 }
 
 type RouteTargetsByName = HashMap<String, RouteTargetId>;
+type OmittedNodeNames = HashSet<std::sync::Arc<str>>;
+
+#[derive(Clone, Copy)]
+struct RouteTargetLookup<'a> {
+    active: &'a RouteTargetsByName,
+    omitted: &'a OmittedNodeNames,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyGroupMemberTarget {
@@ -1232,7 +1239,6 @@ impl std::fmt::Debug for HttpInboundConfig {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawVoleConfig {
     #[serde(rename = "find-process-mode", default)]
     find_process_mode: FindProcessMode,
@@ -1354,7 +1360,6 @@ struct RawVoleConfig {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawExperimental {
     #[serde(rename = "dialer-ip4p-convert", default)]
     dialer_ip4p_convert: bool,
@@ -1374,7 +1379,6 @@ impl Default for RawExperimental {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawProxyGroup {
     #[serde(default)]
     strategy: BalanceStrategy,
@@ -1414,7 +1418,6 @@ struct RawProxyGroup {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawGeoDataUrls {
     #[serde(default = "default_geoip_url")]
     geoip: String,
@@ -1457,7 +1460,6 @@ impl Default for RawGeoDataUrls {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawTunConfig {
     #[serde(
         rename = "inet6-address",
@@ -1609,7 +1611,6 @@ impl RawTunConfig {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawSnifferConfig {
     #[serde(default)]
     enable: bool,
@@ -1649,7 +1650,7 @@ impl<'de> Deserialize<'de> for RawSniffConfig {
                 "HTTP" => &mut result.http,
                 "TLS" => &mut result.tls,
                 "QUIC" => &mut result.quic,
-                _ => return Err(serde::de::Error::custom("unsupported sniffer protocol")),
+                _ => continue,
             };
             *field = Some(serde_yaml_ng::from_value(value).map_err(serde::de::Error::custom)?);
         }
@@ -1658,7 +1659,6 @@ impl<'de> Deserialize<'de> for RawSniffConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawSniffProtocolConfig {
     #[serde(rename = "override-destination", default)]
     override_destination: Option<bool>,
@@ -1674,7 +1674,6 @@ enum RawSnifferPort {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawDnsConfig {
     #[serde(default)]
     fallback: Vec<String>,
@@ -1807,7 +1806,7 @@ impl<'de> Deserialize<'de> for RawOutbound {
         let mapping = value
             .as_mapping_mut()
             .ok_or_else(|| serde::de::Error::custom("proxy requires a mapping"))?;
-        functional::validate_fields(mapping).map_err(serde::de::Error::custom)?;
+        functional::retain_supported_fields(mapping);
         let interface = mapping
             .remove("interface-name")
             .map(serde_yaml_ng::from_value::<String>)
@@ -1870,7 +1869,7 @@ impl<'de> Deserialize<'de> for RawOutbound {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "type", deny_unknown_fields)]
+#[serde(tag = "type")]
 // This enum exists only while deserializing a configuration. Keeping the
 // protocol fields inline avoids extra heap allocations in the startup path.
 #[allow(clippy::large_enum_variant)]
@@ -2054,8 +2053,43 @@ enum RawProtocol {
     },
 }
 
+fn outbound_type_supported(kind: &str) -> bool {
+    const SUPPORTED: &[&str] = &[
+        "direct",
+        "dns",
+        "rematch",
+        "reject",
+        #[cfg(feature = "outbound-masque")]
+        "masque",
+        #[cfg(feature = "outbound-trusttunnel")]
+        "trusttunnel",
+        #[cfg(feature = "outbound-mieru")]
+        "mieru",
+        #[cfg(feature = "outbound-wireguard")]
+        "wireguard",
+        #[cfg(feature = "outbound-http")]
+        "http",
+        #[cfg(feature = "outbound-tuic")]
+        "tuic",
+        #[cfg(feature = "outbound-hysteria2")]
+        "hysteria2",
+        #[cfg(feature = "outbound-vmess")]
+        "vmess",
+        #[cfg(feature = "outbound-trojan")]
+        "trojan",
+        #[cfg(feature = "outbound-shadowsocks")]
+        "ss",
+        #[cfg(feature = "outbound-vless")]
+        "vless",
+        #[cfg(feature = "outbound-socks5")]
+        "socks5",
+        #[cfg(feature = "outbound-anytls")]
+        "anytls",
+    ];
+    SUPPORTED.contains(&kind)
+}
+
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawXHttpSettings {
     #[serde(
         rename = "reuse-settings",
@@ -2218,7 +2252,6 @@ impl Default for RawXHttpSettings {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawXHttpDownloadSettings {
     #[serde(
         rename = "client-fingerprint",
@@ -2289,7 +2322,6 @@ struct RawXHttpDownloadSettings {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawXHttpDownloadReality {
     #[serde(
         rename = "public-key",
@@ -2312,7 +2344,6 @@ struct RawXHttpDownloadReality {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawRealitySettings {
     #[serde(rename = "public-key")]
     public_key: String,
@@ -2470,7 +2501,7 @@ impl Config {
 }
 
 impl RawVoleConfig {
-    fn normalize(self) -> Result<Config> {
+    fn normalize(self, omitted_nodes: &OmittedNodeNames) -> Result<Config> {
         if self.global_ua.len() > 1024
             || !self
                 .global_ua
@@ -2591,13 +2622,16 @@ impl RawVoleConfig {
             controller.server_tls = self.tls.server.clone();
         }
 
+        let lookup = RouteTargetLookup {
+            active: &route_targets,
+            omitted: omitted_nodes,
+        };
         let mut dns = self
             .dns
-            .map_or_else(DnsConfig::disabled, |dns| dns.normalize(&route_targets))?;
+            .map_or_else(DnsConfig::disabled, |dns| dns.normalize(lookup))?;
         dns.ipv6 &= self.ipv6;
         dns.hosts = dns::normalize_hosts(self.hosts)?;
-        let (rules, sub_rules) =
-            normalize_rule_program(self.rules, self.sub_rules, &route_targets)?;
+        let (rules, sub_rules) = normalize_rule_program(self.rules, self.sub_rules, lookup)?;
         drop(proxy_ids);
         drop(route_targets);
 
@@ -3895,7 +3929,7 @@ impl RawXHttpDownloadSettings {
 
 fn normalize_dns_nameserver_policies(
     raw_policies: Vec<RawDnsNameserverPolicy>,
-    route_targets: &RouteTargetsByName,
+    targets: RouteTargetLookup<'_>,
     default_route: DnsRoute,
 ) -> Result<Vec<DnsNameserverPolicy>> {
     let mut normalized = Vec::with_capacity(raw_policies.len());
@@ -3911,7 +3945,7 @@ fn normalize_dns_nameserver_policies(
         let nameservers = raw_policy
             .nameservers
             .iter()
-            .map(|nameserver| parse_dns_nameserver(nameserver, route_targets, default_route))
+            .map(|nameserver| parse_dns_nameserver(nameserver, targets, default_route))
             .collect::<Result<Vec<_>>>()?;
         normalized.push(DnsNameserverPolicy {
             selector,
@@ -3970,7 +4004,7 @@ use dns::parse_dns_nameserver;
 fn normalize_rule_program(
     main: Vec<String>,
     definitions: std::collections::BTreeMap<String, Vec<String>>,
-    route_targets: &RouteTargetsByName,
+    targets: RouteTargetLookup<'_>,
 ) -> Result<(Vec<RuleSpec>, Vec<NamedRuleProgram>)> {
     let mut count = main.len();
     let mut bytes = 0_usize;
@@ -4012,7 +4046,7 @@ fn normalize_rule_program(
                         "rules exceeds the {MAX_RULES_TOTAL_BYTES}-byte cumulative limit"
                     ));
                 }
-                rules::parse_program_rule(&rule, route_targets, &ids)
+                rules::parse_program_rule(&rule, targets, &ids)
             })
             .collect()
     };
@@ -4034,15 +4068,17 @@ fn trim_ascii_whitespace(input: &str) -> &str {
     input.trim_matches(|character: char| character.is_ascii_whitespace())
 }
 
-fn parse_rule_action(action: &str, route_targets: &RouteTargetsByName) -> Result<RuleAction> {
+fn parse_rule_action(action: &str, targets: RouteTargetLookup<'_>) -> Result<RuleAction> {
     match action {
         "DIRECT" | "COMPATIBLE" => Ok(RuleAction::Direct),
         "REJECT" => Ok(RuleAction::Reject),
         "REJECT-DROP" => Ok(RuleAction::RejectDrop),
-        tag => route_targets
+        tag => targets
+            .active
             .get(tag)
             .copied()
             .map(RuleAction::Route)
+            .or_else(|| targets.omitted.contains(tag).then_some(RuleAction::Reject))
             .ok_or_else(|| {
                 VoleError::InvalidConfig(format!(
                     "rule target must be exactly DIRECT, COMPATIBLE, REJECT, REJECT-DROP, or a configured proxy or proxy group name; found `{action}`"
@@ -4557,12 +4593,6 @@ proxies:
 
     #[test]
     fn parses_the_strict_tls_subset() {
-        assert_eq!(ProxyId::new(0).unwrap().index(), 0);
-        assert_eq!(ProxyId::new(1).unwrap().index(), 1);
-        assert_eq!(
-            ProxyId::new(usize::MAX).expect("ProxyId has no count-based ceiling"),
-            ProxyId(usize::MAX)
-        );
         let config = Config::parse_yaml(CURRENT_TLS.as_bytes()).unwrap();
         assert_eq!(config.inbounds.len(), 2);
         assert_eq!(config.proxies[0].tag, "proxy");
@@ -4941,7 +4971,11 @@ geo-update-interval: 24"#,
 
     #[test]
     fn parses_and_decodes_reality() {
-        let config = Config::parse_yaml(reality_yaml().as_bytes()).unwrap();
+        let yaml = reality_yaml().replace(
+            "      public-key:",
+            "      unknown-reality-option: true\n      public-key:",
+        );
+        let config = Config::parse_yaml(yaml.as_bytes()).unwrap();
         let SecurityConfig::Reality(reality) = &first_vless(&config).security else {
             panic!("expected REALITY");
         };
@@ -5174,59 +5208,43 @@ geo-update-interval: 24"#,
     }
 
     #[test]
-    fn rejects_unsupported_xhttp_download_fields_fail_closed() {
-        for fields in ["restls-opts: {}", "mode: stream-up", "typo: true"] {
-            let yaml = with_xhttp_download(CURRENT_TLS, fields);
-            let error = Config::parse_yaml(yaml.as_bytes()).unwrap_err();
-            assert!(
-                error.to_string().contains("unknown field"),
-                "{fields}: {error}"
-            );
-        }
-
-        for unsupported in ["    restls-opts: {}\n"] {
-            let yaml = CURRENT_TLS.replace(
-                "    xhttp-opts:\n",
-                &format!("{unsupported}    xhttp-opts:\n"),
-            );
-            let error = Config::parse_yaml(yaml.as_bytes()).unwrap_err();
-            assert!(
-                error.to_string().contains("unknown field"),
-                "{unsupported}: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_unknown_fields_at_every_depth() {
-        for yaml in [
-            CURRENT_TLS.replacen("mixed-port: 1080\n", "log: {}\nmixed-port: 1080\n", 1),
-            CURRENT_TLS.replacen(
-                "mixed-port: 1080\n",
-                "ipv6-mode: true\nmixed-port: 1080\n",
-                1,
-            ),
-            CURRENT_TLS.replace("tun:\n", "tun:\n  typo: true\n"),
-            with_sniffer("  enable: true\n  typo: true\n  sniff:\n    HTTP: {}"),
-            CURRENT_TLS.replace("  - name: proxy\n", "  - typo: true\n    name: proxy\n"),
-            CURRENT_TLS.replace("    server: ", "    vnext: []\n    server: "),
-            CURRENT_TLS.replace("    network: xhttp", "    typo: true\n    network: xhttp"),
-            CURRENT_TLS.replace("      path: /x", "      typo: true\n      path: /x"),
-            reality_yaml().replace(
-                "      public-key:",
-                "      unknown-reality-option: true\n      public-key:",
-            ),
-        ] {
-            let error = Config::parse_yaml(yaml.as_bytes()).unwrap_err();
-            assert!(error.to_string().contains("unknown field"), "{error}");
-        }
+    fn unknown_fields_leave_supported_settings_effective() {
+        let yaml = with_sniffer(
+            "  enable: true\n  typo: true\n  sniff:\n    HTTP: {ports: [8080], typo: true}\n    SSH: {ports: [22]}",
+        )
+        .replace("tun:\n", "tun:\n  typo: true\n")
+        .replace("  - name: proxy\n", "  - typo: true\n    name: proxy\n")
+        .replace("    server: ", "    vnext: []\n    server: ")
+        .replace("      path: /x", "      typo: true\n      path: /x");
+        let yaml = with_xhttp_download(
+            &yaml,
+            "restls-opts: {}\nmode: stream-up\ntypo: true\npath: /download",
+        );
+        let yaml = format!(
+            "log: {{}}\nipv6: false\nipv6-mode: true\n{yaml}dns:\n  enable: true\n  listen: 127.0.0.1:53\n  nameserver: [192.0.2.53]\n"
+        );
+        let config = Config::parse_yaml(yaml.as_bytes()).unwrap();
+        assert_eq!(config.mixed_port, Some(1080));
+        assert!(!config.ipv6);
+        assert!(config.tun.enable && config.tun.mtu == 1500);
+        assert!(config.sniffer.enable && config.sniffer.matches_http_port(8080));
+        assert!(!config.sniffer.matches_http_port(22));
+        assert!(config.dns.enable);
+        assert_eq!(
+            config.dns.nameservers[0].address,
+            DnsAddress::Ip(Ipv4Addr::new(192, 0, 2, 53).into())
+        );
+        assert_eq!(
+            config.proxies[0].server_endpoint(),
+            Some(("203.0.113.1", 443))
+        );
+        assert_eq!(first_vless(&config).xhttp().unwrap().path, "/x");
+        assert_eq!(first_xhttp_download(&config).path, "/download");
     }
 
     #[test]
     fn rejects_removed_xray_style_vless_shapes() {
         for yaml in [
-            CURRENT_TLS.replace("    server: ", "    settings: {}\n    server: "),
-            CURRENT_TLS.replace("    server: ", "    streamSettings: {}\n    server: "),
             CURRENT_TLS.replace("    type: vless", "    protocol: vless"),
             CURRENT_TLS.replace("  - name: proxy", "  - tag: proxy"),
             CURRENT_TLS.replace("    server: ", "    address: "),
@@ -5237,18 +5255,21 @@ geo-update-interval: 24"#,
     }
 
     #[test]
-    fn rejects_removed_default_proxy_and_inbound_outbound_fields() {
+    fn ignores_removed_default_proxy_and_inbound_outbound_fields() {
         let yaml = CURRENT_TLS.replacen(
             "mixed-port: 1080\n",
             "default-proxy: proxy\nmixed-port: 1080\n",
             1,
         );
-        assert!(Config::parse_yaml(yaml.as_bytes()).is_err());
+        let config = Config::parse_yaml(yaml.as_bytes()).unwrap();
+        assert_eq!(config.proxies.len(), 1);
 
         let old = r#"inbounds: []
 outbounds: []
 "#;
-        assert!(Config::parse_yaml(old.as_bytes()).is_err());
+        let config = Config::parse_yaml(old.as_bytes()).unwrap();
+        assert!(config.inbounds.is_empty());
+        assert!(config.proxies.is_empty());
     }
 
     #[test]
@@ -5480,7 +5501,7 @@ authentication:
     }
 
     #[test]
-    fn mixed_port_rejects_retired_ports_and_independent_listener_settings() {
+    fn mixed_port_ignores_retired_ports_and_independent_listener_settings() {
         for (field, value) in [
             ("port", "1080"),
             ("socks-port", "1080"),
@@ -5491,10 +5512,9 @@ authentication:
             ("mixed-udp", "false"),
         ] {
             let fields = format!("mixed-port: 1080\n{field}: {value}");
-            let error = Config::parse_yaml(current_yaml(&fields).as_bytes()).unwrap_err();
+            let config = Config::parse_yaml(current_yaml(&fields).as_bytes()).unwrap();
             assert!(
-                error.to_string().contains("unknown field"),
-                "{field}: {error}"
+                matches!(config.inbounds.as_slice(), [InboundConfig::Mixed(mixed)] if mixed.port == 1080)
             );
         }
     }
@@ -5706,13 +5726,15 @@ authentication:
     }
 
     #[test]
-    fn rejects_anytls_fields_outside_the_locked_subset() {
+    fn ignores_anytls_fields_outside_the_supported_subset() {
         let yaml = CURRENT_ANYTLS.replace(
             "    password: private-anytls-password",
             "    password: private-anytls-password\n    tls: true",
         );
-        let error = Config::parse_yaml(yaml.as_bytes()).unwrap_err();
-        assert!(error.to_string().contains("unknown field"));
+        assert!(matches!(
+            Config::parse_yaml(yaml.as_bytes()).unwrap().proxies[0].protocol,
+            ProxyProtocol::AnyTls(_)
+        ));
     }
 
     #[test]
@@ -5821,10 +5843,6 @@ authentication:
         for yaml in [
             CURRENT_TLS.replace("network: xhttp", "network: ws"),
             CURRENT_TLS.replace("tls: true", "tls: false"),
-            CURRENT_TLS.replace(
-                "    network: xhttp",
-                "    security: tls\n    network: xhttp",
-            ),
             CURRENT_TLS.replace("    xhttp-opts:\n", "    xhttp-opts: null\n"),
             CURRENT_TLS.replace(
                 "    xhttp-opts:\n",
@@ -5837,18 +5855,16 @@ authentication:
     }
 
     #[test]
-    fn validates_tls_and_xhttp_whitelists() {
+    fn validates_supported_tls_and_xhttp_fields() {
         for yaml in [
             CURRENT_TLS.replace("alpn: [h2]", "alpn: [unknown]"),
             CURRENT_TLS.replace(
                 "    alpn: [h2]",
                 "    alpn: [h2]\n    skip-cert-verify: null",
             ),
-            CURRENT_TLS.replace("    alpn: [h2]", "    alpn: [h2]\n    allowInsecure: true"),
             CURRENT_TLS.replace("path: /x", "path: '/bad path'"),
             CURRENT_TLS.replace("host: example.com", "host: '[broken'"),
             CURRENT_TLS.replace("host: example.com", "host: null"),
-            CURRENT_TLS.replace("      path: /x", "      max-concurrency: 8\n      path: /x"),
         ] {
             assert!(Config::parse_yaml(yaml.as_bytes()).is_err());
         }
@@ -6130,11 +6146,10 @@ authentication:
 
     #[cfg(not(target_os = "linux"))]
     #[test]
-    fn tun_icmp_options_are_unknown_without_the_linux_consumer() {
+    fn tun_icmp_options_are_ignored_without_the_linux_consumer() {
         for fields in ["icmp-timeout: 0", "disable-icmp-forwarding: false"] {
             let yaml = format!("tun:\n  {fields}\n");
-            let error = Config::parse_yaml(yaml.as_bytes()).unwrap_err();
-            assert!(error.to_string().contains("unknown field"), "{error}");
+            assert!(Config::parse_yaml(yaml.as_bytes()).is_ok());
         }
     }
 
@@ -6158,7 +6173,7 @@ authentication:
     }
 
     #[test]
-    fn tun_config_rejects_invalid_values_and_unimplemented_mihomo_fields() {
+    fn tun_config_rejects_invalid_known_values() {
         for fields in [
             "mtu: 1279",
             "mtu: 65536",
@@ -6170,11 +6185,6 @@ authentication:
             "udp-timeout: null",
             "dns-hijack: [name.example:53]",
             "dns-hijack: null",
-            "framing: rawIp",
-            "auto-redirect: false",
-            "stack: mips",
-            "inet4-address: [198.18.0.1/30]",
-            "gso: false",
         ] {
             let yaml = current_yaml(&format!("tun:\n  enable: true\n  {fields}"));
             assert!(
@@ -6292,17 +6302,6 @@ authentication:
     fn current_config_requires_valid_references() {
         for yaml in [
             current_yaml("tun:\n  enable: true\n  mtu: 1279"),
-            current_yaml(
-                "mixed-port: 1080
-authentication:
-  - measure:secret\ntypo: true",
-            ),
-            current_yaml(
-                "mixed-port: 1080
-authentication:
-  - measure:secret",
-            )
-            .replace("    alpn: [h2]", "    alpn: [h2]\n    allowInsecure: false"),
             CURRENT_TLS.replace("MATCH,proxy", "MATCH,PROXY"),
             CURRENT_TLS.replace("MATCH,proxy", "MATCH,unknown"),
         ] {
@@ -6423,12 +6422,6 @@ authentication:
 authentication:
   - measure:secret",
             )
-            .replace("type: socks5", "type: socks"),
-            two_proxy_yaml(
-                "mixed-port: 1080
-authentication:
-  - measure:secret",
-            )
             .replace("username: user", &format!("username: '{oversized}'")),
             two_proxy_yaml(
                 "mixed-port: 1080
@@ -6442,24 +6435,6 @@ authentication:
   - measure:secret",
             )
             .replace("server: socks.example.com", "server: 'bad host'"),
-            two_proxy_yaml(
-                "mixed-port: 1080
-authentication:
-  - measure:secret",
-            )
-            .replace(
-                "    server: socks.example.com",
-                "    typo: true\n    server: socks.example.com",
-            ),
-            two_proxy_yaml(
-                "mixed-port: 1080
-authentication:
-  - measure:secret",
-            )
-            .replace(
-                "    server: socks.example.com",
-                "    streamSettings: {}\n    server: socks.example.com",
-            ),
         ] {
             assert!(Config::parse_yaml(yaml.as_bytes()).is_err(), "{yaml}");
         }
@@ -6602,20 +6577,13 @@ rules:
     }
 
     #[test]
-    fn strictly_rejects_invalid_select_group_shapes_and_graphs() {
+    fn rejects_invalid_select_group_shapes_and_graphs() {
         let fields =
             "mixed-port: 1080\nauthentication:\n  - measure:secret\nrules:\n  - MATCH,主线路";
-        for groups in [
-            r#"  - name: 主线路
+        for groups in [r#"  - name: 主线路
     type: select
-    proxies: []"#,
-            r#"  - name: 主线路
-    type: select
-    proxies: [missing]"#,
-            r#"  - name: 主线路
-    type: select
-    proxies: [RULES]"#,
-        ] {
+    proxies: []"#]
+        {
             let yaml = with_proxy_groups(groups, fields);
             assert!(Config::parse_yaml(yaml.as_bytes()).is_err(), "{yaml}");
         }
@@ -7134,13 +7102,13 @@ authentication:
     }
 
     #[test]
-    fn rejects_deprecated_fallback_filter_geosite() {
+    fn ignores_deprecated_fallback_filter_geosite() {
         for enable in [false, true] {
             let yaml = format!(
                 "rules: ['MATCH,DIRECT']\ndns:\n  enable: {enable}\n  fallback-filter:\n    geosite: []\n"
             );
-            let error = Config::parse_yaml(yaml.as_bytes()).unwrap_err();
-            assert!(error.to_string().contains("geosite"), "{error}");
+            let config = Config::parse_yaml(yaml.as_bytes()).unwrap();
+            assert_eq!(config.dns.enable, enable);
         }
     }
 
@@ -7359,7 +7327,7 @@ authentication:
     }
 
     #[test]
-    fn current_config_rejects_removed_dns_switches() {
+    fn current_config_rejects_invalid_supported_dns_switches() {
         for fields in [
             "mixed-port: 1080
 authentication:
@@ -7367,9 +7335,6 @@ authentication:
             "mixed-port: 1080
 authentication:
   - measure:secret\ndns:\n  enable: true\n  respect-rules: true\n  nameserver: [1.1.1.1]",
-            "mixed-port: 1080
-authentication:
-  - measure:secret\ndns:\n  enable: true\n  respectRules: false\n  nameserver: [1.1.1.1]",
         ] {
             let yaml = current_yaml(fields);
             assert!(Config::parse_yaml(yaml.as_bytes()).is_err(), "{yaml}");

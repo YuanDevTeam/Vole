@@ -122,7 +122,6 @@ fn http_options<'a>(
 }
 
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct RawWs {
     #[serde(rename = "v2ray-http-upgrade", default)]
     pub(super) http_upgrade: bool,
@@ -221,7 +220,6 @@ mod websocket_query_tests {
     }
 }
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct RawHttp {
     #[serde(default, deserialize_with = "deserialize_present_option")]
     method: Option<String>,
@@ -231,7 +229,6 @@ pub(super) struct RawHttp {
     headers: BTreeMap<String, Vec<String>>,
 }
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct RawH2 {
     #[serde(default)]
     host: Vec<String>,
@@ -336,7 +333,6 @@ impl std::fmt::Debug for VmessOutboundConfig {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct RawVmess {
     name: String,
     server: String,
