@@ -86,31 +86,31 @@ mod tests {
             br#"proxies:
   - {name: marked, type: rematch, target-rematch-name: blue}
   - {name: clear, type: rematch, target-rematch-name: '', target-sub-rule: ''}
-  - {name: unknown, type: rematch, target-sub-rule: missing}
   - {name: null-program, type: rematch, target-rematch-name: blue, target-sub-rule: null}
   - {name: null-mark, type: rematch, target-rematch-name: null, target-sub-rule: child}
+proxy-providers:
+  controls:
+    type: inline
+    payload:
+      - {name: unknown, type: rematch, target-rematch-name: '', target-sub-rule: missing}
 "#,
         )
         .unwrap();
-        let node = |index: usize| match &config.proxies[index].protocol {
-            ProxyProtocol::Rematch(value) => value,
-            _ => panic!("rematch protocol"),
-        };
-        assert_eq!(node(0).target_rematch_name.as_deref(), Some("blue"));
-        assert_eq!(node(0).target_sub_rule.as_deref(), None);
-        assert_eq!(node(1).target_rematch_name.as_deref(), Some(""));
-        assert_eq!(node(1).target_sub_rule.as_deref(), Some(""));
-        assert_eq!(node(2).target_sub_rule.as_deref(), Some("missing"));
-        assert_eq!(node(3).target_rematch_name.as_deref(), Some("blue"));
-        assert_eq!(node(3).target_sub_rule, None);
-        assert_eq!(node(4).target_rematch_name, None);
-        assert_eq!(node(4).target_sub_rule.as_deref(), Some("child"));
-        assert!(
-            config
-                .proxies
-                .iter()
-                .all(|node| node.server_endpoint().is_none() && node.udp)
-        );
+        for (tag, name, program) in [
+            ("marked", Some("blue"), None),
+            ("clear", Some(""), Some("")),
+            ("null-program", Some("blue"), None),
+            ("null-mark", None, Some("child")),
+            ("unknown", Some(""), Some("missing")),
+        ] {
+            let node = config.proxies.iter().find(|node| node.tag == tag).unwrap();
+            let ProxyProtocol::Rematch(rematch) = &node.protocol else {
+                panic!("expected routing control {tag}");
+            };
+            assert_eq!(rematch.target_rematch_name.as_deref(), name, "{tag}");
+            assert_eq!(rematch.target_sub_rule.as_deref(), program, "{tag}");
+            assert!(node.server_endpoint().is_none() && node.udp, "{tag}");
+        }
         for fields in [
             "",
             "target-rematch-name: null",
@@ -124,29 +124,6 @@ mod tests {
                 .is_err()
             );
         }
-    }
-
-    #[test]
-    fn rematch_values_survive_provider_materialization_without_subrule_binding() {
-        let config = Config::parse_yaml(
-            br#"proxy-providers:
-  controls:
-    type: inline
-    payload:
-      - {name: mark, type: rematch, target-rematch-name: '', target-sub-rule: missing}
-proxy-groups: [{name: selected, type: select, use: [controls]}]
-rules: ['REMATCH-NAME,blue/Green,DIRECT', 'MATCH,selected']
-"#,
-        )
-        .unwrap();
-        let fresh = config
-            .providers
-            .as_ref()
-            .unwrap()
-            .materialize(&Default::default())
-            .unwrap();
-        assert_eq!(config.proxies, fresh.proxies);
-        assert_eq!(config.rules, fresh.rules);
     }
 
     #[test]

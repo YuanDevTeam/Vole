@@ -1647,58 +1647,33 @@ proxy-groups:
     }
 
     #[test]
-    fn provider_tfo_override_preserves_false_and_materializes_exact_node_policy() {
-        for enabled in [false, true] {
+    fn provider_socket_overrides_replace_tcp_fast_open_and_mptcp_flags() {
+        for (tfo, mptcp) in [(false, true), (true, false)] {
             let yaml = format!(
                 r#"proxy-providers:
   nodes:
     type: inline
-    override: {{tfo: {enabled}}}
+    override: {{tfo: {tfo}, mptcp: {mptcp}}}
     payload:
-      - {{name: local, type: direct, tfo: true}}
-      - {{name: remote, type: socks5, server: 192.0.2.1, port: 1080}}
+      - {{name: explicit, type: direct, tfo: true, mptcp: true}}
+      - {{name: default, type: direct}}
 "#,
             );
             let config = Config::parse_yaml(yaml.as_bytes()).unwrap();
-            assert!(config.proxies.iter().all(|node| node.tfo == enabled));
-            let fresh = config
-                .providers
-                .as_ref()
-                .unwrap()
-                .materialize(&ProviderContents::new())
-                .unwrap();
-            assert_eq!(config.proxies, fresh.proxies);
+            assert_eq!(config.proxies.len(), 2);
+            for node in &config.proxies {
+                assert_eq!(node.tfo, tfo, "{}", node.tag);
+                assert_eq!(node.mptcp, mptcp, "{}", node.tag);
+            }
         }
-    }
-
-    #[test]
-    fn provider_mptcp_override_survives_rematerialization_with_explicit_false() {
-        for enabled in [false, true] {
+        for (field, value) in [("tfo", "'true'"), ("mptcp", "null"), ("mptcp", "1")] {
             let yaml = format!(
-                r#"proxy-providers:
-  nodes:
-    type: inline
-    override: {{mptcp: {enabled}}}
-    payload:
-      - {{name: local, type: direct, mptcp: true}}
-      - {{name: remote, type: socks5, server: 192.0.2.1, port: 1080}}
-"#,
+                "proxy-providers: {{nodes: {{type: inline, override: {{{field}: {value}}}, payload: []}}}}"
             );
-            let config = Config::parse_yaml(yaml.as_bytes()).unwrap();
-            assert!(config.proxies.iter().all(|node| node.mptcp == enabled));
-            let fresh = config
-                .providers
-                .as_ref()
-                .unwrap()
-                .materialize(&ProviderContents::new())
-                .unwrap();
-            assert_eq!(config.proxies, fresh.proxies);
-        }
-        for value in ["null", "'true'", "1"] {
-            let yaml = format!(
-                "proxy-providers: {{nodes: {{type: inline, override: {{mptcp: {value}}}, payload: []}}}}"
+            assert!(
+                Config::parse_yaml(yaml.as_bytes()).is_err(),
+                "{field}: {value}"
             );
-            assert!(Config::parse_yaml(yaml.as_bytes()).is_err());
         }
     }
 

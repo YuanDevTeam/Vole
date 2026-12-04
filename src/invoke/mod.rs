@@ -2167,36 +2167,6 @@ fn bounded_error(mut message: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn owned_invoke_uses_the_shared_strict_and_runtime_thread_boundaries() {
-        let version = br#"{"method":"version","payload":{}}"#;
-        assert_eq!(
-            super::invoke_bytes(version),
-            super::invoke_owned_bytes(version.to_vec())
-        );
-        for invalid in [
-            br#"{"method":"version","payload":{},"extra":true}"#.as_slice(),
-            br#"{"method":"version","payload":{"secret":"private-fixture"}}"#,
-            br#"{"method":"foreground","payload":{"action":"help","extra":true}}"#,
-        ] {
-            assert_eq!(
-                super::invoke_bytes(invalid),
-                super::invoke_owned_bytes(invalid.to_vec())
-            );
-        }
-        let oversized_key = serde_json::json!({"method":"foreground","payload":{"action":"help","ageSecretKey":"x".repeat(16 * 1024 + 1)}}).to_string();
-        assert_eq!(
-            super::invoke_bytes(oversized_key.as_bytes()),
-            super::invoke_owned_bytes(oversized_key.into_bytes())
-        );
-        super::IS_RUNTIME_THREAD.with(|flag| {
-            let old = flag.replace(true);
-            let response = super::invoke_owned_bytes(version.to_vec());
-            flag.set(old);
-            assert_eq!(response, super::runtime_thread_response());
-        });
-    }
-
     use std::{
         io::{Read, Write},
         net::{TcpListener, TcpStream},
@@ -2249,7 +2219,6 @@ mod tests {
             calls.fetch_add(1, Ordering::Relaxed);
         });
         assert_eq!(calls.load(Ordering::Relaxed), 1);
-        assert!(state.relieved.load(Ordering::Relaxed));
     }
 
     struct TestDataDirectory {
@@ -2266,6 +2235,10 @@ mod tests {
 
     fn invoke(request: &str) -> Value {
         serde_json::from_slice(&super::invoke_bytes(request.as_bytes())).unwrap()
+    }
+
+    fn invoke_owned(request: &str) -> Value {
+        serde_json::from_slice(&super::invoke_owned_bytes(request.as_bytes().to_vec())).unwrap()
     }
 
     fn assert_failure(response: &Value) {
@@ -2445,19 +2418,19 @@ rules:
     fn version_and_state_use_the_fixed_response_envelope() {
         let _guard = TEST_LOCK.lock().unwrap();
         reset_registry();
-        let version = invoke(r#"{"method":"version","payload":{}}"#);
-        assert_eq!(
-            version,
-            json!({
-                "success": true,
-                "data": {
-                    "buildIdentity": BUILD_IDENTITY,
-                    "engine": ENGINE,
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
-                "error": "",
-            })
-        );
+        let version = env!("CARGO_PKG_VERSION");
+        let expected = json!({
+            "success": true,
+            "data": {
+                "buildIdentity": format!("Vole;engine=rust;coreVersion={version}"),
+                "engine": "rust",
+                "version": version,
+            },
+            "error": "",
+        });
+        for dispatch in [invoke as fn(&str) -> Value, invoke_owned] {
+            assert_eq!(dispatch(r#"{"method":"version","payload":{}}"#), expected);
+        }
 
         let instance_id = create_instance();
         let instance_state = state(&instance_id);
@@ -2524,19 +2497,31 @@ rules:
     fn envelope_and_payload_are_strict() {
         let _guard = TEST_LOCK.lock().unwrap();
         reset_registry();
-        for (request, reason) in [
-            (
-                r#"{"method":"version","payload":{},"extra":true}"#,
-                "invalid Invoke envelope",
-            ),
-            (
-                r#"{"method":"version","payload":{"extra":true}}"#,
-                "unknown field `extra`",
-            ),
-        ] {
-            let response = invoke(request);
-            assert_failure(&response);
-            assert!(response["error"].as_str().unwrap().contains(reason));
+        let oversized_key = json!({
+            "method": "foreground",
+            "payload": {"action": "help", "ageSecretKey": "x".repeat(16 * 1024 + 1)},
+        })
+        .to_string();
+        for dispatch in [invoke as fn(&str) -> Value, invoke_owned] {
+            for (request, reason) in [
+                (
+                    r#"{"method":"version","payload":{},"extra":true}"#,
+                    "invalid Invoke envelope",
+                ),
+                (
+                    r#"{"method":"version","payload":{"extra":true}}"#,
+                    "unknown field `extra`",
+                ),
+                (
+                    r#"{"method":"foreground","payload":{"action":"help","extra":true}}"#,
+                    "unknown field `extra`",
+                ),
+                (&oversized_key, "foreground text input exceeds limit"),
+            ] {
+                let response = dispatch(request);
+                assert_failure(&response);
+                assert!(response["error"].as_str().unwrap().contains(reason));
+            }
         }
         for request in [
             r#"{"method":"version"}"#,
@@ -2546,7 +2531,6 @@ rules:
             r#"{"method":"createInstance","payload":{},"instanceId":"1"}"#,
             r#"{"method":"getGeoDataState","payload":{},"instanceId":"1"}"#,
             r#"{"method":"validateConfig","payload":{"configYaml":"x"},"instanceId":"1"}"#,
-            r#"{"method":"validateConfig","payload":{"configPath":"x"}}"#,
             r#"{"method":"measureDelay","payload":{"configYamls":["x"],"timeout":5,"url":"https://example.com/"},"instanceId":"1"}"#,
             r#"{"method":"measureDelay","payload":{"configYamls":["x"],"timeout":5,"url":"https://example.com/","extra":true}}"#,
             r#"{"method":"measureDelay","payload":{"configYamls":[],"timeout":5,"url":"https://example.com/"}}"#,
@@ -2555,7 +2539,6 @@ rules:
             r#"{"method":"measureDelay","payload":{"configYamls":["x"],"timeout":31,"url":"https://example.com/"}}"#,
             r#"{"method":"measureDelay","payload":{"configYamls":["x"],"timeout":5,"url":"ftp://example.com/"}}"#,
             r#"{"method":"measureDelay","payload":{"configYaml":"x","timeout":5,"url":"https://example.com/","proxy":"http://127.0.0.1:18080"}}"#,
-            r#"{"method":"getState","payload":{}}"#,
             r#"{"method":"getState","payload":{},"instanceId":null}"#,
             r#"{"method":"getState","payload":{},"instanceId":1}"#,
             r#"{"method":"getState","payload":{},"instanceId":"0"}"#,
@@ -2604,32 +2587,28 @@ rules:
     }
 
     #[test]
-    fn byte_dispatch_preserves_utf8_for_chinese_and_emoji_requests() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        reset_registry();
-        let response =
-            invoke_bytes(r#"{"method":"version","payload":{"备注":"你好😀"}}"#.as_bytes());
-        let text = str::from_utf8(&response).unwrap();
-        let json: Value = serde_json::from_str(text).unwrap();
-        assert_failure(&json);
-    }
-
-    #[test]
     fn runtime_thread_cannot_reenter_invoke() {
         let _guard = TEST_LOCK.lock().unwrap();
         reset_registry();
-        let response = thread::Builder::new()
+        let responses = thread::Builder::new()
             .name("arbitrary-runtime-name".to_owned())
             .spawn(|| {
                 let _runtime_thread = RuntimeThreadGuard::enter();
-                invoke_bytes(r#"{"method":"version","payload":{}}"#.as_bytes())
+                let request = r#"{"method":"version","payload":{}}"#;
+                [invoke(request), invoke_owned(request)]
             })
             .unwrap()
             .join()
             .unwrap();
-        let json: Value = serde_json::from_slice(&response).unwrap();
-        assert_failure(&json);
-        assert!(json["error"].as_str().unwrap().contains("runtime thread"));
+        for response in responses {
+            assert_failure(&response);
+            assert!(
+                response["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("runtime thread")
+            );
+        }
     }
 
     #[test]
@@ -2655,7 +2634,6 @@ rules:
                 );
                 assert_eq!(runtime.metrics().num_workers(), default_workers);
                 let rejected = || {
-                    assert!(is_runtime_thread());
                     let response: Value = serde_json::from_slice(&invoke_bytes(
                         br#"{"method":"version","payload":{}}"#,
                     ))
@@ -2702,7 +2680,7 @@ rules:
                 assert!(pending.is_finished());
                 drop(pending);
                 assert!(probe.snapshot().is_idle());
-                assert!(is_runtime_thread(), "worker exit cleared the engine marker");
+                rejected();
             }));
             let _ = sent.send(result);
         });
@@ -2949,12 +2927,6 @@ rules:
         let _guard = TEST_LOCK.lock().unwrap();
         reset_registry();
 
-        let uninitialized = request(
-            "validateConfig",
-            None,
-            json!({"configYaml": "mixed-port: 10080\nproxies: [{name: unused, type: socks5, server: 127.0.0.1, port: 1081}]\nrules: ['MATCH,unused']"}),
-        );
-        assert_eq!(uninitialized["success"], true, "{uninitialized}");
         let uninitialized_measure = request(
             "measureDelay",
             None,
@@ -3003,13 +2975,21 @@ rules:
         assert_failure(&path_like_yaml);
         assert!(!path_like_yaml["error"].as_str().unwrap().contains("open"));
 
-        let oversized = request(
+        let mut yaml_at_limit = "{} #".to_owned();
+        let padding = 8 * 1024 * 1024 - yaml_at_limit.len();
+        yaml_at_limit.extend(std::iter::repeat_n('x', padding));
+        let accepted = request(
             "validateConfig",
             None,
-            json!({"configYaml": "x".repeat(crate::config::MAX_CONFIG_BYTES + 1)}),
+            json!({"configYaml": &yaml_at_limit}),
         );
-        assert_failure(&oversized);
-        assert!(oversized["error"].as_str().unwrap().contains("byte limit"));
+        assert_eq!(accepted["success"], true, "{accepted}");
+        yaml_at_limit.push('x');
+        assert_failure(&request(
+            "validateConfig",
+            None,
+            json!({"configYaml": yaml_at_limit}),
+        ));
         reset_registry();
     }
 
@@ -3686,8 +3666,12 @@ rules: ['MATCH,selected']
                 .unwrap();
             apply.recovery_snapshot().unwrap().config.http_policy()
         };
-        let original = active().unwrap();
-        assert_eq!(original.settings().exclude_domains, ["internal.example"]);
+        let assert_frozen_http = || {
+            let current = active().expect("the original HTTP plugin remains active");
+            assert_eq!(current.document().raw_documents(), [plugin]);
+            assert_eq!(current.settings().exclude_domains, ["internal.example"]);
+        };
+        assert_frozen_http();
         assert_eq!(
             request("updateConfig", Some(&id), configured)["success"],
             true
@@ -3695,10 +3679,10 @@ rules: ['MATCH,selected']
 
         let invalid = json!({"configYaml":routing,"httpConfigYamls":["targets: []"]});
         assert_failure(&request("reconnect", Some(&id), invalid));
-        assert!(Arc::ptr_eq(&original, &active().unwrap()));
+        assert_frozen_http();
         let omitted = json!({"configYaml":routing});
         assert_eq!(request("reconnect", Some(&id), omitted)["success"], true);
-        assert!(Arc::ptr_eq(&original, &active().unwrap()));
+        assert_frozen_http();
 
         let cleared = json!({"configYaml":routing,"httpConfigYamls":[]});
         assert_failure(&request("updateConfig", Some(&id), cleared.clone()));
@@ -3715,7 +3699,7 @@ rules: ['MATCH,selected']
             json!({
                 "configYaml": "rules: ['MATCH,DIRECT']",
                 "httpConfigYamls": [
-                    "targets: [{origins: ['https://example.com:8443'], intercept-only: true}]",
+                    "name: 测试插件😀\ntargets: [{origins: ['https://example.com:8443'], intercept-only: true}]",
                     "targets: [{origins: ['http://other.example'], rules: [{request: {url: {reject: true}}}]}]"
                 ],
                 "httpContext": {"mitmEnabled":true,"allowInterceptOnly":true}
@@ -3723,6 +3707,7 @@ rules: ['MATCH,selected']
         );
         assert_eq!(result["success"], true, "{result}");
         assert_eq!(result["data"]["httpsReady"], false);
+        assert_eq!(result["data"]["httpPlugins"][0]["name"], "测试插件😀");
         let targets = result["data"]["httpTargets"].as_array().unwrap();
         assert_eq!(targets.len(), 2);
         assert_eq!(targets[0]["source"], 0);

@@ -1293,7 +1293,8 @@ targets:
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("absent");
         let config = dir.path().join("input.yaml");
-        fs::write(&config, "private-token: super-secret").unwrap();
+        let private_value = "synthetic-private-port-value";
+        fs::write(&config, format!("mixed-port: {private_value}\n")).unwrap();
         let error = execute(ForegroundPayload {
             action: ForegroundAction::Validate,
             config_string: None,
@@ -1313,7 +1314,7 @@ targets:
             dns_network_path: None,
         })
         .unwrap_err();
-        assert!(!error.message.contains("secret"));
+        assert!(!error.message.contains(private_value));
         assert!(!data.exists());
     }
     #[test]

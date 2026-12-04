@@ -267,10 +267,10 @@ jobs:
           run_test "${#targets[@]}" "${target_flags[@]}"
           # Keep this explicit allowlist: unfiltered legacy tests may open host listeners.
           filters=(
-            geodata:: routing:: security:: outbound::vless::encryption config::
+            geodata:: routing:: outbound::vless::encryption config::
             connections::tests::
             polled_datagram_
-            resource::http::tests:: fake_ip_ sniffing::tests:: tcp_sniffer::tests::
+            resource::http::tests:: sniffing::tests:: tcp_sniffer::tests::
             resource::age_provider::tests:: resource::bundle::tests:: resource::bundle_limits::tests::
             resource::cache::tests:: resource::subscription::tests::
             dns::fallback::tests:: dns::runtime::tests::dns_fallback_
@@ -278,7 +278,6 @@ jobs:
             dns::source::tests:: dns::runtime::tests::dns_source_
             dns::runtime::encrypted_tests::
             dns::options::tests:: dns::runtime::quic_tests:: dns::runtime::ech_tests::
-            controller_secure_
             outbound::http::tests:: outbound::wireguard::tests:: inbound::mixed::tests:: inbound::socks5::association::tests::
             inbound::http::parser::tests:: inbound::http::framing::tests::
             http_processing::h2_frame_validation::
@@ -295,6 +294,10 @@ jobs:
             invoke::foreground::tests:: runtime::shutdown_tests:: runtime::providers::tests:: resource::probe::tests:: invoke::measure_delay::tests::
           )
           for filter in "${filters[@]}"; do run_test 1 --lib "$filter"; done
+          # Configuration and routing tests are already covered above.
+          run_test 1 --lib security:: -- --skip config::
+          run_test 1 --lib fake_ip_ -- --skip routing::
+          run_test 1 --lib controller_secure_ -- --skip config::
           run_test 1 --lib quickjs_engine::tests:: -- --test-threads=1
           run_test 1 --bin vole cli::tests::
           exact_tests=(
@@ -308,6 +311,8 @@ jobs:
             invoke::http::evaluation::tests::platform_fixture_rewrites_each_origin_through_test_http
             invoke::tests::initialize_is_idempotent_only_for_the_same_data_directory
             invoke::tests::envelope_and_payload_are_strict
+            invoke::tests::config_yaml_input_is_strict_bounded_and_never_loaded_as_a_path
+            invoke::tests::validate_and_start_accept_the_same_compatible_clash_yaml
             invoke::tests::runtime_thread_cannot_reenter_invoke
             invoke::tests::engine_workers_preserve_invoke_admission_and_shutdown
             invoke::tests::update_dns_network_raw_admission_is_bounded_before_value_or_registry_work
@@ -320,7 +325,6 @@ jobs:
             dns::runtime::tests::domain_policies_use_specificity_and_preserve_geosite_order
             dns::runtime::tests::dns_policy_selection_is_consistent_across_snapshot_swaps
             dns::runtime::tests::classical_logical_selectors_drive_dns_policy_and_sniffing_without_egress
-            dns::runtime::tests::rule_budget_propagates_through_fake_ip_policy_and_sniffer_without_egress
             runtime::tests::prepares_builtin_routes_without_static_nodes_or_bootstrap
             runtime::tests::prepares_udp_capabilities_through_runtime_wrappers
             runtime::tests::prepares_shared_mux_capabilities_and_registers_only_final_graph_nodes
@@ -329,7 +333,7 @@ jobs:
             invoke::tests::same_instance_command_is_fail_fast
             invoke::tests::android_protector_is_required_only_for_tun
             invoke::tests::start_accepts_only_config_yaml_and_removed_prepare_is_unknown
-            invoke::tests::byte_dispatch_preserves_utf8_for_chinese_and_emoji_requests
+            invoke::tests::validation_reports_targets_from_ordered_raw_plugins
           )
           for test_name in "${exact_tests[@]}"; do run_test 1 --lib "$test_name" -- --exact; done
           run_test 1 --test quic_datagram_foundations pending_send_is_not_restarted_and_stop_cancels_without_waiting_for_writable -- --exact

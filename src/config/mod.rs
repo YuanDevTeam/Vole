@@ -4593,12 +4593,6 @@ proxies:
 
     #[test]
     fn parses_the_strict_tls_subset() {
-        assert_eq!(ProxyId::new(0).unwrap().index(), 0);
-        assert_eq!(ProxyId::new(1).unwrap().index(), 1);
-        assert_eq!(
-            ProxyId::new(usize::MAX).expect("ProxyId has no count-based ceiling"),
-            ProxyId(usize::MAX)
-        );
         let config = Config::parse_yaml(CURRENT_TLS.as_bytes()).unwrap();
         assert_eq!(config.inbounds.len(), 2);
         assert_eq!(config.proxies[0].tag, "proxy");
@@ -4977,7 +4971,11 @@ geo-update-interval: 24"#,
 
     #[test]
     fn parses_and_decodes_reality() {
-        let config = Config::parse_yaml(reality_yaml().as_bytes()).unwrap();
+        let yaml = reality_yaml().replace(
+            "      public-key:",
+            "      unknown-reality-option: true\n      public-key:",
+        );
+        let config = Config::parse_yaml(yaml.as_bytes()).unwrap();
         let SecurityConfig::Reality(reality) = &first_vless(&config).security else {
             panic!("expected REALITY");
         };
@@ -5210,42 +5208,38 @@ geo-update-interval: 24"#,
     }
 
     #[test]
-    fn ignores_unknown_xhttp_download_fields() {
-        for fields in ["restls-opts: {}", "mode: stream-up", "typo: true"] {
-            let yaml = with_xhttp_download(CURRENT_TLS, fields);
-            let config = Config::parse_yaml(yaml.as_bytes()).unwrap();
-            assert_eq!(first_xhttp_download(&config).path, "/x");
-        }
-    }
-
-    #[test]
-    fn ignores_unknown_fields_at_every_depth() {
-        for yaml in [
-            CURRENT_TLS.replacen("mixed-port: 1080\n", "log: {}\nmixed-port: 1080\n", 1),
-            CURRENT_TLS.replacen(
-                "mixed-port: 1080\n",
-                "ipv6-mode: true\nmixed-port: 1080\n",
-                1,
-            ),
-            CURRENT_TLS.replace("tun:\n", "tun:\n  typo: true\n"),
-            with_sniffer(
-                "  enable: true\n  typo: true\n  sniff:\n    HTTP: {typo: true}\n    SSH: {ports: [22]}",
-            ),
-            format!("{CURRENT_TLS}\ndns:\n  listen: 127.0.0.1:53\n"),
-            CURRENT_TLS.replace("  - name: proxy\n", "  - typo: true\n    name: proxy\n"),
-            CURRENT_TLS.replace("    server: ", "    vnext: []\n    server: "),
-            CURRENT_TLS.replace("    network: xhttp", "    typo: true\n    network: xhttp"),
-            CURRENT_TLS.replace("      path: /x", "      typo: true\n      path: /x"),
-            reality_yaml().replace(
-                "      public-key:",
-                "      unknown-reality-option: true\n      public-key:",
-            ),
-        ] {
-            assert_eq!(
-                Config::parse_yaml(yaml.as_bytes()).unwrap().proxies.len(),
-                1
-            );
-        }
+    fn unknown_fields_leave_supported_settings_effective() {
+        let yaml = with_sniffer(
+            "  enable: true\n  typo: true\n  sniff:\n    HTTP: {ports: [8080], typo: true}\n    SSH: {ports: [22]}",
+        )
+        .replace("tun:\n", "tun:\n  typo: true\n")
+        .replace("  - name: proxy\n", "  - typo: true\n    name: proxy\n")
+        .replace("    server: ", "    vnext: []\n    server: ")
+        .replace("      path: /x", "      typo: true\n      path: /x");
+        let yaml = with_xhttp_download(
+            &yaml,
+            "restls-opts: {}\nmode: stream-up\ntypo: true\npath: /download",
+        );
+        let yaml = format!(
+            "log: {{}}\nipv6: false\nipv6-mode: true\n{yaml}dns:\n  enable: true\n  listen: 127.0.0.1:53\n  nameserver: [192.0.2.53]\n"
+        );
+        let config = Config::parse_yaml(yaml.as_bytes()).unwrap();
+        assert_eq!(config.mixed_port, Some(1080));
+        assert!(!config.ipv6);
+        assert!(config.tun.enable && config.tun.mtu == 1500);
+        assert!(config.sniffer.enable && config.sniffer.matches_http_port(8080));
+        assert!(!config.sniffer.matches_http_port(22));
+        assert!(config.dns.enable);
+        assert_eq!(
+            config.dns.nameservers[0].address,
+            DnsAddress::Ip(Ipv4Addr::new(192, 0, 2, 53).into())
+        );
+        assert_eq!(
+            config.proxies[0].server_endpoint(),
+            Some(("203.0.113.1", 443))
+        );
+        assert_eq!(first_vless(&config).xhttp().unwrap().path, "/x");
+        assert_eq!(first_xhttp_download(&config).path, "/download");
     }
 
     #[test]

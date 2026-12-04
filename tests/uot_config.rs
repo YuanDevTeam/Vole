@@ -82,10 +82,17 @@ fn ss_uot_is_opt_in_and_accepts_only_explicit_or_default_v2() {
     n["plugin"] = json!("shadow-tls");
     n["plugin-opts"] = json!({"host":"cover.invalid","version":3,"password":"synthetic-secret"});
     assert_eq!(parse(n).is_ok(), cfg!(feature = "shadow-tls-v3"));
-    let mut anytls = json!({"name":"ss","type":"anytls","server":"fixture.invalid",
-        "port":443,"password":"synthetic-secret","udp":true});
-    let baseline = parse(anytls.clone()).unwrap();
-    anytls["udp-over-tcp"] = json!(true);
-    let compatible = parse(anytls).unwrap();
-    assert_eq!(compatible.proxies, baseline.proxies);
+    #[cfg(feature = "outbound-anytls")]
+    {
+        let mut anytls = json!({"name":"ss","type":"anytls","server":"fixture.invalid",
+            "port":443,"password":"synthetic-secret","udp":true});
+        let baseline = parse(anytls.clone()).unwrap();
+        anytls["udp-over-tcp"] = json!(true);
+        let compatible = parse(anytls).unwrap();
+        assert!(matches!(
+            compatible.proxies[0].protocol,
+            ProxyProtocol::AnyTls(_)
+        ));
+        assert_eq!(compatible.proxies, baseline.proxies);
+    }
 }
