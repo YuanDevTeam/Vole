@@ -86,9 +86,9 @@ TCP/UDP 共用 Dialer。Linux 普通 socket 的创建、原生选项和 bind 在
 完成或被丢弃，调用方提前取消不会释放已开始阻塞工作的许可。它不限制已建立连接，
 不增加独立线程池或公开配置；也不把等待调用的数量或整进程内存变成有界保证。
 
-WireGuard 物理 UDP 和 Android 内置 DIRECT 的 TUN 业务 UDP 通过共享 Dialer，
-尽力申请 512 KiB 接收缓冲。Android 的提示在 DIRECT dispatcher 入口设置，
-因此不用于内部 DNS 或协议自身发起的上游请求。
+WireGuard 物理 UDP 通过共享 Dialer 申请 512 KiB 接收缓冲。Android 上，
+内置 DIRECT 的 TUN 业务 UDP 在 dispatcher 入口为每个物理 socket 申请 2 MiB
+接收缓冲，以容纳读任务调度间隔内的突发报文。内部 DNS 和协议传输各自管理接收缓冲。
 系统可以拒绝、放大或限制该提示；继续使用同一受保护 socket，不改变逻辑包预算、
 队列、初始化或停止契约。Linux 内核 socket 缓冲通常不计入进程 RSS，增加提示并不
 等于没有内存成本，也不能替代 Apple physical footprint 或真机验证。

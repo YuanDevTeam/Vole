@@ -154,7 +154,7 @@ impl Dispatcher for DirectOutbound {
         let request = DatagramRequest::new(session);
         #[cfg(target_os = "android")]
         let request = if request.session.inbound == crate::session::InboundKind::Tun {
-            request.with_udp_receive_buffer_size(512 * 1024)
+            request.with_udp_receive_buffer_size(2 * 1024 * 1024)
         } else {
             request
         };
