@@ -281,15 +281,30 @@ impl TunRuntime {
                 .clone()
                 .run_rate_clock(cancellation.clone()),
         ));
-        tasks.spawn(observation::task(tun_read_loop_with_echo(
+        #[cfg(not(target_os = "android"))]
+        let read_stop = cancellation.clone();
+        #[cfg(target_os = "android")]
+        let read_stop = udp.cancellation.clone();
+        #[cfg(target_os = "android")]
+        let _cancel_reader_on_drop = read_stop.clone().drop_guard();
+        let reader = observation::task(tun_read_loop_with_echo(
             self.tun.clone(),
             parts.packet_sink,
             self.ipv6,
             udp,
             echo,
             self.traffic_stats.clone(),
-            cancellation.clone(),
-        )));
+            read_stop,
+        ));
+        #[cfg(target_os = "android")]
+        {
+            // Keep the VpnService TX queue draining while HTTP and DNS tasks
+            // occupy the async workers. The parent joins this reader on Stop.
+            let runtime = tokio::runtime::Handle::current();
+            tasks.spawn_blocking(move || runtime.block_on(reader));
+        }
+        #[cfg(not(target_os = "android"))]
+        tasks.spawn(reader);
         tasks.spawn(observation::task(tun_write_loop_with_echo(
             self.tun,
             parts.packet_stream,
