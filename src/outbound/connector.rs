@@ -27,6 +27,9 @@ use crate::{
 };
 
 use super::DirectOutbound;
+
+#[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+mod android_network;
 use crate::dns::resolution::{ResolutionContext, inherited_deadline};
 
 pub const DEFAULT_ESTABLISH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -651,11 +654,7 @@ pub trait OutboundConnector: Send + Sync {
     }
 
     /// Prepares a route leaf's interface-bound TCP path without opening a socket.
-    #[cfg(all(
-        any(target_vendor = "apple", target_os = "android"),
-        feature = "inbound-http",
-        feature = "tun"
-    ))]
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
     #[doc(hidden)]
     fn prepare_bound_http_tcp(
         self: Arc<Self>,
@@ -797,8 +796,14 @@ async fn connect_direct_server(
     if let Some(capture) = &context.tcp_control {
         capture.report(stream.control);
     }
+    let io = stream.io;
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    let io = match dialer.proxy_network_revocation() {
+        Some(revoked) => android_network::stream(io, revoked),
+        None => io,
+    };
     Ok(ConnectedStream {
-        io: stream.io,
+        io,
         effective_peer: Destination::Ip(stream.address),
     })
 }
@@ -898,15 +903,10 @@ impl UpstreamPath {
     /// groups are rejected even when their current member happens to be DIRECT.
     #[cfg(feature = "inbound-http")]
     pub(crate) fn permits_static_http_reuse(&self, server: &Destination) -> bool {
-        let Destination::Ip(address) = server else {
-            return false;
-        };
         if let Self::Proxy(connector) = self {
-            return connector.permits_http_tcp_reuse();
+            return matches!(server, Destination::Ip(_)) && connector.permits_http_tcp_reuse();
         }
-        self.literal_direct_dialer(address).is_some_and(|dialer| {
-            dialer.permits_static_http_reuse() && !dialer.http_reuse_cancelled()
-        })
+        self.permits_physical_http_reuse(server)
     }
 
     /// A UDP carrier may retain a business TCP stream only on a proven
@@ -915,6 +915,11 @@ impl UpstreamPath {
     #[cfg(all(
         feature = "inbound-http",
         any(
+            all(
+                target_os = "android",
+                feature = "tun",
+                feature = "outbound-trusttunnel"
+            ),
             feature = "outbound-hysteria2",
             feature = "outbound-tuic",
             feature = "outbound-vless",
@@ -924,6 +929,30 @@ impl UpstreamPath {
         )
     ))]
     pub(crate) fn permits_static_direct_http_reuse(&self, server: &Destination) -> bool {
+        self.permits_physical_http_reuse(server)
+    }
+
+    #[cfg(feature = "inbound-http")]
+    fn permits_physical_http_reuse(&self, server: &Destination) -> bool {
+        #[cfg(all(target_os = "android", feature = "tun"))]
+        {
+            let dialer = match (self, server) {
+                (_, Destination::Ip(peer)) if !peer.ip().is_loopback() => {
+                    self.literal_direct_dialer(peer)
+                }
+                (Self::Direct { endpoint, dialer }, Destination::Domain { host, port })
+                    if endpoint.logical_host == *host
+                        && endpoint.port == *port
+                        && matches!(endpoint.addresses.as_slice(), [peer] if peer.port() == *port && !peer.ip().is_loopback()) =>
+                {
+                    Some(dialer)
+                }
+                _ => None,
+            };
+            if let Some(revoked) = dialer.and_then(Dialer::proxy_network_revocation) {
+                return !revoked.is_cancelled();
+            }
+        }
         let Destination::Ip(address) = server else {
             return false;
         };
@@ -1082,7 +1111,12 @@ impl UpstreamPath {
         match self.resolve(context)? {
             ResolvedUpstream::Direct(_, dialer) | ResolvedUpstream::LazyDirect(dialer) => {
                 let direct = DirectOutbound::new(dialer.clone());
-                OutboundConnector::open_datagram(&direct, request, context).await
+                let transport = OutboundConnector::open_datagram(&direct, request, context).await?;
+                #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+                if let Some(revoked) = dialer.proxy_network_revocation() {
+                    return android_network::datagram(transport, revoked);
+                }
+                Ok(transport)
             }
             ResolvedUpstream::Proxy(connector) => {
                 #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
@@ -1241,11 +1275,7 @@ impl OutboundConnector for IpVersionConnector {
             && self.inner.permits_http_tcp_reuse_as_route_leaf()
     }
 
-    #[cfg(all(
-        any(target_vendor = "apple", target_os = "android"),
-        feature = "inbound-http",
-        feature = "tun"
-    ))]
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
     fn prepare_bound_http_tcp(
         self: Arc<Self>,
         session: StreamSession,
@@ -1328,16 +1358,14 @@ pub struct ConnectorDispatcher {
     inner: Arc<dyn OutboundConnector>,
     allow_udp: bool,
     resolution: ResolutionContext,
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    http_network: Option<(HttpTcpReuseKey, tokio_util::sync::CancellationToken)>,
 }
 
 impl ConnectorDispatcher {
     #[must_use]
     pub fn new(inner: Arc<dyn OutboundConnector>) -> Self {
-        Self {
-            inner,
-            allow_udp: true,
-            resolution: ResolutionContext::default(),
-        }
+        Self::with_udp_capability(inner, true)
     }
 
     /// Creates the routed boundary for one configured proxy.
@@ -1351,12 +1379,20 @@ impl ConnectorDispatcher {
             inner,
             allow_udp,
             resolution: ResolutionContext::default(),
+            #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+            http_network: None,
         }
     }
 
     #[must_use]
     pub fn with_resolution(mut self, resolution: ResolutionContext) -> Self {
         self.resolution = resolution;
+        self
+    }
+
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    pub(crate) fn with_http_network(mut self, dialer: &Dialer) -> Self {
+        self.http_network = dialer.http_network_registration();
         self
     }
 
@@ -1377,6 +1413,12 @@ impl ConnectorDispatcher {
 impl Dispatcher for ConnectorDispatcher {
     #[cfg(feature = "inbound-http")]
     fn permits_http_tcp_reuse(&self) -> bool {
+        // A registered Android graph must carry its revocable identity through
+        // the actual TUN request plan, including on a business-connection hit.
+        #[cfg(all(target_os = "android", feature = "tun"))]
+        if self.http_network.is_some() {
+            return false;
+        }
         #[cfg(target_os = "linux")]
         {
             self.inner.permits_http_tcp_reuse_as_route_leaf()
@@ -1400,6 +1442,32 @@ impl Dispatcher for ConnectorDispatcher {
             return Ok(None);
         }
         let context = self.context(session.source, &session.metadata);
+        #[cfg(target_os = "android")]
+        {
+            let Some((key, revoked)) = &self.http_network else {
+                return Ok(None);
+            };
+            if revoked.is_cancelled() {
+                return Err(DispatchError::NetworkUnreachable);
+            }
+            if !self.inner.permits_http_tcp_reuse() {
+                return Ok(None);
+            }
+            let inner = self.inner.clone();
+            let revoked = revoked.clone();
+            Ok(Some(Box::new(BoundHttpTcpPlan::new(
+                key.clone(),
+                move || async move {
+                    let connected = android_network::while_registered(
+                        &revoked,
+                        inner.connect_stream(session, &context),
+                    )
+                    .await?;
+                    Ok(android_network::stream(connected.io, &revoked))
+                },
+            ))))
+        }
+        #[cfg(target_vendor = "apple")]
         Ok(self.inner.clone().prepare_bound_http_tcp(session, context))
     }
 

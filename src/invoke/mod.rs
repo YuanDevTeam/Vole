@@ -3344,10 +3344,35 @@ rules: ['MATCH,selected']
             .with_bound_direct_tcp();
         let graph = base.clone().with_fresh_initialization();
         let generation = base.with_fresh_initialization();
+        #[cfg(all(feature = "inbound-http", feature = "tun"))]
+        let bound_proxy = {
+            use crate::outbound::UpstreamPath;
+            use crate::session::Destination;
+            let peer = "192.0.2.1:443".parse().unwrap();
+            let server = Destination::Ip(peer);
+            let path = UpstreamPath::LazyDirect {
+                dialer: graph.with_bound_proxy_sockets(peer),
+            };
+            assert!(path.permits_static_http_reuse(&server));
+            let bare = UpstreamPath::LazyDirect {
+                dialer: graph.clone(),
+            };
+            assert!(!bare.permits_static_http_reuse(&server));
+            let unresolved = Destination::domain("node.example", 443).unwrap();
+            assert!(!path.permits_static_http_reuse(&unresolved));
+            let loopback = Destination::Ip("127.0.0.1:443".parse().unwrap());
+            assert!(!path.permits_static_http_reuse(&loopback));
+            let (first, _) = graph.http_network_registration().unwrap();
+            let (next, _) = generation.http_network_registration().unwrap();
+            assert!(!first.same(&next));
+            (path, server)
+        };
         let first_flow = graph.bound_android_network().unwrap().1.child_token();
         let other_flow = generation.bound_android_network().unwrap().1.child_token();
         graph.begin_shutdown();
         assert!(first_flow.is_cancelled());
+        #[cfg(all(feature = "inbound-http", feature = "tun"))]
+        assert!(!bound_proxy.0.permits_static_http_reuse(&bound_proxy.1));
         assert!(!other_flow.is_cancelled());
         generation.begin_shutdown();
         drop(first.tun_lease);

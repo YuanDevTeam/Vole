@@ -512,6 +512,20 @@ fn authority_request(
 
 #[async_trait]
 impl OutboundConnector for TrustTunnelOutbound {
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    fn permits_http_tcp_reuse(&self) -> bool {
+        let factory = &self.connection;
+        !self.owned.cancellation.is_cancelled()
+            && factory.tls.permits_static_http_reuse()
+            && if factory.quic {
+                factory
+                    .upstream
+                    .permits_static_direct_http_reuse(&factory.server)
+            } else {
+                factory.upstream.permits_static_http_reuse(&factory.server)
+            }
+    }
+
     async fn connect_stream(
         &self,
         session: StreamSession,

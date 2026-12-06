@@ -521,17 +521,11 @@ ProtectFd(fd) -> bool
 
 宿主可用 `nativeRegisterBoundProtectController` 为 TUN 选择固定物理
 `Network`。传入已核验的非 VPN `Network.getNetworkHandle()` 和相同的 protect controller。
-注册成功返回正数，失败返回 0。Core 先保护每个 DIRECT TCP fd，再将同一未连接 fd 绑定到
-该 Network。保护、绑定或租约失效使对应拨号失败。现有 DIRECT HTTP 连接在同一下游、
-同一 origin 和同一连接器身份下获得复用资格。显式启用 `udp-reuse=true` 的
-[私网 DIRECT DNS](tun-icmp-dns.md#上游参数) 在创建共享 UDP socket 时也先保护再绑定。
-经过 TUN HTTP 处理的单腿 VLESS XHTTP/H2 stream-one REALITY 可将新建的字面 IP
-代理 TCP 绑定到同一 Network，按该注册、会话、选路和 origin 复用业务连接。
-显式 XHTTP 连接池、普通 UDP 和其他拨号器继续使用原保护流程。
+注册成功返回正数，失败返回 0。Core 在 DIRECT TCP、符合条件的固定代理物理 TCP／UDP 及显式启用 `udp-reuse=true` 的[私网 DIRECT DNS](tun-icmp-dns.md#上游参数)上，先保护 fd，再将同一未连接 fd 绑定到该 Network。普通 DIRECT 业务 UDP 保留原路径。保护、绑定或租约失效使对应拨号失败。TUN 的同源业务 HTTP 按本次路由、完整连接器身份和有效注册复用，协议节点继续管理自己的载体和认证。具体准入及退役边界见[业务上游复用](http-processing.md#业务上游复用)。
 
 宿主负责监听物理 Network 丢失、路径变化及 VPN 撤销。发生变化时用本次注册 ID
 同步调用 `nativeInvalidateBoundProtectController`，随后执行正常 Stop。失效关闭新的
-已绑定的 TCP 建链和业务流的后续 I/O，并取消该网络上的共享 DNS UDP 查询。
+已绑定建链和已保留业务流、代理物理载体的后续 I/O，并取消该网络上的共享 DNS UDP 查询。
 失效后须重新注册才能启动 TUN。
 正常 Stop 只结束当前会话的绑定和连接复用。物理路径保持有效时，`reconnect`、恢复前一
 会话或再次启动 TUN 均可使用同一注册。替换或注销 controller 会使旧登记永久失效。

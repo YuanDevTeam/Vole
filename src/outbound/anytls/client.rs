@@ -28,6 +28,10 @@ use crate::outbound::uot::UotTransport;
 
 #[async_trait]
 pub(crate) trait SessionDialer: Send + Sync {
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    fn permits_http_tcp_reuse(&self) -> bool {
+        false
+    }
     async fn connect(
         &self,
         session: StreamSession,
@@ -73,6 +77,12 @@ impl std::fmt::Debug for AnyTlsClient {
 }
 
 impl AnyTlsClient {
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    pub(super) fn permits_http_tcp_reuse(&self) -> bool {
+        !self.options.disable_reuse
+            && !self.cancellation.is_cancelled()
+            && self.dialer.permits_http_tcp_reuse()
+    }
     #[cfg(test)]
     pub(crate) fn new(
         dialer: Arc<dyn SessionDialer>,

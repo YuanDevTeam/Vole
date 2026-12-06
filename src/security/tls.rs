@@ -271,6 +271,7 @@ pub struct StandardTlsClient {
         feature = "inbound-http",
         any(
             feature = "outbound-anytls",
+            feature = "outbound-trusttunnel",
             feature = "outbound-vmess",
             feature = "outbound-trojan",
             feature = "outbound-hysteria2",
@@ -356,6 +357,7 @@ impl StandardTlsClient {
         feature = "inbound-http",
         any(
             feature = "outbound-anytls",
+            feature = "outbound-trusttunnel",
             feature = "outbound-vmess",
             feature = "outbound-trojan",
             feature = "outbound-hysteria2",
@@ -513,6 +515,7 @@ impl StandardTlsClient {
             feature = "inbound-http",
             any(
                 feature = "outbound-anytls",
+                feature = "outbound-trusttunnel",
                 feature = "outbound-vmess",
                 feature = "outbound-trojan",
                 feature = "outbound-hysteria2",
@@ -642,6 +645,7 @@ impl StandardTlsClient {
                         feature = "inbound-http",
                         any(
                             feature = "outbound-anytls",
+                            feature = "outbound-trusttunnel",
                             feature = "outbound-vmess",
                             feature = "outbound-trojan",
                             feature = "outbound-hysteria2",
@@ -740,6 +744,7 @@ impl StandardTlsClient {
                 feature = "inbound-http",
                 any(
                     feature = "outbound-anytls",
+                    feature = "outbound-trusttunnel",
                     feature = "outbound-vmess",
                     feature = "outbound-trojan",
                     feature = "outbound-hysteria2",

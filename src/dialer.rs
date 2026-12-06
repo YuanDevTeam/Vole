@@ -464,6 +464,9 @@ pub struct Dialer {
     protector: Option<Arc<dyn SocketProtector>>,
     #[cfg(target_os = "android")]
     bind_direct_tcp: bool,
+    // Physical legs of a registered proxy graph bind both TCP and carrier UDP.
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    bind_proxy_sockets: bool,
     source_binding: Option<SourceBinding>,
     #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
     http_bound_interface: Option<u32>,
@@ -510,6 +513,8 @@ impl Default for Dialer {
             protector: None,
             #[cfg(target_os = "android")]
             bind_direct_tcp: false,
+            #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+            bind_proxy_sockets: false,
             source_binding: None,
             #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
             http_bound_interface: None,
@@ -575,27 +580,33 @@ impl Dialer {
         true
     }
 
-    #[cfg(all(
-        target_os = "android",
-        feature = "inbound-http",
-        feature = "outbound-vless",
-        feature = "tun"
-    ))]
-    pub(crate) fn bound_http_proxy_tcp(
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    pub(crate) fn with_bound_proxy_sockets(&self, peer: SocketAddr) -> Self {
+        let mut dialer = self.clone();
+        dialer.bind_proxy_sockets = !peer.ip().is_loopback()
+            && self.egress.routing_mark == 0
+            && !self.connections.dialer_ip4p_convert
+            && self.permits_static_http_path()
+            && self.registered_android_network().is_some();
+        dialer
+    }
+
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    pub(crate) fn proxy_network_revocation(&self) -> Option<&CancellationToken> {
+        self.bind_proxy_sockets
+            .then(|| self.registered_android_network())
+            .flatten()
+            .map(|(_, revoked)| revoked)
+    }
+
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    pub(crate) fn http_network_registration(
         &self,
-        peer: SocketAddr,
-    ) -> Option<(Self, crate::dispatch::HttpTcpReuseKey, CancellationToken)> {
-        if peer.ip().is_loopback()
-            || self.egress.routing_mark != 0
-            || self.connections.dialer_ip4p_convert
-            || !self.permits_static_http_path()
-        {
-            return None;
-        }
+    ) -> Option<(crate::dispatch::HttpTcpReuseKey, CancellationToken)> {
         let (handle, revoked) = self.registered_android_network()?;
-        let key = crate::dispatch::HttpTcpReuseKey::new((peer, handle))
+        let key = crate::dispatch::HttpTcpReuseKey::new(handle)
             .with_generation(self.initialization.clone());
-        Some((self.clone().with_bound_direct_tcp(), key, revoked.clone()))
+        Some((key, revoked.clone()))
     }
 
     #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
@@ -1060,6 +1071,10 @@ impl Dialer {
 
     #[cfg(target_os = "android")]
     pub(crate) fn bound_android_network(&self) -> Option<(u64, &CancellationToken)> {
+        #[cfg(all(feature = "inbound-http", feature = "tun"))]
+        if self.bind_proxy_sockets {
+            return self.registered_android_network();
+        }
         self.bind_direct_tcp
             .then(|| self.registered_android_network())
             .flatten()
@@ -1303,6 +1318,9 @@ impl Dialer {
         check()?;
         #[cfg(target_os = "android")]
         {
+            #[cfg(all(feature = "inbound-http", feature = "tun"))]
+            let bind_registered_dns_network =
+                bind_registered_dns_network || self.bind_proxy_sockets;
             let network = if bind_registered_dns_network {
                 Some(
                     self.registered_android_network()

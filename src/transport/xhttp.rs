@@ -799,20 +799,6 @@ impl XHttpClient {
         !self.owner.cancellation.is_cancelled()
     }
 
-    #[cfg(all(
-        target_os = "android",
-        feature = "outbound-vless",
-        feature = "inbound-http",
-        feature = "tun"
-    ))]
-    pub(crate) fn permits_bound_stream_one_http_reuse(&self) -> bool {
-        self.http_version == crate::config::XHttpVersion::Http2
-            && self.mode == XHttpMode::StreamOne
-            && self.reuse.is_none()
-            && !self.pool.shares_active()
-            && self.is_http_reuse_owner_open()
-    }
-
     /// The normal opener must dial through the plan's frozen TCP binding for
     /// every physical connection it needs. A pool could supply another socket.
     #[cfg(all(
