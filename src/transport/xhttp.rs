@@ -336,6 +336,28 @@ impl XHttpClient {
             )
     }
 
+    /// A single response carries the nested mux's UDP associations and TCP streams.
+    #[cfg(all(
+        target_os = "android",
+        feature = "outbound-vless",
+        feature = "sing-mux",
+        any(feature = "invoke", test)
+    ))]
+    pub(crate) fn set_mux_datagram_receive_window(&mut self, carries_datagrams: bool) {
+        if self.http_version != crate::config::XHttpVersion::Http3 || self.reuse.is_some() {
+            return;
+        }
+        let window = if carries_datagrams {
+            crate::limits::XHTTP_H3_CONNECTION_WINDOW
+        } else {
+            crate::limits::XHTTP_H3_STREAM_WINDOW
+        } as u32;
+        if self.h3_stream_receive_window != window {
+            self.h3_stream_receive_window = window;
+            self.pool = Arc::new(pool::Pool::new(None, self.http_version));
+        }
+    }
+
     /// A long-lived UDP association owns its transport while its routed destinations share it.
     #[cfg(all(target_os = "android", feature = "outbound-vless"))]
     pub(crate) fn for_datagram_association(&self) -> Option<Self> {

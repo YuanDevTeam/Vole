@@ -443,6 +443,15 @@ impl VlessOutbound {
             upload.set_packet_up_response_overlap(response_overlap || smux_response_overlap);
             upload.set_yamux_packet_up_send_retention(response_overlap);
         }
+        #[cfg(all(target_os = "android", feature = "sing-mux"))]
+        if let Some(receive) = self
+            .download
+            .as_mut()
+            .map(|leg| &mut leg.xhttp)
+            .or(self.xhttp.as_mut())
+        {
+            receive.set_mux_datagram_receive_window(smux.is_some_and(|s| s.enabled && !s.only_tcp));
+        }
     }
 
     #[cfg(all(target_vendor = "apple", feature = "tun"))]
