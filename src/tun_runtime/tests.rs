@@ -3027,7 +3027,7 @@ async fn android_tun_dns_copies_share_the_original_until_delivery() {
 #[test]
 fn android_tun_dns_tracking_preserves_untracked_or_different_queries() {
     let dns = test_runtime_dns(Arc::new(DnsReplyDispatcher::default()));
-    let flights = DnsFlights::new(1);
+    let mut flights = DnsFlights::new(1);
     let query = build_query(0x2100, "duplicate.example", QueryType::A).unwrap();
     let different = build_query(0x2101, "duplicate.example", QueryType::A).unwrap();
     let other_question = build_query(0x2100, "other.example", QueryType::A).unwrap();
@@ -3036,10 +3036,10 @@ fn android_tun_dns_tracking_preserves_untracked_or_different_queries() {
         destination: "198.51.100.20:53".parse().unwrap(),
         payload: &query,
     };
-    let (wire, flight) = flights.admit(datagram, &dns, Some(0)).unwrap();
+    let (wire, flight) = flights.admit(datagram, &dns, Some(0), &[]).unwrap();
     assert_eq!(wire.as_ref(), query.as_slice());
     assert!(flight.is_some());
-    assert!(flights.admit(datagram, &dns, Some(0)).is_none());
+    assert!(flights.admit(datagram, &dns, Some(0), &[]).is_none());
     for (other, epoch) in [
         (
             UdpPacketView {
@@ -3072,12 +3072,76 @@ fn android_tun_dns_tracking_preserves_untracked_or_different_queries() {
         (datagram, Some(1)),
         (datagram, None),
     ] {
-        let (wire, flight) = flights.admit(other, &dns, epoch).unwrap();
+        let (wire, flight) = flights.admit(other, &dns, epoch, &[]).unwrap();
         assert_eq!(wire.as_ref(), other.payload);
         assert!(flight.is_none());
     }
     drop(flight);
-    assert!(flights.admit(datagram, &dns, Some(0)).unwrap().1.is_some());
+    assert!(
+        flights
+            .admit(datagram, &dns, Some(0), &[])
+            .unwrap()
+            .1
+            .is_some()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn android_tun_dns_replayed_ip_packet_gets_one_reply_and_new_retries_are_admitted() {
+    let dns = test_runtime_dns(Arc::new(DnsReplyDispatcher::default()));
+    let source = "192.0.2.10:12000".parse().unwrap();
+    let target = "198.51.100.20:53".parse().unwrap();
+    let query = build_query(41, "copy.example", QueryType::A).unwrap();
+    let frame = |id: u16| {
+        let mut packet = build_udp(source, target, &query);
+        packet[4..6].copy_from_slice(&id.to_be_bytes());
+        packet[10..12].fill(0);
+        let sum = checksum(&packet[..20]);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+        packet
+    };
+    let mut flights = DnsFlights::new(1);
+    // Keep the ordinary in-flight table full, as in a delayed upstream burst.
+    let other_query = build_query(40, "pending.example", QueryType::A).unwrap();
+    let other = build_udp(source, target, &other_query);
+    let _pending = flights
+        .admit(parse_udp_packet_view(&other).unwrap(), &dns, Some(0), &[])
+        .unwrap();
+    let admit = |flights: &mut DnsFlights, packet: &[u8], epoch| {
+        flights.admit(
+            parse_udp_packet_view(packet).unwrap(),
+            &dns,
+            Some(epoch),
+            packet,
+        )
+    };
+    let first = frame(37);
+    let flight = admit(&mut flights, &first, 0).unwrap().1.unwrap();
+    assert!(admit(&mut flights, &first, 0).is_none());
+    drop(flight); // Queuing, cancellation or a failed TUN write must permit an immediate retry.
+    admit(&mut flights, &first, 0)
+        .unwrap()
+        .1
+        .unwrap()
+        .delivered();
+    assert!(admit(&mut flights, &first, 0).is_none());
+    let next = frame(38); // A new send of the identical question uses a different IP ID.
+    admit(&mut flights, &next, 0)
+        .unwrap()
+        .1
+        .unwrap()
+        .delivered();
+    assert!(admit(&mut flights, &next, 0).is_none());
+    admit(&mut flights, &next, 1)
+        .unwrap()
+        .1
+        .unwrap()
+        .delivered();
+    tokio::time::advance(Duration::from_millis(101)).await;
+    assert!(admit(&mut flights, &next, 1).is_some());
+    let zero = frame(0);
+    assert!(admit(&mut flights, &zero, 1).unwrap().1.is_none());
+    assert!(admit(&mut flights, &zero, 1).is_some());
 }
 
 #[tokio::test]
@@ -3095,7 +3159,7 @@ async fn queued_dns_response_is_bounded_and_a_full_queue_drops_the_new_response(
 
     let permit = TunDnsQueryPermit {
         dns: dns.begin_query(),
-        _flight: None,
+        flight: None,
     };
     run_tun_dns_query(
         dns.clone(),
@@ -3120,18 +3184,18 @@ async fn queued_dns_response_is_bounded_and_a_full_queue_drops_the_new_response(
         )))
         .await
         .unwrap();
-    let flights = DnsFlights::new(1);
+    let mut flights = DnsFlights::new(1);
     let query = build_query(0x2101, "full.example", QueryType::A).unwrap();
     let datagram = UdpPacketView {
         source,
         destination: requested_server,
         payload: &query,
     };
-    let (wire, flight) = flights.admit(datagram, &dns, Some(0)).unwrap();
+    let (wire, flight) = flights.admit(datagram, &dns, Some(0), &[]).unwrap();
     let request = UdpDatagram::new(source, requested_server, wire);
     let permit = TunDnsQueryPermit {
         dns: dns.begin_query(),
-        _flight: flight,
+        flight,
     };
     run_tun_dns_query(
         dns.clone(),
@@ -3144,7 +3208,13 @@ async fn queued_dns_response_is_bounded_and_a_full_queue_drops_the_new_response(
     )
     .await;
     assert_eq!(resource_stats.snapshot().dns_queue_drops, 1);
-    assert!(flights.admit(datagram, &dns, Some(0)).unwrap().1.is_some());
+    assert!(
+        flights
+            .admit(datagram, &dns, Some(0), &[])
+            .unwrap()
+            .1
+            .is_some()
+    );
     assert_eq!(&queued.recv().await.unwrap().payload[..], b"occupied");
 }
 
@@ -3167,7 +3237,7 @@ async fn ordinary_and_dns_responses_have_independent_queue_capacity() {
         .unwrap();
     let permit = TunDnsQueryPermit {
         dns: dns.begin_query(),
-        _flight: None,
+        flight: None,
     };
     try_queue_tun_dns_response(
         &dns_tx,
@@ -4109,7 +4179,7 @@ async fn tun_writer_retains_dns_permit_until_platform_completion_or_cancelled_se
                 UdpDatagram::new(server, source, &b"response"[..]),
                 TunDnsQueryPermit {
                     dns: permit,
-                    _flight: None,
+                    flight: None,
                 },
             ))
             .unwrap();
