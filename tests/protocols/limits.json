@@ -262,7 +262,7 @@
       "value": 65536,
       "unit": "bytes",
       "owner": "limits::XHTTP_H3_STREAM_WINDOW",
-      "saturation": "QUIC receive flow control backpressures peer per stream",
+      "saturation": "Shared H3 streams backpressure independently. A dedicated Android UDP carrier permits its stream to use the existing connection receive window",
       "cancellation": "runtime Stop cancels and joins node-owned drivers; drops queues and retained IO",
       "boundary_cases": [
         "XHTTP-UNIT"

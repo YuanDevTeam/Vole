@@ -180,6 +180,8 @@ pub struct XHttpClient {
     request: RequestTemplate,
     send_buffer_size: usize,
     upload_chunk_size: usize,
+    #[cfg(target_os = "android")]
+    h3_stream_receive_window: u32,
     shared_packet_up: bool,
     packet_up_response_overlap: Option<PacketUpResponseOverlap>,
     yamux_packet_up_send_retention: bool,
@@ -233,6 +235,8 @@ impl XHttpClient {
             },
             send_buffer_size: DEFAULT_H2_SEND_BUFFER_SIZE,
             upload_chunk_size: DEFAULT_UPLOAD_CHUNK_SIZE,
+            #[cfg(target_os = "android")]
+            h3_stream_receive_window: crate::limits::XHTTP_H3_STREAM_WINDOW as u32,
             shared_packet_up: false,
             packet_up_response_overlap: None,
             yamux_packet_up_send_retention: false,
@@ -339,6 +343,8 @@ impl XHttpClient {
             return None;
         }
         Some(Self {
+            // The association owns this carrier and its existing aggregate receive credit.
+            h3_stream_receive_window: crate::limits::XHTTP_H3_CONNECTION_WINDOW as u32,
             pool: Arc::new(pool::Pool::new(None, self.http_version)),
             ..self.clone()
         })
@@ -888,6 +894,8 @@ impl XHttpClient {
                         TransportIo::Stream(stream) if self.http_version != crate::config::XHttpVersion::Http3 => self.handshake_active(stream).await,
                         TransportIo::Quic(transport) if self.http_version == crate::config::XHttpVersion::Http3 => h3_driver::connect(*transport, self.reuse.as_ref().map_or(0, |r| r.keep_alive_seconds),
                             self.h3_initial_send_window(),
+                            #[cfg(target_os = "android")]
+                            self.h3_stream_receive_window,
                             #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
                             self.udp_budget_qualified(),
                             &self.owner).await,
