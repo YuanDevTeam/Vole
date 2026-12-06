@@ -1414,9 +1414,26 @@ impl OutboundConnector for VlessOutbound {
             let xudp_client = self.tun_xudp_xhttp(request.session.inbound);
             #[cfg(all(target_vendor = "apple", feature = "tun"))]
             let xhttp = xudp_client.as_ref().or(xhttp);
+            let download = self.download.as_ref();
+            #[cfg(target_os = "android")]
+            let association_upload = xhttp.and_then(XHttpClient::for_datagram_association);
+            #[cfg(target_os = "android")]
+            let association_download = download.and_then(|leg| {
+                leg.xhttp
+                    .for_datagram_association()
+                    .map(|xhttp| VlessDownloadLeg {
+                        transport: leg.transport.clone(),
+                        xhttp,
+                    })
+            });
+            #[cfg(target_os = "android")]
+            let (xhttp, download) = (
+                association_upload.as_ref().or(xhttp),
+                association_download.as_ref().or(download),
+            );
             self.prepare(
                 &self.upload,
-                self.download.as_ref(),
+                download,
                 xhttp,
                 StreamSession {
                     metadata: request.session.metadata.clone(),

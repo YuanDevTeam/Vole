@@ -332,6 +332,18 @@ impl XHttpClient {
             )
     }
 
+    /// A long-lived UDP association owns its transport while its routed destinations share it.
+    #[cfg(all(target_os = "android", feature = "outbound-vless"))]
+    pub(crate) fn for_datagram_association(&self) -> Option<Self> {
+        if self.http_version != crate::config::XHttpVersion::Http3 || self.reuse.is_some() {
+            return None;
+        }
+        Some(Self {
+            pool: Arc::new(pool::Pool::new(None, self.http_version)),
+            ..self.clone()
+        })
+    }
+
     /// Opt-in only after the VLESS leg proves immutable physical/security scope.
     #[cfg(feature = "outbound-vless")]
     pub(crate) fn enable_active_h2_reuse(&mut self) {
