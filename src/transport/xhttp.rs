@@ -348,7 +348,7 @@ impl XHttpClient {
             return;
         }
         let window = if carries_datagrams {
-            crate::limits::XHTTP_H3_CONNECTION_WINDOW
+            crate::limits::XHTTP_H3_MUX_RECEIVE_WINDOW
         } else {
             crate::limits::XHTTP_H3_STREAM_WINDOW
         } as u32;

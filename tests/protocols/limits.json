@@ -280,6 +280,17 @@
       ]
     },
     {
+      "id": "xhttp-h3-mux-receive-window",
+      "value": 524288,
+      "unit": "bytes",
+      "owner": "limits::XHTTP_H3_MUX_RECEIVE_WINDOW",
+      "saturation": "One Android H3 receive leg carrying mux datagrams shares this credit among its logical streams",
+      "cancellation": "The node cancels and joins the transport driver on Stop",
+      "boundary_cases": [
+        "XHTTP-UNIT"
+      ]
+    },
+    {
       "id": "xhttp-h3-send-window",
       "value": 65536,
       "unit": "bytes",

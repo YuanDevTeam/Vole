@@ -137,6 +137,10 @@ fn registry_matches_live_production_constants_and_has_owned_boundary_cases() {
             "xhttp-h3-connection-window",
             vole::limits::XHTTP_H3_CONNECTION_WINDOW,
         ),
+        (
+            "xhttp-h3-mux-receive-window",
+            vole::limits::XHTTP_H3_MUX_RECEIVE_WINDOW,
+        ),
         ("xhttp-h3-send-window", vole::limits::XHTTP_H3_SEND_WINDOW),
         (
             "xhttp-h3-udp-send-window",

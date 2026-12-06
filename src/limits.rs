@@ -37,6 +37,8 @@ pub const XHTTP_BODY_CHUNK: usize = 16 * 1024;
 pub const XHTTP_H3_UNI_STREAMS: usize = 8;
 pub const XHTTP_H3_STREAM_WINDOW: usize = 64 * 1024;
 pub const XHTTP_H3_CONNECTION_WINDOW: usize = 128 * 1024;
+/// Android receive credit for one H3 response carrying multiplexed datagrams and streams.
+pub const XHTTP_H3_MUX_RECEIVE_WINDOW: usize = 512 * 1024;
 pub const XHTTP_H3_SEND_WINDOW: usize = 64 * 1024;
 /// Fixed initial retained writes for the qualified VLESS/Yamux H3 carrier.
 pub const XHTTP_H3_YAMUX_SEND_WINDOW: usize = 128 * 1024;
