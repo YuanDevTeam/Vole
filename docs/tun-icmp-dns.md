@@ -380,7 +380,8 @@ wire/RCODE 语义，不使用这段地址合并等待。
 ## 查询、故障转移与连接复用
 
 - 查询总期限 5 秒；单 nameserver 尝试最多 3 秒，并受剩余时间限制。
-- UDP 尝试只打开一个传输；首次发送后 1 秒无合法响应时，在同一传输和 ID 上最多重发一次。
+- UDP 尝试复用同一传输和事务 ID 重发。通常在首次发送后 1 秒仍未收到合法响应时重发一次。
+  Android 在显式启用 `udp-reuse` 的受保护私网连接上，先等待 500 毫秒重发一次，再等待 1 秒重发最后一次。收到有效回复或取消后停止，沿用原上游期限。
 - 在独立 UDP 传输上，前两次 peer/ID/question 不匹配只丢当前响应，第三次使当前尝试失败。
 - 同一上游策略最多同时发起 4 个实际 endpoint 尝试，字面上游和显式来源展开的 endpoint 共用许可；bootstrap/fallback 是独立子查询，不是全链或全局 socket 额度。优先返回有效响应并取消其余尝试。超时、I/O、格式错误、SERVFAIL、REFUSED 或 REJECT 不作为成功结果。
 - 未启用 fallback 或命中 nameserver-policy 时，NXDOMAIN 和 NODATA 是终态。

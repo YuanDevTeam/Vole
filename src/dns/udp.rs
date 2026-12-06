@@ -5,12 +5,10 @@ use std::{
     io,
     net::SocketAddr,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
-use tokio::{
-    sync::{Mutex as AsyncMutex, oneshot},
-    time::{Instant, sleep_until},
-};
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use super::{AttemptError, DNS_FLAG_RESPONSE, UDP_RETRY_DELAY};
@@ -21,6 +19,12 @@ use crate::{
 };
 
 const ID_COUNT: usize = u16::MAX as usize + 1;
+#[cfg(target_os = "linux")]
+const RETRY_INTERVALS: &[Duration] = &[UDP_RETRY_DELAY];
+// The Android pool is restricted to a protected, explicitly trusted LAN
+// resolver. Space two retries apart to recover from short runs of lost replies.
+#[cfg(target_os = "android")]
+const RETRY_INTERVALS: &[Duration] = &[Duration::from_millis(500), UDP_RETRY_DELAY];
 
 #[derive(Default)]
 pub(super) struct Pool {
@@ -47,7 +51,7 @@ impl Pool {
         query: &[u8],
     ) -> Result<Vec<u8>, AttemptError> {
         let header = parse_wire_question_header(query)?;
-        let (socket, lease, mut reply) = {
+        let (socket, lease, reply) = {
             let mut sockets = self.sockets.lock().await;
             if self.stop.is_cancelled() {
                 return Err(closed().into());
@@ -73,20 +77,7 @@ impl Pool {
         let mut wire = query.to_vec();
         wire[..2].copy_from_slice(&lease.id.to_be_bytes());
         socket.send(&wire, peer).await?;
-        let retry_at = Instant::now() + UDP_RETRY_DELAY;
-        let result = tokio::select! {
-            biased;
-            result = &mut reply => result,
-            () = sleep_until(retry_at) => {
-                tracing::debug!(
-                    event = "runtime_dns_udp_resend",
-                    "runtime DNS is resending on the current UDP transport"
-                );
-                socket.send(&wire, peer).await?;
-                reply.await
-            }
-        };
-        let mut wire = result.map_err(|_| closed())?;
+        let mut wire = socket.receive_reply(&wire, peer, reply).await?;
         if self.stop.is_cancelled() {
             return Err(closed().into());
         }
@@ -162,6 +153,27 @@ struct Socket {
 }
 
 impl Socket {
+    async fn receive_reply(
+        &self,
+        query: &[u8],
+        peer: SocketAddr,
+        mut reply: oneshot::Receiver<Vec<u8>>,
+    ) -> io::Result<Vec<u8>> {
+        for &delay in RETRY_INTERVALS {
+            tokio::select! {
+                biased;
+                result = &mut reply => return result.map_err(|_| closed()),
+                () = tokio::time::sleep(delay) => {}
+            }
+            tracing::debug!(
+                event = "runtime_dns_udp_resend",
+                "runtime DNS is resending on the current UDP transport"
+            );
+            self.send(query, peer).await?;
+        }
+        reply.await.map_err(|_| closed())
+    }
+
     fn lease(&self, question: &WireQuestion) -> Option<(Lease, oneshot::Receiver<Vec<u8>>)> {
         if self.stop.is_cancelled() {
             return None;
