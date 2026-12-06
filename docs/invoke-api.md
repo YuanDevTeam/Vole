@@ -525,11 +525,13 @@ ProtectFd(fd) -> bool
 该 Network。保护、绑定或租约失效使对应拨号失败。现有 DIRECT HTTP 连接在同一下游、
 同一 origin 和同一连接器身份下获得复用资格。显式启用 `udp-reuse=true` 的
 [私网 DIRECT DNS](tun-icmp-dns.md#上游参数) 在创建共享 UDP socket 时也先保护再绑定。
-普通 UDP 和其他拨号器继续使用原保护流程。
+经过 TUN HTTP 处理的单腿 VLESS XHTTP/H2 stream-one REALITY 可将新建的字面 IP
+代理 TCP 绑定到同一 Network，按该注册、会话、选路和 origin 复用业务连接。
+显式 XHTTP 连接池、普通 UDP 和其他拨号器继续使用原保护流程。
 
 宿主负责监听物理 Network 丢失、路径变化及 VPN 撤销。发生变化时用本次注册 ID
 同步调用 `nativeInvalidateBoundProtectController`，随后执行正常 Stop。失效关闭新的
-DIRECT TCP 建链和已建立 DIRECT TCP 流的后续 I/O，并取消该网络上的共享 DNS UDP 查询。
+已绑定的 TCP 建链和业务流的后续 I/O，并取消该网络上的共享 DNS UDP 查询。
 失效后须重新注册才能启动 TUN。
 正常 Stop 只结束当前会话的绑定和连接复用。物理路径保持有效时，`reconnect`、恢复前一
 会话或再次启动 TUN 均可使用同一注册。替换或注销 controller 会使旧登记永久失效。

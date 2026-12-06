@@ -14,7 +14,11 @@ use std::{
 use async_trait::async_trait;
 use tokio::time::{Instant, timeout_at};
 
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[cfg(all(
+    any(target_vendor = "apple", target_os = "android"),
+    feature = "inbound-http",
+    feature = "tun"
+))]
 use crate::dispatch::{HttpTcpPlan, HttpTcpReuseKey};
 use crate::{
     dialer::{Dialer, ResolvedEndpoint},
@@ -581,20 +585,32 @@ impl DatagramRequest {
 }
 
 /// Retains a proven route and constructs its connection future only on a miss.
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[cfg(all(
+    any(target_vendor = "apple", target_os = "android"),
+    feature = "inbound-http",
+    feature = "tun"
+))]
 pub(crate) struct BoundHttpTcpPlan<F> {
     key: HttpTcpReuseKey,
     connect: F,
 }
 
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[cfg(all(
+    any(target_vendor = "apple", target_os = "android"),
+    feature = "inbound-http",
+    feature = "tun"
+))]
 impl<F> BoundHttpTcpPlan<F> {
     pub(crate) fn new(key: HttpTcpReuseKey, connect: F) -> Self {
         Self { key, connect }
     }
 }
 
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[cfg(all(
+    any(target_vendor = "apple", target_os = "android"),
+    feature = "inbound-http",
+    feature = "tun"
+))]
 #[async_trait]
 impl<F, Fut> HttpTcpPlan for BoundHttpTcpPlan<F>
 where
@@ -635,7 +651,11 @@ pub trait OutboundConnector: Send + Sync {
     }
 
     /// Prepares a route leaf's interface-bound TCP path without opening a socket.
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(
+        any(target_vendor = "apple", target_os = "android"),
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
     #[doc(hidden)]
     fn prepare_bound_http_tcp(
         self: Arc<Self>,
@@ -1221,7 +1241,11 @@ impl OutboundConnector for IpVersionConnector {
             && self.inner.permits_http_tcp_reuse_as_route_leaf()
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(
+        any(target_vendor = "apple", target_os = "android"),
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
     fn prepare_bound_http_tcp(
         self: Arc<Self>,
         session: StreamSession,
@@ -1363,7 +1387,11 @@ impl Dispatcher for ConnectorDispatcher {
         }
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(
+        any(target_vendor = "apple", target_os = "android"),
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
     async fn prepare_http_tcp(
         &self,
         session: StreamSession,
@@ -1422,7 +1450,11 @@ mod tests {
 
     use super::*;
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(
+        any(target_vendor = "apple", target_os = "android"),
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
     #[tokio::test]
     async fn bound_http_plan_opens_only_when_consumed() {
         let openings = Arc::new(AtomicUsize::new(0));

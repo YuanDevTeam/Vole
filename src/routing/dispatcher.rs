@@ -822,7 +822,7 @@ impl Dispatcher for RoutingDispatcher {
         } else {
             selected.as_ref().is_some_and(|s| !s.direct)
         };
-        #[cfg(all(target_vendor = "apple", feature = "tun"))]
+        #[cfg(all(any(target_vendor = "apple", target_os = "android"), feature = "tun"))]
         let bound_leaf = if stable_route && !static_connector {
             let leaf_session = StreamSession {
                 destination: decision.destination.clone(),
@@ -836,12 +836,12 @@ impl Dispatcher for RoutingDispatcher {
         } else {
             None
         };
-        #[cfg(all(target_vendor = "apple", feature = "tun"))]
+        #[cfg(all(any(target_vendor = "apple", target_os = "android"), feature = "tun"))]
         let physical_binding = bound_leaf
             .as_ref()
             .and_then(|plan| plan.reuse_key())
             .cloned();
-        #[cfg(all(target_vendor = "apple", feature = "tun"))]
+        #[cfg(all(any(target_vendor = "apple", target_os = "android"), feature = "tun"))]
         let static_connector = static_connector || physical_binding.is_some();
         let key = if static_connector && stable_route {
             Some(crate::dispatch::HttpTcpReuseKey::new(HttpRouteIdentity {
@@ -856,7 +856,7 @@ impl Dispatcher for RoutingDispatcher {
                 process: decision.process.clone(),
                 dns_mode: decision.dns_mode,
                 chain: selected.as_ref().map_or_else(Vec::new, |s| s.chain.clone()),
-                #[cfg(all(target_vendor = "apple", feature = "tun"))]
+                #[cfg(all(any(target_vendor = "apple", target_os = "android"), feature = "tun"))]
                 physical_binding,
             }))
         } else {
@@ -870,7 +870,7 @@ impl Dispatcher for RoutingDispatcher {
             key,
             trace,
             traced,
-            #[cfg(all(target_vendor = "apple", feature = "tun"))]
+            #[cfg(all(any(target_vendor = "apple", target_os = "android"), feature = "tun"))]
             bound_leaf,
         })))
     }
@@ -953,13 +953,13 @@ struct HttpRouteIdentity {
     process: crate::process::Identity,
     dns_mode: &'static str,
     chain: Vec<String>,
-    #[cfg(all(target_vendor = "apple", feature = "tun"))]
+    #[cfg(all(any(target_vendor = "apple", target_os = "android"), feature = "tun"))]
     physical_binding: Option<crate::dispatch::HttpTcpReuseKey>,
 }
 #[cfg(feature = "inbound-http")]
 impl PartialEq for HttpRouteIdentity {
     fn eq(&self, other: &Self) -> bool {
-        #[cfg(all(target_vendor = "apple", feature = "tun"))]
+        #[cfg(all(any(target_vendor = "apple", target_os = "android"), feature = "tun"))]
         match (&self.physical_binding, &other.physical_binding) {
             (None, None) => {}
             (Some(left), Some(right)) if left.same(right) => {}
@@ -989,7 +989,7 @@ struct RoutingHttpTcpPlan {
     key: Option<crate::dispatch::HttpTcpReuseKey>,
     trace: Vec<&'static str>,
     traced: bool,
-    #[cfg(all(target_vendor = "apple", feature = "tun"))]
+    #[cfg(all(any(target_vendor = "apple", target_os = "android"), feature = "tun"))]
     bound_leaf: Option<Box<dyn crate::dispatch::HttpTcpPlan>>,
 }
 #[cfg(feature = "inbound-http")]
@@ -1006,7 +1006,7 @@ impl crate::dispatch::HttpTcpPlan for RoutingHttpTcpPlan {
             selected,
             trace,
             traced,
-            #[cfg(all(target_vendor = "apple", feature = "tun"))]
+            #[cfg(all(any(target_vendor = "apple", target_os = "android"), feature = "tun"))]
             bound_leaf,
             ..
         } = *self;
@@ -1014,7 +1014,7 @@ impl crate::dispatch::HttpTcpPlan for RoutingHttpTcpPlan {
             session,
             decision,
             selected,
-            #[cfg(all(target_vendor = "apple", feature = "tun"))]
+            #[cfg(all(any(target_vendor = "apple", target_os = "android"), feature = "tun"))]
             bound_leaf,
         );
         if traced {
@@ -1076,7 +1076,11 @@ impl RoutingDispatcher {
             session,
             decision,
             resolved_target,
-            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            #[cfg(all(
+                any(target_vendor = "apple", target_os = "android"),
+                feature = "inbound-http",
+                feature = "tun"
+            ))]
             None,
         )
         .await
@@ -1109,7 +1113,11 @@ impl RoutingDispatcher {
         mut session: StreamSession,
         decision: RouteDecision,
         resolved_target: Option<ResolvedProxyGroupLeaf>,
-        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        #[cfg(all(
+            any(target_vendor = "apple", target_os = "android"),
+            feature = "inbound-http",
+            feature = "tun"
+        ))]
         bound_leaf: Option<Box<dyn crate::dispatch::HttpTcpPlan>>,
     ) -> Result<BoxStream, DispatchError> {
         let chain = resolved_target
@@ -1127,7 +1135,11 @@ impl RoutingDispatcher {
         let setup = async {
             let direct = decision.action == RuleAction::Direct
                 || resolved_target.as_ref().is_some_and(|target| target.direct);
-            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            #[cfg(all(
+                any(target_vendor = "apple", target_os = "android"),
+                feature = "inbound-http",
+                feature = "tun"
+            ))]
             if let Some(plan) = bound_leaf {
                 let result = plan.connect().await;
                 if let Some(target) = &resolved_target {

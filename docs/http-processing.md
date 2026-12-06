@@ -226,7 +226,10 @@ Apple TUN 对显式绑接口的 DIRECT IPv4 和满足资格的固定出站，将
 
 Android 宿主用[固定物理 Network 注册](invoke-api.md#android-protect)时，实际保护
 并绑定的 DIRECT TCP 可复用。会话停止时关闭其上游的复用和后续 I/O，物理网络注册失效
-时关闭所有依赖该注册的 DIRECT TCP。普通 protect 回调继续采用单次路径。
+时关闭所有依赖该注册的 DIRECT TCP。以字面 IP 直拨的 VLESS XHTTP/H2
+stream-one REALITY 节点也可在 TUN 的同一下游和同一 origin 上保留业务 HTTP 上游。
+这要求单腿、默认物理连接策略和有效的固定 Network 注册。每条新物理连接先保护再绑定；
+注册失效会中止在途建连和该业务流的后续 I/O。普通 protect 回调继续采用单次路径。
 
 Linux 上直接连接字面 IP 的明文 VLESS TCP 叶节点可以保留通过 `mptcp: true` 建立的业务上游。该资格要求固定物理出口、无 TFO、无 Vision 或 Encryption，且仅用于该节点自身的业务 HTTP 连接。新连接仍按现有物理拨号策略尝试 MPTCP。
 

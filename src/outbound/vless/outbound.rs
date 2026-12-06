@@ -46,7 +46,11 @@ use super::{VlessCommand, VlessStream};
 mod fingerprint_leg_tests;
 #[cfg(all(test, feature = "outbound-socks5"))]
 use crate::outbound::Socks5Outbound;
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[cfg(all(
+    any(target_vendor = "apple", target_os = "android"),
+    feature = "inbound-http",
+    feature = "tun"
+))]
 use crate::outbound::connector::BoundHttpTcpPlan;
 use crate::outbound::{
     ConnectedStream, DatagramRequest, EstablishContext, OutboundConnector, UpstreamPath,
@@ -1298,6 +1302,50 @@ impl OutboundConnector for VlessOutbound {
             .upstream
             .bind_for_http_reuse(&self.upload.server)
             .map(|(_, binding)| binding)
+    }
+
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    fn prepare_bound_http_tcp(
+        self: Arc<Self>,
+        session: StreamSession,
+        context: EstablishContext,
+    ) -> Option<Box<dyn crate::dispatch::HttpTcpPlan>> {
+        if session.inbound != crate::session::InboundKind::Tun
+            || self.cancellation.is_cancelled()
+            || self.vision
+            || self.encryption.is_some()
+            || self.download.is_some()
+            || !matches!(self.upload.http_reuse_security, HttpReuseSecurity::Reality)
+            || !self.xhttp.as_ref()?.permits_bound_stream_one_http_reuse()
+        {
+            return None;
+        }
+        let crate::session::Destination::Ip(peer) = self.upload.server else {
+            return None;
+        };
+        let (dialer, key, revoked) = self
+            .upload
+            .upstream
+            .literal_direct_dialer(&peer)?
+            .bound_http_proxy_tcp(peer)?;
+        let mut upload = self.upload.clone();
+        upload.upstream = match &self.upload.upstream {
+            UpstreamPath::Direct { endpoint, .. } => UpstreamPath::direct(endpoint.clone(), dialer),
+            UpstreamPath::LazyDirect { .. } => UpstreamPath::LazyDirect { dialer },
+            _ => return None,
+        };
+
+        Some(Box::new(BoundHttpTcpPlan::new(key, move || async move {
+            let connected = tokio::select! {
+                biased;
+                () = revoked.cancelled() => return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "Android physical network was revoked").into()),
+                result = self.connect_on(&upload, None, session, &context) => result?,
+            };
+            Ok(Box::new(crate::outbound::owned_stream::OwnedStream::new(
+                connected.io,
+                revoked.child_token(),
+            )) as BoxStream)
+        })))
     }
 
     #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]

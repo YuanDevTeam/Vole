@@ -575,6 +575,29 @@ impl Dialer {
         true
     }
 
+    #[cfg(all(
+        target_os = "android",
+        feature = "inbound-http",
+        feature = "outbound-vless",
+        feature = "tun"
+    ))]
+    pub(crate) fn bound_http_proxy_tcp(
+        &self,
+        peer: SocketAddr,
+    ) -> Option<(Self, crate::dispatch::HttpTcpReuseKey, CancellationToken)> {
+        if peer.ip().is_loopback()
+            || self.egress.routing_mark != 0
+            || self.connections.dialer_ip4p_convert
+            || !self.permits_static_http_path()
+        {
+            return None;
+        }
+        let (handle, revoked) = self.registered_android_network()?;
+        let key = crate::dispatch::HttpTcpReuseKey::new((peer, handle))
+            .with_generation(self.initialization.clone());
+        Some((self.clone().with_bound_direct_tcp(), key, revoked.clone()))
+    }
+
     #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
     pub(crate) fn prepare_bound_http_direct(&self, address: SocketAddr) -> Option<(Self, u32)> {
         if !address.is_ipv4()
