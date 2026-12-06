@@ -30,7 +30,8 @@ use tracing::{
 use zeroize::Zeroizing;
 
 const HELP: &str = "Vole standalone proxy core\n\
-Usage: vole [-d <data-dir>] [-f <config-file>] [-config <base64>] [-age-secret-key <key>] [-ext-ctl <address>] [-ext-ctl-tls <address>] [-ext-ctl-unix <path>] [-ext-ctl-routing-mark <mark>] [-secret <token>] [-dns-network <file>] [-http-config <file>] [-http-ca <file>] [-t] [-v] [-h]\n\
+Usage: vole compose < payload.json  (write composed YAML to stdout)\n\
+       vole [-d <data-dir>] [-f <config-file>] [-config <base64>] [-age-secret-key <key>] [-ext-ctl <address>] [-ext-ctl-tls <address>] [-ext-ctl-unix <path>] [-ext-ctl-routing-mark <mark>] [-secret <token>] [-dns-network <file>] [-http-config <file>] [-http-ca <file>] [-t] [-v] [-h]\n\
   -d <data-dir>     Data directory (default: home/.config/vole)\n\
   -f <config-file>  Configuration file; - reads stdin (default: <data-dir>/config.yaml)\n\
   -config <base64>  Base64-encoded configuration; nonempty text takes priority\n\

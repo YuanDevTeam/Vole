@@ -1543,3 +1543,71 @@ pub(super) fn evaluate_for_validation(
         .unwrap_or_default();
     (result, trace)
 }
+
+/// Stateless composition has its own context, checkpoint and deadline. It never
+/// enters the HTTP execution lane or reads HTTP request/response state.
+#[cfg(feature = "invoke")]
+pub(crate) fn evaluate_config(
+    program: &str,
+    input: &str,
+    prelude: &str,
+    deadline: Instant,
+) -> io::Result<String> {
+    use std::cell::Cell;
+    thread_local! { static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) }; }
+    unsafe extern "C" fn tick(
+        ctx: Context,
+        _: Object,
+        _: Object,
+        _: usize,
+        _: *const Value,
+        exception: *mut Value,
+    ) -> Value {
+        if DEADLINE.with(|d| d.get().is_none_or(|deadline| Instant::now() >= deadline)) {
+            // Returning a JS exception unwinds this call. The AST cannot catch or replace it.
+            unsafe { *exception = JSValueMakeBoolean(ctx, true) };
+        }
+        unsafe { JSValueMakeUndefined(ctx) }
+    }
+    struct Deadline(Option<Instant>);
+    impl Drop for Deadline {
+        fn drop(&mut self) {
+            DEADLINE.set(self.0);
+        }
+    }
+    struct Vm(Context);
+    impl Drop for Vm {
+        fn drop(&mut self) {
+            unsafe { JSGlobalContextRelease(self.0) };
+        }
+    }
+    let _deadline = Deadline(DEADLINE.replace(Some(deadline)));
+    let ctx = unsafe { JSGlobalContextCreate(ptr::null()) };
+    if ctx.is_null() {
+        return Err(io::ErrorKind::OutOfMemory.into());
+    }
+    let _vm = Vm(ctx);
+    let global = unsafe { JSContextGetGlobalObject(ctx) };
+    let name = StringRef::new("__voleTick")?;
+    let hook = unsafe { JSObjectMakeFunctionWithCallback(ctx, name.0, Some(tick)) };
+    if hook.is_null() {
+        return Err(io::ErrorKind::OutOfMemory.into());
+    }
+    set(ctx, global, "__voleTick", hook)?;
+    script(ctx, include_str!("runtime.js"))?;
+    script(ctx, prelude)?;
+    script(ctx, program)?;
+    let input = StringRef::text(input, true)?;
+    let arg = unsafe { JSValueMakeFromJSONString(ctx, input.0) };
+    let value = call(ctx, global, "__voleCompose", arg)?;
+    if !unsafe { JSValueIsString(ctx, value.value) } {
+        return Err(invalid("configuration result required"));
+    }
+    let mut exception = ptr::null();
+    let string = StringRef(unsafe { JSValueToStringCopy(ctx, value.value, &mut exception) });
+    check(exception)?;
+    if string.0.is_null() {
+        return Err(io::ErrorKind::OutOfMemory.into());
+    }
+    string.to_string_checked(crate::config::MAX_CONFIG_BYTES)
+}

@@ -5,6 +5,8 @@ use std::{io, sync::Arc};
 mod apple;
 #[cfg(feature = "inbound-http")]
 mod frontend;
+#[cfg(feature = "invoke")]
+pub(crate) use frontend::compile_config;
 #[cfg(all(feature = "inbound-http", any(target_vendor = "apple", test)))]
 mod platform_init;
 #[cfg(all(
@@ -922,3 +924,6 @@ fn run_plan_inline<T>(operation: impl FnOnce() -> io::Result<T>) -> io::Result<T
 
 #[cfg(all(test, feature = "inbound-http", target_vendor = "apple"))]
 mod multi_worker_plan_tests;
+
+#[cfg(all(feature = "invoke", target_vendor = "apple"))]
+pub(crate) use apple::evaluate_config;

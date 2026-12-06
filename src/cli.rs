@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::PathBuf,
     process::ExitCode,
 };
@@ -522,10 +522,64 @@ fn render(
     }
     Ok(0)
 }
+fn compose_cli(
+    input: impl Read,
+    output: &mut impl Write,
+    diagnostics: &mut impl Write,
+) -> io::Result<u8> {
+    let limit = vole::invoke::MAX_COMPOSE_PAYLOAD_BYTES;
+    let mut payload = zeroize::Zeroizing::new(Vec::new());
+    input.take(limit as u64 + 1).read_to_end(&mut payload)?;
+    if payload.len() > limit {
+        writeln!(diagnostics, "vole: composeConfig payload exceeds limit")?;
+        return Ok(1);
+    }
+    // Parse exactly one JSON value before embedding it in our fixed-method envelope.
+    let raw: &serde_json::value::RawValue = match serde_json::from_slice(&payload) {
+        Ok(raw) => raw,
+        Err(_) => {
+            writeln!(diagnostics, "vole: invalid composeConfig JSON payload")?;
+            return Ok(1);
+        }
+    };
+    let mut envelope = Vec::with_capacity(raw.get().len() + 48);
+    envelope.extend_from_slice(br#"{"method":"composeConfig","payload":"#);
+    envelope.extend_from_slice(raw.get().as_bytes());
+    envelope.push(b'}');
+    drop(payload);
+    let bytes = zeroize::Zeroizing::new(invoke_owned_bytes(envelope));
+    let response: Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if response["success"] == true {
+        let yaml = response["data"]["configYaml"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("invalid composeConfig response"))?;
+        output.write_all(yaml.as_bytes())?;
+        Ok(0)
+    } else {
+        writeln!(
+            diagnostics,
+            "vole: {}",
+            response["error"].as_str().unwrap_or("composeConfig failed")
+        )?;
+        Ok(1)
+    }
+}
+
 pub(crate) fn entry() -> ExitCode {
     let mut output = io::stdout();
     let mut diagnostics = io::stderr();
-    let options = match Options::parse(std::env::args_os().skip(1), None, None) {
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "compose") {
+        args.next();
+        if args.next().is_some() {
+            let _ = writeln!(diagnostics, "Usage: vole compose < payload.json");
+            return ExitCode::from(2);
+        }
+        return ExitCode::from(
+            compose_cli(io::stdin().lock(), &mut output, &mut diagnostics).unwrap_or(1),
+        );
+    }
+    let options = match Options::parse(args, None, None) {
         Ok(options) => options,
         Err(error) => {
             let _ = writeln!(diagnostics, "vole: {}", error.0);

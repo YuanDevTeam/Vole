@@ -2053,7 +2053,7 @@ enum RawProtocol {
     },
 }
 
-fn outbound_type_supported(kind: &str) -> bool {
+pub(crate) fn outbound_type_supported(kind: &str) -> bool {
     const SUPPORTED: &[&str] = &[
         "direct",
         "dns",
@@ -4046,7 +4046,7 @@ fn normalize_rule_program(
                         "rules exceeds the {MAX_RULES_TOTAL_BYTES}-byte cumulative limit"
                     ));
                 }
-                rules::parse_program_rule(&rule, targets, &ids)
+                rules::parse_program_rule(&rule, &|name| parse_rule_action(name, targets), &ids)
             })
             .collect()
     };
@@ -4062,6 +4062,78 @@ fn normalize_rule_program(
         .collect::<Result<Vec<_>>>()?;
     rules::validate_subrule_calls(&main, &sub_rules)?;
     Ok((main, sub_rules))
+}
+
+/// Check target/provider references with the runtime rule grammar, without loading resources.
+#[cfg(feature = "invoke")]
+pub(crate) fn check_composed_rules<E>(
+    root: &serde_yaml_ng::Value,
+    names: &HashSet<&str>,
+    provider_can_supply: impl Fn(&str) -> bool,
+    check: impl Fn(&str) -> bool,
+    invalid: impl Fn(usize) -> E,
+) -> std::result::Result<(), E> {
+    fn providers_exist(rule: &RuleSpec, map: &serde_yaml_ng::Value) -> bool {
+        match &rule.kind {
+            RuleKind::RuleSet { name, .. } => map.get(name.as_str()).is_some(),
+            RuleKind::And(items) | RuleKind::Or(items) => {
+                items.iter().all(|s| providers_exist(s, map))
+            }
+            RuleKind::Not(child)
+            | RuleKind::Flow {
+                predicate: child, ..
+            }
+            | RuleKind::SubRule {
+                predicate: child, ..
+            } => providers_exist(child, map),
+            _ => true,
+        }
+    }
+    let targets = names
+        .iter()
+        .copied()
+        .chain(["GLOBAL"])
+        .enumerate()
+        .map(|(i, n)| (n.to_owned(), RouteTargetId::Proxy(ProxyId::from_index(i))))
+        .collect();
+    let omitted = OmittedNodeNames::new();
+    let lookup = RouteTargetLookup {
+        active: &targets,
+        omitted: &omitted,
+    };
+    let resolve = |name: &str| {
+        if !name.is_empty() && provider_can_supply(name) {
+            // Only the grammar and rule-provider references are checked here.
+            // The actual action is resolved against materialized nodes at runtime.
+            Ok(RuleAction::Direct)
+        } else {
+            parse_rule_action(name, lookup)
+        }
+    };
+    let programs = root["sub-rules"]
+        .as_mapping()
+        .into_iter()
+        .flat_map(|m| m.keys())
+        .filter_map(serde_yaml_ng::Value::as_str)
+        .enumerate()
+        .map(|(i, n)| (n.to_owned(), SubRuleId(i)))
+        .collect();
+    for (i, raw) in root["rules"]
+        .as_sequence()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let raw = raw.as_str().ok_or_else(|| invalid(i))?;
+        if !check(raw) {
+            continue;
+        }
+        let parsed = rules::parse_program_rule(raw, &resolve, &programs).map_err(|_| invalid(i))?;
+        if !providers_exist(&parsed, &root["rule-providers"]) {
+            return Err(invalid(i));
+        }
+    }
+    Ok(())
 }
 
 fn trim_ascii_whitespace(input: &str) -> &str {

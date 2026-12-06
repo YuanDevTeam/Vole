@@ -75,7 +75,7 @@ void VoleFree(char *response);
 <dataDir>/geodata   # Vole 管理的 GeoData 目录
 ```
 
-同一路径重复初始化幂等，切换路径失败。`version`、`validateConfig` 和前台帮助不要求初始化；`foreground` 的运行模式自行初始化并管理实例。
+同一路径重复初始化幂等，切换路径失败。`version`、`composeConfig`、`validateConfig` 和前台帮助不要求初始化；`foreground` 的运行模式自行初始化并管理实例。
 
 公共实例状态：
 
@@ -230,6 +230,52 @@ stopped -> preparing -> prepared -> starting -> running
 ```
 
 实例仍处于 prepared、running 或 failed 时，先执行与 `stop` 等价的清理。取得命令锁后，无论清理成功、失败或 panic，ID 都会永久失效；只有因 busy 在取得命令锁前被拒绝时，实例才保留。
+
+### `composeConfig`
+
+接收来源配置与完整覆写 YAML 原文，由 Core 离线解析和求值。可在初始化和创建实例前调用，省略 `instanceId`。成功返回组合候选 `data.configYaml`。失败返回 `data: null`，错误指向输入阶段、文档 ID 或其 `merge`／`js.source`。整次调用独立于文件、网络和活动实例。
+
+```json
+{
+  "method": "composeConfig",
+  "payload": {
+    "sourceYaml": "proxies: [{name: Sub, type: direct}]\nrules: ['MATCH,Sub']\n",
+    "profileName": "Home",
+    "globalOverrides": {
+      "subscriptions": [
+        {"id":"residential","yaml":"name: Residential\nmerge:\n  proxies: [{name: Home, type: socks5, server: home.example, port: 1080, dialer-proxy: Sub}]"}
+      ]
+    },
+    "profileOverrides": {
+      "local": [
+        {"id":"rules","yaml":"merge:\n  rules: ['DOMAIN,home.example,Home']\njs:\n  source: |\n    function main(config) { const last = config.rules.length - 1; if (config.rules[last] === 'MATCH,Sub') config.rules[last] = 'MATCH,Home'; return config; }"}
+      ]
+    }
+  }
+}
+```
+
+`sourceYaml` 与 `profileName` 必填。`globalOverrides` 和 `profileOverrides` 分别对应继承的全局覆写、当前配置（订阅或本地配置）的覆写。两个作用域及其列表皆可省略，含义为空。每个作用域接受 `subscriptions`、`local` 两个列表。调用方以界面的顺序传入每项的唯一 `id` 和整份 `yaml` 文本，最高优先级在首项。关闭全局继承时，调用方省略 `globalOverrides`。
+
+Core 从来源开始，依次求值全局订阅、全局本地、当前配置订阅、当前配置本地。各列表从末项向首项执行。每个文件为单个 UTF-8 YAML 映射，可含非空白的显示名 `name`，至少提供 `merge` 映射或 `js: {source: …}` 其中一项。根和 `js` 内的未知字段、空脚本、重复键或多文档均失败。`merge: {}` 合法。逐份处理时固定先合并 `merge`，再执行同一文件的 `js.source`，字段书写顺序无关。下一份文件可读到上一份的完整结果，所有文件完成后统一核对引用。
+
+| `merge` 下的字段 | 合并方式 |
+| --- | --- |
+| `proxies`、`proxy-groups`、`rule-providers` | 按名称追加。节点和组共享命名空间。重名返回冲突来源，空声明保留已有条目。 |
+| `rules` | 整段前置，保留片段内顺序。空列表保留已有规则。节点、组及规则可以引用后续步骤的声明，组合结束后检查相应引用和循环。 |
+| `dns` | 按直接子字段整体替换，包括列表和策略表。省略的子字段沿用原值，显式空列表和空策略表可以清除旧值，策略表保留匹配顺序。 |
+| `hosts` | 提供该字段时替换整个映射，空映射可以清除已有 Hosts。 |
+| 其他字段（如 `sniffer`、`proxy-providers`、`tun`） | 两边都是映射时按键递归合并，普通空映射保留已有映射。其他类型组合直接采用新值，包括列表、`false` 和 `null`。 |
+
+离线检查会解析规则语法、规则集引用和静态节点或组的依赖。内联 proxy provider 可按声明的节点名引用。文件、远端 provider 和带名称改写的 provider 可以在物化时产生节点名，这些名称的最终解析交给运行配置校验。
+
+脚本入口为单个同步函数 `main(config, profileName)`，第二个形参可省略。返回的完整对象成为下一步的配置，省略的字段随之移除。脚本可用 `delete config.tun` 等成员删除操作修改映射，用数组赋值或 `filter` 精确替换规则、节点和组。无实际变更时返回源 YAML 原文。发生变更时重新序列化，注释和排版可能变化。经过 JS 的数据须能以 JSON 无损往返，包括整数精度、DNS 策略及 provider 声明顺序。YAML 语法、别名展开和深度沿用 Core 有界解析器。
+
+Apple 由系统 JavaScriptCore 执行，其他平台由 QuickJS-NG 执行。两者接受同一组经过语法树检查的脚本语法，包括局部变量、条件、显式循环（含数组的 `for…of`）、对象和数组的展开语法、普通数组方法，以及带单参数表达式回调的 `map/filter/find/some/every`。正则支持字面量文字、锚点和简单分支的 `.test()`（可选 `i/u` 标志）。可使用 `throw new Error(...)` 拒绝本次配置。仅向脚本提供配置数据与名称，无文件、网络、时钟、动态求值或异步 API。脚本抛出的文本不会写入响应。
+
+单次最多 64 步，声明、脚本各计一步，混合文件计两步。文档 ID 由 1–96 个 ASCII 字母、数字、点、下划线或连字符组成，跨两个作用域唯一。源及最终 YAML 各至多 8 MiB。整份覆写文件至多 2 MiB，其中脚本解码后的 UTF-8 文本至多 64 KiB。来源和所有文件的 UTF-8 正文合计至多 16 MiB。单步 JS 默认 500 ms，链的总时限为 5 秒，在文档、脚本与输出边界检查。QuickJS-NG 的每步引擎堆上限为 48 MiB，使用 VM 中断回调。JavaScriptCore 使用公开 API、受限语法、循环检查点和有界数据操作。虚拟机在当前调用返回前释放。
+
+所有覆写完成后，宿主在候选上写入或移除本平台接管的字段，例如实际的 TUN 文件描述符、MTU 和本地 Controller，得到最终 YAML。宿主用 `validateConfig` 校验这份最终 YAML，将相同文本传给 `start` 或 `updateConfig`。两者只接收已经求值的主配置。预览、来源刷新和成功快照由调用方管理。
 
 ### `validateConfig`
 

@@ -44,6 +44,9 @@ type InvokeTun = (TunFd, TunFraming, u16);
 type InvokeTun = ();
 
 mod age;
+mod compose;
+/// Maximum JSON transport size of a composition payload, including escaped inline strings.
+pub const MAX_COMPOSE_PAYLOAD_BYTES: usize = compose::MAX_PAYLOAD;
 mod foreground;
 pub(crate) mod http;
 mod measure_delay;
@@ -1083,6 +1086,9 @@ fn decode_request(request: &[u8]) -> Result<DecodedRequest, InvokeFailure> {
     // Malformed envelopes may contain secrets even in unknown field names.
     let raw: RawRequestEnvelope<'_> = serde_json::from_str(request)
         .map_err(|_| InvokeFailure::invalid_request("invalid Invoke envelope"))?;
+    if let Some(response) = compose::dispatch(&raw, request.len())? {
+        return Ok(DecodedRequest::Complete(response));
+    }
     if let Some(request) = age::decode_request(&raw, request.len())? {
         return Ok(DecodedRequest::Age(request));
     }
@@ -2815,6 +2821,7 @@ rules:
         }
         for payload in [
             r#"{"configYaml":"a","extra":1}"#,
+            r#"{"configYaml":"{}","profileOverrides":{"local":[]}}"#,
             r#"{"configYaml":"a","configYaml":"b"}"#,
             r#"{"configYaml":null}"#,
             "{}",
@@ -2908,6 +2915,8 @@ rules:
         let id = create_instance();
         for payload in [
             json!({}),
+            json!({"sourceYaml":"{}", "profileName":"Home", "globalOverrides":{}}),
+            json!({"configYaml":"{}", "profileOverrides":{"local":[]}}),
             json!({"configYaml":"proxies: []", "tunFd":7}),
             json!({"configYaml":"proxies: []", "tunFraming":"utun"}),
         ] {
@@ -3054,6 +3063,70 @@ rules: ['MATCH,selected']
         assert_eq!(started["success"], true, "{started}");
         assert_eq!(state(&instance_id)["data"]["state"], "running");
         destroy_instance(&instance_id);
+        assert_registry_is_idle();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn start_accepts_final_yaml_after_host_replaces_composed_tun() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_registry();
+        let composed = request(
+            "composeConfig",
+            None,
+            json!({
+                "sourceYaml": "rules: ['MATCH,DIRECT']",
+                "profileName": "Home",
+                "globalOverrides": {"subscriptions": [
+                    {"id":"network","yaml":"merge: {tun: {enable: true, mtu: 1300}}"}
+                ]},
+                "profileOverrides": {"local": [
+                    {"id":"edit","yaml":"js:\n  source: |\n    function main(c){c.tun.mtu=1;c.ipv6=false;return c;}"}
+                ]}
+            }),
+        );
+        let mut candidate: serde_yaml_ng::Value = serde_yaml_ng::from_str(
+            composed["data"]["configYaml"]
+                .as_str()
+                .expect("composed YAML"),
+        )
+        .unwrap();
+        assert_eq!(candidate["tun"]["mtu"], 1);
+        candidate["tun"] = serde_yaml_ng::to_value(json!({"enable": false, "mtu": 1500})).unwrap();
+        let final_input = json!({"configYaml": serde_yaml_ng::to_string(&candidate).unwrap()});
+        let validated = request("validateConfig", None, final_input.clone());
+        assert_eq!(validated["success"], true, "{validated}");
+        let _directory = initialize_test_data_directory();
+        let id = create_instance();
+        let wrong = request(
+            "start",
+            Some(&id),
+            json!({
+                "configYaml": final_input["configYaml"],
+                "globalOverrides": {"local": [{"id": "extra", "yaml": "merge: {}"}]}
+            }),
+        );
+        assert_failure(&wrong);
+        assert_eq!(state(&id)["data"]["state"], "stopped");
+        let started = request("start", Some(&id), final_input);
+        assert_eq!(started["success"], true, "{started}");
+        assert_eq!(state(&id)["data"]["state"], "running");
+        let changed = request(
+            "composeConfig",
+            None,
+            json!({
+                "sourceYaml": serde_yaml_ng::to_string(&candidate).unwrap(),
+                "profileName":"Home", "profileOverrides":{"local":[
+                    {"id":"routes","yaml":"merge: {rules: ['DOMAIN,work.example,DIRECT']}"}
+                ]}
+            }),
+        );
+        assert_eq!(changed["success"], true, "{changed}");
+        let applied = request("updateConfig", Some(&id), changed["data"].clone());
+        assert_eq!(applied["success"], true, "{applied}");
+        let stopped = request("stop", Some(&id), json!({}));
+        assert_eq!(stopped["success"], true, "{stopped}");
+        destroy_instance(&id);
         assert_registry_is_idle();
     }
 
