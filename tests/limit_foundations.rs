@@ -150,6 +150,14 @@ fn registry_matches_live_production_constants_and_has_owned_boundary_cases() {
             vole::limits::H3_CONNECT_ANDROID_CONNECTION_WINDOW,
         ),
         (
+            "h3-connect-android-max-connection-window",
+            vole::limits::H3_CONNECT_ANDROID_MAX_CONNECTION_WINDOW,
+        ),
+        (
+            "h3-connect-android-max-stream-window",
+            vole::limits::H3_CONNECT_ANDROID_MAX_STREAM_WINDOW,
+        ),
+        (
             "h3-connect-android-udp-receive-buffer",
             vole::limits::H3_CONNECT_ANDROID_UDP_RECEIVE_BUFFER,
         ),

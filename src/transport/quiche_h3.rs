@@ -231,8 +231,16 @@ impl Driver {
             config.set_initial_max_stream_data_uni(CHUNK as u64);
             config.set_initial_max_streams_bidi(0);
             config.set_initial_max_streams_uni(8);
-            config.set_max_connection_window(options.connection_window);
-            config.set_max_stream_window(options.stream_window);
+            let (max_connection_window, max_stream_window) = if cfg!(target_os = "android") {
+                (
+                    crate::limits::H3_CONNECT_ANDROID_MAX_CONNECTION_WINDOW as u64,
+                    crate::limits::H3_CONNECT_ANDROID_MAX_STREAM_WINDOW as u64,
+                )
+            } else {
+                (options.connection_window, options.stream_window)
+            };
+            config.set_max_connection_window(max_connection_window);
+            config.set_max_stream_window(max_stream_window);
             config.set_cc_algorithm(options.congestion);
             config.set_send_capacity_factor(options.send_capacity_factor);
             config.enable_dgram(options.datagrams, DATAGRAM_QUEUE, DATAGRAM_QUEUE);

@@ -313,6 +313,28 @@
       ]
     },
     {
+      "id": "h3-connect-android-max-connection-window",
+      "value": 15728640,
+      "unit": "bytes",
+      "owner": "limits::H3_CONNECT_ANDROID_MAX_CONNECTION_WINDOW",
+      "saturation": "quiche caps adaptive aggregate receive credit across streams on one Android CONNECT connection",
+      "cancellation": "Closing the QUIC connection releases its outstanding receive state",
+      "boundary_cases": [
+        "quiche_h3_owner_backed_ingress_preserves_duplex_fin_and_joined_stop"
+      ]
+    },
+    {
+      "id": "h3-connect-android-max-stream-window",
+      "value": 6291456,
+      "unit": "bytes",
+      "owner": "limits::H3_CONNECT_ANDROID_MAX_STREAM_WINDOW",
+      "saturation": "A rapidly consumed stream can grow its receive window up to this ceiling within the connection credit",
+      "cancellation": "Resetting the stream or closing the connection retires its receive state",
+      "boundary_cases": [
+        "quiche_h3_owner_backed_ingress_preserves_duplex_fin_and_joined_stop"
+      ]
+    },
+    {
       "id": "h3-connect-android-udp-receive-buffer",
       "value": 2097152,
       "unit": "bytes",
