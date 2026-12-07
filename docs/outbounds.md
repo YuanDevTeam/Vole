@@ -682,6 +682,7 @@ recv-window-conn 实际为 stream，recv-window 实际为 connection；正值同
 max-open-streams 控制客户端 TCP/UDP 所有者池，不把业务所有者阈值写入 Quinn 远端 stream 表；
 远端双向流信用固定为0。Apple 平台的 quic relay 实际UDP池1在未启用UoT v2时通告128条远端单向流许可。
 其他平台同样允许该额度，适用于由 TUN UDP 建立、以字面 IP 直接连接对端的 QUIC UDP 业务会话。
+Android TUN 的 TUIC QUIC relay 直连字面 IP 对端时，两条业务通道各向系统申请 2 MiB 的物理 UDP 接收缓冲，实际容量由内核决定。
 TCP池0、native、UoT v2及不满足上述条件的路径仍为32。实际并行入站decoder仍为32，未增加正文交付队列。
 额外最多96条尚未accept的UNI由Quinn持有，可能增加流表、未读数据和排队驻留；原连接接收信用与payload预算保持，
 不预分配128份正文，也不保证进程内存不增加。max-open-streams为0使用100；参考客户端100阈值转换90，入池计数必须严格小于阈值，所以

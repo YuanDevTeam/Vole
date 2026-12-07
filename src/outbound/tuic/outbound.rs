@@ -407,12 +407,17 @@ async fn drive(
             crate::limits::TUIC_QUIC_PAYLOAD as u16,
         );
         let request = DatagramRequest::new(datagram).with_budget(budget);
-        let request =
-            if config.udp_mode == crate::config::TuicUdpMode::Native && !config.udp_over_stream {
+        let request = match (config.udp_mode, config.udp_over_stream) {
+            (crate::config::TuicUdpMode::Native, false) => {
                 request.with_udp_receive_buffer_size(512 * 1024)
-            } else {
-                request
-            };
+            }
+            #[cfg(target_os = "android")]
+            (crate::config::TuicUdpMode::Quic, false) if wider_uni_scope => {
+                // Both the reliable and UDP lanes receive bursts on their physical sockets.
+                request.with_udp_receive_buffer_size(2 * 1024 * 1024)
+            }
+            _ => request,
+        };
         #[cfg(target_vendor = "apple")]
         let raw = if config.udp_mode == crate::config::TuicUdpMode::Quic && !config.udp_over_stream
         {
