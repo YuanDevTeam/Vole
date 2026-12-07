@@ -1,5 +1,5 @@
 use crate::{
-    config::Hysteria2OutboundConfig,
+    config::{Hysteria2OutboundConfig, Network},
     dispatch::{DatagramTransport, DispatchError},
     outbound::{
         ConnectedStream, DatagramRequest, EstablishContext, OutboundConnector, UpstreamPath,
@@ -285,7 +285,19 @@ impl Hysteria2Outbound {
         })
     }
 
-    fn session_index(&self, source: SocketAddr) -> usize {
+    fn session_index(&self, source: SocketAddr, network: Network) -> usize {
+        // Quinn writes DATAGRAM frames before STREAM frames. Keep reliable
+        // traffic moving when a handset's datagram session is backlogged.
+        if cfg!(target_os = "android")
+            && self.config.up == 0
+            && self.config.down == 0
+            && self.current.len() == 2
+        {
+            return match network {
+                Network::Tcp => 0,
+                Network::Udp => 1,
+            };
+        }
         let mut hash = DefaultHasher::new();
         source.hash(&mut hash);
         (hash.finish() % self.current.len() as u64) as usize
@@ -308,7 +320,9 @@ impl Hysteria2Outbound {
         source: SocketAddr,
     ) -> Option<(Arc<Session>, Arc<BoundHttpGeneration>)> {
         let session = {
-            let slot = self.current[self.session_index(source)].try_lock().ok()?;
+            let slot = self.current[self.session_index(source, Network::Tcp)]
+                .try_lock()
+                .ok()?;
             let ready = slot.as_ref()?.ready.borrow();
             let Ready::Open(session) = &*ready else {
                 return None;
@@ -328,13 +342,14 @@ impl Hysteria2Outbound {
     async fn session(
         &self,
         datagram: DatagramSession,
+        network: Network,
         context: &EstablishContext,
     ) -> Result<Arc<Session>, DispatchError> {
         if tokio::time::Instant::now() >= context.deadline() {
             return Err(DispatchError::TimedOut);
         }
         let _waiter = observation::track(ResourceKind::Waiter);
-        let index = self.session_index(datagram.source);
+        let index = self.session_index(datagram.source, network);
         tokio::select! {biased;
             () = self.cancel.cancelled() => Err(DispatchError::NotAllowed),
             result = context.run("Hysteria2 session", async {
@@ -485,6 +500,7 @@ impl OutboundConnector for Hysteria2Outbound {
             .session(
                 DatagramSession::new(session.inbound, session.source)
                     .with_metadata(session.metadata.clone()),
+                Network::Tcp,
                 context,
             )
             .await?;
@@ -496,7 +512,9 @@ impl OutboundConnector for Hysteria2Outbound {
         request: DatagramRequest,
         context: &EstablishContext,
     ) -> Result<Box<dyn DatagramTransport>, DispatchError> {
-        let session = self.session(request.session.clone(), context).await?;
+        let session = self
+            .session(request.session.clone(), Network::Udp, context)
+            .await?;
         if !session.udp_enabled || session.connection.max_datagram_size().is_none() {
             return Err(DispatchError::NotAllowed);
         }
@@ -828,7 +846,7 @@ mod bound_http_memory_tests {
             "    obfs: salamander\n    obfs-password: synthetic\n",
             "    obfs: gecko\n    obfs-password: synthetic\n",
             "    realm-opts: {enable: true, server-url: 'http://realm.invalid', realm-id: synthetic, stun-servers: ['192.0.2.30:3478']}\n",
-            "    ech-opts: {enable: true}\n",
+            "    sni: peer.invalid\n    ech-opts: {enable: true}\n",
             "    skip-cert-verify: true\n",
         ] {
             assert!(!bound_http_profile(&config(&format!(
@@ -974,12 +992,12 @@ mod shared_handshake_memory_tests {
         let outbound = outbound(5, upstream.clone());
         let short = EstablishContext::with_timeout(Duration::from_millis(10));
         let long = EstablishContext::with_timeout(Duration::from_secs(10));
-        let mut creator = Box::pin(outbound.session(datagram(), &short));
+        let mut creator = Box::pin(outbound.session(datagram(), Network::Udp, &short));
         assert!(futures_util::poll!(creator.as_mut()).is_pending());
         upstream.entered.notified().await;
         let handshake = current(&outbound).await;
         let weak = Arc::downgrade(&handshake);
-        let mut waiter = Box::pin(outbound.session(datagram(), &long));
+        let mut waiter = Box::pin(outbound.session(datagram(), Network::Udp, &long));
         assert!(futures_util::poll!(waiter.as_mut()).is_pending());
         tokio::time::advance(Duration::from_millis(50)).await;
         assert!(matches!(creator.await, Err(DispatchError::TimedOut)));
@@ -1004,10 +1022,10 @@ mod shared_handshake_memory_tests {
         let upstream = Arc::new(PendingUpstream::default());
         let outbound = outbound(0, upstream.clone());
         let context = EstablishContext::with_timeout(Duration::from_secs(5));
-        let mut creator = Box::pin(outbound.session(datagram(), &context));
+        let mut creator = Box::pin(outbound.session(datagram(), Network::Udp, &context));
         assert!(futures_util::poll!(creator.as_mut()).is_pending());
         upstream.entered.notified().await;
-        let mut waiter = Box::pin(outbound.session(datagram(), &context));
+        let mut waiter = Box::pin(outbound.session(datagram(), Network::Udp, &context));
         assert!(futures_util::poll!(waiter.as_mut()).is_pending());
         drop(waiter);
         assert_eq!(upstream.active.load(Ordering::Relaxed), 1);
@@ -1028,7 +1046,7 @@ mod shared_handshake_memory_tests {
             let upstream = Arc::new(PendingUpstream::default());
             let outbound = outbound(1, upstream.clone());
             let context = EstablishContext::with_timeout(Duration::from_secs(10));
-            let mut first = Box::pin(outbound.session(datagram(), &context));
+            let mut first = Box::pin(outbound.session(datagram(), Network::Udp, &context));
             assert!(futures_util::poll!(first.as_mut()).is_pending());
             upstream.entered.notified().await;
             let old = current(&outbound).await;
@@ -1041,7 +1059,7 @@ mod shared_handshake_memory_tests {
             }
             assert!(old.finished());
             assert_eq!(upstream.active.load(Ordering::Relaxed), 0);
-            let mut retry = Box::pin(outbound.session(datagram(), &context));
+            let mut retry = Box::pin(outbound.session(datagram(), Network::Udp, &context));
             assert!(futures_util::poll!(retry.as_mut()).is_pending());
             upstream.entered.notified().await;
             let next = current(&outbound).await;
@@ -1054,7 +1072,7 @@ mod shared_handshake_memory_tests {
             assert_eq!(upstream.active.load(Ordering::Relaxed), 0);
             assert!(outbound.tasks.is_empty());
             assert!(matches!(
-                outbound.session(datagram(), &context).await,
+                outbound.session(datagram(), Network::Udp, &context).await,
                 Err(DispatchError::NotAllowed)
             ));
         }

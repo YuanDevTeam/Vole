@@ -540,7 +540,8 @@ certificate/private-key（内联 PEM 或相对配置目录的文件）；它们�
 Gecko 重组最多8个消息/每消息8片/1400字节，TTL8秒，不保留 padding backing。
 
 每节点按需使用最多两个当前认证 QUIC 会话，自动和显式带宽模式共用此有界池，
-按来源地址稳定选择，分担对端逐连接 UDP 处理。上行共用节点 wire pacer，
+Android 上未配置 up/down 时，TCP 和 UDP 各按需使用其中一个会话，持续的 UDP 发送与可靠流拥有独立的 QUIC 拥塞窗口。
+其余情况按来源地址稳定选择，分担对端逐连接 UDP 处理。上行共用节点 wire pacer，
 下行声明按连接分配且总和保持配置值；down 为一字节/秒时保留单连接。
 单条流的下载上限受所在连接的分配值限制，空闲连接不转移其声明额度。
 各连接内的逻辑流/关联复用且互不取消。HTTP/3 POST hysteria/auth
