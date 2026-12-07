@@ -261,11 +261,15 @@ impl Records {
                 let count = output.remaining().min(self.plain.len() - self.consumed);
                 output.put_slice(&self.plain[self.consumed..self.consumed + count]);
                 self.consumed += count;
+                if self.consumed == self.plain.len() {
+                    // Wipe the whole allocation in bulk when the last authenticated byte is consumed.
+                    self.plain.as_mut_slice().zeroize();
+                    self.plain.spare_capacity_mut().zeroize();
+                    self.plain.clear();
+                    self.consumed = 0;
+                }
                 return Poll::Ready(Ok(()));
             }
-            self.plain.zeroize();
-            self.plain.clear();
-            self.consumed = 0;
             if let Some((control, stats)) = &self.vision
                 && control.reading_direct()
             {
