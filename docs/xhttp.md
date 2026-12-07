@@ -181,6 +181,7 @@ VLESS 的 PacketUp XHTTP、无 VLESS Encryption 且无 sing-mux padding 时，h2
 每个逻辑写端以固定确认状态合并进度，每次物理 flush 前至多登记一次；不按 DATA 分配
 oneshot，也不增加 payload 队列。显式 flush、元数据与首 UDP 帧仍等待真实底层 flush；
 后续 UDP 尾帧无需额外 write 即可推进。其它 h2mux 和普通 gRPC/legacy H2/CONNECT 保持原行为。
+Android 上通过实际共享 H3 PacketUp 发送 H2Mux UDP 时，同一逻辑连接中已就绪的数据报可合并写入 H2。一条连接最多保留 16 KiB 待发送字节和一个 16 KiB 正在写入的批次。单个数据报可直接推进，显式 flush 等待相应字节抵达底层确认边界。关闭上传保留对端读取，节点 Stop 等待写入任务退出。
 Linux TUN UDP 使用实际建立的 VLESS H3 PacketUp Body h2mux 载体时，可复用容量不超过默认 TUN MTU
 （1500 字节）的已发送帧缓冲。此范围要求无独立下载腿、VLESS Encryption、padding、only-tcp 和 Brutal。
 较大的帧照常发送并释放缓冲。
