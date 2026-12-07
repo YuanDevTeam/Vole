@@ -264,7 +264,7 @@ H2Mux 的 UDP 发送留存升档继续使用其独立证明；限定 Yamux 路�
 `quiche-h3-transport` 为 TrustTunnel/MASQUE 使用官方 quiche 的低层驱动，共享上述数据报适配器，不创建新的 socket。
 接收时移动既有队列中的数据报，独占存储直接交给 quiche 原地解密；共享或不可变存储
 使用按接收预算延迟分配的复用暂存缓冲。Quinn 的借用接收接口和两端队列上限保持不变。
-Android 上每条 TrustTunnel 或 MASQUE H3 连接共享 1 MiB 接收信用，其他平台为 256 KiB。
+Android 上每条 TrustTunnel 或 MASQUE H3 连接共享 3 MiB 接收信用，其他平台为 256 KiB。
 每条双向流的接收信用为 128 KiB。连接和流的信用都随应用读取正文归还。
 每个 quiche H3 stream 的已读取 body 最多保留 64 KiB，每次业务写入最多 16 KiB；
 只有本地主动请求创建业务状态，未知 DATAGRAM flow 丢弃，已注册 flow 的交付队列最多 64 项。

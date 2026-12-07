@@ -303,7 +303,7 @@
     },
     {
       "id": "h3-connect-android-connection-window",
-      "value": 1048576,
+      "value": 3145728,
       "unit": "bytes",
       "owner": "limits::H3_CONNECT_ANDROID_CONNECTION_WINDOW",
       "saturation": "QUIC applies aggregate receive flow control to all Android CONNECT streams sharing the connection",
