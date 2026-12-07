@@ -150,6 +150,10 @@ fn registry_matches_live_production_constants_and_has_owned_boundary_cases() {
             vole::limits::H3_CONNECT_ANDROID_CONNECTION_WINDOW,
         ),
         (
+            "h3-connect-android-udp-receive-buffer",
+            vole::limits::H3_CONNECT_ANDROID_UDP_RECEIVE_BUFFER,
+        ),
+        (
             "xhttp-h3-mux-receive-window",
             vole::limits::XHTTP_H3_MUX_RECEIVE_WINDOW,
         ),

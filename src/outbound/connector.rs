@@ -512,6 +512,27 @@ pub struct DatagramRequest {
 }
 
 impl DatagramRequest {
+    /// Physical UDP request for the QUIC connection carrying HTTP/3 CONNECT.
+    #[cfg(any(feature = "outbound-trusttunnel", feature = "outbound-masque"))]
+    pub(crate) fn h3_carrier(
+        stream: StreamSession,
+        budget: crate::dispatch::DatagramBudget,
+        receive_buffer: Option<usize>,
+    ) -> Self {
+        #[cfg(target_os = "android")]
+        let receive_buffer = Some(
+            receive_buffer
+                .unwrap_or_default()
+                .max(crate::limits::H3_CONNECT_ANDROID_UDP_RECEIVE_BUFFER),
+        );
+        Self {
+            session: DatagramSession::new(stream.inbound, stream.source)
+                .with_metadata(stream.metadata),
+            budget,
+            udp_receive_buffer_size: receive_buffer,
+        }
+    }
+
     #[must_use]
     pub fn new(session: DatagramSession) -> Self {
         let max_response_payload_size = session.max_response_payload_size();

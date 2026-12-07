@@ -10,7 +10,7 @@ use crate::{
     security::{
         SecurityContext, StandardTlsClient, TlsClientIdentity, TlsClientOptions, TlsVersions,
     },
-    session::{DatagramSession, Destination, StreamSession},
+    session::{Destination, StreamSession},
     transport::{GrpcPool, h3_connect as h3},
 };
 use async_trait::async_trait;
@@ -77,10 +77,7 @@ impl ConnectionFactory {
             .await
             .map_err(io::Error::other)?;
         let budget = DatagramBudget::new(1400, 1400);
-        let request = DatagramRequest::new(
-            DatagramSession::new(session.inbound, session.source).with_metadata(session.metadata),
-        )
-        .with_budget(budget);
+        let request = DatagramRequest::h3_carrier(session, budget, None);
         let transport = self
             .upstream
             .open_datagram(request, context)

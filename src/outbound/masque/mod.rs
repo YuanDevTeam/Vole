@@ -11,7 +11,7 @@ use crate::{
         server_destination,
     },
     security::{SecurityContext, masque::MasqueTls},
-    session::{DatagramSession, Destination, StreamSession},
+    session::{Destination, StreamSession},
     transport::{GrpcPool, h3_connect, quiche_h3},
 };
 #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
@@ -145,15 +145,7 @@ impl ConnectionFactory {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let budget = DatagramBudget::new(1400, 1400);
-        let request = DatagramRequest::new(
-            DatagramSession::new(session.inbound, session.source).with_metadata(session.metadata),
-        )
-        .with_budget(budget);
-        let request = if let Some(size) = self.udp_receive_buffer_size {
-            request.with_udp_receive_buffer_size(size)
-        } else {
-            request
-        };
+        let request = DatagramRequest::h3_carrier(session, budget, self.udp_receive_buffer_size);
         #[cfg(target_vendor = "apple")]
         let transport = if fixed_peer {
             self.upstream
@@ -738,10 +730,12 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn masque_memory_physical_receive_hint_is_ip_only_on_real_upstream_request() {
+    async fn masque_memory_physical_receive_hint_reaches_the_selected_quic_carrier() {
+        let android_hint = cfg!(target_os = "android")
+            .then_some(crate::limits::H3_CONNECT_ANDROID_UDP_RECEIVE_BUFFER);
         for (network, hint) in [
-            (MasqueNetwork::Quic, Some(512 * 1024)),
-            (MasqueNetwork::H3L4Proxy, None),
+            (MasqueNetwork::Quic, android_hint.or(Some(512 * 1024))),
+            (MasqueNetwork::H3L4Proxy, android_hint),
             (MasqueNetwork::H2, None),
         ] {
             let upstream = Arc::new(PendingUpstream {

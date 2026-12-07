@@ -43,6 +43,8 @@ pub const XHTTP_H3_STREAM_WINDOW: usize = 64 * 1024;
 pub const XHTTP_H3_CONNECTION_WINDOW: usize = 128 * 1024;
 /// Connection-wide receive credit shared by Android HTTP/3 CONNECT streams.
 pub const H3_CONNECT_ANDROID_CONNECTION_WINDOW: usize = 3 * 1024 * 1024;
+/// Requested kernel receive buffer on an Android HTTP/3 CONNECT carrier.
+pub const H3_CONNECT_ANDROID_UDP_RECEIVE_BUFFER: usize = 2 * 1024 * 1024;
 /// Android receive credit for one H3 response carrying multiplexed datagrams and streams.
 pub const XHTTP_H3_MUX_RECEIVE_WINDOW: usize = 512 * 1024;
 pub const XHTTP_H3_SEND_WINDOW: usize = 64 * 1024;

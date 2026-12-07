@@ -313,6 +313,17 @@
       ]
     },
     {
+      "id": "h3-connect-android-udp-receive-buffer",
+      "value": 2097152,
+      "unit": "bytes",
+      "owner": "limits::H3_CONNECT_ANDROID_UDP_RECEIVE_BUFFER",
+      "saturation": "The kernel can clamp the requested socket receive buffer and drop incoming datagrams when full",
+      "cancellation": "The existing protected UDP socket and its buffer close with the carrier",
+      "boundary_cases": [
+        "masque_memory_physical_receive_hint_reaches_the_selected_quic_carrier"
+      ]
+    },
+    {
       "id": "xhttp-h3-mux-receive-window",
       "value": 524288,
       "unit": "bytes",

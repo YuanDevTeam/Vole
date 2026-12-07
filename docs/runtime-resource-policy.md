@@ -266,6 +266,8 @@ H2Mux 的 UDP 发送留存升档继续使用其独立证明；限定 Yamux 路�
 使用按接收预算延迟分配的复用暂存缓冲。Quinn 的借用接收接口和两端队列上限保持不变。
 Android 上每条 TrustTunnel 或 MASQUE H3 连接共享 3 MiB 接收信用，其他平台为 256 KiB。
 每条双向流的接收信用为 128 KiB。连接和流的信用都随应用读取正文归还。
+Android 的 H3 CONNECT 载体通过原有 Dialer 为物理 UDP socket 申请 2 MiB 接收缓冲，
+以容纳读任务两次调度之间到达的数据报。系统决定实际缓冲大小，socket 关闭时回收。
 每个 quiche H3 stream 的已读取 body 最多保留 64 KiB，每次业务写入最多 16 KiB；
 只有本地主动请求创建业务状态，未知 DATAGRAM flow 丢弃，已注册 flow 的交付队列最多 64 项。
 这些是局部缓存界限，不宣称 QUIC 库内部总内存固定，也不限制活动业务流总数。
