@@ -302,6 +302,17 @@
       ]
     },
     {
+      "id": "h3-connect-android-connection-window",
+      "value": 1048576,
+      "unit": "bytes",
+      "owner": "limits::H3_CONNECT_ANDROID_CONNECTION_WINDOW",
+      "saturation": "QUIC applies aggregate receive flow control to all Android CONNECT streams sharing the connection",
+      "cancellation": "Closing the transport releases the connection and its flow-control state",
+      "boundary_cases": [
+        "quiche_h3_owner_backed_ingress_preserves_duplex_fin_and_joined_stop"
+      ]
+    },
+    {
       "id": "xhttp-h3-mux-receive-window",
       "value": 524288,
       "unit": "bytes",

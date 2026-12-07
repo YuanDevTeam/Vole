@@ -75,7 +75,11 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             stream_window: 128 * 1024,
-            connection_window: 256 * 1024,
+            connection_window: if cfg!(target_os = "android") {
+                crate::limits::H3_CONNECT_ANDROID_CONNECTION_WINDOW as u64
+            } else {
+                256 * 1024
+            },
             idle: Duration::from_secs(74),
             keepalive: None,
             datagrams: false,

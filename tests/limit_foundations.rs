@@ -146,6 +146,10 @@ fn registry_matches_live_production_constants_and_has_owned_boundary_cases() {
             vole::limits::XHTTP_H3_CONNECTION_WINDOW,
         ),
         (
+            "h3-connect-android-connection-window",
+            vole::limits::H3_CONNECT_ANDROID_CONNECTION_WINDOW,
+        ),
+        (
             "xhttp-h3-mux-receive-window",
             vole::limits::XHTTP_H3_MUX_RECEIVE_WINDOW,
         ),
