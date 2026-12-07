@@ -128,6 +128,14 @@ fn registry_matches_live_production_constants_and_has_owned_boundary_cases() {
         ("xhttp-idle-h1", vole::limits::XHTTP_IDLE_H1_CONNECTIONS),
         ("xhttp-body-queue", vole::limits::XHTTP_BODY_QUEUE),
         ("xhttp-body-chunk", vole::limits::XHTTP_BODY_CHUNK),
+        (
+            "xhttp-h2-datagram-frame-overhead",
+            vole::limits::XHTTP_H2_DATAGRAM_FRAME_OVERHEAD,
+        ),
+        (
+            "xhttp-h2-datagram-receive-window",
+            vole::limits::XHTTP_H2_DATAGRAM_RECEIVE_WINDOW,
+        ),
         ("xhttp-h3-uni-streams", vole::limits::XHTTP_H3_UNI_STREAMS),
         (
             "xhttp-h3-stream-window",

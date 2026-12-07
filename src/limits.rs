@@ -34,6 +34,10 @@ pub const XHTTP_ACTIVE_H2_LEASES: usize = 4;
 pub const XHTTP_ACTIVE_H3_LEASES: usize = 4;
 pub const XHTTP_BODY_QUEUE: usize = 2;
 pub const XHTTP_BODY_CHUNK: usize = 16 * 1024;
+/// Framing metadata for short replies on an Android association-owned H2 connection.
+pub const XHTTP_H2_DATAGRAM_FRAME_OVERHEAD: usize = 256 * 1024;
+/// Aggregate DATA payload credit on an association-owned Android H2 carrier.
+pub const XHTTP_H2_DATAGRAM_RECEIVE_WINDOW: usize = 128 * 1024;
 pub const XHTTP_H3_UNI_STREAMS: usize = 8;
 pub const XHTTP_H3_STREAM_WINDOW: usize = 64 * 1024;
 pub const XHTTP_H3_CONNECTION_WINDOW: usize = 128 * 1024;

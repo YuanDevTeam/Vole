@@ -182,6 +182,7 @@ pub struct XHttpClient {
     upload_chunk_size: usize,
     #[cfg(target_os = "android")]
     h3_stream_receive_window: u32,
+    h2_data_frame_budget: Option<usize>,
     shared_packet_up: bool,
     packet_up_response_overlap: Option<PacketUpResponseOverlap>,
     yamux_packet_up_send_retention: bool,
@@ -237,6 +238,7 @@ impl XHttpClient {
             upload_chunk_size: DEFAULT_UPLOAD_CHUNK_SIZE,
             #[cfg(target_os = "android")]
             h3_stream_receive_window: crate::limits::XHTTP_H3_STREAM_WINDOW as u32,
+            h2_data_frame_budget: None,
             shared_packet_up: false,
             packet_up_response_overlap: None,
             yamux_packet_up_send_retention: false,
@@ -361,15 +363,22 @@ impl XHttpClient {
     /// A long-lived UDP association owns its transport while its routed destinations share it.
     #[cfg(all(target_os = "android", feature = "outbound-vless"))]
     pub(crate) fn for_datagram_association(&self) -> Option<Self> {
-        if self.http_version != crate::config::XHttpVersion::Http3 || self.reuse.is_some() {
+        if self.reuse.is_some() {
             return None;
         }
-        Some(Self {
-            // The association owns this carrier and its existing aggregate receive credit.
-            h3_stream_receive_window: crate::limits::XHTTP_H3_CONNECTION_WINDOW as u32,
-            pool: Arc::new(pool::Pool::new(None, self.http_version)),
-            ..self.clone()
-        })
+        match self.http_version {
+            crate::config::XHttpVersion::Http2 if !self.uses_active_h2_reuse() => Some(Self {
+                // Short replies share a bounded framing allowance on this private carrier.
+                h2_data_frame_budget: Some(crate::limits::XHTTP_H2_DATAGRAM_FRAME_OVERHEAD),
+                ..self.clone()
+            }),
+            crate::config::XHttpVersion::Http3 => Some(Self {
+                h3_stream_receive_window: crate::limits::XHTTP_H3_CONNECTION_WINDOW as u32,
+                pool: Arc::new(pool::Pool::new(None, self.http_version)),
+                ..self.clone()
+            }),
+            _ => None,
+        }
     }
 
     /// Opt-in only after the VLESS leg proves immutable physical/security scope.
@@ -949,6 +958,7 @@ impl XHttpClient {
                 .map_or(0, |options| options.keep_alive_seconds),
             &self.owner,
             private_active_h2,
+            self.h2_data_frame_budget,
         )
         .await
     }

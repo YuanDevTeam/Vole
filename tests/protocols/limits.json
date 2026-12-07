@@ -247,6 +247,28 @@
       ]
     },
     {
+      "id": "xhttp-h2-datagram-frame-overhead",
+      "value": 262144,
+      "unit": "bytes-per-connection",
+      "owner": "limits::XHTTP_H2_DATAGRAM_FRAME_OVERHEAD",
+      "saturation": "The private Android H2 datagram carrier closes when queued short DATA framing exceeds this bound",
+      "cancellation": "Closing the physical connection releases its queued frames",
+      "boundary_cases": [
+        "XHTTP-UNIT"
+      ]
+    },
+    {
+      "id": "xhttp-h2-datagram-receive-window",
+      "value": 131072,
+      "unit": "bytes-per-connection",
+      "owner": "limits::XHTTP_H2_DATAGRAM_RECEIVE_WINDOW",
+      "saturation": "The H2 connection and its datagram stream apply byte flow control at the same bound",
+      "cancellation": "Closing the private connection releases its queued data",
+      "boundary_cases": [
+        "XHTTP-UNIT"
+      ]
+    },
+    {
       "id": "xhttp-h3-uni-streams",
       "value": 8,
       "unit": "streams-per-connection",

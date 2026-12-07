@@ -88,10 +88,16 @@ impl Fixture {
             }
         });
         let owner = Arc::new(DriverOwner::default());
-        let (sender, connection) =
-            super::super::h2_driver::connect(Box::new(client_io), 64 * 1024, -1, &owner, false)
-                .await
-                .unwrap();
+        let (sender, connection) = super::super::h2_driver::connect(
+            Box::new(client_io),
+            64 * 1024,
+            -1,
+            &owner,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
         let request = RequestTemplate {
             host: Arc::from("example.com"),
             path: Arc::from("/x"),
