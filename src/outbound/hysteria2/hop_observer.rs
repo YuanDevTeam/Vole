@@ -26,7 +26,7 @@ const RECEIPT_NAME: &CStr = c"hy2-hop-paths.jsonl";
 static OUTPUT: OnceLock<Option<Mutex<Output>>> = OnceLock::new();
 
 // Lets the isolated benchmark attest the feature in its actual input archive.
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
 #[used]
 #[unsafe(no_mangle)]
 pub static VOLE_INTEROP_HY2_HOP_WITNESS_V1: u8 = 1;

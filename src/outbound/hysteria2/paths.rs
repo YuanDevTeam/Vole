@@ -1,12 +1,12 @@
 //! Bounded physical paths for one authenticated QUIC connection.
 #[cfg(all(
-    any(target_os = "linux", target_vendor = "apple"),
+    any(target_os = "android", target_os = "linux", target_vendor = "apple"),
     feature = "interop-test-hy2-hop"
 ))]
 use super::hop_observer::{Generation, PathDriver};
 use super::{bandwidth::Bandwidth, salamander, socket::WindowSocket};
 #[cfg(not(all(
-    any(target_os = "linux", target_vendor = "apple"),
+    any(target_os = "android", target_os = "linux", target_vendor = "apple"),
     feature = "interop-test-hy2-hop"
 )))]
 use crate::transport::quic::DatagramDriver as PathDriver;
@@ -42,7 +42,7 @@ pub(super) struct Paths {
     retiring: Option<PathDriver>,
     current_socket: Option<Arc<DatagramSocket>>,
     #[cfg(all(
-        any(target_os = "linux", target_vendor = "apple"),
+        any(target_os = "android", target_os = "linux", target_vendor = "apple"),
         feature = "interop-test-hy2-hop"
     ))]
     observer: Option<Generation>,
@@ -58,7 +58,7 @@ impl Paths {
         bandwidth: Arc<Bandwidth>,
         realm: RealmSetup<'_>,
         #[cfg(all(
-            any(target_os = "linux", target_vendor = "apple"),
+            any(target_os = "android", target_os = "linux", target_vendor = "apple"),
             feature = "interop-test-hy2-hop"
         ))]
         observer: Option<Generation>,
@@ -81,7 +81,7 @@ impl Paths {
             retiring: None,
             current_socket: None,
             #[cfg(all(
-                any(target_os = "linux", target_vendor = "apple"),
+                any(target_os = "android", target_os = "linux", target_vendor = "apple"),
                 feature = "interop-test-hy2-hop"
             ))]
             observer,
@@ -189,7 +189,7 @@ impl Paths {
             raw
         };
         #[cfg(all(
-            any(target_os = "linux", target_vendor = "apple"),
+            any(target_os = "android", target_os = "linux", target_vendor = "apple"),
             feature = "interop-test-hy2-hop"
         ))]
         let path = self
@@ -202,7 +202,7 @@ impl Paths {
             DatagramBudget::new(QUIC_PAYLOAD, QUIC_PAYLOAD),
         );
         #[cfg(all(
-            any(target_os = "linux", target_vendor = "apple"),
+            any(target_os = "android", target_os = "linux", target_vendor = "apple"),
             feature = "interop-test-hy2-hop"
         ))]
         let attached = PathDriver::attach(attached, path);

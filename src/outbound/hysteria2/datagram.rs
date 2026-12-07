@@ -62,7 +62,7 @@ impl Registry {
         mtu: u16,
         budget: DatagramBudget,
         #[cfg(all(
-            any(target_os = "linux", target_vendor = "apple"),
+            any(target_os = "android", target_os = "linux", target_vendor = "apple"),
             feature = "interop-test-hy2-hop"
         ))]
         observed: Option<(super::hop_observer::Generation, std::net::SocketAddr)>,
@@ -87,7 +87,7 @@ impl Registry {
             },
         );
         #[cfg(all(
-            any(target_os = "linux", target_vendor = "apple"),
+            any(target_os = "android", target_os = "linux", target_vendor = "apple"),
             feature = "interop-test-hy2-hop"
         ))]
         if let Some((observer, source)) = observed {

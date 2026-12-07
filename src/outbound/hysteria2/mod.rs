@@ -3,7 +3,7 @@ mod bandwidth;
 mod datagram;
 mod gecko;
 #[cfg(all(
-    any(target_os = "linux", target_vendor = "apple"),
+    any(target_os = "android", target_os = "linux", target_vendor = "apple"),
     feature = "interop-test-hy2-hop"
 ))]
 mod hop_observer;

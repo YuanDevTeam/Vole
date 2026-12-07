@@ -63,7 +63,7 @@ struct Session {
     #[cfg(feature = "interop-test")]
     bandwidth: Arc<super::bandwidth::Bandwidth>,
     #[cfg(all(
-        any(target_os = "linux", target_vendor = "apple"),
+        any(target_os = "android", target_os = "linux", target_vendor = "apple"),
         feature = "interop-test-hy2-hop"
     ))]
     hop_observer: Option<super::hop_observer::Generation>,
@@ -524,7 +524,7 @@ impl OutboundConnector for Hysteria2Outbound {
             self.config.udp_mtu,
             request.budget(),
             #[cfg(all(
-                any(target_os = "linux", target_vendor = "apple"),
+                any(target_os = "android", target_os = "linux", target_vendor = "apple"),
                 feature = "interop-test-hy2-hop"
             ))]
             session
@@ -593,7 +593,7 @@ async fn drive(
     bound_http: Option<(SocketAddr, u32)>,
 ) {
     #[cfg(all(
-        any(target_os = "linux", target_vendor = "apple"),
+        any(target_os = "android", target_os = "linux", target_vendor = "apple"),
         feature = "interop-test-hy2-hop"
     ))]
     let hop_observer = super::hop_observer::Generation::begin(&config, &upstream, &server);
@@ -624,14 +624,14 @@ async fn drive(
                 pending: &mut realm_pending,
             },
             #[cfg(all(
-                any(target_os = "linux", target_vendor = "apple"),
+                any(target_os = "android", target_os = "linux", target_vendor = "apple"),
                 feature = "interop-test-hy2-hop"
             ))]
             hop_observer,
         )
         .await;
         #[cfg(all(
-            any(target_os = "linux", target_vendor = "apple"),
+            any(target_os = "android", target_os = "linux", target_vendor = "apple"),
             feature = "interop-test-hy2-hop"
         ))]
         let path = path.inspect_err(|_| {
@@ -743,7 +743,7 @@ async fn drive(
             #[cfg(feature = "interop-test")]
             bandwidth: bandwidth.clone(),
             #[cfg(all(
-                any(target_os = "linux", target_vendor = "apple"),
+                any(target_os = "android", target_os = "linux", target_vendor = "apple"),
                 feature = "interop-test-hy2-hop"
             ))]
             hop_observer,
@@ -752,7 +752,7 @@ async fn drive(
             return Err(DispatchError::TimedOut);
         }
         #[cfg(all(
-            any(target_os = "linux", target_vendor = "apple"),
+            any(target_os = "android", target_os = "linux", target_vendor = "apple"),
             feature = "interop-test-hy2-hop"
         ))]
         if udp_enabled
@@ -769,7 +769,7 @@ async fn drive(
             _ = super::datagram::receive(&connection, &datagrams) => {},
             _ = super::datagram::transmit(&connection, &datagrams, submissions) => {},
             _hop_result = paths.as_mut().unwrap().hopping(endpoint.as_ref().unwrap()) => {
-                #[cfg(all(any(target_os = "linux", target_vendor = "apple"), feature = "interop-test-hy2-hop"))]
+                #[cfg(all(any(target_os = "android", target_os = "linux", target_vendor = "apple"), feature = "interop-test-hy2-hop"))]
                 if _hop_result.is_err() && let Some(observer) = hop_observer {
                     observer.error("hopping_failed");
                 }
@@ -795,7 +795,7 @@ async fn drive(
         paths.stop().await;
     }
     #[cfg(all(
-        any(target_os = "linux", target_vendor = "apple"),
+        any(target_os = "android", target_os = "linux", target_vendor = "apple"),
         feature = "interop-test-hy2-hop"
     ))]
     if let Some(observer) = hop_observer {
