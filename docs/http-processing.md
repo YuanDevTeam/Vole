@@ -226,6 +226,8 @@ Apple TUN 对显式绑接口的 DIRECT IPv4 和满足资格的固定出站，将
 
 Android TUN 使用[固定物理 Network 注册](invoke-api.md#android-protect)时，DIRECT 和符合条件的代理出站默认允许同一下游的同源 HTTP/H1、HTTPS/H1 和 HTTPS/H2 复用。每个请求按实际选中的节点、规则、入口、目标和资源代际判定。固定代理首跳的 TCP 和承载协议的 UDP 在同一 fd 上先保护再绑定，已有认证连接也来自同一节点和网络注册。地址须是字面 IP 或由该节点实际使用的单地址固定解析结果。上传和独立下载腿分别判定。静态代理链逐层核对，动态上游组和缺少路径或安全身份凭据的连接使用单次业务交换。物理网络撤销会中断在途建连和已保留的业务 I/O。普通 protect 回调沿用原拨号策略。各协议显式的连接池、会话关闭和多路复用设置继续生效。
 
+Android 已注册物理 Network 时，`mptcp: true` 使用受保护、绑定到该 Network 的普通 TCP，上游连接沿用相同的复用和撤销条件。
+
 Linux 上直接连接字面 IP 的明文 VLESS TCP 叶节点可以保留通过 `mptcp: true` 建立的业务上游。该资格要求固定物理出口、无 TFO、无 Vision 或 Encryption，且仅用于该节点自身的业务 HTTP 连接。新连接仍按现有物理拨号策略尝试 MPTCP。
 
 ## 会话边界

@@ -557,10 +557,18 @@ impl Dialer {
 
     #[cfg(any(feature = "outbound-vless", feature = "inbound-http"))]
     fn permits_static_http_path_with_interface(&self) -> bool {
+        // Android's protected sockets use ordinary TCP. A live network registration
+        // pins that fallback for the lifetime of the reusable connection.
+        #[cfg(target_os = "android")]
+        let mptcp_changes_path = self.mptcp
+            && self
+                .registered_android_network()
+                .is_none_or(|(_, revoked)| revoked.is_cancelled());
+        #[cfg(not(target_os = "android"))]
+        let mptcp_changes_path = self.mptcp && !cfg!(target_vendor = "apple");
         if self.dns_binding.is_some()
             || self.source_binding.is_some()
-            // Apple targets keep this preference on ordinary TCP sockets.
-            || (self.mptcp && !cfg!(target_vendor = "apple"))
+            || mptcp_changes_path
             || self.ip_version != crate::config::IpVersion::Dual
         {
             return false;

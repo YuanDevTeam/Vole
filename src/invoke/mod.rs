@@ -3354,6 +3354,13 @@ rules: ['MATCH,selected']
                 dialer: graph.with_bound_proxy_sockets(peer),
             };
             assert!(path.permits_static_http_reuse(&server));
+            let fallback = UpstreamPath::LazyDirect {
+                dialer: graph
+                    .clone()
+                    .with_mptcp(true)
+                    .with_bound_proxy_sockets(peer),
+            };
+            assert!(fallback.permits_static_http_reuse(&server));
             let bare = UpstreamPath::LazyDirect {
                 dialer: graph.clone(),
             };
@@ -3365,14 +3372,17 @@ rules: ['MATCH,selected']
             let (first, _) = graph.http_network_registration().unwrap();
             let (next, _) = generation.http_network_registration().unwrap();
             assert!(!first.same(&next));
-            (path, server)
+            (path, fallback, server)
         };
         let first_flow = graph.bound_android_network().unwrap().1.child_token();
         let other_flow = generation.bound_android_network().unwrap().1.child_token();
         graph.begin_shutdown();
         assert!(first_flow.is_cancelled());
         #[cfg(all(feature = "inbound-http", feature = "tun"))]
-        assert!(!bound_proxy.0.permits_static_http_reuse(&bound_proxy.1));
+        {
+            assert!(!bound_proxy.0.permits_static_http_reuse(&bound_proxy.2));
+            assert!(!bound_proxy.1.permits_static_http_reuse(&bound_proxy.2));
+        }
         assert!(!other_flow.is_cancelled());
         generation.begin_shutdown();
         drop(first.tun_lease);
