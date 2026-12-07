@@ -52,6 +52,10 @@ struct BoundDatagram {
 
 #[async_trait]
 impl DatagramTransport for BoundDatagram {
+    fn android_network_revoked(&self) -> Option<WaitForCancellationFutureOwned> {
+        Some(self.revoked.clone().cancelled_owned())
+    }
+
     fn supports_shared_destinations(&self) -> bool {
         self.inner.supports_shared_destinations()
     }

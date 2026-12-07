@@ -169,6 +169,14 @@ impl Paths {
         raw: Box<dyn DatagramTransport>,
         physical_peer: SocketAddr,
     ) -> Result<(Arc<DatagramSocket>, PathDriver), DispatchError> {
+        #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+        let network = self
+            .config
+            .hopping
+            .as_ref()
+            .and_then(|_| raw.android_network_revoked());
+        #[cfg(not(all(target_os = "android", feature = "inbound-http", feature = "tun")))]
+        let network = None;
         let raw = if self.uses_unpaced_ready_batch() {
             // A configured up of zero cannot negotiate a positive wire rate.
             // Keep the underlying Dialer's ready-packet batch available to QUIC.
@@ -195,11 +203,12 @@ impl Paths {
         let path = self
             .observer
             .and_then(|observer| observer.path_start(self.peer, physical_peer));
-        let attached = quic::attach_mapped(
+        let attached = quic::attach_mapped_on_network(
             raw,
             self.peer,
             physical_peer,
             DatagramBudget::new(QUIC_PAYLOAD, QUIC_PAYLOAD),
+            network,
         );
         #[cfg(all(
             any(target_os = "android", target_os = "linux", target_vendor = "apple"),
