@@ -557,8 +557,17 @@ async fn pump_input(
     registry: &Registry,
     client: &ClientConfig,
 ) -> io::Result<()> {
+    // Take only frames already available on this CONNECT-IP flow. Release the
+    // connection lock before any delivery to a possibly backpressured sink.
+    let mut frames = [const { Bytes::new() }; 8];
     loop {
-        deliver(datagrams.receive().await?, sink, registry, client).await?;
+        let count = datagrams.receive(&mut frames).await?;
+        for frame in &mut frames[..count] {
+            if datagrams.is_cancelled() {
+                return Err(closed());
+            }
+            deliver(std::mem::take(frame), sink, registry, client).await?;
+        }
     }
 }
 async fn pump_capsules<R: tokio::io::AsyncRead + Unpin>(

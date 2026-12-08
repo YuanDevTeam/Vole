@@ -257,14 +257,23 @@ fn quiche_h3_native_memory_wire_shared_32_allowance() {
         );
     }
     wire.publish(&mut { WORK });
-    for marker in 0..64 {
-        let frame = wire
+    let mut frames = [const { Bytes::new() }; 7];
+    let mut received = 0;
+    while received < 64 {
+        let count = wire
             .client
-            .read_datagram(wire.ids[0])
+            .read_datagrams(wire.ids[0], &mut frames)
             .now_or_never()
             .unwrap()
             .unwrap();
-        assert_eq!(frame.as_ref(), &[(wire.ids[0] / 4) as u8, 0, marker]);
+        assert_eq!(count, frames.len().min(64 - received));
+        for frame in &frames[..count] {
+            assert_eq!(
+                frame.as_ref(),
+                &[(wire.ids[0] / 4) as u8, 0, received as u8]
+            );
+            received += 1;
+        }
     }
     assert!(
         wire.client

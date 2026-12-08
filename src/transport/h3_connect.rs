@@ -59,6 +59,10 @@ pub(crate) enum IpDatagramSendError {
 
 #[cfg(feature = "outbound-masque")]
 impl IpDatagrams {
+    pub fn is_cancelled(&self) -> bool {
+        self.physical.cancel.is_cancelled()
+    }
+
     pub fn packet_budget(&self) -> usize {
         self.connection
             .max_datagram_size()
@@ -81,7 +85,7 @@ impl IpDatagrams {
         .await
     }
     pub async fn send(&self, packet: &[u8]) -> Result<(), IpDatagramSendError> {
-        if self.physical.cancel.is_cancelled() {
+        if self.is_cancelled() {
             return Err(IpDatagramSendError::Closed);
         }
         let maximum = self
@@ -106,21 +110,27 @@ impl IpDatagrams {
             },
         }
     }
-    pub async fn receive(&self) -> io::Result<Bytes> {
+    pub async fn receive(&self, frames: &mut [Bytes]) -> io::Result<usize> {
         loop {
-            let frame = tokio::select! { biased;
+            let count = tokio::select! { biased;
                 ()=self.physical.cancel.cancelled()=>return Err(closed()),
-                result=self.connection.read_datagram(self.request_id)=>result.map_err(|_|closed())?,
+                result=self.connection.read_datagrams(self.request_id, frames)=>result.map_err(|_|closed())?,
             };
-            let Ok(packet) = crate::transport::masque_codec::decode_h3_datagram(
-                &frame,
-                self.request_id,
-                frame.len(),
-            ) else {
-                continue;
-            };
-            let offset = frame.len() - packet.len();
-            return Ok(frame.slice(offset..));
+            let mut accepted = 0;
+            for index in 0..count {
+                let frame = std::mem::take(&mut frames[index]);
+                if let Ok(packet) = crate::transport::masque_codec::decode_h3_datagram(
+                    &frame,
+                    self.request_id,
+                    frame.len(),
+                ) {
+                    frames[accepted] = frame.slice(frame.len() - packet.len()..);
+                    accepted += 1;
+                }
+            }
+            if accepted != 0 {
+                return Ok(accepted);
+            }
         }
     }
 }
