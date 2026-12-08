@@ -170,6 +170,13 @@ impl RuleDecision {
         })))
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_fixed_match_duration(&self, duration: Duration) {
+        if let Ok(mut budget) = self.0.lock() {
+            budget.fixed_match_duration = Some(duration);
+        }
+    }
+
     pub(crate) async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
         ACTIVE_DECISION.scope(self.clone(), future).await
     }

@@ -859,6 +859,9 @@ rules: ['REMATCH-NAME,b,first', 'REMATCH-NAME,a,second', 'MATCH,first']
             "rule-providers: {{patterns: {{type: inline, behavior: classical, payload: {payload}}}}}\nrules: ['RULE-SET,patterns,REJECT', 'IP-SUFFIX,192.0.2.19/5,REJECT', 'DOMAIN-REGEX,(?=never)never,REJECT', 'MATCH,DIRECT']\n"
         ));
         let mut context = self::context();
+        context
+            .decision()
+            .set_fixed_match_duration(std::time::Duration::ZERO);
         assert!(matches!(
             rules.evaluate(&context),
             RuleEvaluation::NeedsIpResolution { rule_index: 1 }
