@@ -198,9 +198,21 @@ impl Driver {
         context: &EstablishContext,
     ) -> Result<Box<dyn DatagramTransport>, DispatchError> {
         let size = self.config.mtu + 32;
+        // The physical WireGuard socket multiplexes every inner TCP and UDP flow.
+        // Give a TUN peer the same burst headroom as routed Android UDP.
+        let receive_buffer = if cfg!(target_os = "android")
+            && self.session.inbound == crate::session::InboundKind::Tun
+            && matches!(
+                path,
+                UpstreamPath::Direct { .. } | UpstreamPath::LazyDirect { .. }
+            ) {
+            2 * 1024 * 1024
+        } else {
+            512 * 1024
+        };
         let request = DatagramRequest::new(self.session.clone())
             .with_budget(DatagramBudget::new(size, size))
-            .with_udp_receive_buffer_size(512 * 1024);
+            .with_udp_receive_buffer_size(receive_buffer);
         #[cfg(target_vendor = "apple")]
         let mut transport = path
             .open_fixed_peer_datagram(request, endpoint, context)
