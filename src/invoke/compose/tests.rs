@@ -743,3 +743,131 @@ fn inherited_provider_targets_survive_and_removal_checks_remaining_rules() {
             .contains("[remove.js.source]")
     );
 }
+
+#[test]
+fn sub_rules_references_edits_and_call_graph_are_checked_during_composition() {
+    let source = concat!(
+        "proxies: [{name: Exit, type: direct}]\n",
+        "rule-providers: {ads: {type: inline, behavior: domain, payload: ['ad.example']}}\n",
+        "sub-rules:\n",
+        "  nested: ['RULE-SET,ads,Exit', 'MATCH,Exit']\n",
+        "  outer: ['SUB-RULE,(DOMAIN,inner.example),nested']\n",
+        "rules: ['SUB-RULE,(DOMAIN,example.com),outer', 'MATCH,DIRECT']\n",
+    );
+
+    // Removing a proxy referenced only inside sub-rules must fail composition.
+    let removed_proxy = call(
+        source,
+        json!([js("drop-proxy", "function main(c){c.proxies=[];return c;}")]),
+    );
+    assert_eq!(removed_proxy["success"], false, "{removed_proxy}");
+    assert!(
+        removed_proxy["error"]
+            .as_str()
+            .unwrap()
+            .contains("[drop-proxy.js.source]"),
+        "{removed_proxy}"
+    );
+    assert!(
+        removed_proxy["error"]
+            .as_str()
+            .unwrap()
+            .contains("sub-rules.nested[0]"),
+        "{removed_proxy}"
+    );
+
+    // Removing a rule-provider referenced only inside sub-rules must fail composition.
+    let removed_provider = call(
+        source,
+        json!([js(
+            "drop-provider",
+            "function main(c){delete c['rule-providers'].ads;return c;}"
+        )]),
+    );
+    assert_eq!(removed_provider["success"], false, "{removed_provider}");
+    assert!(
+        removed_provider["error"]
+            .as_str()
+            .unwrap()
+            .contains("[drop-provider.js.source]"),
+        "{removed_provider}"
+    );
+
+    // Removing a sub-rule program referenced by another sub-rule or top-level rule must fail.
+    let removed_program = call(
+        source,
+        json!([js(
+            "drop-sub",
+            "function main(c){delete c['sub-rules'].nested;return c;}"
+        )]),
+    );
+    assert_eq!(removed_program["success"], false, "{removed_program}");
+    assert!(
+        removed_program["error"]
+            .as_str()
+            .unwrap()
+            .contains("[drop-sub.js.source]"),
+        "{removed_program}"
+    );
+
+    // Editing sub-rules via merge or JS alone must trigger reference checks.
+    let broken_merge = call(
+        source,
+        json!([yaml("bad-sub", "sub-rules: {nested: ['MATCH,Missing']}")]),
+    );
+    assert_eq!(broken_merge["success"], false, "{broken_merge}");
+    assert!(
+        broken_merge["error"]
+            .as_str()
+            .unwrap()
+            .contains("[bad-sub.merge]"),
+        "{broken_merge}"
+    );
+
+    let broken_js = call(
+        source,
+        json!([js(
+            "bad-sub-js",
+            "function main(c){c['sub-rules'].nested=['MATCH,Missing'];return c;}"
+        )]),
+    );
+    assert_eq!(broken_js["success"], false, "{broken_js}");
+    assert!(
+        broken_js["error"]
+            .as_str()
+            .unwrap()
+            .contains("[bad-sub-js.js.source]"),
+        "{broken_js}"
+    );
+
+    // Introducing a cycle through an untouched source sub-rule must fail composition.
+    let cycle = call(
+        source,
+        json!([js(
+            "cycle",
+            "function main(c){c['sub-rules'].nested=['SUB-RULE,(DOMAIN,loop.example),outer'];return c;}"
+        )]),
+    );
+    assert_eq!(cycle["success"], false, "{cycle}");
+    assert!(
+        cycle["error"]
+            .as_str()
+            .unwrap()
+            .contains("[cycle.js.source]"),
+        "{cycle}"
+    );
+
+    // Valid sub-rule edits succeed and pass full runtime configuration validation.
+    let valid = call(
+        source,
+        json!([yaml(
+            "valid-sub",
+            "proxies: [{name: Alt, type: direct}]\nsub-rules: {nested: ['MATCH,Alt']}"
+        )]),
+    );
+    assert_eq!(valid["success"], true, "{valid}");
+    assert!(
+        crate::config::Config::parse_yaml(valid["data"]["configYaml"].as_str().unwrap().as_bytes())
+            .is_ok()
+    );
+}

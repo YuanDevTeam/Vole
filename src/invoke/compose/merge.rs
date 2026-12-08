@@ -16,6 +16,8 @@ pub(super) struct Origins {
     targets: HashMap<String, String>,
     providers: HashMap<String, String>,
     rules: HashMap<String, String>,
+    sub_rules: HashMap<String, String>,
+    removed_sub_rules: HashSet<String>,
     last_graph_change: Option<String>,
     removed_targets: HashSet<String>,
     removed_providers: HashSet<String>,
@@ -82,6 +84,13 @@ fn structure(key: &str, v: &Value, id: &str) -> Result<(), InvokeFailure> {
         "rules" => v
             .as_sequence()
             .is_some_and(|a| a.iter().all(Value::is_string)),
+        "sub-rules" => v.as_mapping().is_some_and(|m| {
+            m.iter().all(|(k, v)| {
+                k.as_str().is_some_and(|s| !s.is_empty())
+                    && v.as_sequence()
+                        .is_some_and(|s| s.iter().all(Value::is_string))
+            })
+        }),
         "rule-providers" => v
             .as_mapping()
             .is_some_and(|m| m.values().all(Value::is_mapping)),
@@ -238,6 +247,17 @@ pub(super) fn layer(
             }
             // Empty additive sections contribute no declarations.
             ("rule-providers" | "rules" | "proxies" | "proxy-groups", _) => {}
+            ("sub-rules", Value::Mapping(map)) => {
+                if !map.is_empty() {
+                    for name in map.keys() {
+                        origins
+                            .sub_rules
+                            .insert(name.as_str().unwrap().into(), id.into());
+                    }
+                    origins.last_graph_change = Some(id.into());
+                }
+                merge_value(root.entry(key).or_insert(Value::Null), Value::Mapping(map));
+            }
             (_, value) => merge_value(root.entry(key).or_insert(Value::Null), value),
         }
     }
@@ -260,6 +280,7 @@ pub(super) fn script(
         "proxies",
         "proxy-groups",
         "rules",
+        "sub-rules",
         "rule-providers",
         "proxy-providers",
         "dns",
@@ -315,6 +336,29 @@ pub(super) fn script(
             {
                 if !old.contains(rule) {
                     origins.rules.insert(rule.into(), id.into());
+                }
+            }
+        }
+        if k == "sub-rules" {
+            for name in before
+                .and_then(Value::as_mapping)
+                .into_iter()
+                .flat_map(Mapping::keys)
+            {
+                if after.and_then(|programs| programs.get(name)).is_none()
+                    && let Some(name) = name.as_str()
+                {
+                    origins.removed_sub_rules.insert(name.into());
+                }
+            }
+            for (key, val) in after.and_then(Value::as_mapping).into_iter().flatten() {
+                if before
+                    .and_then(|programs| programs.get(key))
+                    .is_none_or(|old| !equivalent(old, val, ""))
+                {
+                    origins
+                        .sub_rules
+                        .insert(key.as_str().unwrap().into(), id.into());
                 }
             }
         }
@@ -441,10 +485,14 @@ pub(super) fn check_references(root: &Value, origins: &Origins) -> Result<(), In
             }
         }
     }
-    if root["rules"]
-        .as_sequence()
-        .is_some_and(|rules| rules.len() > crate::config::MAX_RULES)
-    {
+    let main_rules = root["rules"].as_sequence().map_or(0, Vec::len);
+    let total_rules = root["sub-rules"]
+        .as_mapping()
+        .into_iter()
+        .flat_map(Mapping::values)
+        .filter_map(Value::as_sequence)
+        .try_fold(main_rules, |count, rules| count.checked_add(rules.len()));
+    if total_rules.is_none_or(|count| count > crate::config::MAX_RULES) {
         return Err(fail(last, "rule count exceeds Core limit"));
     }
     let mut graph: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -534,18 +582,34 @@ pub(super) fn check_references(root: &Value, origins: &Origins) -> Result<(), In
         || origins
             .removed_proxy_providers
             .keys()
-            .any(|n| root["proxy-providers"].get(n.as_str()).is_none());
+            .any(|n| root["proxy-providers"].get(n.as_str()).is_none())
+        || origins
+            .removed_sub_rules
+            .iter()
+            .any(|n| root["sub-rules"].get(n.as_str()).is_none());
+    let check_call_graph = removed || !origins.sub_rules.is_empty();
     crate::config::check_composed_rules(
         root,
         &targets,
         provider_can_supply,
         |rule| removed || origins.rules.contains_key(rule),
-        |idx| {
-            let rule = root["rules"][idx].as_str().unwrap_or_default();
-            fail(
-                origins.rules.get(rule).map_or(last, String::as_str),
-                &format!("invalid rule or unresolved reference at rules[{idx}]"),
-            )
+        |program| removed || origins.sub_rules.contains_key(program),
+        check_call_graph,
+        |failure| match failure {
+            crate::config::ComposedRuleFailure::Main(idx) => {
+                let rule = root["rules"][idx].as_str().unwrap_or_default();
+                fail(
+                    origins.rules.get(rule).map_or(last, String::as_str),
+                    &format!("invalid rule or unresolved reference at rules[{idx}]"),
+                )
+            }
+            crate::config::ComposedRuleFailure::SubRule { program, index } => fail(
+                origins.sub_rules.get(program).map_or(last, String::as_str),
+                &format!("invalid rule or unresolved reference at sub-rules.{program}[{index}]"),
+            ),
+            crate::config::ComposedRuleFailure::SubRuleGraph => {
+                fail(last, "invalid sub-rules call graph or nesting limit")
+            }
         },
     )
 }

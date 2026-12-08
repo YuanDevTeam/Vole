@@ -4064,14 +4064,23 @@ fn normalize_rule_program(
     Ok((main, sub_rules))
 }
 
+#[cfg(feature = "invoke")]
+pub(crate) enum ComposedRuleFailure<'a> {
+    Main(usize),
+    SubRule { program: &'a str, index: usize },
+    SubRuleGraph,
+}
+
 /// Check target/provider references with the runtime rule grammar, without loading resources.
 #[cfg(feature = "invoke")]
 pub(crate) fn check_composed_rules<E>(
     root: &serde_yaml_ng::Value,
     names: &HashSet<&str>,
     provider_can_supply: impl Fn(&str) -> bool,
-    check: impl Fn(&str) -> bool,
-    invalid: impl Fn(usize) -> E,
+    check_main: impl Fn(&str) -> bool,
+    check_sub_rule: impl Fn(&str) -> bool,
+    check_call_graph: bool,
+    invalid: impl Fn(ComposedRuleFailure<'_>) -> E,
 ) -> std::result::Result<(), E> {
     fn providers_exist(rule: &RuleSpec, map: &serde_yaml_ng::Value) -> bool {
         match &rule.kind {
@@ -4110,28 +4119,95 @@ pub(crate) fn check_composed_rules<E>(
             parse_rule_action(name, lookup)
         }
     };
-    let programs = root["sub-rules"]
-        .as_mapping()
-        .into_iter()
-        .flat_map(|m| m.keys())
-        .filter_map(serde_yaml_ng::Value::as_str)
+    let sub_rule_entries: Vec<(&str, &serde_yaml_ng::Value)> = match root.get("sub-rules") {
+        None | Some(serde_yaml_ng::Value::Null) => Vec::new(),
+        Some(serde_yaml_ng::Value::Mapping(map)) => {
+            let mut entries = Vec::with_capacity(map.len());
+            for (key, value) in map {
+                let Some(name) = key.as_str().filter(|name| !name.is_empty()) else {
+                    if check_call_graph {
+                        return Err(invalid(ComposedRuleFailure::SubRuleGraph));
+                    }
+                    continue;
+                };
+                entries.push((name, value));
+            }
+            entries
+        }
+        Some(_) if check_call_graph => {
+            return Err(invalid(ComposedRuleFailure::SubRuleGraph));
+        }
+        Some(_) => Vec::new(),
+    };
+    let programs: HashMap<String, SubRuleId> = sub_rule_entries
+        .iter()
         .enumerate()
-        .map(|(i, n)| (n.to_owned(), SubRuleId(i)))
+        .map(|(i, (name, _))| ((*name).to_owned(), SubRuleId(i)))
         .collect();
+    let mut parsed_main = Vec::new();
+    let mut main_calls_sub_rule = false;
     for (i, raw) in root["rules"]
         .as_sequence()
         .into_iter()
         .flatten()
         .enumerate()
     {
-        let raw = raw.as_str().ok_or_else(|| invalid(i))?;
-        if !check(raw) {
+        let raw = raw
+            .as_str()
+            .ok_or_else(|| invalid(ComposedRuleFailure::Main(i)))?;
+        if !check_main(raw) {
             continue;
         }
-        let parsed = rules::parse_program_rule(raw, &resolve, &programs).map_err(|_| invalid(i))?;
+        let parsed = rules::parse_program_rule(raw, &resolve, &programs)
+            .map_err(|_| invalid(ComposedRuleFailure::Main(i)))?;
         if !providers_exist(&parsed, &root["rule-providers"]) {
-            return Err(invalid(i));
+            return Err(invalid(ComposedRuleFailure::Main(i)));
         }
+        if matches!(parsed.kind, RuleKind::SubRule { .. }) {
+            main_calls_sub_rule = true;
+        }
+        parsed_main.push(parsed);
+    }
+    let validate_graph = check_call_graph || main_calls_sub_rule;
+    let permissive = |_: &str| Ok(RuleAction::Direct);
+    let mut parsed_sub_rules = Vec::with_capacity(sub_rule_entries.len());
+    for (program, body) in &sub_rule_entries {
+        let strict = check_sub_rule(program);
+        let Some(sequence) = body.as_sequence() else {
+            if strict || validate_graph {
+                return Err(invalid(ComposedRuleFailure::SubRule { program, index: 0 }));
+            }
+            continue;
+        };
+        let mut program_rules = Vec::new();
+        for (index, raw) in sequence.iter().enumerate() {
+            if strict {
+                let raw = raw
+                    .as_str()
+                    .ok_or_else(|| invalid(ComposedRuleFailure::SubRule { program, index }))?;
+                let parsed = rules::parse_program_rule(raw, &resolve, &programs)
+                    .map_err(|_| invalid(ComposedRuleFailure::SubRule { program, index }))?;
+                if !providers_exist(&parsed, &root["rule-providers"]) {
+                    return Err(invalid(ComposedRuleFailure::SubRule { program, index }));
+                }
+                program_rules.push(parsed);
+            } else if validate_graph
+                && let Some(raw) = raw.as_str()
+                && let Ok(parsed) = rules::parse_program_rule(raw, &permissive, &programs)
+            {
+                program_rules.push(parsed);
+            }
+        }
+        if validate_graph {
+            parsed_sub_rules.push(NamedRuleProgram {
+                name: (*program).to_owned(),
+                rules: program_rules,
+            });
+        }
+    }
+    if validate_graph || !parsed_main.is_empty() {
+        rules::validate_subrule_calls(&parsed_main, &parsed_sub_rules)
+            .map_err(|_| invalid(ComposedRuleFailure::SubRuleGraph))?;
     }
     Ok(())
 }
