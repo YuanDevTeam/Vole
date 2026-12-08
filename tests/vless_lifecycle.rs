@@ -42,7 +42,7 @@ impl OutboundConnector for SuppliedStream {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn vless_all_handshakes_keep_the_original_deadline_and_join_cancelled_io() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     for mode in ["tcp", "tls", "ws", "grpc", "http", "vision", "xhttp"] {
@@ -69,13 +69,11 @@ async fn vless_all_handshakes_keep_the_original_deadline_and_join_cancelled_io()
         // Keep request submission blocked; a fully committed request may wait
         // for application data beyond the setup deadline.
         let (io, mut peer) = tokio::io::duplex(1);
-        let outbound = VlessOutbound::new_with_path(
-            node,
-            UpstreamPath::proxy(Arc::new(SuppliedStream {
-                io: std::sync::Mutex::new(Some(io)),
-            })),
-        )
-        .unwrap();
+        let supplied = Arc::new(SuppliedStream {
+            io: std::sync::Mutex::new(Some(io)),
+        });
+        let outbound =
+            VlessOutbound::new_with_path(node, UpstreamPath::proxy(supplied.clone())).unwrap();
         let session = StreamSession {
             metadata: Default::default(),
             inbound: InboundKind::InternalMeasure,
@@ -103,8 +101,14 @@ async fn vless_all_handshakes_keep_the_original_deadline_and_join_cancelled_io()
         let mut observed = Vec::new();
         let joined =
             tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut observed)).await;
+        assert!(
+            supplied.io.lock().unwrap().is_none(),
+            "{mode}: upstream stream was not handed to the transport"
+        );
         assert!(stopped.is_ok(), "{mode}: Core Stop did not join");
-        joined.expect("memory peer did not finish").unwrap();
+        joined
+            .unwrap_or_else(|_| panic!("{mode}: memory peer did not finish"))
+            .unwrap();
         let failed =
             result.unwrap_or_else(|_| panic!("{mode}: consumer reset the original deadline"));
         assert!(failed, "{mode}: unfinished setup accepted application data");
