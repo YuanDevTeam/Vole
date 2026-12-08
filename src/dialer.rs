@@ -367,17 +367,31 @@ impl SocketInitialization {
             // Register while holding the same short lock as begin_shutdown().
             self.tasks.token()
         };
-        let cancellation = self.cancellation.clone();
-        let guard = track(ResourceKind::Task);
-        let task =
-            tokio::task::spawn_blocking(crate::resources::observation::inherit_thread(move || {
-                // Return capacity only after the tracking guard/token. A
-                // cancelled receiver must not release a started job's permit.
-                let _permit = permit;
-                let _token = token;
-                let _guard = guard;
+        // Struct fields drop in declaration order whether the blocking job
+        // executes or is aborted before starting: destroy the operation,
+        // result, and tracking guard before releasing the TaskTracker token
+        // and semaphore permit.
+        struct Job<T, F> {
+            operation: Option<F>,
+            response: Option<tokio::sync::oneshot::Sender<io::Result<T>>>,
+            cancellation: CancellationToken,
+            _guard: crate::resources::observation::Guard,
+            _token: tokio_util::task::task_tracker::TaskTrackerToken,
+            _permit: tokio::sync::OwnedSemaphorePermit,
+        }
+        impl<T, F> Job<T, F>
+        where
+            F: FnOnce(&dyn Fn() -> io::Result<()>) -> io::Result<T>,
+        {
+            fn run(mut self) {
+                let Some(operation) = self.operation.take() else {
+                    return;
+                };
+                let Some(response) = self.response.take() else {
+                    return;
+                };
                 let check = || {
-                    if cancellation.is_cancelled() || response.is_closed() {
+                    if self.cancellation.is_cancelled() || response.is_closed() {
                         Err(socket_initialization_cancelled())
                     } else {
                         Ok(())
@@ -388,6 +402,19 @@ impl SocketInitialization {
                 // could retain it after our tracking token has been released.
                 // A cancelled receiver destroys the result inside this scope.
                 drop(response.send(result));
+            }
+        }
+        let job = Job {
+            operation: Some(operation),
+            response: Some(response),
+            cancellation: self.cancellation.clone(),
+            _guard: track(ResourceKind::Task),
+            _token: token,
+            _permit: permit,
+        };
+        let task =
+            tokio::task::spawn_blocking(crate::resources::observation::inherit_thread(move || {
+                job.run()
             }));
         let _abort = tokio_util::task::AbortOnDropHandle::new(task);
         tokio::select! {
