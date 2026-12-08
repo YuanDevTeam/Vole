@@ -465,7 +465,7 @@ def build_android() -> Path:
     profile_name, profile_flags = _profile()
     features = _production_features(_env("VOLE_FEATURES", QUICKJS_FFI_FEATURES))
     quickjs = any(
-        name.rsplit("/", 1)[-1] == "http-js-quickjs"
+        name.rsplit("/", 1)[-1] in {"http-js-quickjs", "invoke", "ffi", "cli"}
         for name in re.split(r"[,\s]+", features)
     )
     targets = _env(

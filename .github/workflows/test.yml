@@ -130,7 +130,7 @@ jobs:
           boring_source = f"git+{boring_repository}?rev={boring_revision}#{boring_revision}"
           from vole_scripts.h2_source import audit_h2_source
           audit_h2_source(workspace_root, metadata)
-          quickjs_spec = manifest["target"]['cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))']["dependencies"]["libquickjs-ng-sys"]
+          quickjs_spec = manifest["target"]['cfg(not(target_vendor = "apple"))']["dependencies"]["libquickjs-ng-sys"]
           require(quickjs_spec == {"version": "=0.14.0", "optional": True}, "QuickJS-NG must use the locked optional release")
           require(set(manifest["features"]["http-js-quickjs"]) == {"inbound-http", "dep:libquickjs-ng-sys"}, "Android, Linux and Windows must share the QuickJS-NG feature")
           require(package("libquickjs-ng-sys", "0.14.0").get("license") == "MIT", "unapproved QuickJS-NG binding license")
@@ -291,7 +291,7 @@ jobs:
             outbound::sing_mux::tests::
             platform::linux_network::tests:: platform::tun_rs_io::tests:: platform::windows_tun_io::tests::
             platform::windows_wintun_io::tests:: tun_runtime::tests::
-            invoke::foreground::tests:: runtime::shutdown_tests:: runtime::providers::tests:: resource::probe::tests:: invoke::measure_delay::tests::
+            invoke::compose::tests:: invoke::foreground::tests:: runtime::shutdown_tests:: runtime::providers::tests:: resource::probe::tests:: invoke::measure_delay::tests::
           )
           for filter in "${filters[@]}"; do run_test 1 --lib "$filter"; done
           # Configuration and routing tests are already covered above.

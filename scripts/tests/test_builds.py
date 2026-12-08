@@ -412,7 +412,9 @@ class BuildTests(unittest.TestCase):
             output = builds.build_android()
             with patch.dict(os.environ, {"VOLE_FEATURES": "ffi,http-diagnostics"}):
                 builds.build_android()
-        self.assertEqual(len(self.commands), 4)
+            with patch.dict(os.environ, {"VOLE_FEATURES": "tun"}):
+                builds.build_android()
+        self.assertEqual(len(self.commands), 6)
         for _, env in self.commands:
             abi = env["VOLE_CMAKE_ANDROID_ABI"]
             self.assertEqual(env["VOLE_CMAKE_ANDROID_API"], "28")
@@ -432,10 +434,20 @@ class BuildTests(unittest.TestCase):
                 shlex.split(env[f"BINDGEN_EXTRA_CLANG_ARGS_{target}"]),
                 [f"--target={target}28", f"--sysroot={toolchain / 'sysroot'}"],
             )
-        for command, env in self.commands[2:]:
+        for command, env in self.commands[2:4]:
             self.assertEqual(
                 command[command.index("--features") + 1], "ffi,http-diagnostics"
             )
+            target = command[command.index("--target") + 1]
+            self.assertEqual(
+                env["TARGET_CC"], str(toolchain / "bin" / f"{target}28-clang")
+            )
+            self.assertEqual(
+                shlex.split(env[f"BINDGEN_EXTRA_CLANG_ARGS_{target}"]),
+                [f"--target={target}28", f"--sysroot={toolchain / 'sysroot'}"],
+            )
+        for command, env in self.commands[4:]:
+            self.assertEqual(command[command.index("--features") + 1], "tun")
             target = command[command.index("--target") + 1]
             self.assertNotIn("TARGET_CC", env)
             self.assertEqual(
