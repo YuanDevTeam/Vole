@@ -97,7 +97,12 @@ impl Engine {
                 },
                 map_tcp_recv_buffer: cfg!(target_vendor = "apple")
                     && config.network == MasqueNetwork::Quic,
-                tcp_send_buffer: if config.network == MasqueNetwork::H2 {
+                // The inner TCP stack divides this budget between the application
+                // and the wire. Give Android CONNECT-IP enough in-flight data
+                // to advance an upload while earlier segments await an ACK.
+                tcp_send_buffer: if config.network == MasqueNetwork::H2
+                    || (cfg!(target_os = "android") && config.network == MasqueNetwork::Quic)
+                {
                     64 * 1024
                 } else {
                     NetStackConfig::default().tcp_send_buffer
