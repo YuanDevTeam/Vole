@@ -495,8 +495,18 @@ pub(super) fn check_references(root: &Value, origins: &Origins) -> Result<(), In
     if total_rules.is_none_or(|count| count > crate::config::MAX_RULES) {
         return Err(fail(last, "rule count exceeds Core limit"));
     }
+    let omitted_proxies: HashSet<&str> = proxies
+        .iter()
+        .filter(|(_, v)| {
+            !crate::config::outbound_type_supported(v["type"].as_str().unwrap_or_default())
+        })
+        .map(|(&n, _)| n)
+        .collect();
     let mut graph: HashMap<&str, Vec<&str>> = HashMap::new();
     for (&n, &item) in proxies.iter().chain(&groups) {
+        if omitted_proxies.contains(n) {
+            continue;
+        }
         let mut edges = Vec::new();
         let strict = origins.targets.contains_key(n);
         for dep in item["proxies"]
@@ -507,16 +517,11 @@ pub(super) fn check_references(root: &Value, origins: &Origins) -> Result<(), In
             .chain(item["empty-fallback"].as_str())
             .chain(item["dialer-proxy"].as_str())
         {
-            if targets.contains(dep) {
-                if strict
-                    && proxies.get(dep).is_some_and(|v| {
-                        !crate::config::outbound_type_supported(
-                            v["type"].as_str().unwrap_or_default(),
-                        )
-                    })
-                {
+            if omitted_proxies.contains(dep) {
+                if strict {
                     return Err(fail(origin(n), "target depends on an unsupported proxy"));
                 }
+            } else if targets.contains(dep) {
                 edges.push(dep);
             } else if !BUILTINS.contains(&dep)
                 && dep != "GLOBAL"

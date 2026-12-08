@@ -871,3 +871,40 @@ fn sub_rules_references_edits_and_call_graph_are_checked_during_composition() {
             .is_ok()
     );
 }
+
+#[test]
+fn omitted_unsupported_source_proxies_do_not_trigger_composition_cycles() {
+    let source = concat!(
+        "proxies:\n",
+        "  - {name: LegacySelf, type: unsupported, dialer-proxy: LegacySelf}\n",
+        "  - {name: LegacyGroup, type: unsupported, dialer-proxy: Pool}\n",
+        "proxy-groups:\n",
+        "  - {name: Pool, type: select, proxies: [LegacyGroup, DIRECT]}\n",
+        "rules: ['MATCH,Pool']\n",
+    );
+    let result = call(
+        source,
+        json!([yaml("rule", "rules: ['DOMAIN,example.com,DIRECT']")]),
+    );
+    assert_eq!(result["success"], true, "{result}");
+    assert!(
+        crate::config::Config::parse_yaml(
+            result["data"]["configYaml"].as_str().unwrap().as_bytes()
+        )
+        .is_ok()
+    );
+
+    // Override-declared targets still cannot depend on an omitted unsupported proxy.
+    let bad = call(
+        source,
+        json!([yaml(
+            "bad-group",
+            "proxy-groups: [{name: Custom, type: select, proxies: [LegacySelf]}]"
+        )]),
+    );
+    assert_eq!(bad["success"], false, "{bad}");
+    assert!(
+        bad["error"].as_str().unwrap().contains("[bad-group.merge]"),
+        "{bad}"
+    );
+}
