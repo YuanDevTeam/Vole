@@ -464,6 +464,8 @@ pub struct Dialer {
     protector: Option<Arc<dyn SocketProtector>>,
     #[cfg(target_os = "android")]
     bind_direct_tcp: bool,
+    #[cfg(all(target_os = "android", feature = "outbound-mieru"))]
+    pub(crate) proxy_tcp_notsent_lowat: Option<u32>,
     // Physical legs of a registered proxy graph bind both TCP and carrier UDP.
     #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
     bind_proxy_sockets: bool,
@@ -513,6 +515,8 @@ impl Default for Dialer {
             protector: None,
             #[cfg(target_os = "android")]
             bind_direct_tcp: false,
+            #[cfg(all(target_os = "android", feature = "outbound-mieru"))]
+            proxy_tcp_notsent_lowat: None,
             #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
             bind_proxy_sockets: false,
             source_binding: None,

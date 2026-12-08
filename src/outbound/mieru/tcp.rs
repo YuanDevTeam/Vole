@@ -825,6 +825,19 @@ async fn drive(
         let port = rand::random_range(factory.config.port..=factory.config.port_end);
         let server = server_destination(&factory.config.address, port)?;
         let upstream = path.upstream(&factory.upstream).for_server(&server, true);
+        #[cfg(target_os = "android")]
+        let upstream = {
+            let mut upstream = upstream;
+            if factory.pattern.low_entropy_enabled()
+                && let (UpstreamPath::Direct { dialer, .. }
+                | UpstreamPath::LazyDirect { dialer }
+                | UpstreamPath::Group { dialer, .. }) = &mut upstream
+            {
+                // Expanded frames should backpressure the carrier writer before a long kernel queue builds up.
+                dialer.proxy_tcp_notsent_lowat = Some(32 * 1024);
+            }
+            upstream
+        };
         let io = upstream
             .connect_server(session, &server, &context)
             .await
