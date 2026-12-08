@@ -130,6 +130,11 @@ impl Pool {
         self.stop.cancel();
     }
 
+    #[cfg(test)]
+    pub(super) fn is_closed(&self) -> bool {
+        self.stop.is_cancelled()
+    }
+
     pub(super) async fn shutdown(&self) {
         self.close();
         // Join any admission in progress before waiting for the readers.
