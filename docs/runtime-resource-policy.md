@@ -86,9 +86,9 @@ TCP/UDP 共用 Dialer。Linux 普通 socket 的创建、原生选项和 bind 在
 完成或被丢弃，调用方提前取消不会释放已开始阻塞工作的许可。它不限制已建立连接，
 不增加独立线程池或公开配置；也不把等待调用的数量或整进程内存变成有界保证。
 
-WireGuard 物理 UDP 和 Android 内置 DIRECT 的 TUN 业务 UDP 通过共享 Dialer，
-尽力申请 512 KiB 接收缓冲。Android 的提示在 DIRECT dispatcher 入口设置，
-因此不用于内部 DNS 或协议自身发起的上游请求。
+WireGuard 物理 UDP 通过共享 Dialer 申请 512 KiB 接收缓冲。Android 上，
+内置 DIRECT 的 TUN 业务 UDP 在 dispatcher 入口为每个物理 socket 申请 2 MiB
+接收缓冲，以容纳读任务调度间隔内的突发报文。内部 DNS 和协议传输各自管理接收缓冲。
 系统可以拒绝、放大或限制该提示；继续使用同一受保护 socket，不改变逻辑包预算、
 队列、初始化或停止契约。Linux 内核 socket 缓冲通常不计入进程 RSS，增加提示并不
 等于没有内存成本，也不能替代 Apple physical footprint 或真机验证。
@@ -264,6 +264,11 @@ H2Mux 的 UDP 发送留存升档继续使用其独立证明；限定 Yamux 路�
 `quiche-h3-transport` 为 TrustTunnel/MASQUE 使用官方 quiche 的低层驱动，共享上述数据报适配器，不创建新的 socket。
 接收时移动既有队列中的数据报，独占存储直接交给 quiche 原地解密；共享或不可变存储
 使用按接收预算延迟分配的复用暂存缓冲。Quinn 的借用接收接口和两端队列上限保持不变。
+Android 上每条 TrustTunnel 或 MASQUE H3 连接的初始接收窗口为 3 MiB，每条双向流为 128 KiB。
+当应用持续读取且信用更新间隔短于两个 RTT 时，quiche 可逐步增加窗口，连接上限为 15 MiB，单流上限为 6 MiB。
+其他平台的连接窗口为 256 KiB，双向流窗口为 128 KiB。信用随应用读取正文归还。
+Android 的 H3 CONNECT 载体通过原有 Dialer 为物理 UDP socket 申请 2 MiB 接收缓冲，
+以容纳读任务两次调度之间到达的数据报。系统决定实际缓冲大小，socket 关闭时回收。
 每个 quiche H3 stream 的已读取 body 最多保留 64 KiB，每次业务写入最多 16 KiB；
 只有本地主动请求创建业务状态，未知 DATAGRAM flow 丢弃，已注册 flow 的交付队列最多 64 项。
 这些是局部缓存界限，不宣称 QUIC 库内部总内存固定，也不限制活动业务流总数。

@@ -206,7 +206,7 @@ impl NetworkSources {
     pub(crate) fn epoch(&self) -> Arc<RwLock<u64>> {
         self.epoch.clone()
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(super) fn generation(&self) -> u64 {
         self.state
             .lock()

@@ -82,13 +82,34 @@ pub(super) fn compile_prepared(source: &str) -> io::Result<PreparedSource> {
     if !body.directives.is_empty() {
         return Err(invalid());
     }
+    let code = emit_body(body, &[("input".to_owned(), false)], false)?;
+    Ok(PreparedSource {
+        code,
+        output_bound: output_bound::analyze(function),
+        #[cfg(any(
+            target_vendor = "apple",
+            all(
+                any(target_os = "linux", target_os = "android"),
+                feature = "http-js-quickjs"
+            )
+        ))]
+        plan: super::static_literal_plan::analyze(function),
+    })
+}
+
+fn emit_body(
+    body: &FunctionBody<'_>,
+    params: &[(String, bool)],
+    compose: bool,
+) -> io::Result<String> {
     let mut emitter = Emitter {
+        compose,
         nodes: 0,
         depth: 0,
         loops: 0,
         temporaries: 0,
         reads_original_url: false,
-        scopes: vec![BTreeMap::from([("input".to_owned(), false)])],
+        scopes: vec![params.iter().cloned().collect()],
     };
     let mut body_output = String::new();
     for statement in &body.statements {
@@ -97,9 +118,20 @@ pub(super) fn compile_prepared(source: &str) -> io::Result<PreparedSource> {
             return Err(invalid());
         }
     }
-    let mut output = String::from(
-        "function rewrite(input){\"use strict\";__voleTick();__voleFreezeParameters(input);",
-    );
+    let mut output = if compose {
+        format!(
+            "function main({}){{\"use strict\";__voleTick();",
+            params
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    } else {
+        String::from(
+            "function rewrite(input){\"use strict\";__voleTick();__voleFreezeParameters(input);",
+        )
+    };
     if emitter.reads_original_url {
         output.push_str("const __voleOriginalURL=input.original.url;");
     }
@@ -115,24 +147,52 @@ pub(super) fn compile_prepared(source: &str) -> io::Result<PreparedSource> {
     }
     output.push_str(&body_output);
     output.push('}');
-    let code = emitter.bounded(output)?;
-    // Analyze the same already accepted AST. An inconclusive/capped proof
-    // returns Maximum and never changes JavaScript or public acceptance.
-    Ok(PreparedSource {
-        code,
-        output_bound: output_bound::analyze(function),
-        #[cfg(any(
-            target_vendor = "apple",
-            all(
-                any(target_os = "linux", target_os = "android"),
-                feature = "http-js-quickjs"
-            ),
-        ))]
-        plan: super::static_literal_plan::analyze(function),
-    })
+    emitter.bounded(output)
+}
+
+#[cfg(feature = "invoke")]
+pub(crate) fn compile_config(source: &str) -> io::Result<String> {
+    if source.len() > 64 * 1024 {
+        return Err(invalid());
+    }
+    lexical_budget(source)?;
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, SourceType::script()).parse();
+    let [Statement::FunctionDeclaration(function)] = parsed.program.body.as_slice() else {
+        return Err(invalid());
+    };
+    if parsed.fatal_error
+        || !parsed.diagnostics.is_empty()
+        || parsed.program.hashbang.is_some()
+        || !parsed.program.directives.is_empty()
+        || function.r#async
+        || function.generator
+        || function.id.as_ref().is_none_or(|id| id.name != "main")
+        || function.params.rest.is_some()
+        || !(1..=2).contains(&function.params.items.len())
+    {
+        return Err(invalid());
+    }
+    let mut params = Vec::new();
+    for param in &function.params.items {
+        let BindingPattern::BindingIdentifier(id) = &param.pattern else {
+            return Err(invalid());
+        };
+        validate_binding(id.name.as_str())?;
+        if param.initializer.is_some() || params.iter().any(|(n, _)| n == id.name.as_str()) {
+            return Err(invalid());
+        }
+        params.push((id.name.to_string(), true));
+    }
+    let body = function.body.as_ref().ok_or_else(invalid)?;
+    if !body.directives.is_empty() {
+        return Err(invalid());
+    }
+    emit_body(body, &params, true)
 }
 
 struct Emitter {
+    compose: bool,
     nodes: usize,
     depth: usize,
     loops: usize,
@@ -187,6 +247,20 @@ impl Emitter {
             Statement::ExpressionStatement(statement) => {
                 format!("{};", self.expression(&statement.expression)?)
             }
+            Statement::ThrowStatement(statement) if self.compose => {
+                // Only an explicit application rejection. Never export the user's error text.
+                let Expression::NewExpression(error) = &statement.argument else {
+                    return Err(invalid());
+                };
+                if !matches!(&error.callee, Expression::Identifier(id) if id.name == "Error")
+                    || error.arguments.len() != 1
+                {
+                    return Err(invalid());
+                }
+                let argument =
+                    self.expression(error.arguments[0].as_expression().ok_or_else(invalid)?)?;
+                format!("{{void ({argument});throw new Error('configuration rejected');}}")
+            }
             Statement::ReturnStatement(statement) => match &statement.argument {
                 Some(argument) => format!("return {};", self.expression(argument)?),
                 None => "return;".into(),
@@ -218,6 +292,38 @@ impl Emitter {
                 self.loops -= 1;
                 let test = self.expression(&statement.test)?;
                 format!("do{{__voleTick();{body}}}while({test});")
+            }
+            Statement::ForOfStatement(statement) if self.compose && !statement.r#await => {
+                let ForStatementLeft::VariableDeclaration(declaration) = &statement.left else {
+                    return Err(invalid());
+                };
+                let [binding] = declaration.declarations.as_slice() else {
+                    return Err(invalid());
+                };
+                let BindingPattern::BindingIdentifier(name) = &binding.id else {
+                    return Err(invalid());
+                };
+                if !matches!(
+                    declaration.kind,
+                    VariableDeclarationKind::Const | VariableDeclarationKind::Let
+                ) || binding.init.is_some()
+                {
+                    return Err(invalid());
+                }
+                validate_binding(name.name.as_str())?;
+                let iterable = self.expression(&statement.right)?;
+                let mutable = declaration.kind == VariableDeclarationKind::Let;
+                self.scopes
+                    .push(BTreeMap::from([(name.name.to_string(), mutable)]));
+                self.loops += 1;
+                let body = self.statement(&statement.body)?;
+                self.loops -= 1;
+                self.scopes.pop();
+                let binding = if mutable { "let" } else { "const" };
+                format!(
+                    "for({binding} {} of __voleArray({iterable})){{__voleTick();{body}}}",
+                    name.name
+                )
             }
             Statement::ForStatement(statement) => {
                 self.scopes.push(BTreeMap::new());
@@ -338,6 +444,15 @@ impl Emitter {
             Expression::ArrayExpression(array) => {
                 let mut elements = Vec::new();
                 for element in &array.elements {
+                    if self.compose
+                        && let ArrayExpressionElement::SpreadElement(spread) = element
+                    {
+                        elements.push(format!(
+                            "...__voleArraySpread({})",
+                            self.expression(&spread.argument)?
+                        ));
+                        continue;
+                    }
                     elements.push(self.expression(element.as_expression().ok_or_else(invalid)?)?);
                 }
                 format!("__voleValue([{}])", elements.join(","))
@@ -348,6 +463,15 @@ impl Emitter {
                     self.nodes += 1;
                     if self.nodes > MAX_NODES {
                         return Err(invalid());
+                    }
+                    if self.compose
+                        && let ObjectPropertyKind::SpreadProperty(spread) = property
+                    {
+                        properties.push(format!(
+                            "...__voleRecordSpread({})",
+                            self.expression(&spread.argument)?
+                        ));
+                        continue;
                     }
                     let ObjectPropertyKind::ObjectProperty(property) = property else {
                         return Err(invalid());
@@ -374,18 +498,8 @@ impl Emitter {
                 }
                 format!("__voleValue({{{}}})", properties.join(","))
             }
-            Expression::StaticMemberExpression(member) if !member.optional => {
-                validate_key(member.property.name.as_str())?;
-                format!(
-                    "__voleGet({},{})",
-                    self.expression(&member.object)?,
-                    quoted(member.property.name.as_str())?
-                )
-            }
-            Expression::ComputedMemberExpression(member) if !member.optional => {
-                let object = self.expression(&member.object)?;
-                let key = self.key_expression(&member.expression)?;
-                format!("__voleGet({object},{key})")
+            Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_) => {
+                self.member_call("__voleGet", expression)?
             }
             Expression::BinaryExpression(binary) => {
                 let operator = binary.operator.as_str();
@@ -433,6 +547,11 @@ impl Emitter {
                 self.expression(&conditional.alternate)?
             ),
             Expression::UnaryExpression(unary)
+                if self.compose && unary.operator.as_str() == "delete" =>
+            {
+                self.member_call("__voleDelete", &unary.argument)?
+            }
+            Expression::UnaryExpression(unary)
                 if matches!(
                     unary.operator.as_str(),
                     "+" | "-" | "!" | "~" | "typeof" | "void"
@@ -479,6 +598,24 @@ impl Emitter {
             validate_key(literal.value.as_str().ok_or_else(invalid)?)?;
         }
         self.expression(expression)
+    }
+
+    fn member_call(&mut self, operation: &str, member: &Expression<'_>) -> io::Result<String> {
+        let (object, key) = match member {
+            Expression::StaticMemberExpression(member) if !member.optional => {
+                validate_key(member.property.name.as_str())?;
+                (
+                    self.expression(&member.object)?,
+                    quoted(member.property.name.as_str())?,
+                )
+            }
+            Expression::ComputedMemberExpression(member) if !member.optional => (
+                self.expression(&member.object)?,
+                self.key_expression(&member.expression)?,
+            ),
+            _ => return Err(invalid()),
+        };
+        Ok(format!("{operation}({object},{key})"))
     }
 
     fn assignment(&mut self, assignment: &AssignmentExpression<'_>) -> io::Result<String> {
@@ -532,6 +669,81 @@ impl Emitter {
         if call.optional {
             return Err(invalid());
         }
+        if self.compose
+            && let Expression::StaticMemberExpression(member) = &call.callee
+        {
+            let method = member.property.name.as_str();
+            if member.optional {
+                return Err(invalid());
+            }
+            if matches!(method, "map" | "filter" | "find" | "some" | "every") {
+                let [Argument::ArrowFunctionExpression(callback)] = call.arguments.as_slice()
+                else {
+                    return Err(invalid());
+                };
+                if callback.r#async
+                    || callback.params.rest.is_some()
+                    || callback.params.items.len() != 1
+                {
+                    return Err(invalid());
+                }
+                let param = &callback.params.items[0];
+                let BindingPattern::BindingIdentifier(id) = &param.pattern else {
+                    return Err(invalid());
+                };
+                validate_binding(id.name.as_str())?;
+                if param.initializer.is_some() {
+                    return Err(invalid());
+                }
+                let receiver = self.expression(&member.object)?;
+                self.scopes
+                    .push(BTreeMap::from([(id.name.to_string(), false)]));
+                let body = self.expression(callback.body.as_expression().ok_or_else(invalid)?)?;
+                self.scopes.pop();
+                return Ok(format!(
+                    "__voleEach({receiver},{},({})=>({body}))",
+                    quoted(method)?,
+                    id.name
+                ));
+            }
+            if method == "test"
+                && let Expression::RegExpLiteral(literal) = &member.object
+            {
+                let [arg] = call.arguments.as_slice() else {
+                    return Err(invalid());
+                };
+                let pattern = literal.regex.pattern.text.as_str();
+                let flags = literal.regex.flags;
+                // Flat, bounded alternatives of literal text/anchors. No backtracking quantifiers.
+                if pattern.len() > 256
+                    || pattern.split('|').count() > 16
+                    || pattern
+                        .chars()
+                        .any(|c| !(c.is_alphanumeric() || " ^$|-_".contains(c)))
+                    || !(flags - (RegExpFlags::I | RegExpFlags::U)).is_empty()
+                {
+                    return Err(invalid());
+                }
+                let argument = self.expression(arg.as_expression().ok_or_else(invalid)?)?;
+                return Ok(format!(
+                    "__voleTest(new RegExp({},{}),{argument})",
+                    quoted(pattern)?,
+                    quoted(if flags.contains(RegExpFlags::I) {
+                        "iu"
+                    } else {
+                        "u"
+                    })?
+                ));
+            }
+            if method == "unshift" {
+                let receiver = self.expression(&member.object)?;
+                let mut args = Vec::new();
+                for arg in &call.arguments {
+                    args.push(self.expression(arg.as_expression().ok_or_else(invalid)?)?);
+                }
+                return Ok(format!("__volePrepend({receiver},[{}])", args.join(",")));
+            }
+        }
         let mut arguments = Vec::new();
         for argument in &call.arguments {
             arguments.push(self.expression(argument.as_expression().ok_or_else(invalid)?)?);
@@ -561,7 +773,9 @@ impl Emitter {
                 global,
                 "JSON" | "Object" | "Array" | "Number" | "Math" | "Uint8Array" | "Vole"
             ) {
-                if !global_method(global, name) {
+                if (self.compose && matches!(global, "Vole" | "Uint8Array"))
+                    || !global_method(global, name)
+                {
                     return Err(invalid());
                 }
                 global.to_owned()

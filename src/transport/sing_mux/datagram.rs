@@ -14,6 +14,14 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteMode {
+    Default,
+    ReuseTunFrame,
+    #[cfg(all(feature = "outbound-vless", any(target_os = "android", test)))]
+    Batched,
+}
+
 pub(crate) struct DatagramIo {
     io: Option<BoxStream>,
     input: BytesMut,
@@ -22,7 +30,7 @@ pub(crate) struct DatagramIo {
     deadline: Instant,
     first: bool,
     flush_each_frame: bool,
-    reuse_write_frame: bool,
+    write_mode: WriteMode,
     pending_write: Option<PendingWrite>,
     cancel: CancellationToken,
 }
@@ -46,7 +54,7 @@ impl DatagramIo {
             deadline,
             first: true,
             flush_each_frame: true,
-            reuse_write_frame: false,
+            write_mode: WriteMode::Default,
             pending_write: None,
             cancel,
         }
@@ -56,9 +64,19 @@ impl DatagramIo {
         self
     }
 
-    pub(crate) fn with_reusable_write_frame(mut self) -> Self {
-        self.reuse_write_frame = true;
+    pub(crate) fn with_write_mode(mut self, mode: WriteMode, tun: bool) -> Self {
+        self.write_mode = if mode == WriteMode::ReuseTunFrame && !tun {
+            WriteMode::Default
+        } else {
+            mode
+        };
         self
+    }
+
+    fn take_stream(&mut self) -> Option<BoxStream> {
+        self.pending_write = None;
+        self.input.clear();
+        self.io.take()
     }
 
     // A cancelled logical target may already have submitted a frame prefix.
@@ -112,7 +130,8 @@ impl DatagramIo {
             .pending_write
             .as_mut()
             .expect("completed sing-mux frame");
-        if self.reuse_write_frame && pending.wire.capacity() <= DEFAULT_TUN_MTU {
+        if self.write_mode == WriteMode::ReuseTunFrame && pending.wire.capacity() <= DEFAULT_TUN_MTU
+        {
             pending.wire.clear();
             pending.offset = 0;
         } else {
@@ -216,7 +235,7 @@ impl DatagramTransport for DatagramIo {
         }
         .await;
         if result.is_err() {
-            self.close().await?;
+            self.take_stream();
         }
         result
     }
@@ -233,7 +252,7 @@ impl DatagramTransport for DatagramIo {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    self.close().await?;
+                    self.take_stream();
                     return Err(error.into());
                 }
             }
@@ -244,9 +263,20 @@ impl DatagramTransport for DatagramIo {
         unreachable!()
     }
     async fn close(&mut self) -> Result<(), DispatchError> {
-        self.io.take();
-        self.pending_write = None;
-        self.input.clear();
+        let stream = self.take_stream();
+        #[cfg(all(feature = "outbound-vless", any(target_os = "android", test)))]
+        if self.write_mode == WriteMode::Batched
+            && let Some(mut io) = stream
+        {
+            tokio::select! { biased;
+                () = self.cancel.cancelled() => return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into()),
+                result = tokio::time::timeout(crate::transport::quic::CLOSE_TIMEOUT, io.shutdown()) => {
+                    result.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+                }
+            }
+        }
+        #[cfg(not(all(feature = "outbound-vless", any(target_os = "android", test))))]
+        drop(stream);
         Ok(())
     }
 }
@@ -405,7 +435,7 @@ mod tests {
         let (transport, mut peer, gates) = fixture(false);
         let mut transport = transport
             .with_autonomous_writes()
-            .with_reusable_write_frame();
+            .with_write_mode(WriteMode::ReuseTunFrame, true);
         let first = packet("192.0.2.1:53", b"first");
         let second = packet("198.51.100.1:54", b"second");
         assert!(futures_util::poll!(transport.send(first.clone())).is_pending());
@@ -430,7 +460,7 @@ mod tests {
         let (transport, mut peer, gates) = fixture(true);
         let mut transport = transport
             .with_autonomous_writes()
-            .with_reusable_write_frame();
+            .with_write_mode(WriteMode::ReuseTunFrame, true);
         let first = packet("192.0.2.1:53", &[b'a'; 1200]);
         let second = packet("198.51.100.1:54", &[b'b'; 1200]);
         assert!(futures_util::poll!(transport.send(first.clone())).is_pending());

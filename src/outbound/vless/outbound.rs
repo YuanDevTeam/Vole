@@ -443,6 +443,15 @@ impl VlessOutbound {
             upload.set_packet_up_response_overlap(response_overlap || smux_response_overlap);
             upload.set_yamux_packet_up_send_retention(response_overlap);
         }
+        #[cfg(all(target_os = "android", feature = "sing-mux"))]
+        if let Some(receive) = self
+            .download
+            .as_mut()
+            .map(|leg| &mut leg.xhttp)
+            .or(self.xhttp.as_mut())
+        {
+            receive.set_mux_datagram_receive_window(smux.is_some_and(|s| s.enabled && !s.only_tcp));
+        }
     }
 
     #[cfg(all(target_vendor = "apple", feature = "tun"))]
@@ -1414,9 +1423,26 @@ impl OutboundConnector for VlessOutbound {
             let xudp_client = self.tun_xudp_xhttp(request.session.inbound);
             #[cfg(all(target_vendor = "apple", feature = "tun"))]
             let xhttp = xudp_client.as_ref().or(xhttp);
+            let download = self.download.as_ref();
+            #[cfg(target_os = "android")]
+            let association_upload = xhttp.and_then(XHttpClient::for_datagram_association);
+            #[cfg(target_os = "android")]
+            let association_download = download.and_then(|leg| {
+                leg.xhttp
+                    .for_datagram_association()
+                    .map(|xhttp| VlessDownloadLeg {
+                        transport: leg.transport.clone(),
+                        xhttp,
+                    })
+            });
+            #[cfg(target_os = "android")]
+            let (xhttp, download) = (
+                association_upload.as_ref().or(xhttp),
+                association_download.as_ref().or(download),
+            );
             self.prepare(
                 &self.upload,
-                self.download.as_ref(),
+                download,
                 xhttp,
                 StreamSession {
                     metadata: request.session.metadata.clone(),

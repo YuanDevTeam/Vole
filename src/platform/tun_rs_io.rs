@@ -274,16 +274,16 @@ impl TunRsIo {
         packets: &[&[u8]],
         outcomes: &mut Vec<Result<IpVersion>>,
     ) -> Result<()> {
-        self.write_packets_with_completion(packets, outcomes, |_| {})
+        self.write_packets_with_completion(packets, outcomes, |_, _| {})
             .await
     }
 
-    /// Reports each completed index before processing any remaining packet.
+    /// Reports each completed index and whether the platform accepted the full packet.
     pub(crate) async fn write_packets_with_completion(
         &self,
         packets: &[&[u8]],
         outcomes: &mut Vec<Result<IpVersion>>,
-        mut complete: impl FnMut(usize) + Send,
+        mut complete: impl FnMut(usize, bool) + Send,
     ) -> Result<()> {
         debug_assert!(!packets.is_empty() && packets.len() <= TUN_PACKET_BATCH_SIZE);
         outcomes.clear();
@@ -293,7 +293,7 @@ impl TunRsIo {
                 Ok(version) => version,
                 Err(error) => {
                     outcomes.push(Err(error));
-                    complete(index);
+                    complete(index, false);
                     continue;
                 }
             };
@@ -330,7 +330,7 @@ impl TunRsIo {
             }
             increment(Counter::TunWriteBatchAcceptedPackets);
             outcomes.push(Ok(version));
-            complete(index);
+            complete(index, true);
         }
         Ok(())
     }
@@ -666,9 +666,15 @@ mod tests {
         .unwrap();
         let oversized = vec![0x45; TUN_MTU + 1];
         let mut outcomes = Vec::new();
-        io.write_packets(&[&IPV4, &[0x70], &oversized, &IPV6], &mut outcomes)
-            .await
-            .unwrap();
+        let mut completed = Vec::new();
+        io.write_packets_with_completion(
+            &[&IPV4, &[0x70], &oversized, &IPV6],
+            &mut outcomes,
+            |index, accepted| completed.push((index, accepted)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(completed, [(0, true), (1, false), (2, false), (3, true)]);
         assert_eq!(outcomes.len(), 4);
         assert_eq!(outcomes[0].as_ref().unwrap(), &IpVersion::V4);
         assert!(matches!(outcomes[1], Err(VoleError::InvalidPacket(_))));
@@ -866,9 +872,14 @@ mod tests {
         assert!(
             tokio::time::timeout(
                 std::time::Duration::from_millis(10),
-                io.write_packets_with_completion(&[&IPV4, &IPV6], &mut outcomes, |index| {
-                    completed.push(index);
-                }),
+                io.write_packets_with_completion(
+                    &[&IPV4, &IPV6],
+                    &mut outcomes,
+                    |index, accepted| {
+                        assert!(accepted);
+                        completed.push(index);
+                    }
+                ),
             )
             .await
             .is_err()

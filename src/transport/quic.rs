@@ -316,10 +316,20 @@ pub fn attach(
 /// Keep one logical QUIC peer while this transport owns exactly one physical
 /// endpoint. Each hop uses a fresh Vole transport; no direct socket creation.
 pub fn attach_mapped(
+    transport: Box<dyn DatagramTransport>,
+    logical_peer: SocketAddr,
+    physical_peer: SocketAddr,
+    budget: DatagramBudget,
+) -> io::Result<(Arc<DatagramSocket>, DatagramDriver)> {
+    attach_mapped_on_network(transport, logical_peer, physical_peer, budget, None)
+}
+
+pub(crate) fn attach_mapped_on_network(
     mut transport: Box<dyn DatagramTransport>,
     logical_peer: SocketAddr,
     physical_peer: SocketAddr,
     budget: DatagramBudget,
+    network_revoked: Option<tokio_util::sync::WaitForCancellationFutureOwned>,
 ) -> io::Result<(Arc<DatagramSocket>, DatagramDriver)> {
     if [logical_peer, physical_peer]
         .iter()
@@ -344,14 +354,25 @@ pub fn attach_mapped(
     let task_shared = shared.clone();
     let task_cancel = cancel.clone();
     let task = crate::resources::observation::spawn(async move {
-        let result = drive(
-            &mut *transport,
-            physical_peer,
-            budget,
-            &task_shared,
-            &task_cancel,
-        )
-        .await;
+        let result = {
+            let io = drive(
+                &mut *transport,
+                physical_peer,
+                budget,
+                &task_shared,
+                &task_cancel,
+            );
+            match network_revoked {
+                // Graph Stop revokes the registration before joining the outbound.
+                // Retire its path before the same revocation wakes a protected read.
+                Some(revoked) => tokio::select! {
+                    biased;
+                    () = revoked => Ok(()),
+                    result = io => result,
+                },
+                None => io.await,
+            }
+        };
         task_shared.finish(result.as_ref().err().map(io::Error::kind));
         // The owned upstream must not hold synchronous Stop indefinitely.
         let closed = tokio::time::timeout(CLOSE_TIMEOUT, transport.close()).await;
@@ -761,6 +782,80 @@ impl AsyncUdpSocket for DatagramSocket {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn mapped_path_joins_on_owner_revocation_and_reports_live_io_failure() {
+        struct BoundRead {
+            started: Arc<Notify>,
+            closed: Arc<Notify>,
+            failure: CancellationToken,
+        }
+        #[async_trait::async_trait]
+        impl DatagramTransport for BoundRead {
+            fn supports_shared_destinations(&self) -> bool {
+                false
+            }
+            async fn send(&mut self, _: Datagram) -> Result<(), DispatchError> {
+                Ok(())
+            }
+            async fn receive(&mut self) -> Result<Datagram, DispatchError> {
+                self.started.notify_one();
+                self.failure.cancelled().await;
+                Err(DispatchError::NetworkUnreachable)
+            }
+            async fn close(&mut self) -> Result<(), DispatchError> {
+                self.closed.notify_one();
+                Ok(())
+            }
+        }
+
+        let peer = "192.0.2.1:443".parse().unwrap();
+        for revoke in [true, false] {
+            let owner = CancellationToken::new();
+            let failure = if revoke {
+                owner.clone()
+            } else {
+                CancellationToken::new()
+            };
+            let started = Arc::new(Notify::new());
+            let closed = Arc::new(Notify::new());
+            let (socket, driver) = attach_mapped_on_network(
+                Box::new(BoundRead {
+                    started: started.clone(),
+                    closed: closed.clone(),
+                    failure: failure.clone(),
+                }),
+                peer,
+                peer,
+                DatagramBudget::new(1400, 1400),
+                Some(owner.clone().cancelled_owned()),
+            )
+            .unwrap();
+            socket
+                .try_send(&quinn::udp::Transmit {
+                    destination: peer,
+                    ecn: None,
+                    contents: b"packet",
+                    segment_size: None,
+                    src_ip: None,
+                })
+                .unwrap();
+            tokio::time::timeout(CLOSE_TIMEOUT, started.notified())
+                .await
+                .unwrap();
+            failure.cancel();
+            tokio::time::timeout(CLOSE_TIMEOUT, closed.notified())
+                .await
+                .unwrap();
+            let joined = driver.stop().await;
+            if revoke {
+                joined.unwrap();
+            } else {
+                assert_eq!(joined.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+                assert!(!owner.is_cancelled());
+            }
+        }
+    }
 
     struct Sink {
         sent: Arc<AtomicUsize>,

@@ -39,7 +39,7 @@ impl OutboundConnector for SuppliedStream {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn vmess_all_handshakes_keep_the_original_deadline_and_join_cancelled_io() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     // Plain TCP has already submitted its request before business IO;
@@ -77,13 +77,11 @@ async fn vmess_all_handshakes_keep_the_original_deadline_and_join_cancelled_io()
         // reach their original handshake-response or HTTP/2 SETTINGS wait.
         let capacity = if mode == "http" { 1 } else { 65536 };
         let (io, mut peer) = tokio::io::duplex(capacity);
-        let outbound = VmessOutbound::new_with_path(
-            node,
-            UpstreamPath::proxy(Arc::new(SuppliedStream {
-                io: std::sync::Mutex::new(Some(io)),
-            })),
-        )
-        .unwrap();
+        let supplied = Arc::new(SuppliedStream {
+            io: std::sync::Mutex::new(Some(io)),
+        });
+        let outbound =
+            VmessOutbound::new_with_path(node, UpstreamPath::proxy(supplied.clone())).unwrap();
         let session = StreamSession {
             metadata: Default::default(),
             inbound: InboundKind::InternalMeasure,
@@ -109,12 +107,25 @@ async fn vmess_all_handshakes_keep_the_original_deadline_and_join_cancelled_io()
         let mut observed = Vec::new();
         let joined =
             tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut observed)).await;
-        stopped.expect("Core Stop did not join");
-        joined.expect("memory peer did not finish").unwrap();
-        result.expect("consumer reset the original deadline");
-        assert!(elapsed >= Duration::from_millis(240));
-        assert!(!observed.is_empty());
-        assert!(observed.len() <= capacity);
+        assert!(
+            supplied.io.lock().unwrap().is_none(),
+            "{mode}: upstream stream was not handed to the transport"
+        );
+        stopped.unwrap_or_else(|_| panic!("{mode}: Core Stop did not join"));
+        joined
+            .unwrap_or_else(|_| panic!("{mode}: memory peer did not finish"))
+            .unwrap();
+        result.unwrap_or_else(|_| panic!("{mode}: consumer reset the original deadline"));
+        assert!(
+            elapsed >= Duration::from_millis(240),
+            "{mode}: elapsed {elapsed:?}"
+        );
+        assert!(!observed.is_empty(), "{mode}: peer observed no bytes");
+        assert!(
+            observed.len() <= capacity,
+            "{mode}: observed {} > {capacity}",
+            observed.len()
+        );
     }
 }
 

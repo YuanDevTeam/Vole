@@ -226,6 +226,13 @@ pub trait DatagramTransport: Send {
     /// wrappers forward the underlying transport's decision.
     fn supports_shared_destinations(&self) -> bool;
 
+    /// Observe the lifetime of the Android Network that owns this physical transport.
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    #[doc(hidden)]
+    fn android_network_revoked(&self) -> Option<tokio_util::sync::WaitForCancellationFutureOwned> {
+        None
+    }
+
     /// Payload budget for packets sent to and received from this logical peer.
     /// Encapsulating transports subtract their headers from the upstream cap.
     /// The default is the u16 wire ceiling; narrower paths must override it.

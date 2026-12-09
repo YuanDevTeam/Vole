@@ -37,7 +37,11 @@ impl Dispatcher for ActiveDispatcher {
         self.dispatcher.permits_http_tcp_reuse()
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(
+        any(target_vendor = "apple", target_os = "android"),
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
     async fn prepare_http_tcp(
         &self,
         session: StreamSession,
@@ -550,7 +554,11 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(
+        any(target_vendor = "apple", target_os = "android"),
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
     #[tokio::test(start_paused = true)]
     async fn activity_wrapper_keeps_a_prepared_http_tcp_path() {
         use crate::dispatch::{HttpTcpPlan, HttpTcpReuseKey};

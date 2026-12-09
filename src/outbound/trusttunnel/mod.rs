@@ -10,7 +10,7 @@ use crate::{
     security::{
         SecurityContext, StandardTlsClient, TlsClientIdentity, TlsClientOptions, TlsVersions,
     },
-    session::{DatagramSession, Destination, StreamSession},
+    session::{Destination, StreamSession},
     transport::{GrpcPool, h3_connect as h3},
 };
 use async_trait::async_trait;
@@ -77,10 +77,7 @@ impl ConnectionFactory {
             .await
             .map_err(io::Error::other)?;
         let budget = DatagramBudget::new(1400, 1400);
-        let request = DatagramRequest::new(
-            DatagramSession::new(session.inbound, session.source).with_metadata(session.metadata),
-        )
-        .with_budget(budget);
+        let request = DatagramRequest::h3_carrier(session, budget, None);
         let transport = self
             .upstream
             .open_datagram(request, context)
@@ -512,6 +509,20 @@ fn authority_request(
 
 #[async_trait]
 impl OutboundConnector for TrustTunnelOutbound {
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    fn permits_http_tcp_reuse(&self) -> bool {
+        let factory = &self.connection;
+        !self.owned.cancellation.is_cancelled()
+            && factory.tls.permits_static_http_reuse()
+            && if factory.quic {
+                factory
+                    .upstream
+                    .permits_static_direct_http_reuse(&factory.server)
+            } else {
+                factory.upstream.permits_static_http_reuse(&factory.server)
+            }
+    }
+
     async fn connect_stream(
         &self,
         session: StreamSession,

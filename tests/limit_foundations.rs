@@ -128,6 +128,14 @@ fn registry_matches_live_production_constants_and_has_owned_boundary_cases() {
         ("xhttp-idle-h1", vole::limits::XHTTP_IDLE_H1_CONNECTIONS),
         ("xhttp-body-queue", vole::limits::XHTTP_BODY_QUEUE),
         ("xhttp-body-chunk", vole::limits::XHTTP_BODY_CHUNK),
+        (
+            "xhttp-h2-datagram-frame-overhead",
+            vole::limits::XHTTP_H2_DATAGRAM_FRAME_OVERHEAD,
+        ),
+        (
+            "xhttp-h2-datagram-receive-window",
+            vole::limits::XHTTP_H2_DATAGRAM_RECEIVE_WINDOW,
+        ),
         ("xhttp-h3-uni-streams", vole::limits::XHTTP_H3_UNI_STREAMS),
         (
             "xhttp-h3-stream-window",
@@ -136,6 +144,26 @@ fn registry_matches_live_production_constants_and_has_owned_boundary_cases() {
         (
             "xhttp-h3-connection-window",
             vole::limits::XHTTP_H3_CONNECTION_WINDOW,
+        ),
+        (
+            "h3-connect-android-connection-window",
+            vole::limits::H3_CONNECT_ANDROID_CONNECTION_WINDOW,
+        ),
+        (
+            "h3-connect-android-max-connection-window",
+            vole::limits::H3_CONNECT_ANDROID_MAX_CONNECTION_WINDOW,
+        ),
+        (
+            "h3-connect-android-max-stream-window",
+            vole::limits::H3_CONNECT_ANDROID_MAX_STREAM_WINDOW,
+        ),
+        (
+            "h3-connect-android-udp-receive-buffer",
+            vole::limits::H3_CONNECT_ANDROID_UDP_RECEIVE_BUFFER,
+        ),
+        (
+            "xhttp-h3-mux-receive-window",
+            vole::limits::XHTTP_H3_MUX_RECEIVE_WINDOW,
         ),
         ("xhttp-h3-send-window", vole::limits::XHTTP_H3_SEND_WINDOW),
         (

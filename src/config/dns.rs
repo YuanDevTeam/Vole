@@ -150,18 +150,21 @@ fn parse_dns_nameserver_with_route(
     let (endpoint, fragment) = input.split_once('#').unwrap_or((input, ""));
     let (route_name, mut options) =
         parse_nameserver_options(fragment, !endpoint.starts_with("https://"))?;
-    let allow_udp_reuse = cfg!(target_os = "linux") && targets.is_some() && route_name == "DIRECT";
+    let allow_udp_reuse = cfg!(any(target_os = "linux", target_os = "android"))
+        && targets.is_some()
+        && route_name == "DIRECT";
     let validate = |server: DnsNameserver| {
         if server.options.udp_reuse
             && !(allow_udp_reuse
                 && server.transport == DnsTransport::Udp
                 && matches!(
                     server.address,
-                    DnsAddress::Ip(IpAddr::V4(ip)) if ip.is_private() || ip.is_loopback()
+                    DnsAddress::Ip(IpAddr::V4(ip))
+                        if ip.is_private() || (cfg!(target_os = "linux") && ip.is_loopback())
                 ))
         {
             return invalid(
-                "udp-reuse requires Linux and an explicit DIRECT UDP upstream with a private or loopback IPv4 address",
+                "udp-reuse requires an explicit DIRECT UDP upstream with a private IPv4 address on Linux or Android, or a loopback IPv4 address on Linux",
             );
         }
         Ok(server)
@@ -421,15 +424,18 @@ mod upstream_options_tests {
     }
 
     #[test]
-    fn udp_reuse_requires_an_explicit_trusted_linux_endpoint() {
+    fn udp_reuse_requires_an_explicit_trusted_endpoint() {
         let targets = RouteTargetsByName::new();
         let parse = |url| parse_dns_nameserver(url, &targets, DnsRoute::Direct);
-        for url in [
-            "udp://192.168.1.53:5353#DIRECT&udp-reuse=true",
-            "127.0.0.1#DIRECT&udp-reuse=true",
+        for (url, supported) in [
+            (
+                "udp://192.168.1.53:5353#DIRECT&udp-reuse=true",
+                cfg!(any(target_os = "linux", target_os = "android")),
+            ),
+            ("127.0.0.1#DIRECT&udp-reuse=true", cfg!(target_os = "linux")),
         ] {
             let server = parse(url);
-            if cfg!(target_os = "linux") {
+            if supported {
                 assert!(server.unwrap().options.udp_reuse);
             } else {
                 assert!(server.unwrap_err().to_string().contains("udp-reuse"));

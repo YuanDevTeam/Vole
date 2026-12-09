@@ -185,12 +185,16 @@ DoT/DoH/DoQ 的 `skip-cert-verify=true` 和 `name-cert-verify` 接共享 TLS 安
 先于跳过验证且不改变 SNI。`disable-reuse=true` 仅使指定 DoT 上游每次新建并关闭连接，
 不改变 HTTPS 或其他上游的复用。不同参数的上游保持池身份隔离。
 
-`udp-reuse=true` 仅限 Linux，要求显式 `#DIRECT`、UDP 和 RFC 1918 私网或环回 IPv4 字面量。
+`udp-reuse=true` 在 Linux 和 Android 上支持显式 `#DIRECT` 的 RFC 1918 私网 IPv4 UDP 上游。Linux 也支持 IPv4 环回上游。
 例如 `"udp://192.168.1.53:53#DIRECT&udp-reuse=true"`。该选项在同一解析角色的固定上游复用
 一个物理 socket，会减少 UDP 源端口的随机性，仅可用于可信网络中的上游。
 默认 `udp-reuse=false`，公网 DNS 及未启用复用的上游沿用每次尝试独立的 UDP socket。
 拨号器需要自动探测或绑定出站接口时，也沿用独立 socket。共享 socket 内每个事务 ID
 只分配一次。ID 用完或 DNS 网络代际变化时，新查询切到新 socket，旧 socket 处理完在途查询后释放。
+
+Android 仅在宿主为当前 VPN 会话注册了固定物理网络时复用。每个新 socket 均先调用
+`VpnService.protect()`，再绑定到该网络。未注册固定网络的宿主仍为每次尝试创建独立 socket。
+宿主撤销网络注册后，旧池停止接收新请求，并取消在途查询和读取任务。对已撤销网络的查询失败关闭。
 
 ### DoH 请求
 
@@ -376,7 +380,8 @@ wire/RCODE 语义，不使用这段地址合并等待。
 ## 查询、故障转移与连接复用
 
 - 查询总期限 5 秒；单 nameserver 尝试最多 3 秒，并受剩余时间限制。
-- UDP 尝试只打开一个传输；首次发送后 1 秒无合法响应时，在同一传输和 ID 上最多重发一次。
+- UDP 尝试复用同一传输和事务 ID 重发。通常在首次发送后 1 秒仍未收到合法响应时重发一次。
+  Android 在显式启用 `udp-reuse` 的受保护私网连接上，先等待 500 毫秒重发一次，再等待 1 秒重发最后一次。收到有效回复或取消后停止，沿用原上游期限。
 - 在独立 UDP 传输上，前两次 peer/ID/question 不匹配只丢当前响应，第三次使当前尝试失败。
 - 同一上游策略最多同时发起 4 个实际 endpoint 尝试，字面上游和显式来源展开的 endpoint 共用许可；bootstrap/fallback 是独立子查询，不是全链或全局 socket 额度。优先返回有效响应并取消其余尝试。超时、I/O、格式错误、SERVFAIL、REFUSED 或 REJECT 不作为成功结果。
 - 未启用 fallback 或命中 nameserver-policy 时，NXDOMAIN 和 NODATA 是终态。
@@ -422,7 +427,12 @@ reader 在进入 TCP netstack 前分流 UDP，拥有按源地址建立的关联�
 Android TUN 在原查询仍负责写回时合并完全相同的 DNS 数据报。源和目的
 地址及端口、完整 DNS 报文、解析器与 DNS 网络代际必须一致。最多跟踪 DNS
 响应队列容量且不超过 128 项。跟踪表用尽时，其他查询照常处理。原报文的
-响应一经平台接受、最终失败或取消，后续重传就可重新处理。
+响应最终失败或取消时，后续重传可立即重新处理。
+
+Android 另保留最多 128 个近期 IPv4 DNS 数据报。自首次读入起 100 毫秒内，
+未分片、非零 IPv4 ID、完整 IP/UDP 头和 DNS 正文均相同，且解析器和网络代际一致的副本，
+共用原查询的投递结果。仅平台成功写回的记录可在任务完成后继续合并副本。
+新 IP ID、零 IP ID 和 IPv6 查询在原响应写回后可立即重试。近期记录被覆盖或过期后按普通查询处理。
 
 运行时停止会取消 open、send、receive、retry 和 response-send，释放全部传输并等待已跟踪任务结束。停止返回后不得再向 TUN 回包。
 

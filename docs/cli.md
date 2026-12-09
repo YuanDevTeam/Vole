@@ -112,6 +112,10 @@ Unix 的 SIGHUP 通过同一候选工作器重载主配置：文件源重读该�
 退出或引擎停止会取消并等待已开始的重载工作；宿主原 TUN fd 不被替换或关闭。
 具体请求格式见 [Invoke API](invoke-api.md)。
 
+## 离线组合配置
+
+`vole compose < payload.json > candidate.yaml` 接收 `composeConfig` 的 JSON payload。将整份覆写 YAML 连同 ID 放在全局或当前配置的订阅、本地列表，Core 负责排序并执行每份文件的声明和内联脚本。成功时标准输出为组合后的完整 YAML，失败时标准输出为空，诊断写入标准错误并返回非零状态。宿主在候选上写入本机接管的 TUN、Controller 等设置，再用 `vole -t -f final.yaml` 校验实际启动的配置。 [请求示例与执行顺序](invoke-api.md#composeconfig)
+
 ## TUN 与发布
 
 TUN 完全由 YAML 配置。Unix 的 `tun.file-descriptor > 0` 借用宿主 fd，内核只关闭自己的副本；

@@ -47,6 +47,11 @@ H3 响应 HEADERS 的解码字段预算为 16 KiB，编码 payload 预算为其 
 Quinn H3 接收适配层分别交付帧头和正文，不跨帧预读；至多保留一个原生接收块的剩余切片，
 与原块共享内存。这使应用的读取进度持续约束 QUIC 接收额度，避免合并小 DATA 帧在解码层积压。
 
+Android 上，VLESS UDP 关联独占外层 H2 连接时，每条物理连接为短 DATA 帧的管理开销预留最多 256 KiB 额度。应用消费帧后归还额度。每条连接和每条流的 DATA 接收窗口均为 128 KiB，连接内的流共用连接额度。空 DATA 帧另受独立上限约束。
+
+Android 上，缺省配置为每条 VLESS UDP 关联分配独立的外层 H3 连接。关联内的目的地址继续共用该连接，独立下载腿按同一规则分配。每条关联的长响应流可使用该连接已有的 128 KiB 总接收信用。常规共享载体每流仍为 64 KiB。业务 TCP 仍共享活动载体，显式 `reuse-settings` 决定相应腿的复用方式。
+允许 UDP 的 sing-mux 将多条业务流放入同一条 H3 响应流。Android 在该接收腿使用合计 512 KiB 的 QUIC 接收额度，所有内层业务流共用。独立下载腿优先承担接收，显式 `reuse-settings` 使用配置对应的常规载体策略。
+
 packet-up 在发送间隔内聚合小块写入，而不是把每个 write 变成一个 POST。最多保留一个批次，包括 HTTP 正在发送的正文；H1 与普通 H3 单响应路径每批最多 48 KiB，H2 每批最多 64 KiB，下述共享 H3 双响应路径每批最多 128 KiB，均与本连接采样的 POST 上限取较小值。普通路径在 POST 在途时向写入方施加背压，不另外积累下一批；头部 payload 仍按请求预算拆分。write 完成只表示数据已进入有界缓冲，flush 等待对应 POST 确认；计时器无需调用方再次读写即可发送。shutdown 立即尝试 flush 未发送批次，卡住的 POST 仍受一秒上限控制。计时器/上传任务归节点所有，Stop 同步等待。
 
 批次缓冲按需扩容，分配容量也受该批次上限约束，避免不规则帧尺寸使倍增扩容超过预算；writer 不预分配完整批次。普通路径在 POST 确认后复用已独占的正文 backing；HTTP 尚持有引用时释放本地引用，不为回收再复制正文。每个 writer 至多保留这一批缓冲，逻辑连接关闭时释放。H3 的批次 backing 上限不等于进程 RSS 增量；HTTP/QUIC 编码及发送窗口可能同时持有其它有界数据。
@@ -176,6 +181,7 @@ VLESS 的 PacketUp XHTTP、无 VLESS Encryption 且无 sing-mux padding 时，h2
 每个逻辑写端以固定确认状态合并进度，每次物理 flush 前至多登记一次；不按 DATA 分配
 oneshot，也不增加 payload 队列。显式 flush、元数据与首 UDP 帧仍等待真实底层 flush；
 后续 UDP 尾帧无需额外 write 即可推进。其它 h2mux 和普通 gRPC/legacy H2/CONNECT 保持原行为。
+Android 上通过实际共享 H3 PacketUp 发送 H2Mux UDP 时，同一逻辑连接中已就绪的数据报可合并写入 H2。一条连接最多保留 16 KiB 待发送字节和一个 16 KiB 正在写入的批次。单个数据报可直接推进，显式 flush 等待相应字节抵达底层确认边界。关闭上传保留对端读取，节点 Stop 等待写入任务退出。
 Linux TUN UDP 使用实际建立的 VLESS H3 PacketUp Body h2mux 载体时，可复用容量不超过默认 TUN MTU
 （1500 字节）的已发送帧缓冲。此范围要求无独立下载腿、VLESS Encryption、padding、only-tcp 和 Brutal。
 较大的帧照常发送并释放缓冲。

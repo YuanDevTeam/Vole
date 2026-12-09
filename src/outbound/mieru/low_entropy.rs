@@ -74,12 +74,18 @@ impl LowEntropyEncoding {
                 if chunks >= 2 && chunks * count <= source_len {
                     let lower = chunks - 2;
                     let higher = chunks - 1;
-                    let source = [lower, higher].map(|chunk| {
-                        let offset = chunk * count;
-                        body[offset..offset + count]
-                            .iter()
-                            .fold(0u64, |word, byte| word << 8 | u64::from(*byte))
-                    });
+                    let source = if count == 4 {
+                        let offset = lower * 4;
+                        let pair = u64::from_be_bytes(body[offset..offset + 8].try_into().unwrap());
+                        [pair >> 32, u64::from(pair as u32)]
+                    } else {
+                        [lower, higher].map(|chunk| {
+                            let offset = chunk * count;
+                            body[offset..offset + count]
+                                .iter()
+                                .fold(0u64, |word, byte| word << 8 | u64::from(*byte))
+                        })
+                    };
                     let right = [
                         packing_phase(self.rotation, lower),
                         packing_phase(self.rotation, higher),
@@ -134,8 +140,14 @@ impl LowEntropyEncoding {
         }
         let count = self.source_bytes()?;
         let plan = (source_len >= PLANNED_SOURCE_MIN).then(|| PackingPlan::new(self.half_mask));
-        let mut polarity = None;
-        for chunk in 0..source_len.div_ceil(count) {
+        let (start, mut polarity) = if let (4, Some(plan)) = (count, &plan) {
+            let full = source_len / 4;
+            let padded = plan.compact_words32(body, full, self.rotation)?;
+            (full, Some(padded))
+        } else {
+            (0, None)
+        };
+        for chunk in start..source_len.div_ceil(count) {
             let offset = chunk * count;
             let len = (source_len - offset).min(count);
             let word = u64::from_be_bytes(body[chunk * 8..chunk * 8 + 8].try_into().unwrap());
@@ -229,6 +241,29 @@ impl PackingPlan {
             word = (word ^ value) | (value >> (1u32 << i));
         }
         word
+    }
+
+    /// Decode complete four-byte groups in place. All phases use the same
+    /// normalized mask, so validate their padding against one frame polarity.
+    fn compact_words32(&self, body: &mut [u8], full: usize, rotation: u8) -> io::Result<bool> {
+        let first = u64::from_be_bytes(body[..8].try_into().unwrap());
+        let padded = first & !self.mask != 0;
+        let padding = 0u64.wrapping_sub(u64::from(padded));
+        let mut invalid_padding = 0;
+        for chunk in 0..full {
+            let offset = chunk * 8;
+            let word = u64::from_be_bytes(body[offset..offset + 8].try_into().unwrap());
+            let phase = packing_phase(rotation, chunk);
+            let aligned = word.rotate_left(phase);
+            invalid_padding |= (aligned ^ padding) & !self.mask;
+            let packed = self.extract_base(aligned) as u32;
+            let value = packed.rotate_right(u32::from(self.prefix_ones[phase as usize]));
+            body[chunk * 4..chunk * 4 + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        if invalid_padding != 0 {
+            return Err(invalid());
+        }
+        Ok(padded)
     }
 
     #[inline]

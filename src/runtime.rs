@@ -770,6 +770,8 @@ impl GraphBuilder {
             proxy_graph.connectors(),
             &handshake_stats,
             &proxy_graph.resolution,
+            #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+            &proxy_graph.dialer,
         )?;
         let activities = proxy_dispatchers
             .iter()
@@ -937,15 +939,19 @@ impl GraphBuilder {
         connectors: &[Arc<dyn OutboundConnector>],
         handshake_stats: &RuntimeResourceStats,
         resolution: &ResolutionContext,
+        #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+        dialer: &Dialer,
     ) -> io::Result<Vec<Arc<dyn Dispatcher>>> {
         let mut dispatchers = Vec::with_capacity(connectors.len());
         for (proxy, connector) in self.config.proxies.iter().zip(connectors) {
-            let mut dispatcher: Arc<dyn Dispatcher> = Arc::new(
-                ConnectorDispatcher::with_udp_capability(connector.clone(), proxy.udp)
-                    .with_resolution(resolution.clone()),
-            );
-            dispatcher = observe_handshakes_with_stats(dispatcher, handshake_stats.clone());
-            dispatchers.push(dispatcher);
+            let dispatcher = ConnectorDispatcher::with_udp_capability(connector.clone(), proxy.udp)
+                .with_resolution(resolution.clone());
+            #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+            let dispatcher = dispatcher.with_http_network(dialer);
+            dispatchers.push(observe_handshakes_with_stats(
+                Arc::new(dispatcher),
+                handshake_stats.clone(),
+            ));
         }
         Ok(dispatchers)
     }
@@ -1536,12 +1542,22 @@ fn build_upstream_path(
             endpoint,
             dialer: dialer.clone(),
         }),
-        None => Ok(endpoint.map_or_else(
-            || UpstreamPath::LazyDirect {
-                dialer: dialer.clone(),
-            },
-            |endpoint| UpstreamPath::direct(endpoint, dialer.clone()),
-        )),
+        None => {
+            #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+            let dialer = match (&server, endpoint.as_ref().map(|e| e.addresses.as_slice())) {
+                (crate::session::Destination::Ip(peer), _) => {
+                    dialer.with_bound_proxy_sockets(*peer)
+                }
+                (_, Some([peer])) => dialer.with_bound_proxy_sockets(*peer),
+                _ => dialer.clone(),
+            };
+            Ok(match endpoint {
+                Some(endpoint) => UpstreamPath::direct(endpoint, dialer.clone()),
+                None => UpstreamPath::LazyDirect {
+                    dialer: dialer.clone(),
+                },
+            })
+        }
     }
 }
 

@@ -105,9 +105,14 @@ pub(super) async fn connect(
     raw: QuicTransport,
     keepalive: i32,
     initial_send_window: u64,
+    #[cfg(target_os = "android")] stream_receive_window: u32,
     #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))] udp_qualified: bool,
     owner: &DriverOwner,
 ) -> io::Result<(SendRequest, Arc<ConnectionGuard>)> {
+    #[cfg(not(target_os = "android"))]
+    let stream_receive_window = crate::limits::XHTTP_H3_STREAM_WINDOW as u32;
+    let connection_receive_window =
+        (crate::limits::XHTTP_H3_CONNECTION_WINDOW as u32).max(stream_receive_window);
     let cancel = owner.cancellation.child_token();
     let stop = cancel.clone();
     let (ready, response) = oneshot::channel();
@@ -163,8 +168,8 @@ pub(super) async fn connect(
                     .mtu_discovery_config(Some(discovery))
                     .max_concurrent_bidi_streams(0_u8.into())
                     .max_concurrent_uni_streams((crate::limits::XHTTP_H3_UNI_STREAMS as u32).into())
-                    .stream_receive_window((crate::limits::XHTTP_H3_STREAM_WINDOW as u32).into())
-                    .receive_window((crate::limits::XHTTP_H3_CONNECTION_WINDOW as u32).into())
+                    .stream_receive_window(stream_receive_window.into())
+                    .receive_window(connection_receive_window.into())
                     .send_window(initial_send_window)
                     .datagram_receive_buffer_size(None)
                     .datagram_send_buffer_size(0)

@@ -29,7 +29,10 @@ pub(crate) mod datagram;
 mod h2_driver;
 mod padding;
 mod smux_driver;
+#[cfg(any(all(target_os = "android", feature = "outbound-vless"), test))]
+mod udp_upload;
 mod yamux_driver;
+use datagram::WriteMode;
 pub(crate) struct SuppliedStream {
     pub io: BoxStream,
     #[cfg(target_os = "linux")]
@@ -279,7 +282,7 @@ impl Pool {
         udp: bool,
         deadline: Instant,
         connect: F,
-    ) -> io::Result<(BoxStream, bool)>
+    ) -> io::Result<(BoxStream, WriteMode)>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = io::Result<SuppliedStream>>,
@@ -414,7 +417,7 @@ impl Pool {
         target: &Destination,
         udp: bool,
         deadline: Instant,
-    ) -> io::Result<(BoxStream, bool)> {
+    ) -> io::Result<(BoxStream, WriteMode)> {
         let mut raw = reservation
             .sender
             .open(deadline, self.autonomous_writes)
@@ -425,9 +428,12 @@ impl Pool {
         raw.write_all(&request).await?;
         raw.flush().await?;
         #[cfg(feature = "outbound-vless")]
-        let reusable_frame = if udp
-            && let Some(control) = reservation.h3_udp.and_then(|control| control.upgrade())
-        {
+        let h3_udp = reservation
+            .h3_udp
+            .and_then(|control| control.upgrade())
+            .filter(|_| udp);
+        #[cfg(feature = "outbound-vless")]
+        let reusable_frame = if let Some(control) = &h3_udp {
             // Use the selected H3 PacketUp carrier after the local metadata flush.
             control.raise();
             cfg!(target_os = "linux")
@@ -439,17 +445,35 @@ impl Pool {
         };
         #[cfg(not(feature = "outbound-vless"))]
         let reusable_frame = false;
-        Ok((
-            Box::new(ResponseStream {
-                raw: Some(raw),
-                lease: Some(reservation.lease),
-                response: false,
-                half_close: self.options.protocol != SingMuxProtocol::Smux,
-                upload_closed: false,
-                deadline: Some(Box::pin(tokio::time::sleep_until(deadline))),
-            }) as BoxStream,
-            reusable_frame,
-        ))
+        let writes = if reusable_frame {
+            WriteMode::ReuseTunFrame
+        } else {
+            WriteMode::Default
+        };
+        let stream = Box::new(ResponseStream {
+            raw: Some(raw),
+            lease: Some(reservation.lease),
+            response: false,
+            half_close: self.options.protocol != SingMuxProtocol::Smux,
+            upload_closed: false,
+            deadline: Some(Box::pin(tokio::time::sleep_until(deadline))),
+        }) as BoxStream;
+        #[cfg(all(target_os = "android", feature = "outbound-vless"))]
+        let (stream, writes) =
+            if h3_udp.is_some() && self.autonomous_writes && self.captures_h3_udp() {
+                // Stop closes this same state before waiting for all stream owners.
+                let state = self.state.lock().unwrap();
+                if state.closed {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+                (
+                    udp_upload::wrap(stream, &self.cancel, &self.tasks),
+                    WriteMode::Batched,
+                )
+            } else {
+                (stream, writes)
+            };
+        Ok((stream, writes))
     }
     async fn establish(
         &self,

@@ -75,7 +75,11 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             stream_window: 128 * 1024,
-            connection_window: 256 * 1024,
+            connection_window: if cfg!(target_os = "android") {
+                crate::limits::H3_CONNECT_ANDROID_CONNECTION_WINDOW as u64
+            } else {
+                256 * 1024
+            },
             idle: Duration::from_secs(74),
             keepalive: None,
             datagrams: false,
@@ -227,8 +231,16 @@ impl Driver {
             config.set_initial_max_stream_data_uni(CHUNK as u64);
             config.set_initial_max_streams_bidi(0);
             config.set_initial_max_streams_uni(8);
-            config.set_max_connection_window(options.connection_window);
-            config.set_max_stream_window(options.stream_window);
+            let (max_connection_window, max_stream_window) = if cfg!(target_os = "android") {
+                (
+                    crate::limits::H3_CONNECT_ANDROID_MAX_CONNECTION_WINDOW as u64,
+                    crate::limits::H3_CONNECT_ANDROID_MAX_STREAM_WINDOW as u64,
+                )
+            } else {
+                (options.connection_window, options.stream_window)
+            };
+            config.set_max_connection_window(max_connection_window);
+            config.set_max_stream_window(max_stream_window);
             config.set_cc_algorithm(options.congestion);
             config.set_send_capacity_factor(options.send_capacity_factor);
             config.enable_dgram(options.datagrams, DATAGRAM_QUEUE, DATAGRAM_QUEUE);
@@ -803,16 +815,18 @@ fn drain_datagrams(state: &mut State, remaining: &mut usize) -> io::Result<()> {
                 let Some(id) = flow.checked_mul(4) else {
                     continue;
                 };
-                let Some(queue) = state
-                    .streams
-                    .get_mut(&id)
-                    .and_then(|body| body.datagrams.as_mut())
-                else {
+                let Some(body) = state.streams.get_mut(&id) else {
+                    continue;
+                };
+                let Some(queue) = body.datagrams.as_mut() else {
                     continue;
                 };
                 if queue.len() < DATAGRAM_QUEUE {
+                    let wake = queue.is_empty();
                     queue.push_back(frame);
-                    state.streams[&id].signals.datagram.wake();
+                    if wake {
+                        body.signals.datagram.wake();
+                    }
                 }
             }
             Err(quiche::Error::Done) => break,
@@ -979,7 +993,10 @@ impl Client {
             notified.await;
         }
     }
-    pub(crate) async fn read_datagram(&self, id: u64) -> io::Result<Bytes> {
+    pub(crate) async fn read_datagrams(&self, id: u64, frames: &mut [Bytes]) -> io::Result<usize> {
+        if frames.is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         poll_fn(|cx| {
             let mut state = self.shared.state.lock().unwrap();
             if state.closed {
@@ -990,8 +1007,12 @@ impl Client {
                 return Poll::Ready(Err(closed()));
             }
             let queue = body.datagrams.as_mut().ok_or_else(closed)?;
-            if let Some(frame) = queue.pop_front() {
-                Poll::Ready(Ok(frame))
+            if !queue.is_empty() {
+                let count = frames.len().min(queue.len());
+                for (slot, frame) in frames.iter_mut().zip(queue.drain(..count)) {
+                    *slot = frame;
+                }
+                Poll::Ready(Ok(count))
             } else {
                 // The owner also holds State when delivering progress. Only
                 // blocked operations register, with no gap for a lost wake.
@@ -1000,6 +1021,14 @@ impl Client {
             }
         })
         .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn read_datagram(&self, id: u64) -> io::Result<Bytes> {
+        let mut frame = Bytes::new();
+        self.read_datagrams(id, std::slice::from_mut(&mut frame))
+            .await?;
+        Ok(frame)
     }
 }
 fn request_headers(request: &Request<()>) -> io::Result<Vec<quiche::h3::Header>> {

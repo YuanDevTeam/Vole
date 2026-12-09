@@ -281,15 +281,30 @@ impl TunRuntime {
                 .clone()
                 .run_rate_clock(cancellation.clone()),
         ));
-        tasks.spawn(observation::task(tun_read_loop_with_echo(
+        #[cfg(not(target_os = "android"))]
+        let read_stop = cancellation.clone();
+        #[cfg(target_os = "android")]
+        let read_stop = udp.cancellation.clone();
+        #[cfg(target_os = "android")]
+        let _cancel_reader_on_drop = read_stop.clone().drop_guard();
+        let reader = observation::task(tun_read_loop_with_echo(
             self.tun.clone(),
             parts.packet_sink,
             self.ipv6,
             udp,
             echo,
             self.traffic_stats.clone(),
-            cancellation.clone(),
-        )));
+            read_stop,
+        ));
+        #[cfg(target_os = "android")]
+        {
+            // Keep the VpnService TX queue draining while HTTP and DNS tasks
+            // occupy the async workers. The parent joins this reader on Stop.
+            let runtime = tokio::runtime::Handle::current();
+            tasks.spawn_blocking(move || runtime.block_on(reader));
+        }
+        #[cfg(not(target_os = "android"))]
+        tasks.spawn(reader);
         tasks.spawn(observation::task(tun_write_loop_with_echo(
             self.tun,
             parts.packet_stream,
@@ -568,7 +583,7 @@ async fn tun_read_inner(
                 continue;
             }
             if let Some(datagram) = parse_udp_packet_view(packet) {
-                udp.offer(datagram);
+                udp.offer_packet(packet, datagram);
                 continue;
             }
             // Give a transiently full handoff one scheduling turn to drain.
@@ -825,10 +840,18 @@ async fn tun_write_loop_with_echo(
                     .map_or(frames[index].as_slice(), Packet::data)
             });
             #[cfg(any(target_os = "android", all(unix, test)))]
-            let write =
-                tun.write_packets_with_completion(&slices[..count], &mut outcomes, |index| {
-                    drop(permits[index].take())
-                });
+            let write = tun.write_packets_with_completion(
+                &slices[..count],
+                &mut outcomes,
+                |index, accepted| {
+                    if let Some(mut permit) = permits[index].take()
+                        && accepted
+                        && let Some(flight) = permit.flight.take()
+                    {
+                        flight.delivered();
+                    }
+                },
+            );
             #[cfg(not(any(target_os = "android", all(unix, test))))]
             let write = tun.write_packets(&slices[..count], &mut outcomes);
             let result = tokio::select! {
@@ -1288,7 +1311,12 @@ impl UdpIngress {
         )
     }
 
+    #[cfg(all(unix, test))]
     fn offer(&mut self, datagram: UdpPacketView<'_>) {
+        self.offer_packet(&[], datagram);
+    }
+
+    fn offer_packet(&mut self, _packet: &[u8], datagram: UdpPacketView<'_>) {
         if self.cancellation.is_cancelled() {
             return;
         }
@@ -1316,10 +1344,12 @@ impl UdpIngress {
             #[cfg(any(target_os = "android", all(unix, test)))]
             let (payload, flight) = {
                 let epoch = snapshot.dns.try_tun_query_epoch();
-                let Some(admitted) =
-                    self.dns_flights
-                        .admit(datagram, &snapshot.dns, epoch.as_deref().copied())
-                else {
+                let Some(admitted) = self.dns_flights.admit(
+                    datagram,
+                    &snapshot.dns,
+                    epoch.as_deref().copied(),
+                    _packet,
+                ) else {
                     return;
                 };
                 admitted
@@ -1332,7 +1362,7 @@ impl UdpIngress {
                     .begin_query()
                     .with_cancellation(self.cancellation.clone()),
                 #[cfg(any(target_os = "android", all(unix, test)))]
-                _flight: flight,
+                flight,
             };
             let request = UdpDatagram::new(datagram.source, datagram.destination, payload);
             self.dns_tasks.spawn(observation::task(run_tun_dns_snapshot(
@@ -1460,7 +1490,7 @@ impl Drop for UdpIngress {
 struct TunDnsQueryPermit {
     dns: DnsQueryPermit,
     #[cfg(any(target_os = "android", all(unix, test)))]
-    _flight: Option<DnsFlight>,
+    flight: Option<DnsFlight>,
 }
 
 struct QueuedUdpResponse {

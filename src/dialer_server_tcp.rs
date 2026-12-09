@@ -69,6 +69,13 @@ impl Dialer {
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
         let address = stream.peer_addr()?;
+        #[cfg(all(target_os = "android", feature = "outbound-mieru"))]
+        if self.protector.is_some()
+            && let Some(lowat) = self.proxy_tcp_notsent_lowat
+        {
+            // Limit writes waiting for transmission while leaving the flight window autotuned.
+            let _ = socket2::SockRef::from(&*stream).set_tcp_notsent_lowat(lowat);
+        }
         #[cfg(all(target_os = "linux", feature = "sing-mux"))]
         if capture && !self.mptcp {
             let (io, control) = super::tcp_control::stream(stream);

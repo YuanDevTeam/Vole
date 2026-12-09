@@ -97,7 +97,12 @@ impl Engine {
                 },
                 map_tcp_recv_buffer: cfg!(target_vendor = "apple")
                     && config.network == MasqueNetwork::Quic,
-                tcp_send_buffer: if config.network == MasqueNetwork::H2 {
+                // The inner TCP stack divides this budget between the application
+                // and the wire. Give Android CONNECT-IP enough in-flight data
+                // to advance an upload while earlier segments await an ACK.
+                tcp_send_buffer: if config.network == MasqueNetwork::H2
+                    || (cfg!(target_os = "android") && config.network == MasqueNetwork::Quic)
+                {
                     64 * 1024
                 } else {
                     NetStackConfig::default().tcp_send_buffer
@@ -557,8 +562,17 @@ async fn pump_input(
     registry: &Registry,
     client: &ClientConfig,
 ) -> io::Result<()> {
+    // Take only frames already available on this CONNECT-IP flow. Release the
+    // connection lock before any delivery to a possibly backpressured sink.
+    let mut frames = [const { Bytes::new() }; 8];
     loop {
-        deliver(datagrams.receive().await?, sink, registry, client).await?;
+        let count = datagrams.receive(&mut frames).await?;
+        for frame in &mut frames[..count] {
+            if datagrams.is_cancelled() {
+                return Err(closed());
+            }
+            deliver(std::mem::take(frame), sink, registry, client).await?;
+        }
     }
 }
 async fn pump_capsules<R: tokio::io::AsyncRead + Unpin>(

@@ -84,8 +84,8 @@ CI 使用 `deps --github-env "$GITHUB_ENV"` 自动传给后续步骤。
 手动运行的归档可从 Artifacts 下载。标签必须与 Cargo 包版本完全匹配，全部归档通过校验后发布到 GitHub Releases。
 
 PR 最多运行五个 job。Linux 运行 Debug 和 Quality。普通 PR 执行代表性 feature 检查，依赖或 feature 合约变更以及
-`main` push 执行全量检查。Apple 在同一台 ARM64 runner 上构建 macOS CLI 和 FFI，并在相关文件改动时编译
-iOS、tvOS 真机 FFI。Windows ARM64 单独构建 Wintun CLI 和 FFI、UWP FFI 和宿主，并检查 UWP COM 生命周期。
+`main` push 执行全量检查。Apple 在 ARM64 runner 上仅构建 macOS FFI 静态库。Windows ARM64
+仅构建 UWP FFI 和宿主，并检查 UWP COM 生命周期。
 Android 按相关文件改动独立构建两种 ABI。
 CI 使用最新稳定 Python 3 和 uv。`actions/setup-python` 安装系统解释器，
 `astral-sh/setup-uv` 使用默认版本选择。脚本通过系统解释器运行锁定的项目依赖。

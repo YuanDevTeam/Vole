@@ -34,9 +34,22 @@ pub const XHTTP_ACTIVE_H2_LEASES: usize = 4;
 pub const XHTTP_ACTIVE_H3_LEASES: usize = 4;
 pub const XHTTP_BODY_QUEUE: usize = 2;
 pub const XHTTP_BODY_CHUNK: usize = 16 * 1024;
+/// Framing metadata for short replies on an Android association-owned H2 connection.
+pub const XHTTP_H2_DATAGRAM_FRAME_OVERHEAD: usize = 256 * 1024;
+/// Aggregate DATA payload credit on an association-owned Android H2 carrier.
+pub const XHTTP_H2_DATAGRAM_RECEIVE_WINDOW: usize = 128 * 1024;
 pub const XHTTP_H3_UNI_STREAMS: usize = 8;
 pub const XHTTP_H3_STREAM_WINDOW: usize = 64 * 1024;
 pub const XHTTP_H3_CONNECTION_WINDOW: usize = 128 * 1024;
+/// Connection-wide receive credit shared by Android HTTP/3 CONNECT streams.
+pub const H3_CONNECT_ANDROID_CONNECTION_WINDOW: usize = 3 * 1024 * 1024;
+/// Upper bounds for quiche's consumption-driven Android CONNECT receive windows.
+pub const H3_CONNECT_ANDROID_MAX_CONNECTION_WINDOW: usize = 15 * 1024 * 1024;
+pub const H3_CONNECT_ANDROID_MAX_STREAM_WINDOW: usize = 6 * 1024 * 1024;
+/// Requested kernel receive buffer on an Android HTTP/3 CONNECT carrier.
+pub const H3_CONNECT_ANDROID_UDP_RECEIVE_BUFFER: usize = 2 * 1024 * 1024;
+/// Android receive credit for one H3 response carrying multiplexed datagrams and streams.
+pub const XHTTP_H3_MUX_RECEIVE_WINDOW: usize = 512 * 1024;
 pub const XHTTP_H3_SEND_WINDOW: usize = 64 * 1024;
 /// Fixed initial retained writes for the qualified VLESS/Yamux H3 carrier.
 pub const XHTTP_H3_YAMUX_SEND_WINDOW: usize = 128 * 1024;

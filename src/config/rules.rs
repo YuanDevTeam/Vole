@@ -112,19 +112,19 @@ fn parse_in_users(payload: &str) -> Result<Vec<String>> {
 }
 
 pub(super) fn parse_rule(input: &str, targets: &RouteTargetsByName) -> Result<RuleSpec> {
-    parse(
-        input,
-        Some(RouteTargetLookup {
-            active: targets,
-            omitted: &HashSet::new(),
-        }),
-        0,
-    )
+    let omitted = HashSet::new();
+    let lookup = RouteTargetLookup {
+        active: targets,
+        omitted: &omitted,
+    };
+    parse(input, Some(&|name| parse_rule_action(name, lookup)), 0)
 }
+
+type ResolveAction<'a> = dyn Fn(&str) -> Result<RuleAction> + 'a;
 
 pub(super) fn parse_program_rule(
     input: &str,
-    targets: RouteTargetLookup<'_>,
+    resolve: &ResolveAction<'_>,
     sub_rules: &HashMap<String, SubRuleId>,
 ) -> Result<RuleSpec> {
     let (kind, rest) = input
@@ -184,7 +184,7 @@ pub(super) fn parse_program_rule(
         if let Some(control) = control {
             let mut terminal = input.to_owned();
             terminal.replace_range(range, "DIRECT");
-            let predicate = parse(&terminal, Some(targets), 0)?;
+            let predicate = parse(&terminal, Some(resolve), 0)?;
             return Ok(RuleSpec {
                 kind: RuleKind::Flow {
                     predicate: Box::new(predicate),
@@ -195,7 +195,7 @@ pub(super) fn parse_program_rule(
             });
         }
     }
-    parse(input, Some(targets), 0)
+    parse(input, Some(resolve), 0)
 }
 
 pub(crate) fn validate_subrule_calls(
@@ -288,7 +288,7 @@ pub(super) fn parse_predicate(input: &str) -> Result<RuleSpec> {
     parse(input, None, 0)
 }
 
-fn parse(input: &str, targets: Option<RouteTargetLookup<'_>>, depth: usize) -> Result<RuleSpec> {
+fn parse(input: &str, resolve: Option<&ResolveAction<'_>>, depth: usize) -> Result<RuleSpec> {
     if depth > 32 {
         return invalid("logical rules exceed 32 nesting levels");
     }
@@ -297,15 +297,14 @@ fn parse(input: &str, targets: Option<RouteTargetLookup<'_>>, depth: usize) -> R
         .ok_or_else(|| VoleError::InvalidConfig("rule requires a type and payload".into()))?;
     let kind = trim_ascii_whitespace(kind).to_ascii_uppercase();
     if kind == "MATCH" {
-        let targets = targets.ok_or_else(|| {
+        let resolve = resolve.ok_or_else(|| {
             VoleError::InvalidConfig("MATCH is not supported inside logical rules".into())
         })?;
         return Ok(RuleSpec {
             kind: RuleKind::Match,
-            action: parse_rule_action(
-                trim_ascii_whitespace(rest.split(',').next().unwrap_or_default()),
-                targets,
-            )?,
+            action: resolve(trim_ascii_whitespace(
+                rest.split(',').next().unwrap_or_default(),
+            ))?,
             no_resolve: false,
         });
     }
@@ -313,14 +312,14 @@ fn parse(input: &str, targets: Option<RouteTargetLookup<'_>>, depth: usize) -> R
         kind.as_str(),
         "AND" | "OR" | "NOT" | "DOMAIN-REGEX" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX"
     ) {
-        match targets {
-            Some(targets) => {
+        match resolve {
+            Some(resolve) => {
                 let (payload, action) = rest
                     .rsplit_once(',')
                     .ok_or_else(|| VoleError::InvalidConfig("rule requires a target".into()))?;
                 (
                     trim_ascii_whitespace(payload),
-                    parse_rule_action(trim_ascii_whitespace(action), targets)?,
+                    resolve(trim_ascii_whitespace(action))?,
                     false,
                     false,
                 )
@@ -335,8 +334,8 @@ fn parse(input: &str, targets: Option<RouteTargetLookup<'_>>, depth: usize) -> R
     } else {
         let mut fields = rest.split(',').map(trim_ascii_whitespace);
         let payload = fields.next().unwrap_or_default();
-        let action = match targets {
-            Some(targets) => parse_rule_action(fields.next().unwrap_or_default(), targets)?,
+        let action = match resolve {
+            Some(resolve) => resolve(fields.next().unwrap_or_default())?,
             None => RuleAction::Direct,
         };
         let mut no_resolve = false;

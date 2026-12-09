@@ -17,7 +17,7 @@ mod ech_tests;
 #[path = "refresh.rs"]
 mod refresh;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[path = "udp.rs"]
 mod udp;
 
@@ -161,7 +161,7 @@ pub struct RuntimeDns {
     hints_writable: AtomicBool,
     singleflight: Arc<SingleflightRegistry>,
     tcp_pool: Arc<TcpConnectionPool>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     udp_pool: udp::Pool,
     next_id: AtomicU16,
     resource_stats: RuntimeResourceStats,
@@ -1022,6 +1022,28 @@ impl RuntimeDns {
     // Resource replacement consumes a freshly assembled tree. Release the
     // leaves' shared bootstrap references before mutating that owned node.
     fn share_cache_epoch(&mut self, epoch: Arc<RwLock<u64>>) {
+        #[cfg(target_os = "android")]
+        let udp_revocation = self
+            .source_dialer
+            .as_ref()
+            .and_then(crate::dialer::Dialer::dns_udp_network_revocation)
+            .cloned();
+        self.share_cache_epoch_with_udp_revocation(
+            epoch,
+            #[cfg(target_os = "android")]
+            udp_revocation.as_ref(),
+            #[cfg(all(target_os = "linux", test))]
+            None,
+        );
+    }
+
+    fn share_cache_epoch_with_udp_revocation(
+        &mut self,
+        epoch: Arc<RwLock<u64>>,
+        #[cfg(any(target_os = "android", all(target_os = "linux", test)))] udp_revocation: Option<
+            &CancellationToken,
+        >,
+    ) {
         let mut roles = [
             self.proxy_resolver.take(),
             self.direct_resolver.take(),
@@ -1039,6 +1061,10 @@ impl RuntimeDns {
             bootstrap.sources = self.sources.clone();
             bootstrap.source_dialer = self.source_dialer.clone();
             bootstrap.source_exclusions = self.source_exclusions.clone();
+            #[cfg(any(target_os = "android", all(target_os = "linux", test)))]
+            if let Some(revoked) = udp_revocation {
+                bootstrap.udp_pool = udp::Pool::new(revoked.child_token());
+            }
         }
         for role in roles.iter_mut().flatten() {
             let role = Arc::get_mut(role).expect("fresh DNS role is exclusively owned");
@@ -1046,6 +1072,10 @@ impl RuntimeDns {
             role.sources = self.sources.clone();
             role.source_dialer = self.source_dialer.clone();
             role.source_exclusions = self.source_exclusions.clone();
+            #[cfg(any(target_os = "android", all(target_os = "linux", test)))]
+            if let Some(revoked) = udp_revocation {
+                role.udp_pool = udp::Pool::new(revoked.child_token());
+            }
             role.bootstrap = self.bootstrap.clone();
         }
         [
@@ -1054,6 +1084,10 @@ impl RuntimeDns {
             self.ech_system_resolver,
         ] = roles;
         self.cache_epoch = epoch;
+        #[cfg(any(target_os = "android", all(target_os = "linux", test)))]
+        if let Some(revoked) = udp_revocation {
+            self.udp_pool = udp::Pool::new(revoked.child_token());
+        }
     }
 
     /// Bind only after graph/configuration assembly: weak links must not
@@ -1289,7 +1323,7 @@ impl RuntimeDns {
             #[cfg(feature = "dns-quic")]
             resolver.tcp_pool.http_tcp_choices.lock().unwrap().clear();
             resolver.tcp_pool.reaper_cancel.cancel();
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             resolver.udp_pool.close();
             pending.extend(
                 [
@@ -1316,7 +1350,7 @@ impl RuntimeDns {
                 binding.owner.shutdown().await;
             }
             resolver.tcp_pool.http2.shutdown().await;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             resolver.udp_pool.shutdown().await;
             #[cfg(feature = "dns-quic")]
             resolver.tcp_pool.quic.shutdown().await;
@@ -1712,7 +1746,7 @@ impl RuntimeDns {
             hints_writable: AtomicBool::new(true),
             singleflight: SingleflightRegistry::new(resource_stats.clone()),
             tcp_pool: TcpConnectionPool::new(security),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             udp_pool: udp::Pool::default(),
             next_id: AtomicU16::new(1),
             resource_stats,
@@ -2988,10 +3022,11 @@ impl RuntimeDns {
         F: Fn(&[u8]) -> Result<bool, AttemptError>,
     {
         let endpoint = nameserver.endpoint();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if nameserver.options.udp_reuse
             && nameserver.route == DnsRoute::Direct
-            && matches!(nameserver.address, DnsAddress::Ip(IpAddr::V4(ip)) if ip.is_private() || ip.is_loopback())
+            && matches!(nameserver.address, DnsAddress::Ip(IpAddr::V4(ip))
+                if ip.is_private() || (cfg!(target_os = "linux") && ip.is_loopback()))
             && nameserver.physical.is_none()
             && matches!(self.egress, DnsEgress::Routed { .. })
             && let Some(dialer) = self.source_dialer.as_ref()
@@ -8193,6 +8228,86 @@ dns:
             .unwrap();
         assert!(resolver.resolve("unavailable.example").await.is_err());
         assert_eq!(dispatcher.udp_calls.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn dns_source_udp_pool_revocation_propagates_to_every_role() {
+        let enabled_config = crate::config::Config::parse_yaml(
+            b"mixed-port: 1080\ndns:\n  enable: true\n  default-nameserver: ['udp://192.168.1.53:53#DIRECT&udp-reuse=true']\n  nameserver: ['udp://192.168.1.53:53#DIRECT&udp-reuse=true']\n  proxy-server-nameserver: ['udp://192.168.1.53:53#DIRECT&udp-reuse=true']\n  direct-nameserver: ['udp://192.168.1.53:53#DIRECT&udp-reuse=true']\n",
+        )
+        .unwrap();
+        let disabled_config = crate::config::Config::parse_yaml(
+            b"mixed-port: 1080\ndns:\n  enable: false\n  default-nameserver: ['udp://192.168.1.53:53#DIRECT&udp-reuse=true']\n",
+        )
+        .unwrap();
+        let dispatcher = Arc::new(MockDispatcher::default());
+        let revoked = CancellationToken::new();
+
+        #[cfg(target_os = "android")]
+        let bind_revocation = |resolver: RuntimeDns| {
+            struct BoundProtector(CancellationToken);
+            impl crate::dialer::SocketProtector for BoundProtector {
+                fn protect(&self, _: i32) -> io::Result<()> {
+                    unreachable!("memory-only test");
+                }
+                fn bound_android_network(&self) -> Option<(u64, &CancellationToken)> {
+                    Some((7, &self.0))
+                }
+            }
+            let dialer = crate::dialer::Dialer::default()
+                .with_protector(Arc::new(BoundProtector(revoked.clone())));
+            resolver.with_network_sources(dialer, Default::default())
+        };
+        #[cfg(target_os = "linux")]
+        let bind_revocation = |mut resolver: RuntimeDns| {
+            let epoch = resolver.sources.epoch();
+            resolver.share_cache_epoch_with_udp_revocation(epoch, Some(&revoked));
+            resolver
+        };
+
+        let previous = RuntimeDns::new(&enabled_config.dns, dispatcher.clone());
+        let enabled = bind_revocation(RuntimeDns::new(&enabled_config.dns, dispatcher.clone()))
+            .with_mapping_from(Some(&previous));
+        let disabled = bind_revocation(RuntimeDns::new(&disabled_config.dns, dispatcher));
+
+        let bootstrap = enabled.bootstrap.as_deref().unwrap();
+        let proxy = enabled.proxy_resolver.as_deref().unwrap();
+        let direct = enabled.direct_resolver.as_deref().unwrap();
+        let ech_system = disabled.ech_system_resolver.as_deref().unwrap();
+
+        for role in [&enabled, bootstrap, proxy, direct, &disabled, ech_system] {
+            assert!(!role.udp_pool.is_closed());
+        }
+
+        // Closing one role's pool must not cancel the network token or sibling pools.
+        proxy.udp_pool.shutdown().await;
+        assert!(proxy.udp_pool.is_closed());
+        assert!(!revoked.is_cancelled());
+        for role in [&enabled, bootstrap, direct, &disabled, ech_system] {
+            assert!(!role.udp_pool.is_closed());
+        }
+
+        // Revoking the network stops every role's UDP pool and makes queries fail closed.
+        revoked.cancel();
+        let peer: SocketAddr = "192.168.1.53:53".parse().unwrap();
+        let wire = crate::dns::build_wire_query(0, "shared.example", 1).unwrap();
+        let dialer = crate::dialer::Dialer::default();
+        for role in [&enabled, bootstrap, proxy, direct, &disabled, ech_system] {
+            assert!(role.udp_pool.is_closed());
+            let err = role
+                .udp_pool
+                .exchange(&dialer, &role.sources, peer, &wire)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                AttemptError::Io(ref io_err) if io_err.kind() == io::ErrorKind::BrokenPipe
+            ));
+        }
+
+        enabled.shutdown().await;
+        disabled.shutdown().await;
     }
 
     #[tokio::test]

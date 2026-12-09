@@ -23,6 +23,11 @@ pub use stream::AnyTlsStream;
 
 #[async_trait]
 pub trait AnyTlsTlsConnector: Send + Sync {
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    #[doc(hidden)]
+    fn permits_http_tcp_reuse(&self) -> bool {
+        false
+    }
     async fn connect(&self, stream: BoxStream) -> io::Result<BoxStream>;
     async fn connect_with_context(
         &self,
@@ -35,6 +40,10 @@ pub trait AnyTlsTlsConnector: Send + Sync {
 
 #[async_trait]
 impl AnyTlsTlsConnector for crate::security::StandardTlsClient {
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    fn permits_http_tcp_reuse(&self) -> bool {
+        self.permits_static_http_reuse()
+    }
     async fn connect(&self, stream: BoxStream) -> io::Result<BoxStream> {
         crate::security::StandardTlsClient::connect(self, stream).await
     }
@@ -49,6 +58,10 @@ impl AnyTlsTlsConnector for crate::security::StandardTlsClient {
 
 #[async_trait]
 impl AnyTlsTlsConnector for crate::security::SecurityClient {
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    fn permits_http_tcp_reuse(&self) -> bool {
+        self.permits_static_http_reuse()
+    }
     async fn connect(&self, stream: BoxStream) -> io::Result<BoxStream> {
         crate::security::SecurityClient::connect(self, stream).await
     }
@@ -69,6 +82,10 @@ struct OutboundSessionDialer {
 
 #[async_trait]
 impl SessionDialer for OutboundSessionDialer {
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    fn permits_http_tcp_reuse(&self) -> bool {
+        self.tls.permits_http_tcp_reuse() && self.upstream.permits_static_http_reuse(&self.server)
+    }
     async fn connect(
         &self,
         session: StreamSession,
@@ -184,6 +201,11 @@ impl AnyTlsOutbound {
 
 #[async_trait]
 impl OutboundConnector for AnyTlsOutbound {
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    fn permits_http_tcp_reuse(&self) -> bool {
+        self.client.permits_http_tcp_reuse()
+    }
+
     async fn connect_stream(
         &self,
         session: StreamSession,

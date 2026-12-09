@@ -247,6 +247,28 @@
       ]
     },
     {
+      "id": "xhttp-h2-datagram-frame-overhead",
+      "value": 262144,
+      "unit": "bytes-per-connection",
+      "owner": "limits::XHTTP_H2_DATAGRAM_FRAME_OVERHEAD",
+      "saturation": "The private Android H2 datagram carrier closes when queued short DATA framing exceeds this bound",
+      "cancellation": "Closing the physical connection releases its queued frames",
+      "boundary_cases": [
+        "XHTTP-UNIT"
+      ]
+    },
+    {
+      "id": "xhttp-h2-datagram-receive-window",
+      "value": 131072,
+      "unit": "bytes-per-connection",
+      "owner": "limits::XHTTP_H2_DATAGRAM_RECEIVE_WINDOW",
+      "saturation": "The H2 connection and its datagram stream apply byte flow control at the same bound",
+      "cancellation": "Closing the private connection releases its queued data",
+      "boundary_cases": [
+        "XHTTP-UNIT"
+      ]
+    },
+    {
       "id": "xhttp-h3-uni-streams",
       "value": 8,
       "unit": "streams-per-connection",
@@ -262,7 +284,7 @@
       "value": 65536,
       "unit": "bytes",
       "owner": "limits::XHTTP_H3_STREAM_WINDOW",
-      "saturation": "QUIC receive flow control backpressures peer per stream",
+      "saturation": "Shared H3 streams backpressure independently. A dedicated Android UDP carrier permits its stream to use the existing connection receive window",
       "cancellation": "runtime Stop cancels and joins node-owned drivers; drops queues and retained IO",
       "boundary_cases": [
         "XHTTP-UNIT"
@@ -275,6 +297,61 @@
       "owner": "limits::XHTTP_H3_CONNECTION_WINDOW",
       "saturation": "QUIC aggregate receive flow control",
       "cancellation": "runtime Stop cancels and joins node-owned drivers; drops queues and retained IO",
+      "boundary_cases": [
+        "XHTTP-UNIT"
+      ]
+    },
+    {
+      "id": "h3-connect-android-connection-window",
+      "value": 3145728,
+      "unit": "bytes",
+      "owner": "limits::H3_CONNECT_ANDROID_CONNECTION_WINDOW",
+      "saturation": "QUIC applies aggregate receive flow control to all Android CONNECT streams sharing the connection",
+      "cancellation": "Closing the transport releases the connection and its flow-control state",
+      "boundary_cases": [
+        "quiche_h3_owner_backed_ingress_preserves_duplex_fin_and_joined_stop"
+      ]
+    },
+    {
+      "id": "h3-connect-android-max-connection-window",
+      "value": 15728640,
+      "unit": "bytes",
+      "owner": "limits::H3_CONNECT_ANDROID_MAX_CONNECTION_WINDOW",
+      "saturation": "quiche caps adaptive aggregate receive credit across streams on one Android CONNECT connection",
+      "cancellation": "Closing the QUIC connection releases its outstanding receive state",
+      "boundary_cases": [
+        "quiche_h3_owner_backed_ingress_preserves_duplex_fin_and_joined_stop"
+      ]
+    },
+    {
+      "id": "h3-connect-android-max-stream-window",
+      "value": 6291456,
+      "unit": "bytes",
+      "owner": "limits::H3_CONNECT_ANDROID_MAX_STREAM_WINDOW",
+      "saturation": "A rapidly consumed stream can grow its receive window up to this ceiling within the connection credit",
+      "cancellation": "Resetting the stream or closing the connection retires its receive state",
+      "boundary_cases": [
+        "quiche_h3_owner_backed_ingress_preserves_duplex_fin_and_joined_stop"
+      ]
+    },
+    {
+      "id": "h3-connect-android-udp-receive-buffer",
+      "value": 2097152,
+      "unit": "bytes",
+      "owner": "limits::H3_CONNECT_ANDROID_UDP_RECEIVE_BUFFER",
+      "saturation": "The kernel can clamp the requested socket receive buffer and drop incoming datagrams when full",
+      "cancellation": "The existing protected UDP socket and its buffer close with the carrier",
+      "boundary_cases": [
+        "masque_memory_physical_receive_hint_reaches_the_selected_quic_carrier"
+      ]
+    },
+    {
+      "id": "xhttp-h3-mux-receive-window",
+      "value": 524288,
+      "unit": "bytes",
+      "owner": "limits::XHTTP_H3_MUX_RECEIVE_WINDOW",
+      "saturation": "One Android H3 receive leg carrying mux datagrams shares this credit among its logical streams",
+      "cancellation": "The node cancels and joins the transport driver on Stop",
       "boundary_cases": [
         "XHTTP-UNIT"
       ]

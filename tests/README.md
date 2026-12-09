@@ -33,12 +33,15 @@ cargo test --locked --features invoke --lib dns::runtime::tests::dns_source_repl
 cargo test --locked --features invoke --lib dns::source::tests::replacement
 cargo test --locked --features invoke --lib controller::secure_tests::
 cargo test --locked --features cli --lib invoke::foreground::tests::
+cargo test --locked --no-default-features --features cli --lib invoke::compose::tests::
 cargo test --locked --features cli --lib invoke::tests::envelope_and_payload_are_strict -- --exact
 cargo test --locked --features invoke --lib invoke::tests::update_dns_network
 cargo test --locked --features cli --bin vole cli::tests::
 ```
 
 覆盖配置准入、GeoData、选择与缓存、资源回收、Controller 内存传输和 Invoke 边界。全量 `invoke::tests::` 含监听用例，宿主执行应使用明确的过滤器。集成范围见[HTTP 会话边界](../docs/http-processing.md#会话边界)及 [Invoke API](../docs/invoke-api.md)。
+
+`invoke::compose::tests::` 验证完整覆写文件、全局与当前配置的列表顺序、同文件先声明后脚本、失败回滚和执行预算。Linux 隔离环境可另运行 `invoke::tests::start_accepts_final_yaml_after_host_replaces_composed_tun`，将宿主写入 TUN 设置后的最终 YAML 交给实例。
 
 CLI 启动 DNS 快照参数和 Linux 文件校验使用以下定向检查：
 

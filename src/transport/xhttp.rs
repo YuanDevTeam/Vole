@@ -180,6 +180,9 @@ pub struct XHttpClient {
     request: RequestTemplate,
     send_buffer_size: usize,
     upload_chunk_size: usize,
+    #[cfg(target_os = "android")]
+    h3_stream_receive_window: u32,
+    h2_data_frame_budget: Option<usize>,
     shared_packet_up: bool,
     packet_up_response_overlap: Option<PacketUpResponseOverlap>,
     yamux_packet_up_send_retention: bool,
@@ -233,6 +236,9 @@ impl XHttpClient {
             },
             send_buffer_size: DEFAULT_H2_SEND_BUFFER_SIZE,
             upload_chunk_size: DEFAULT_UPLOAD_CHUNK_SIZE,
+            #[cfg(target_os = "android")]
+            h3_stream_receive_window: crate::limits::XHTTP_H3_STREAM_WINDOW as u32,
+            h2_data_frame_budget: None,
             shared_packet_up: false,
             packet_up_response_overlap: None,
             yamux_packet_up_send_retention: false,
@@ -330,6 +336,49 @@ impl XHttpClient {
                 &self.request.options.data,
                 crate::config::xhttp::DataPlacement::Body
             )
+    }
+
+    /// A single response carries the nested mux's UDP associations and TCP streams.
+    #[cfg(all(
+        target_os = "android",
+        feature = "outbound-vless",
+        feature = "sing-mux",
+        any(feature = "invoke", test)
+    ))]
+    pub(crate) fn set_mux_datagram_receive_window(&mut self, carries_datagrams: bool) {
+        if self.http_version != crate::config::XHttpVersion::Http3 || self.reuse.is_some() {
+            return;
+        }
+        let window = if carries_datagrams {
+            crate::limits::XHTTP_H3_MUX_RECEIVE_WINDOW
+        } else {
+            crate::limits::XHTTP_H3_STREAM_WINDOW
+        } as u32;
+        if self.h3_stream_receive_window != window {
+            self.h3_stream_receive_window = window;
+            self.pool = Arc::new(pool::Pool::new(None, self.http_version));
+        }
+    }
+
+    /// A long-lived UDP association owns its transport while its routed destinations share it.
+    #[cfg(all(target_os = "android", feature = "outbound-vless"))]
+    pub(crate) fn for_datagram_association(&self) -> Option<Self> {
+        if self.reuse.is_some() {
+            return None;
+        }
+        match self.http_version {
+            crate::config::XHttpVersion::Http2 if !self.uses_active_h2_reuse() => Some(Self {
+                // Short replies share a bounded framing allowance on this private carrier.
+                h2_data_frame_budget: Some(crate::limits::XHTTP_H2_DATAGRAM_FRAME_OVERHEAD),
+                ..self.clone()
+            }),
+            crate::config::XHttpVersion::Http3 => Some(Self {
+                h3_stream_receive_window: crate::limits::XHTTP_H3_CONNECTION_WINDOW as u32,
+                pool: Arc::new(pool::Pool::new(None, self.http_version)),
+                ..self.clone()
+            }),
+            _ => None,
+        }
     }
 
     /// Opt-in only after the VLESS leg proves immutable physical/security scope.
@@ -876,6 +925,8 @@ impl XHttpClient {
                         TransportIo::Stream(stream) if self.http_version != crate::config::XHttpVersion::Http3 => self.handshake_active(stream).await,
                         TransportIo::Quic(transport) if self.http_version == crate::config::XHttpVersion::Http3 => h3_driver::connect(*transport, self.reuse.as_ref().map_or(0, |r| r.keep_alive_seconds),
                             self.h3_initial_send_window(),
+                            #[cfg(target_os = "android")]
+                            self.h3_stream_receive_window,
                             #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
                             self.udp_budget_qualified(),
                             &self.owner).await,
@@ -907,6 +958,7 @@ impl XHttpClient {
                 .map_or(0, |options| options.keep_alive_seconds),
             &self.owner,
             private_active_h2,
+            self.h2_data_frame_budget,
         )
         .await
     }
