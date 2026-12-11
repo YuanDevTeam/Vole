@@ -94,14 +94,23 @@ impl SecurityClient {
         }
     }
 
-    #[cfg(all(
-        target_vendor = "apple",
-        feature = "inbound-http",
-        feature = "outbound-trojan",
-        feature = "tun"
-    ))]
+    #[cfg(all(feature = "inbound-http", feature = "outbound-trojan", feature = "tun"))]
     pub(crate) fn permits_static_tls_http_reuse(&self) -> bool {
         matches!(&self.backend, SecurityBackend::Standard(client) if client.permits_static_http_reuse())
+    }
+
+    #[cfg(all(
+        windows,
+        feature = "windows-uwp",
+        feature = "outbound-vless",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    pub(crate) fn winrt_h3_file_identity(&self) -> Option<super::IdentityEpoch> {
+        match &self.backend {
+            SecurityBackend::Standard(client) => client.winrt_h3_file_identity(),
+            _ => None,
+        }
     }
 
     /// SS plugin-local permission; never broadens shared security permission.

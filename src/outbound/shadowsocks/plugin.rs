@@ -129,7 +129,7 @@ impl Owner {
                     if client.permits_ss_shadowtls_http_reuse()))
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     pub(super) fn permits_bound_http_tcp_reuse(&self) -> bool {
         (matches!(&self.kind, Kind::Obfs { .. } | Kind::ShadowTls(_))
             || self.has_static_v2ray_mux_kind())

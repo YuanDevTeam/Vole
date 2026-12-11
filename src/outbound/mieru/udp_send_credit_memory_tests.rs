@@ -250,3 +250,59 @@ async fn mieru_udp_send_credit96_actual_carrier_two_sids_share_credit_fifo_and_s
         .await;
     assert!(probe.snapshot().is_idle());
 }
+
+#[cfg(all(
+    windows,
+    feature = "windows-uwp",
+    feature = "inbound-http",
+    feature = "tun"
+))]
+#[tokio::test(start_paused = true)]
+async fn mieru_udp_winrt_bound_http_carrier_uses_bounded_send_headroom_and_preserves_nondefault() {
+    let probe = ResourceProbe::default();
+    probe
+        .scope(async {
+            let (dialer, _revoke) = crate::windows::route_epoch::memory_dialer();
+            let peer_dest = crate::session::Destination::Ip("192.0.2.1:24811".parse().unwrap());
+            let route = UpstreamPath::LazyDirect { dialer }
+                .windows_route_lease(&peer_dest)
+                .unwrap();
+            for (capacity, expected_bytes, expected_commands) in [
+                (32 * 1024, 64 * 1024, WRITER_COMMANDS),
+                (16 * 1024, 16 * 1024, WRITER_COMMANDS),
+            ] {
+                let peer = Arc::new(MemoryPeer::default());
+                let mut cfg = settings(MieruMultiplexing::Low);
+                cfg.port = 24811;
+                cfg.port_end = 24811;
+                let client =
+                    Client::new(&cfg, UpstreamPath::proxy(peer.clone()), capacity).unwrap();
+                let context = EstablishContext::with_timeout(Duration::from_secs(1));
+                let reservation = client
+                    .create_on(
+                        session(),
+                        Business::TcpConnect,
+                        &context,
+                        CarrierPath::BoundHttp {
+                            upstream: Box::new(UpstreamPath::proxy(peer.clone())),
+                            route: Arc::new(
+                                crate::outbound::bound_route::BoundRouteLease::from_winrt(
+                                    route.clone(),
+                                ),
+                            ),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let carrier = reservation.0.clone();
+                assert_eq!(carrier.bytes.available_permits(), expected_bytes);
+                assert_eq!(carrier.writer.max_capacity(), expected_commands);
+                drop(reservation);
+                client.shutdown().await;
+                drop((carrier, client));
+                assert_joined(&peer.counts, 1);
+            }
+        })
+        .await;
+    assert!(probe.snapshot().is_idle());
+}

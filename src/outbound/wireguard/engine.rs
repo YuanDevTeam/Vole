@@ -17,8 +17,11 @@ use vole_netstack::{
     ClientAddresses, ClientNetStackParts, NetStack, NetStackConfig, NetStackControl, PacketSink,
     PacketStream, TcpConnector,
 };
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-use {super::channel::BoundHttpPeer, crate::session::InboundKind, std::net::SocketAddr};
+#[cfg(all(feature = "inbound-http", feature = "tun"))]
+use {
+    super::channel::BoundHttpRoute, crate::outbound::bound_route::BoundRouteLease,
+    crate::session::InboundKind,
+};
 #[derive(Default)]
 struct PeerSlot {
     gate: AsyncMutex<()>,
@@ -53,26 +56,31 @@ impl Engine {
         cancel: CancellationToken,
         security: crate::security::SecurityContext,
     ) -> Result<Arc<Self>, DispatchError> {
+        let windows = cfg!(windows);
+        let netstack_config = NetStackConfig {
+            mtu: usize::from(config.mtu),
+            packet_queue: if windows { 256 } else { 32 },
+            tcp_recv_buffer: if windows { 512 * 1024 } else { 128 * 1024 },
+            map_tcp_recv_buffer: cfg!(target_vendor = "apple"),
+            tcp_send_buffer: if windows { 256 * 1024 } else { 64 * 1024 },
+            tcp_ack_delay: windows.then_some(std::time::Duration::from_millis(2)),
+            ..Default::default()
+        };
+        let addresses = ClientAddresses {
+            ipv4: config.ipv4,
+            ipv6: config.ipv6,
+        };
         let ClientNetStackParts {
             packet_sink,
             packet_stream,
             tcp_connector,
             control,
             ..
-        } = NetStack::start_client(
-            NetStackConfig {
-                mtu: usize::from(config.mtu),
-                packet_queue: 32,
-                tcp_recv_buffer: 128 * 1024,
-                map_tcp_recv_buffer: cfg!(target_vendor = "apple"),
-                tcp_send_buffer: 64 * 1024,
-                ..Default::default()
-            },
-            ClientAddresses {
-                ipv4: config.ipv4,
-                ipv6: config.ipv6,
-            },
-        )
+        } = if windows {
+            NetStack::start_client_with_fair_egress(netstack_config, addresses)
+        } else {
+            NetStack::start_client(netstack_config, addresses)
+        }
         .map_err(|_| DispatchError::Other("WireGuard stack initialization failed".into()))?;
         let routes = Arc::new(Routes::new(&config));
         let slots: Arc<[PeerSlot]> = (0..config.peers.len())
@@ -115,9 +123,10 @@ impl Engine {
         .ok_or(DispatchError::HostUnreachable)
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-    fn bound_http_path(&self, inbound: InboundKind) -> Option<(UpstreamPath, (SocketAddr, u32))> {
-        if inbound != InboundKind::Tun
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn bound_http_path(&self, inbound: InboundKind) -> Option<(UpstreamPath, BoundRouteLease)> {
+        if self.cancel.is_cancelled()
+            || inbound != InboundKind::Tun
             || !self.config.dns.is_empty()
             || self.config.refresh_server_ip_interval != 0
         {
@@ -127,28 +136,31 @@ impl Engine {
             return None;
         };
         let server = crate::outbound::server_destination(&peer.address, peer.port).ok()?;
-        self.upstream.bind_for_http_reuse(&server)
+        self.upstream
+            .for_server(&server, false)
+            .acquire_bound_http_route(&server)
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-    pub(super) fn ready_bound_http(&self, ip: IpAddr) -> Option<(Arc<Channel>, BoundHttpPeer)> {
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    pub(super) fn ready_bound_http(&self, ip: IpAddr) -> Option<(Arc<Channel>, BoundHttpRoute)> {
         self.local(ip).ok()?;
         let slot = &self.slots[self.routes.select(ip)?];
         let channel = slot.current.lock().unwrap().as_ref()?.clone();
         // Ready refers to the Noise handshake on this Channel's actual socket.
-        let binding = channel.bound_http.as_ref()?.clone();
+        let route = channel.bound_http.as_ref()?.clone();
         if !channel.is_ready() {
             return None;
         }
-        if self
+        let current = self
             .bound_http_path(InboundKind::Tun)
-            .map(|(_, bound)| bound)
-            != Some(*binding)
+            .map(|(_, lease)| lease);
+        if !current.as_ref().is_some_and(|lease| route.same(lease))
+            || route.verify_current().is_err()
         {
             channel.cancel.cancel();
             return None;
         }
-        (channel.is_ready() && !self.cancel.is_cancelled()).then_some((channel, binding))
+        (channel.is_ready() && !self.cancel.is_cancelled()).then_some((channel, route))
     }
 
     pub async fn peer(
@@ -169,11 +181,12 @@ impl Engine {
             let _admission=self.admission.lock().unwrap();if self.cancel.is_cancelled(){return Err(DispatchError::NotAllowed);}
             if let Some(old)=current.take(){self.retired.spawn(observation::task(async move{old.stop().await;}));}
             let upstream=self.upstream.clone();
-            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-            let (upstream,bound_http)=self.bound_http_path(session.inbound)
-                .map_or((upstream,None),|(path,binding)|(path,Some(Arc::new(binding))));
+            #[cfg(all(feature = "inbound-http", feature = "tun"))]
+            let (upstream, bound_http) = self
+                .bound_http_path(session.inbound)
+                .map_or((upstream, None), |(path, route)| (path, Some(Arc::new(route))));
             let channel=Channel::start(self.config.clone(),index,upstream,session,context.clone(),self.cancel.child_token(),self.sink.clone(),self.registry.clone(),self.routes.clone(),
-                #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+                #[cfg(all(feature = "inbound-http", feature = "tun"))]
                 bound_http);
             *current=Some(channel.clone());Ok(channel)
         })=>result?};
@@ -253,49 +266,71 @@ async fn pump_output(
     routes: Arc<Routes>,
     cancel: CancellationToken,
 ) {
+    #[cfg(windows)]
+    packets.defer_receive_notifications();
     loop {
         let packet = tokio::select! {biased;()=cancel.cancelled()=>break,packet=packets.recv()=>match packet{Some(p)=>p,None=>break}};
-        let Some((_, dst)) = peer::addresses(packet.data()) else {
-            continue;
-        };
-        let Some(index) = routes.select(dst) else {
-            continue;
-        };
-        let pending = {
-            let current = slots[index].current.lock().unwrap();
-            let Some(channel) = current.as_ref().filter(|c| c.is_ready()) else {
-                continue;
-            };
-            match channel.tx.try_send(packet) {
-                Err(tokio::sync::mpsc::error::TrySendError::Full(packet)) => {
-                    Some((channel.clone(), packet))
-                }
-                _ => None,
+        let mut next = Some(packet);
+        #[cfg(windows)]
+        let mut batch = 0usize;
+        while let Some(packet) = next.take() {
+            #[cfg(windows)]
+            {
+                batch += 1;
             }
-        };
-        if let Some((channel, packet)) = pending {
-            // Keep only this Full packet and its original peer generation.
-            // One peer can wait for space; multiple peers get one cooperative
-            // handoff so a full peer cannot block a sibling.
-            let offer = async {
-                let send = channel.tx.send(packet);
-                if slots.len() == 1 {
-                    let _ = send.await;
-                    return;
+            if let Some((_, dst)) = peer::addresses(packet.data())
+                && let Some(index) = routes.select(dst)
+            {
+                let pending = {
+                    let current = slots[index].current.lock().unwrap();
+                    if let Some(channel) = current.as_ref().filter(|c| c.is_ready()) {
+                        match channel.tx.try_send(packet) {
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(packet)) => {
+                                Some((channel.clone(), packet))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((channel, packet)) = pending {
+                    #[cfg(windows)]
+                    packets.flush_receive_notification();
+                    // Keep only this Full packet and its original peer generation.
+                    // One peer can wait for space; multiple peers get one cooperative
+                    // handoff so a full peer cannot block a sibling.
+                    let offer = async {
+                        let send = channel.tx.send(packet);
+                        if slots.len() == 1 {
+                            let _ = send.await;
+                            return;
+                        }
+                        tokio::pin!(send);
+                        if futures_util::poll!(send.as_mut()).is_ready() {
+                            return;
+                        }
+                        tokio::task::yield_now().await;
+                        let _ = futures_util::poll!(send.as_mut());
+                    };
+                    tokio::select! { biased;
+                        () = cancel.cancelled() => {
+                            cancel.cancel();
+                            return;
+                        }
+                        () = channel.cancel.cancelled() => {},
+                        () = offer => {},
+                    }
+                    break;
                 }
-                tokio::pin!(send);
-                if futures_util::poll!(send.as_mut()).is_ready() {
-                    return;
-                }
-                tokio::task::yield_now().await;
-                let _ = futures_util::poll!(send.as_mut());
-            };
-            tokio::select! { biased;
-                () = cancel.cancelled() => break,
-                () = channel.cancel.cancelled() => {},
-                () = offer => {},
+            }
+            #[cfg(windows)]
+            if batch < 32 && !cancel.is_cancelled() {
+                next = packets.try_recv().ok();
             }
         }
+        #[cfg(windows)]
+        packets.flush_receive_notification();
     }
     cancel.cancel();
 }
@@ -350,22 +385,22 @@ async fn wireguard_bound_http_uses_only_the_ready_channel_generation() {
     *slot.lock().unwrap() = Some(ordinary);
     assert!(prepare(InboundKind::Tun).is_none());
 
-    let (_, binding) = engine.bound_http_path(InboundKind::Tun).unwrap();
-    let install = |binding| {
+    let (_, lease) = engine.bound_http_path(InboundKind::Tun).unwrap();
+    let install = |route| {
         let (mut channel, _) = Channel::memory_ready(engine.cancel.child_token());
-        Arc::get_mut(&mut channel).unwrap().bound_http = Some(Arc::new(binding));
+        Arc::get_mut(&mut channel).unwrap().bound_http = Some(Arc::new(route));
         if let Some(old) = slot.lock().unwrap().replace(channel.clone()) {
             old.cancel.cancel();
         }
         channel
     };
-    install(binding);
+    install(lease.clone());
     let first = prepare(InboundKind::Tun).unwrap();
     let same = prepare(InboundKind::Tun).unwrap();
     assert!(first.reuse_key().unwrap().same(same.reuse_key().unwrap()));
     assert!(prepare(InboundKind::Http).is_none());
 
-    install(binding);
+    install(lease.clone());
     let replacement = prepare(InboundKind::Tun).unwrap();
     assert!(
         !first
@@ -378,7 +413,8 @@ async fn wireguard_bound_http_uses_only_the_ready_channel_generation() {
         Err(DispatchError::NotAllowed)
     ));
 
-    let stale = install((binding.0, binding.1.wrapping_add(1)));
+    let (peer, idx) = lease.apple_binding();
+    let stale = install(BoundRouteLease::from_apple((peer, idx.wrapping_add(1))));
     assert!(prepare(InboundKind::Tun).is_none());
     assert!(stale.cancel.is_cancelled());
     node.shutdown().await;

@@ -333,29 +333,28 @@ impl OutboundConnector for VmessOutbound {
         self.permits_http_transport_reuse() && self.upstream.permits_static_http_reuse(&self.server)
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn supports_bound_http_tcp(&self) -> bool {
+        self.permits_http_transport_reuse()
+            && !matches!(self.options.transport, VmessTransport::Grpc { .. })
+    }
+
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     fn prepare_bound_http_tcp(
-        self: Arc<Self>,
+        self: std::sync::Arc<Self>,
         session: StreamSession,
         context: EstablishContext,
     ) -> Option<Box<dyn crate::dispatch::HttpTcpPlan>> {
-        if session.inbound != crate::session::InboundKind::Tun
-            || !self.permits_http_transport_reuse()
-            || matches!(self.options.transport, VmessTransport::Grpc { .. })
-        {
+        if session.inbound != crate::session::InboundKind::Tun || !self.supports_bound_http_tcp() {
             return None;
         }
-
-        let (upstream, binding) = self.upstream.bind_for_http_reuse(&self.server)?;
-        let key = crate::dispatch::HttpTcpReuseKey::new(binding);
-        Some(Box::new(crate::outbound::connector::BoundHttpTcpPlan::new(
-            key,
-            move || async move {
-                self.connect_on(&upstream, session, &context)
+        let node = self.clone();
+        self.upstream
+            .prepare_exclusive_http(&self.server, move |upstream| async move {
+                node.connect_on(&upstream, session, &context)
                     .await
                     .map(|connected| connected.io)
-            },
-        )))
+            })
     }
 
     async fn connect_stream(

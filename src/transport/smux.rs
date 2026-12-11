@@ -1,8 +1,7 @@
 //! Independent smux v1 client framing. One owned reader/writer pair, bounded
 //! physical write queue and connection-budgeted receive queues; no detached workers.
 use crate::dispatch::BoxStream;
-use bytes::Buf;
-use bytes::Bytes;
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::task::AtomicWaker;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -88,6 +87,8 @@ struct Frame {
     cmd: u8,
     id: u32,
     data: Bytes,
+    close: CancellationToken,
+    remote_fin: Arc<AtomicBool>,
     done: oneshot::Sender<io::Result<()>>,
 }
 struct Entry {
@@ -104,6 +105,7 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     changed: Notify,
+    control_pending: AtomicBool,
     options: Options,
     autonomous_writes: bool,
 }
@@ -113,6 +115,19 @@ pub(crate) struct Client {
     write: mpsc::Sender<Command>,
 }
 impl Client {
+    #[cfg(all(
+        windows,
+        feature = "windows-uwp",
+        feature = "inbound-http",
+        feature = "tun",
+        feature = "sing-mux"
+    ))]
+    pub(crate) fn can_open(&self) -> bool {
+        let state = self.shared.state.lock().unwrap();
+        // open() waits for a command slot under the caller's establishment deadline.
+        !state.closed && state.next.checked_add(2).is_some() && !self.write.is_closed()
+    }
+
     pub(crate) async fn open(&self) -> io::Result<BoxStream> {
         let permit = self
             .write
@@ -152,6 +167,8 @@ impl Client {
                 cmd: 0,
                 id,
                 data: Bytes::new(),
+                close: close.clone(),
+                remote_fin: remote_fin.clone(),
                 done: tx,
             }));
             (id, rx)
@@ -247,6 +264,7 @@ fn configure(
             streams: HashMap::new(),
         }),
         changed: Notify::new(),
+        control_pending: AtomicBool::new(false),
         options,
         autonomous_writes,
     });
@@ -321,8 +339,14 @@ fn configure(
                 .acquire_many_owned(receive_charge(length, options.receive_buffer) as u32)
                 .await
                 .map_err(|_| io::ErrorKind::ConnectionAborted)?;
-            let mut data = vec![0; length];
-            reader.read_exact(&mut data).await?;
+            let mut data = BytesMut::with_capacity(length);
+            while data.len() < length {
+                let remaining = length - data.len();
+                let n = reader.read_buf(&mut (&mut data).limit(remaining)).await?;
+                if n == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+            }
             let target = read_shared
                 .state
                 .lock()
@@ -330,15 +354,26 @@ fn configure(
                 .streams
                 .get(&id)
                 .map(|e| (e.receive.clone(), e.close.clone()));
-            if let Some((receive, close)) = target {
-                tokio::select! {biased;()=close.cancelled()=>{},_=receive.send(Packet {data:data.into(),_permit:permit})=>{}}
+            if let Some((receive, close)) = target
+                && !close.is_cancelled()
+            {
+                let packet = Packet {
+                    data: data.freeze(),
+                    _permit: permit,
+                };
+                if let Err(mpsc::error::TrySendError::Full(packet)) = receive.try_send(packet) {
+                    tokio::select! {biased;()=close.cancelled()=>{},_=receive.send(packet)=>{}}
+                }
             }
         }
     };
     let write = async move {
         let mut processed = 0;
-        // Keep only completion senders, never a second payload queue.
+        // Keep only completion senders and one bounded batch scratch buffer
+        // flushed before every recv/flush wait; never a second payload queue.
         let mut completions = Vec::with_capacity(crate::limits::SING_MUX_COMMAND_QUEUE);
+        let mut autonomous_completions = Vec::with_capacity(crate::limits::SING_MUX_COMMAND_QUEUE);
+        let mut wire = Vec::new();
         let duration = options
             .keepalive
             .unwrap_or(std::time::Duration::from_secs(24 * 3600));
@@ -348,38 +383,42 @@ fn configure(
         loop {
             // A canceled stream always has a FIN path even if the data queue is
             // full. No unbounded "control queue" and no try_send/drop fallback.
-            let closing = {
-                let mut state = shared.state.lock().unwrap();
-                let id = state
-                    .streams
-                    .iter()
-                    .find(|(_, e)| e.close.is_cancelled())
-                    .map(|(id, _)| *id);
-                id.and_then(|id| state.streams.remove(&id).map(|_| id))
-            };
-            if let Some(id) = closing {
-                send(&mut writer, options.version, 1, id, &[]).await?;
-            } else if options.version == 2 && {
-                let update = {
-                    let state = shared.state.lock().unwrap();
-                    state.streams.iter().find_map(|(id, e)| {
-                        e.flow
-                            .update
-                            .swap(false, Ordering::AcqRel)
-                            .then(|| (*id, e.flow.consumed.load(Ordering::Acquire)))
-                    })
+            let mut handled_control = false;
+            if shared.control_pending.swap(false, Ordering::AcqRel) {
+                let closing = {
+                    let mut state = shared.state.lock().unwrap();
+                    let id = state
+                        .streams
+                        .iter()
+                        .find(|(_, e)| e.close.is_cancelled())
+                        .map(|(id, _)| *id);
+                    id.and_then(|id| state.streams.remove(&id).map(|_| id))
                 };
-                if let Some((id, consumed)) = update {
-                    let mut data = [0; 8];
-                    data[..4].copy_from_slice(&consumed.to_le_bytes());
-                    data[4..].copy_from_slice(&(options.stream_buffer as u32).to_le_bytes());
-                    send(&mut writer, options.version, 4, id, &data).await?;
-                    true
-                } else {
-                    false
+                if let Some(id) = closing {
+                    shared.control_pending.store(true, Ordering::Release);
+                    send(&mut writer, options.version, 1, id, &[]).await?;
+                    handled_control = true;
+                } else if options.version == 2 {
+                    let update = {
+                        let state = shared.state.lock().unwrap();
+                        state.streams.iter().find_map(|(id, e)| {
+                            e.flow
+                                .update
+                                .swap(false, Ordering::AcqRel)
+                                .then(|| (*id, e.flow.consumed.load(Ordering::Acquire)))
+                        })
+                    };
+                    if let Some((id, consumed)) = update {
+                        shared.control_pending.store(true, Ordering::Release);
+                        let mut data = [0; 8];
+                        data[..4].copy_from_slice(&consumed.to_le_bytes());
+                        data[4..].copy_from_slice(&(options.stream_buffer as u32).to_le_bytes());
+                        send(&mut writer, options.version, 4, id, &data).await?;
+                        handled_control = true;
+                    }
                 }
-            } {
-            } else {
+            }
+            if !handled_control {
                 let frame = tokio::select! {
                     ()=shared.changed.notified()=>continue,
                     _=keepalive.tick(),if options.keepalive.is_some()=>{
@@ -390,8 +429,7 @@ fn configure(
                 };
                 let mut command = frame;
                 let mut count = 0;
-                let mut bytes = 0_usize;
-                let mut result = Ok(());
+                wire.clear();
                 loop {
                     let mut flush_barrier = false;
                     match command {
@@ -405,55 +443,39 @@ fn configure(
                             cmd,
                             id,
                             data,
+                            close,
+                            remote_fin,
                             done,
                         }) => {
-                            let alive = shared
-                                .state
-                                .lock()
-                                .unwrap()
-                                .streams
-                                .get(&id)
-                                .is_some_and(|entry| !entry.close.is_cancelled());
+                            let alive =
+                                !close.is_cancelled() && !remote_fin.load(Ordering::Acquire);
                             if alive {
-                                bytes += 8 + data.len();
-                                result =
-                                    write_frame(&mut writer, options.version, cmd, id, &data).await;
+                                push_frame(&mut wire, options.version, cmd, id, &data);
                                 if autonomous_writes && cmd == 2 {
                                     // This capability is restricted to owned
                                     // XHTTP drivers that advance accepted bodies
                                     // independently. It never weakens explicit flush.
-                                    let _ = done.send(match &result {
-                                        Ok(()) => Ok(()),
-                                        Err(error) => Err(error.kind().into()),
-                                    });
+                                    autonomous_completions.push(done);
                                 } else {
                                     completions.push(done);
                                 }
                             } else {
                                 let _ = done.send(Err(io::ErrorKind::BrokenPipe.into()));
                             }
-                            // No second payload queue: at most the original
-                            // command queue plus the currently written frame.
+                            // No second payload queue: drop the owned Bytes
+                            // immediately after encoding into the batch slice.
                             drop(data);
                         }
                     }
                     count += 1;
-                    let control_pending = {
-                        let state = shared.state.lock().unwrap();
-                        state.streams.values().any(|entry| {
-                            entry.close.is_cancelled()
-                                || (options.version == 2
-                                    && entry.flow.update.load(Ordering::Acquire))
-                        })
-                    };
+                    let control_pending = shared.control_pending.load(Ordering::Acquire);
                     // A queued strong ticket may share one later real flush
                     // with already queued commands. No write crosses a Pending
                     // flush and no receipt is completed before that real flush.
                     if (flush_barrier && !coalesce_queued_flush)
-                        || result.is_err()
                         || count == crate::limits::SING_MUX_COMMAND_QUEUE
                         || processed + count >= crate::limits::IO_POLL_BUDGET
-                        || bytes + 8 + options.frame_size > 64 * 1024
+                        || wire.len() + 8 + options.frame_size > 64 * 1024
                         || control_pending
                     {
                         break;
@@ -461,6 +483,24 @@ fn configure(
                     match frames.try_recv() {
                         Ok(next) => command = next,
                         Err(_) => break,
+                    }
+                }
+                let mut result = if wire.is_empty() {
+                    Ok(())
+                } else {
+                    writer.write_all(&wire).await
+                };
+                wire.clear();
+                if wire.capacity() > 64 * 1024 {
+                    wire.shrink_to(64 * 1024);
+                }
+                if !autonomous_completions.is_empty() {
+                    let write_error = result.as_ref().err().map(|error| error.kind());
+                    for done in autonomous_completions.drain(..) {
+                        let _ = done.send(match write_error {
+                            Some(kind) => Err(kind.into()),
+                            None => Ok(()),
+                        });
                     }
                 }
                 if result.is_ok() && !completions.is_empty() {
@@ -506,23 +546,24 @@ async fn send<W: AsyncWrite + Unpin>(
     id: u32,
     data: &[u8],
 ) -> io::Result<()> {
-    write_frame(writer, version, cmd, id, data).await?;
+    debug_assert!(data.len() <= 8);
+    let mut frame = [0; 16];
+    frame[0] = version;
+    frame[1] = cmd;
+    frame[2..4].copy_from_slice(&(data.len() as u16).to_le_bytes());
+    frame[4..8].copy_from_slice(&id.to_le_bytes());
+    frame[8..8 + data.len()].copy_from_slice(data);
+    writer.write_all(&frame[..8 + data.len()]).await?;
     writer.flush().await
 }
-async fn write_frame<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    version: u8,
-    cmd: u8,
-    id: u32,
-    data: &[u8],
-) -> io::Result<()> {
+fn push_frame(wire: &mut Vec<u8>, version: u8, cmd: u8, id: u32, data: &[u8]) {
     let mut header = [0; 8];
     header[0] = version;
     header[1] = cmd;
     header[2..4].copy_from_slice(&(data.len() as u16).to_le_bytes());
     header[4..8].copy_from_slice(&id.to_le_bytes());
-    writer.write_all(&header).await?;
-    writer.write_all(data).await
+    wire.extend_from_slice(&header);
+    wire.extend_from_slice(data);
 }
 struct Stream {
     id: u32,
@@ -543,6 +584,7 @@ struct Stream {
 impl Stream {
     fn stop(&mut self) {
         self.close.cancel();
+        self.shared.control_pending.store(true, Ordering::Release);
         self.shared.changed.notify_one();
         self.pending.take();
         self.write.abort_send();
@@ -625,6 +667,7 @@ impl AsyncRead for Stream {
             if before == 0 || self.since_update as usize >= self.shared.options.stream_buffer / 2 {
                 self.since_update = 0;
                 self.flow.update.store(true, Ordering::Release);
+                self.shared.control_pending.store(true, Ordering::Release);
                 self.shared.changed.notify_one();
             }
         }
@@ -659,12 +702,16 @@ impl AsyncWrite for Stream {
         let size = buf.len().min(self.shared.options.frame_size).min(credit);
         let (tx, rx) = oneshot::channel();
         let id = self.id;
+        let close = self.close.clone();
+        let remote_fin = self.remote_fin.clone();
         self.flow.written.fetch_add(size as u32, Ordering::AcqRel);
         self.write
             .send_item(Command::Frame(Frame {
                 cmd: 2,
                 id,
                 data: Bytes::copy_from_slice(&buf[..size]),
+                close,
+                remote_fin,
                 done: tx,
             }))
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
@@ -690,6 +737,40 @@ impl AsyncWrite for Stream {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[cfg(all(
+        windows,
+        feature = "windows-uwp",
+        feature = "outbound-vless",
+        feature = "inbound-http",
+        feature = "tun",
+        feature = "sing-mux"
+    ))]
+    #[tokio::test]
+    async fn winrt_smux_origin_survives_open_backpressure() {
+        let (raw, mut peer) = tokio::io::duplex(64);
+        let (client, driver) = new(Box::new(raw));
+        let permits: Vec<_> = (0..client.write.max_capacity())
+            .map(|_| client.write.clone().try_reserve_owned().unwrap())
+            .collect();
+        let opening = client.open();
+        tokio::pin!(opening);
+        assert!(futures_util::poll!(&mut opening).is_pending());
+        assert!(client.can_open(), "a live carrier can await a SYN slot");
+        drop(permits);
+        let task = tokio::spawn(driver);
+        let stream = tokio::time::timeout(Duration::from_secs(2), &mut opening)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut header = [0; 8];
+        peer.read_exact(&mut header).await.unwrap();
+        assert_eq!(&header[..2], &[1, 0]);
+        drop(peer);
+        drop(stream);
+        task.await.unwrap();
+        assert!(!client.can_open());
+    }
 
     fn metered_peer(
         options: Options,
@@ -1174,6 +1255,7 @@ mod tests {
     struct FlushGateState {
         // 0: blocked; 1: successful physical flush; 2: physical error.
         mode: std::sync::atomic::AtomicU8,
+        writes: std::sync::atomic::AtomicUsize,
         flushes: std::sync::atomic::AtomicUsize,
         read_bytes: std::sync::atomic::AtomicUsize,
         changed: AtomicWaker,
@@ -1203,6 +1285,7 @@ mod tests {
             cx: &mut Context<'_>,
             data: &[u8],
         ) -> Poll<io::Result<usize>> {
+            self.state.writes.fetch_add(1, Ordering::AcqRel);
             Pin::new(&mut self.raw).poll_write(cx, data)
         }
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1404,8 +1487,13 @@ mod tests {
                     assert!(futures_util::poll!(flush.as_mut()).is_pending());
                 }
                 assert_eq!(gate.flushes.load(Ordering::Acquire), 1);
+                let writes_before = gate.writes.load(Ordering::Acquire);
                 let mut wire = [0; 33];
                 peer.read_exact(&mut wire).await.unwrap();
+                assert_eq!(
+                    writes_before, 2,
+                    "batched SYN and batched DATA must each coalesce into one physical write"
+                );
                 for (index, frame) in wire.chunks_exact(11).enumerate() {
                     assert_eq!(&frame[..4], &[1, 2, 3, 0]);
                     assert_eq!(
@@ -1588,7 +1676,7 @@ mod tests {
                 state: gate.clone(),
             })))));
             let node = SingMuxConnector::new(carrier, proxy.smux.as_ref().unwrap().clone())
-                .with_autonomous_xhttp(&proxy);
+                .with_test_carrier_writes(&proxy);
             let observed = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(2), async {
                 let session = StreamSession {
                     metadata: Default::default(),

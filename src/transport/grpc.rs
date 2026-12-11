@@ -21,7 +21,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-#[cfg(feature = "sing-mux")]
+#[cfg(any(feature = "sing-mux", all(windows, feature = "outbound-masque")))]
 use super::h2_write::CoalescedAck;
 use super::h2_write::{Payload, Receipt, Sender, Writes};
 use super::{STREAM_BUFFER_BYTES as LIMIT, STREAM_CHUNK_BYTES as CHUNK};
@@ -402,6 +402,39 @@ pub(super) async fn connect_probe(
     }
 }
 
+#[cfg(feature = "outbound-masque")]
+async fn send_connect_request(
+    sender: Sender,
+    request: http::Request<()>,
+    deadline: Instant,
+) -> io::Result<(Writes, ResponseFuture, h2::SendStream<Payload>)> {
+    let writes = sender.writes;
+    let mut sender = timeout_at(deadline, sender.request.ready())
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+        .map_err(|_| io::Error::from(io::ErrorKind::ConnectionAborted))?;
+    let (response, send) = sender.send_request(request, false).map_err(|_| invalid())?;
+    Ok((writes, response, send))
+}
+
+#[cfg(feature = "outbound-masque")]
+async fn await_connect_ok(response: ResponseFuture, deadline: Instant) -> io::Result<RecvStream> {
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let response = timeout_at(deadline, response)
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+        .map_err(|_| invalid())?;
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    if response.status() != http::StatusCode::OK {
+        return Err(invalid());
+    }
+    Ok(response.into_body())
+}
+
 /// CONNECT-IP is usable only after the peer has accepted its request. Keep
 /// the logical stream owned while awaiting headers so cancellation resets only
 /// this request, and leave its first DATA frame for the caller.
@@ -412,12 +445,7 @@ pub(super) async fn pooled_connect_admitted(
     deadline: Instant,
     lease: super::grpc_pool::Lease,
 ) -> io::Result<BoxStream> {
-    let writes = sender.writes;
-    let mut sender = timeout_at(deadline, sender.request.ready())
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
-        .map_err(|_| io::Error::from(io::ErrorKind::ConnectionAborted))?;
-    let (response, send) = sender.send_request(request, false).map_err(|_| invalid())?;
+    let (writes, response, send) = send_connect_request(sender, request, deadline).await?;
     let mut stream = Grpc::new(
         response,
         send,
@@ -434,22 +462,274 @@ pub(super) async fn pooled_connect_admitted(
         #[cfg(feature = "outbound-trusttunnel")]
         PendingResponse::Observed(_) => unreachable!(),
     };
-    if Instant::now() >= deadline {
-        return Err(io::ErrorKind::TimedOut.into());
-    }
-    let response = timeout_at(deadline, response)
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
-        .map_err(|_| invalid())?;
-    if Instant::now() >= deadline {
-        return Err(io::ErrorKind::TimedOut.into());
-    }
-    if response.status() != http::StatusCode::OK {
-        return Err(invalid());
-    }
-    stream.receive = Some(response.into_body());
+    stream.receive = Some(await_connect_ok(response, deadline).await?);
     stream.response_deadline = false;
     Ok(Box::new(stream))
+}
+
+#[cfg(any(feature = "sing-mux", all(windows, feature = "outbound-masque")))]
+fn poll_coalesced_h2_write(
+    send: &mut H2Send,
+    writes: &Writes,
+    ack: &Arc<CoalescedAck>,
+    max_chunk: usize,
+    cx: &mut Context<'_>,
+    input: &[u8],
+) -> Poll<io::Result<usize>> {
+    ack.check(cx)?;
+    if input.is_empty() {
+        if send.poll_reset(cx).is_ready() {
+            ack.fail(io::ErrorKind::BrokenPipe);
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        return Poll::Ready(Ok(0));
+    }
+    let wanted = input.len().min(max_chunk);
+    send.reserve_capacity(wanted);
+    // h2 checks closed state before granting capacity and again before
+    // buffering DATA. drain keeps its reset waiter while receipts are held.
+    let count = match ready!(send.poll_capacity(cx)) {
+        Some(Ok(count)) => count,
+        _ => {
+            ack.fail(io::ErrorKind::BrokenPipe);
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+    };
+    let count = wanted.min(count);
+    if count == 0 {
+        cx.waker().wake_by_ref();
+        return Poll::Pending;
+    }
+    let payload = writes.coalesced_payload(Bytes::copy_from_slice(&input[..count]), ack)?;
+    if send.send_data(payload, false).is_err() {
+        ack.fail(io::ErrorKind::BrokenPipe);
+        return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+    }
+    // Full acceptance leaves only buffered DATA demand in h2. A partial
+    // write must return its unaccepted tail before the caller can go idle.
+    if count < wanted {
+        send.reserve_capacity(0);
+    }
+    // The existing h2 capacity includes max_send_buffer_size. No private
+    // tail/oneshot remains; its Connection owns every accepted byte.
+    Poll::Ready(Ok(count))
+}
+
+#[cfg(all(windows, feature = "outbound-masque"))]
+struct H2ConnectOwner {
+    _observation: crate::resources::observation::Guard,
+    close: Arc<Close>,
+    lease: super::grpc_pool::Lease,
+}
+
+#[cfg(all(windows, feature = "outbound-masque"))]
+impl H2ConnectOwner {
+    fn stopped(&self) -> bool {
+        self.close.stopped.load(Ordering::SeqCst) || self.lease.stopped()
+    }
+    fn stop(&self) {
+        self.close.stop();
+        self.lease.close_stream();
+    }
+}
+
+#[cfg(all(windows, feature = "outbound-masque"))]
+pub(crate) struct H2ConnectRead {
+    receive: RecvStream,
+    frame: Bytes,
+    eof: bool,
+    owner: Arc<H2ConnectOwner>,
+}
+
+#[cfg(all(windows, feature = "outbound-masque"))]
+impl Drop for H2ConnectRead {
+    fn drop(&mut self) {
+        self.owner.stop();
+    }
+}
+
+fn poll_plain_h2_read(
+    receive: &mut RecvStream,
+    frame: &mut Bytes,
+    eof: &mut bool,
+    cx: &mut Context<'_>,
+    output: &mut ReadBuf<'_>,
+    batch: bool,
+) -> Poll<io::Result<()>> {
+    let mut written = 0usize;
+    let mut pending = false;
+    for _ in 0..crate::limits::IO_POLL_BUDGET {
+        if !frame.is_empty() {
+            let count = frame.len().min(output.remaining());
+            output.put_slice(&frame[..count]);
+            frame.advance(count);
+            written += count;
+            if !batch || output.remaining() == 0 {
+                break;
+            }
+            continue;
+        }
+        match receive.poll_data(cx) {
+            Poll::Ready(Some(Ok(next))) => *frame = next,
+            Poll::Ready(Some(Err(_))) => {
+                if written != 0 {
+                    let _ = receive.flow_control().release_capacity(written);
+                }
+                return Poll::Ready(Err(invalid()));
+            }
+            Poll::Ready(None) => {
+                *eof = true;
+                break;
+            }
+            Poll::Pending => {
+                pending = true;
+                break;
+            }
+        }
+    }
+    if written != 0 {
+        receive
+            .flow_control()
+            .release_capacity(written)
+            .map_err(|_| invalid())?;
+        return Poll::Ready(Ok(()));
+    }
+    if *eof {
+        return Poll::Ready(Ok(()));
+    }
+    if !pending {
+        cx.waker().wake_by_ref();
+    }
+    Poll::Pending
+}
+
+#[cfg(all(windows, feature = "outbound-masque"))]
+impl AsyncRead for H2ConnectRead {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        this.owner.close.reader.register(cx.waker());
+        if this.owner.stopped() {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if this.eof || output.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        poll_plain_h2_read(
+            &mut this.receive,
+            &mut this.frame,
+            &mut this.eof,
+            cx,
+            output,
+            true,
+        )
+    }
+}
+
+#[cfg(all(windows, feature = "outbound-masque"))]
+pub(crate) struct H2ConnectWrite {
+    send: H2Send,
+    writes: Writes,
+    coalesced: Arc<CoalescedAck>,
+    upload_closed: bool,
+    max_chunk: usize,
+    owner: Arc<H2ConnectOwner>,
+}
+
+#[cfg(all(windows, feature = "outbound-masque"))]
+impl Drop for H2ConnectWrite {
+    fn drop(&mut self) {
+        self.coalesced.fail(io::ErrorKind::BrokenPipe);
+        self.owner.stop();
+        self.send.send_reset(h2::Reason::CANCEL);
+    }
+}
+
+#[cfg(all(windows, feature = "outbound-masque"))]
+impl AsyncWrite for H2ConnectWrite {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        this.owner.close.writer.register(cx.waker());
+        if this.owner.stopped() || this.upload_closed {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        poll_coalesced_h2_write(
+            &mut this.send,
+            &this.writes,
+            &this.coalesced,
+            this.max_chunk,
+            cx,
+            input,
+        )
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.owner.close.writer.register(cx.waker());
+        if self.owner.stopped() {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if self.send.poll_reset(cx).is_ready() {
+            self.coalesced.fail(io::ErrorKind::BrokenPipe);
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        self.coalesced.poll_flushed(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.upload_closed {
+            return Poll::Ready(Ok(()));
+        }
+        ready!(self.as_mut().poll_flush(cx))?;
+        self.upload_closed = true;
+        self.owner.stop();
+        self.send.send_reset(h2::Reason::CANCEL);
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Lock-free full-duplex CONNECT-IP split halves with pipelined writes and
+/// multi-frame batched reads for Windows UWP MASQUE-over-H2 tunnels.
+#[cfg(all(windows, feature = "outbound-masque"))]
+pub(super) async fn pooled_connect_admitted_split(
+    sender: Sender,
+    request: http::Request<()>,
+    deadline: Instant,
+    lease: super::grpc_pool::Lease,
+    max_chunk: usize,
+) -> io::Result<(H2ConnectRead, H2ConnectWrite)> {
+    let (writes, response, send) = send_connect_request(sender, request, deadline).await?;
+    let owner = Arc::new(H2ConnectOwner {
+        _observation: crate::resources::observation::track(
+            crate::resources::observation::ResourceKind::Session,
+        ),
+        close: Arc::default(),
+        lease,
+    });
+    let mut writer = H2ConnectWrite {
+        send: send.into(),
+        writes,
+        coalesced: Arc::new(CoalescedAck::default()),
+        upload_closed: false,
+        max_chunk: max_chunk.max(CHUNK),
+        owner: owner.clone(),
+    };
+    let receive = await_connect_ok(response, deadline).await?;
+    // Keep writer owned across await so cancellation/timeout resets the stream cleanly.
+    let _ = &mut writer;
+    let reader = H2ConnectRead {
+        receive,
+        frame: Bytes::new(),
+        eof: false,
+        owner,
+    };
+    Ok((reader, writer))
 }
 
 /// sing-mux uses plain HTTP/2 CONNECT streams, not gRPC records.
@@ -584,45 +864,7 @@ impl Grpc {
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
         let ack = self.coalesced.as_ref().expect("private h2mux writer");
-        ack.check(cx)?;
-        if input.is_empty() {
-            if self.send.poll_reset(cx).is_ready() {
-                ack.fail(io::ErrorKind::BrokenPipe);
-                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-            }
-            return Poll::Ready(Ok(0));
-        }
-        let wanted = input.len().min(CHUNK);
-        self.send.reserve_capacity(wanted);
-        // h2 checks closed state before granting capacity and again before
-        // buffering DATA. drain keeps its reset waiter while receipts are held.
-        let count = match ready!(self.send.poll_capacity(cx)) {
-            Some(Ok(count)) => count,
-            _ => {
-                ack.fail(io::ErrorKind::BrokenPipe);
-                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-            }
-        };
-        let count = wanted.min(count);
-        if count == 0 {
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-        let payload = self
-            .writes
-            .coalesced_payload(Bytes::copy_from_slice(&input[..count]), ack)?;
-        if self.send.send_data(payload, false).is_err() {
-            ack.fail(io::ErrorKind::BrokenPipe);
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        // Full acceptance leaves only buffered DATA demand in h2. A partial
-        // write must return its unaccepted tail before the caller can go idle.
-        if count < wanted {
-            self.send.reserve_capacity(0);
-        }
-        // The existing h2 capacity includes max_send_buffer_size. No private
-        // tail/oneshot remains; its Connection owns every accepted byte.
-        Poll::Ready(Ok(count))
+        poll_coalesced_h2_write(&mut self.send, &self.writes, ack, CHUNK, cx, input)
     }
 
     // Validate the complete bounded header before exposing any payload. A
@@ -782,29 +1024,14 @@ impl AsyncRead for Grpc {
             }
         }
         if this.framing == Framing::Plain {
-            let receive = this.receive.as_mut().unwrap();
-            for _ in 0..crate::limits::IO_POLL_BUDGET {
-                if !this.frame.is_empty() {
-                    let count = this.frame.len().min(output.remaining());
-                    output.put_slice(&this.frame[..count]);
-                    this.frame.advance(count);
-                    receive
-                        .flow_control()
-                        .release_capacity(count)
-                        .map_err(|_| invalid())?;
-                    return Poll::Ready(Ok(()));
-                }
-                match ready!(receive.poll_data(cx)) {
-                    Some(Ok(frame)) => this.frame = frame,
-                    Some(Err(_)) => return Poll::Ready(Err(invalid())),
-                    None => {
-                        this.eof = true;
-                        return Poll::Ready(Ok(()));
-                    }
-                }
-            }
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
+            return poll_plain_h2_read(
+                this.receive.as_mut().unwrap(),
+                &mut this.frame,
+                &mut this.eof,
+                cx,
+                output,
+                false,
+            );
         }
         this.poll_gun_read(cx, output)
     }

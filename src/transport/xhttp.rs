@@ -108,6 +108,15 @@ pub(crate) use h3_driver::UdpAssociationControl;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UdpAssociationCapture {
     slot: Arc<Mutex<Option<Option<Weak<UdpAssociationControl>>>>>,
+    #[cfg(all(
+        windows,
+        feature = "windows-uwp",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    pub(crate) prove_winrt_origin: bool,
+    #[cfg(windows)]
+    pub(crate) winrt_h2mux_tuning: bool,
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     short_tun_packet_up_delay: bool,
     #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
@@ -164,6 +173,24 @@ impl UdpAssociationCapture {
         }
     }
 
+    #[cfg(windows)]
+    fn winrt_packet_up_overlap(
+        &self,
+        control: Option<&Weak<UdpAssociationControl>>,
+        explicit_interval: bool,
+    ) -> packet_up::Overlap {
+        if self.winrt_h2mux_tuning
+            && !explicit_interval
+            && control
+                .and_then(Weak::upgrade)
+                .is_some_and(|control| control.udp_qualified)
+        {
+            packet_up::WINRT_H2MUX_OVERLAP
+        } else {
+            packet_up::DEFAULT_OVERLAP
+        }
+    }
+
     fn report(&self, control: Option<Weak<UdpAssociationControl>>) {
         let mut slot = self.slot.lock().unwrap();
         let value = if slot.is_none() { control } else { None };
@@ -184,7 +211,7 @@ pub struct XHttpClient {
     h3_stream_receive_window: u32,
     h2_data_frame_budget: Option<usize>,
     shared_packet_up: bool,
-    packet_up_response_overlap: Option<PacketUpResponseOverlap>,
+    packet_up_policy: Option<PacketUpPolicy>,
     yamux_packet_up_send_retention: bool,
     http_version: crate::config::XHttpVersion,
     owner: Arc<DriverOwner>,
@@ -193,9 +220,13 @@ pub struct XHttpClient {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum PacketUpResponseOverlap {
+enum PacketUpPolicy {
     Shared,
-    #[cfg(all(target_vendor = "apple", feature = "outbound-vless", feature = "tun"))]
+    #[cfg(all(
+        any(target_vendor = "apple", windows),
+        feature = "outbound-vless",
+        feature = "tun"
+    ))]
     TunXudp,
 }
 
@@ -240,7 +271,7 @@ impl XHttpClient {
             h3_stream_receive_window: crate::limits::XHTTP_H3_STREAM_WINDOW as u32,
             h2_data_frame_budget: None,
             shared_packet_up: false,
-            packet_up_response_overlap: None,
+            packet_up_policy: None,
             yamux_packet_up_send_retention: false,
             http_version,
             owner: Arc::default(),
@@ -268,23 +299,31 @@ impl XHttpClient {
     /// Fixed by the VLESS factory before publication; geometry grants no UDP credit.
     #[cfg(any(feature = "invoke", test))]
     pub(crate) fn set_packet_up_response_overlap(&mut self, enabled: bool) {
-        self.packet_up_response_overlap = (enabled
+        self.packet_up_policy = (enabled
             && self.http_version == crate::config::XHttpVersion::Http3
             && self.mode == XHttpMode::PacketUp
             && matches!(
                 &self.request.options.data,
                 crate::config::xhttp::DataPlacement::Body
             ))
-        .then_some(PacketUpResponseOverlap::Shared);
+        .then_some(PacketUpPolicy::Shared);
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "outbound-vless", feature = "tun"))]
+    #[cfg(all(
+        any(target_vendor = "apple", windows),
+        feature = "outbound-vless",
+        feature = "tun"
+    ))]
     pub(crate) fn for_tun_xudp_packet_up(&self) -> Option<Self> {
+        #[cfg(windows)]
+        if self.request.options.post_interval_explicit {
+            return None;
+        }
         if self.http_version != crate::config::XHttpVersion::Http3
             || self.mode != XHttpMode::PacketUp
             || self.reuse.is_some()
             || self.shared_packet_up
-            || self.packet_up_response_overlap.is_some()
+            || self.packet_up_policy.is_some()
             || self.yamux_packet_up_send_retention
             || !matches!(
                 &self.request.options.data,
@@ -295,7 +334,7 @@ impl XHttpClient {
         }
         // Keep the original H3 pool, connection budget, and driver owner.
         Some(Self {
-            packet_up_response_overlap: Some(PacketUpResponseOverlap::TunXudp),
+            packet_up_policy: Some(PacketUpPolicy::TunXudp),
             ..self.clone()
         })
     }
@@ -336,6 +375,24 @@ impl XHttpClient {
                 &self.request.options.data,
                 crate::config::xhttp::DataPlacement::Body
             )
+    }
+
+    #[cfg(all(
+        windows,
+        feature = "windows-uwp",
+        feature = "inbound-http",
+        feature = "tun",
+        feature = "outbound-vless",
+        feature = "sing-mux"
+    ))]
+    pub(crate) fn permits_winrt_mux_origin(&self) -> bool {
+        self.http_version == crate::config::XHttpVersion::Http3
+            && self.reuse.is_none()
+            && matches!(
+                &self.request.options.data,
+                crate::config::xhttp::DataPlacement::Body
+            )
+            && self.is_http_reuse_owner_open()
     }
 
     /// A single response carries the nested mux's UDP associations and TCP streams.
@@ -383,9 +440,9 @@ impl XHttpClient {
 
     /// Opt-in only after the VLESS leg proves immutable physical/security scope.
     #[cfg(feature = "outbound-vless")]
-    pub(crate) fn enable_active_h2_reuse(&mut self) {
+    pub(crate) fn enable_active_h2_reuse(&mut self, leases: usize) {
         if self.http_version == crate::config::XHttpVersion::Http2 && self.reuse.is_none() {
-            self.pool = Arc::new(pool::Pool::active_h2());
+            self.pool = Arc::new(pool::Pool::active_h2(leases));
         }
     }
 
@@ -394,6 +451,142 @@ impl XHttpClient {
         self.http_version == crate::config::XHttpVersion::Http2
             && self.reuse.is_none()
             && self.pool.shares_active()
+    }
+
+    #[cfg(all(windows, feature = "outbound-vless"))]
+    pub(crate) fn permits_windows_active_h2(&self) -> bool {
+        self.http_version == crate::config::XHttpVersion::Http2 && self.reuse.is_none()
+    }
+
+    #[cfg(all(windows, feature = "outbound-vless"))]
+    pub(crate) fn is_stream_one(&self) -> bool {
+        self.mode == XHttpMode::StreamOne
+    }
+
+    #[cfg(all(
+        windows,
+        feature = "windows-uwp",
+        feature = "outbound-vless",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    pub(crate) fn is_packet_up(&self) -> bool {
+        self.mode == XHttpMode::PacketUp
+    }
+
+    #[cfg(any(
+        all(windows, feature = "outbound-vless"),
+        all(feature = "outbound-vless", feature = "inbound-http", feature = "tun")
+    ))]
+    async fn run_scoped<T>(
+        &self,
+        deadline: tokio::time::Instant,
+        scope: Option<&tokio_util::sync::CancellationToken>,
+        operation: impl Future<Output = io::Result<T>>,
+    ) -> io::Result<T> {
+        let cancel = async {
+            match scope {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! { biased;
+            () = cancel => Err(connection_closed()),
+            () = self.owner.cancellation.cancelled() => Err(connection_closed()),
+            result = tokio::time::timeout_at(deadline, operation) => {
+                result.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+            }
+        }
+    }
+
+    #[cfg(any(
+        all(windows, feature = "outbound-vless"),
+        all(feature = "outbound-vless", feature = "inbound-http", feature = "tun")
+    ))]
+    async fn cancel_on_scope<T>(
+        scope: Option<&tokio_util::sync::CancellationToken>,
+        operation: impl Future<Output = io::Result<T>>,
+    ) -> io::Result<T> {
+        match scope {
+            Some(token) => tokio::select! { biased;
+                () = token.cancelled() => Err(connection_closed()),
+                result = operation => result,
+            },
+            None => operation.await,
+        }
+    }
+
+    #[cfg(all(windows, feature = "outbound-vless"))]
+    async fn acquire_windows_h2(
+        &self,
+        scope: &tokio_util::sync::CancellationToken,
+        prove: impl Fn() -> io::Result<()>,
+        connect: impl Future<Output = io::Result<BoxStream>>,
+    ) -> io::Result<(SendRequest, ConnectionLease)> {
+        debug_assert!(self.permits_windows_active_h2() && self.uses_active_h2_reuse());
+        prove()?;
+        let acquired = self
+            .pool
+            .acquire(pool::Policy::Multiplexed, || async {
+                prove()?;
+                let stream = connect.await?;
+                let result = h2_driver::connect(
+                    stream,
+                    self.send_buffer_size,
+                    0,
+                    &self.owner,
+                    true,
+                    Some(scope.child_token()),
+                    None,
+                )
+                .await?;
+                // A dial started under an older binding must not populate this pool.
+                prove()?;
+                Ok(result)
+            })
+            .await?;
+        prove()?;
+        Ok(acquired)
+    }
+
+    #[cfg(all(windows, feature = "outbound-vless"))]
+    pub(crate) async fn open_windows_active_h2(
+        &self,
+        deadline: tokio::time::Instant,
+        scope: &tokio_util::sync::CancellationToken,
+        prove: impl Fn() -> io::Result<()>,
+        connect: impl Future<Output = io::Result<BoxStream>>,
+    ) -> io::Result<BoxStream> {
+        self.run_scoped(deadline, Some(scope), async {
+            let (sender, lease) = self.acquire_windows_h2(scope, &prove, connect).await?;
+            let stream = self
+                .connect_http(sender, lease, packet_up::DEFAULT_OVERLAP)
+                .await?;
+            prove()?;
+            Ok(stream)
+        })
+        .await
+    }
+
+    #[cfg(all(windows, feature = "outbound-vless"))]
+    pub(crate) async fn open_windows_split_h2(
+        &self,
+        deadline: tokio::time::Instant,
+        download: &Self,
+        scope: &tokio_util::sync::CancellationToken,
+        prove: impl Fn() -> io::Result<()>,
+        upload_io: impl Future<Output = io::Result<BoxStream>>,
+        download_io: impl Future<Output = io::Result<BoxStream>>,
+    ) -> io::Result<BoxStream> {
+        let open = self.open_split_transports(
+            deadline,
+            download,
+            self.acquire_windows_h2(scope, &prove, upload_io),
+            download.acquire_windows_h2(scope, &prove, download_io),
+        );
+        let stream = Self::cancel_on_scope(Some(scope), open).await?;
+        prove()?;
+        Ok(stream)
     }
 
     /// A context requesting a fresh physical socket keeps the original owner
@@ -447,7 +640,7 @@ impl XHttpClient {
             ));
         }
         let (sender, connection) = self.handshake(stream).await?;
-        self.connect_http(sender, connection.into(), packet_up::DEFAULT_OVERLAP_DELAY)
+        self.connect_http(sender, connection.into(), packet_up::DEFAULT_OVERLAP)
             .await
     }
 
@@ -455,7 +648,7 @@ impl XHttpClient {
         &self,
         sender: SendRequest,
         connection: ConnectionLease,
-        default_packet_up_delay: Duration,
+        packet_up_overlap: packet_up::Overlap,
     ) -> io::Result<BoxStream> {
         match self.mode {
             XHttpMode::StreamOne => self.connect_stream_one(sender, connection).await,
@@ -476,7 +669,7 @@ impl XHttpClient {
                     self,
                     download_sender,
                     ConnectionGuards::single(connection),
-                    default_packet_up_delay,
+                    packet_up_overlap,
                 )
                 .await
             }
@@ -519,68 +712,89 @@ impl XHttpClient {
         .await
     }
 
-    #[cfg(all(
-        target_vendor = "apple",
-        feature = "outbound-vless",
-        feature = "inbound-http",
-        feature = "tun"
-    ))]
+    #[cfg(all(feature = "outbound-vless", feature = "inbound-http", feature = "tun"))]
     pub(crate) async fn open_exclusive_bound_h3(
         &self,
         deadline: tokio::time::Instant,
+        route: Option<&tokio_util::sync::CancellationToken>,
         transport: impl Future<Output = io::Result<TransportIo>>,
     ) -> io::Result<BoxStream> {
-        let operation = async {
+        self.run_scoped(deadline, route, async {
             if !self.permits_bound_h3_http_reuse() {
                 return Err(request::invalid_request());
             }
-            let (sender, lease) = self.acquire_exclusive_h3(transport).await?;
-            self.connect_http(sender, lease, packet_up::DEFAULT_OVERLAP_DELAY)
+            let (sender, lease) = self.acquire_exclusive_h3(route, transport).await?;
+            self.connect_http(sender, lease, packet_up::DEFAULT_OVERLAP)
                 .await
-        };
-        tokio::select! { biased;
-            () = self.owner.cancellation.cancelled() => Err(connection_closed()),
-            result = tokio::time::timeout_at(deadline, operation) => result.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?,
-        }
+        })
+        .await
     }
 
-    #[cfg(all(
-        target_vendor = "apple",
-        feature = "outbound-vless",
-        feature = "inbound-http",
-        feature = "tun"
-    ))]
+    #[cfg(all(feature = "outbound-vless", feature = "inbound-http", feature = "tun"))]
     pub(crate) async fn open_exclusive_bound_h3_with_download(
         &self,
         deadline: tokio::time::Instant,
         download_client: &Self,
+        route: Option<&tokio_util::sync::CancellationToken>,
         upload: impl Future<Output = io::Result<TransportIo>>,
         download: impl Future<Output = io::Result<TransportIo>>,
     ) -> io::Result<BoxStream> {
         if !self.permits_bound_h3_http_reuse() || !download_client.permits_bound_h3_http_reuse() {
             return Err(request::invalid_request());
         }
-        self.open_split_transports(
-            deadline,
-            download_client,
-            self.acquire_exclusive_h3(upload),
-            download_client.acquire_exclusive_h3(download),
+        Self::cancel_on_scope(
+            route,
+            self.open_split_transports(
+                deadline,
+                download_client,
+                self.acquire_exclusive_h3(route, upload),
+                download_client.acquire_exclusive_h3(route, download),
+            ),
         )
         .await
     }
 
-    #[cfg(all(
-        target_vendor = "apple",
-        feature = "outbound-vless",
-        feature = "inbound-http",
-        feature = "tun"
-    ))]
+    #[cfg(all(feature = "outbound-vless", feature = "inbound-http", feature = "tun"))]
     async fn acquire_exclusive_h3(
         &self,
+        route: Option<&tokio_util::sync::CancellationToken>,
         transport: impl Future<Output = io::Result<TransportIo>>,
     ) -> io::Result<(SendRequest, ConnectionLease)> {
         // The ordinary H3 pool cannot prove which interface bound a candidate.
-        let (sender, driver) = self.handshake_transport(transport.await?).await?;
+        #[cfg(all(windows, feature = "windows-uwp"))]
+        let (sender, driver) = {
+            let TransportIo::Quic(raw) = transport.await? else {
+                return Err(request::invalid_request());
+            };
+            let packet_up = self.mode == XHttpMode::PacketUp
+                && !self.request.options.post_interval_explicit
+                && matches!(
+                    &self.request.options.data,
+                    crate::config::xhttp::DataPlacement::Body
+                );
+            let mut send_window = self.h3_initial_send_window();
+            if packet_up {
+                let body = self
+                    .request
+                    .options
+                    .post_bytes
+                    .max
+                    .min(crate::limits::XHTTP_H3_BOUND_HTTP_BATCH_BYTES);
+                // Let Quinn accept one bounded POST and its request headers
+                // before it needs an ACK to return local send credit.
+                send_window = send_window.max(body as u64 + u64::from(MAX_H2_HEADER_LIST_SIZE));
+            }
+            let (mut sender, driver) = self.handshake_h3(*raw, send_window, route.cloned()).await?;
+            if let SendRequest::H3(h3) = &mut sender {
+                h3.bound_http_packet_up = packet_up;
+            }
+            (sender, driver)
+        };
+        #[cfg(not(all(windows, feature = "windows-uwp")))]
+        let (sender, driver) = {
+            let _ = route;
+            self.handshake_transport(transport.await?).await?
+        };
         Ok((sender, driver.into()))
     }
 
@@ -630,12 +844,21 @@ impl XHttpClient {
                     )
                     .await;
             }
-            let delay = packet_up::DEFAULT_OVERLAP_DELAY;
+            let overlap = packet_up::DEFAULT_OVERLAP;
             #[cfg(all(
                 any(target_os = "linux", target_vendor = "apple"),
                 feature = "sing-mux"
             ))]
-            let delay = capture.map_or(delay, |capture| capture.packet_up_delay(control.is_some()));
+            let overlap = capture.map_or(overlap, |capture| {
+                packet_up::Overlap::shared(capture.packet_up_delay(control.is_some()))
+            });
+            #[cfg(all(windows, feature = "outbound-vless", feature = "sing-mux"))]
+            let overlap = capture.map_or(overlap, |capture| {
+                capture.winrt_packet_up_overlap(
+                    control.as_ref(),
+                    self.request.options.post_interval_explicit,
+                )
+            });
             #[cfg(all(
                 target_vendor = "apple",
                 feature = "inbound-http",
@@ -650,7 +873,7 @@ impl XHttpClient {
                     .map(|bound| (capture, Arc::downgrade(bound))),
                 _ => None,
             };
-            let connected = self.connect_http(sender, driver, delay).await?;
+            let connected = self.connect_http(sender, driver, overlap).await?;
             #[cfg(all(
                 target_vendor = "apple",
                 feature = "inbound-http",
@@ -666,9 +889,9 @@ impl XHttpClient {
             }
             Ok(connected)
         };
-        tokio::select! {biased;
+        tokio::select! { biased;
             () = self.owner.cancellation.cancelled() => Err(connection_closed()),
-            result = tokio::time::timeout_at(deadline, operation) => result.map_err(|_|io::Error::from(io::ErrorKind::TimedOut))?,
+            result = tokio::time::timeout_at(deadline, operation) => result.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?,
         }
     }
 
@@ -822,7 +1045,7 @@ impl XHttpClient {
                     download_client,
                     download_sender,
                     connections,
-                    packet_up::DEFAULT_OVERLAP_DELAY,
+                    packet_up::DEFAULT_OVERLAP,
                 )
                 .await
             }
@@ -850,12 +1073,7 @@ impl XHttpClient {
 
     /// The normal opener must dial through the plan's frozen TCP binding for
     /// every physical connection it needs. A pool could supply another socket.
-    #[cfg(all(
-        target_vendor = "apple",
-        feature = "outbound-vless",
-        feature = "inbound-http",
-        feature = "tun"
-    ))]
+    #[cfg(all(feature = "outbound-vless", feature = "inbound-http", feature = "tun"))]
     pub(crate) fn permits_bound_tcp_http_reuse(&self) -> bool {
         matches!(
             self.http_version,
@@ -865,18 +1083,13 @@ impl XHttpClient {
             && self.is_http_reuse_owner_open()
     }
 
-    #[cfg(all(
-        target_vendor = "apple",
-        feature = "outbound-vless",
-        feature = "inbound-http",
-        feature = "tun"
-    ))]
+    #[cfg(all(feature = "outbound-vless", feature = "inbound-http", feature = "tun"))]
     pub(crate) fn permits_bound_h3_http_reuse(&self) -> bool {
         self.http_version == crate::config::XHttpVersion::Http3
-            && self.mode == XHttpMode::PacketUp
+            && (cfg!(windows) || self.mode == XHttpMode::PacketUp)
             && self.reuse.is_none()
             && !self.shared_packet_up
-            && self.packet_up_response_overlap.is_none()
+            && self.packet_up_policy.is_none()
             && !self.yamux_packet_up_send_retention
             && matches!(
                 &self.request.options.data,
@@ -896,10 +1109,7 @@ impl XHttpClient {
             && self.mode == XHttpMode::PacketUp
             && self.reuse.is_none()
             && !self.shared_packet_up
-            && matches!(
-                self.packet_up_response_overlap,
-                Some(PacketUpResponseOverlap::Shared)
-            )
+            && matches!(self.packet_up_policy, Some(PacketUpPolicy::Shared))
             && !self.yamux_packet_up_send_retention
             && matches!(
                 &self.request.options.data,
@@ -923,18 +1133,50 @@ impl XHttpClient {
                 result = async {
                     match transport {
                         TransportIo::Stream(stream) if self.http_version != crate::config::XHttpVersion::Http3 => self.handshake_active(stream).await,
-                        TransportIo::Quic(transport) if self.http_version == crate::config::XHttpVersion::Http3 => h3_driver::connect(*transport, self.reuse.as_ref().map_or(0, |r| r.keep_alive_seconds),
-                            self.h3_initial_send_window(),
-                            #[cfg(target_os = "android")]
-                            self.h3_stream_receive_window,
-                            #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
-                            self.udp_budget_qualified(),
-                            &self.owner).await,
+                        TransportIo::Quic(transport) if self.http_version == crate::config::XHttpVersion::Http3 => self.handshake_h3(*transport, self.h3_initial_send_window(),
+                            #[cfg(all(windows, feature = "windows-uwp", feature = "outbound-vless", feature = "inbound-http", feature = "tun"))]
+                            None).await,
                         _ => Err(request::invalid_request()),
                     }
                 } => result,
             }
         })
+    }
+
+    async fn handshake_h3(
+        &self,
+        transport: QuicTransport,
+        initial_send_window: u64,
+        #[cfg(all(
+            windows,
+            feature = "windows-uwp",
+            feature = "outbound-vless",
+            feature = "inbound-http",
+            feature = "tun"
+        ))]
+        route: Option<tokio_util::sync::CancellationToken>,
+    ) -> io::Result<(SendRequest, Arc<ConnectionGuard>)> {
+        h3_driver::connect(
+            transport,
+            self.reuse.as_ref().map_or(0, |r| r.keep_alive_seconds),
+            initial_send_window,
+            #[cfg(target_os = "android")]
+            self.h3_stream_receive_window,
+            #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
+            self.udp_budget_qualified(),
+            #[cfg(windows)]
+            self.reuse.is_none(),
+            #[cfg(all(
+                windows,
+                feature = "windows-uwp",
+                feature = "outbound-vless",
+                feature = "inbound-http",
+                feature = "tun"
+            ))]
+            route,
+            &self.owner,
+        )
+        .await
     }
 
     async fn handshake_active(
@@ -958,6 +1200,7 @@ impl XHttpClient {
                 .map_or(0, |options| options.keep_alive_seconds),
             &self.owner,
             private_active_h2,
+            None,
             self.h2_data_frame_budget,
         )
         .await
@@ -1001,12 +1244,36 @@ impl XHttpClient {
         &self,
         sender: SendRequest,
         session: Arc<str>,
-        default_delay: Duration,
+        shared_overlap: packet_up::Overlap,
     ) -> io::Result<packet_up::Writer> {
-        let overlap = self.packet_up_response_overlap.or(self
-            .shared_packet_up
-            .then_some(PacketUpResponseOverlap::Shared));
-        if let Some(overlap) = overlap
+        #[cfg(all(
+            windows,
+            feature = "windows-uwp",
+            feature = "outbound-vless",
+            feature = "inbound-http",
+            feature = "tun"
+        ))]
+        if matches!(&sender, SendRequest::H3(h3) if h3.bound_http_packet_up) {
+            // The route-bound origin may send its next body after QUIC releases
+            // the existing allocation. Flush still waits for both ordered statuses.
+            return packet_up::Writer::new_overlapping(
+                sender,
+                self.request.clone(),
+                session,
+                self.upload_chunk_size,
+                &self.owner,
+                packet_up::Overlap {
+                    // A 64 KiB application write and its record framing can share a POST.
+                    batch_limit: crate::limits::XHTTP_H3_BOUND_HTTP_BATCH_BYTES,
+                    prefill_response_slots: Some(2),
+                    ..packet_up::DEFAULT_OVERLAP
+                },
+            );
+        }
+        let policy = self
+            .packet_up_policy
+            .or(self.shared_packet_up.then_some(PacketUpPolicy::Shared));
+        if let Some(policy) = policy
             && self.mode == XHttpMode::PacketUp
             && matches!(&sender, SendRequest::H3(_))
             && matches!(
@@ -1014,14 +1281,27 @@ impl XHttpClient {
                 crate::config::xhttp::DataPlacement::Body
             )
         {
-            let overlap = match overlap {
-                PacketUpResponseOverlap::Shared => packet_up::Overlap::shared(default_delay),
+            let overlap = match policy {
+                PacketUpPolicy::Shared => shared_overlap,
+                #[cfg(all(windows, feature = "outbound-vless", feature = "tun"))]
+                PacketUpPolicy::TunXudp => {
+                    return packet_up::Writer::new(
+                        sender,
+                        self.request.clone(),
+                        session,
+                        self.upload_chunk_size,
+                        &self.owner,
+                    )
+                    .map(packet_up::Writer::coalesce_after_backpressure);
+                }
                 #[cfg(all(target_vendor = "apple", feature = "outbound-vless", feature = "tun"))]
-                PacketUpResponseOverlap::TunXudp => packet_up::Overlap {
+                PacketUpPolicy::TunXudp => packet_up::Overlap {
                     default_delay: Duration::from_millis(
                         self.request.options.post_interval_ms.min as u64,
                     ),
                     batch_limit: crate::limits::XHTTP_H3_SERIAL_PACKET_BATCH_BYTES,
+                    early_post_bytes: None,
+                    prefill_response_slots: None,
                 },
             };
             packet_up::Writer::new_overlapping(
@@ -1049,7 +1329,7 @@ impl XHttpClient {
         download_client: &XHttpClient,
         download_sender: SendRequest,
         connections: ConnectionGuards,
-        default_delay: Duration,
+        shared_overlap: packet_up::Overlap,
     ) -> io::Result<BoxStream> {
         let session_id: Arc<str> = Arc::from(self.request.options.session_id.generate());
         let mut download_sender = download_sender;
@@ -1058,7 +1338,7 @@ impl XHttpClient {
         let (response, _) = download_sender.send_request(request, true).await?;
 
         Ok(Box::new(XHttpStream::new(PacketUp {
-            upload: self.packet_up_writer(upload_sender, session_id, default_delay)?,
+            upload: self.packet_up_writer(upload_sender, session_id, shared_overlap)?,
             download: Downlink::pending(response, "packet-up download", false),
             closed: false,
             _connections: connections,
@@ -1910,6 +2190,200 @@ mod tests {
                 responses.push(response);
             }
         })
+    }
+
+    #[cfg(all(windows, feature = "outbound-vless"))]
+    #[tokio::test]
+    async fn winrt_unified_reuse_opens_each_h2_mode_and_split_leg() {
+        use tokio::io::AsyncReadExt;
+        for (mode, split) in [
+            (XHttpMode::StreamOne, false),
+            (XHttpMode::StreamUp, false),
+            (XHttpMode::PacketUp, false),
+            (XHttpMode::PacketUp, true),
+            (XHttpMode::StreamUp, true),
+        ] {
+            let mut client = XHttpClient::new(XHttpConfig::new("up.example", "/x", mode).unwrap());
+            let mut down = XHttpClient::new(XHttpConfig::new("down.example", "/x", mode).unwrap());
+            client.enable_active_h2_reuse(4);
+            down.enable_active_h2_reuse(4);
+            let scope = tokio_util::sync::CancellationToken::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let mut peers = Vec::new();
+            let mut new_io = || {
+                let (io, peer) = tokio::io::duplex(65536);
+                peers.push(open_response_peer(peer, mode));
+                std::future::ready(Ok(Box::new(io) as BoxStream))
+            };
+            let mut first = if split {
+                client
+                    .open_windows_split_h2(deadline, &down, &scope, || Ok(()), new_io(), new_io())
+                    .await
+                    .unwrap()
+            } else {
+                client
+                    .open_windows_active_h2(deadline, &scope, || Ok(()), new_io())
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(first.read_u8().await.unwrap(), b'r');
+            let no_dial = || async { panic!("live H2 leg unexpectedly dialed again") };
+            let mut next = if split {
+                client
+                    .open_windows_split_h2(deadline, &down, &scope, || Ok(()), no_dial(), no_dial())
+                    .await
+                    .unwrap()
+            } else {
+                client
+                    .open_windows_active_h2(deadline, &scope, || Ok(()), no_dial())
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(next.read_u8().await.unwrap(), b'r');
+            scope.cancel();
+            drop((next, first));
+            client.stop().await;
+            down.stop().await;
+            for peer in peers {
+                tokio::time::timeout_at(deadline, peer)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+        }
+    }
+
+    #[cfg(all(windows, feature = "outbound-vless"))]
+    #[tokio::test]
+    async fn windows_stream_one_shares_only_live_h2_carriers() {
+        use std::future::ready;
+        use tokio_util::sync::CancellationToken;
+
+        let mut client =
+            XHttpClient::new(XHttpConfig::new("example.com", "/x", XHttpMode::StreamOne).unwrap());
+        let mut sibling_client = client.clone();
+        client.enable_active_h2_reuse(crate::limits::WINRT_H2_LEASES);
+        sibling_client.enable_active_h2_reuse(crate::limits::WINRT_H2_LEASES);
+        let route = CancellationToken::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let (first_io, first_peer) = tokio::io::duplex(64 * 1024);
+        let first_peer = open_response_peer(first_peer, XHttpMode::StreamOne);
+        let mut first = client
+            .open_windows_active_h2(
+                deadline,
+                &route,
+                || Ok(()),
+                ready(Ok(Box::new(first_io) as BoxStream)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.read_u8().await.unwrap(), b'r');
+        let mut multiplexed = Vec::new();
+        for _ in 1..12 {
+            let mut stream = client
+                .open_windows_active_h2(deadline, &route, || Ok(()), async {
+                    panic!("an available logical lease opened a physical carrier")
+                })
+                .await
+                .unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), b'r');
+            multiplexed.push(stream);
+        }
+        let (overflow_io, overflow_peer) = tokio::io::duplex(64 * 1024);
+        let overflow_peer = open_response_peer(overflow_peer, XHttpMode::StreamOne);
+        let mut opened = false;
+        let mut overflow = client
+            .open_windows_active_h2(deadline, &route, || Ok(()), async {
+                opened = true;
+                Ok(Box::new(overflow_io) as BoxStream)
+            })
+            .await
+            .unwrap();
+        assert!(opened, "a thirteenth stream must open another carrier");
+        assert_eq!(overflow.read_u8().await.unwrap(), b'r');
+        drop(overflow);
+        tokio::time::timeout_at(deadline, overflow_peer)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (sibling_io, sibling_peer) = tokio::io::duplex(64 * 1024);
+        let sibling_peer = open_response_peer(sibling_peer, XHttpMode::StreamOne);
+        let mut sibling = sibling_client
+            .open_windows_active_h2(
+                deadline,
+                &route,
+                || Ok(()),
+                ready(Ok(Box::new(sibling_io) as BoxStream)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sibling.read_u8().await.unwrap(), b'r');
+
+        drop(first);
+        drop(multiplexed);
+        tokio::time::timeout_at(deadline, first_peer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!route.is_cancelled());
+        assert_eq!(sibling.read_u8().await.unwrap(), b'e');
+
+        route.cancel();
+        tokio::time::timeout_at(deadline, sibling_peer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            client
+                .open_windows_active_h2(deadline, &route, || Ok(()), async {
+                    panic!("retired route attempted a physical dial")
+                })
+                .await
+                .is_err()
+        );
+        client.stop().await;
+    }
+
+    #[cfg(all(windows, feature = "outbound-vless"))]
+    #[tokio::test]
+    async fn windows_stream_one_does_not_publish_a_dial_that_lost_its_proof() {
+        use std::sync::atomic::AtomicBool;
+
+        let mut client =
+            XHttpClient::new(XHttpConfig::new("example.com", "/x", XHttpMode::StreamOne).unwrap());
+        client.enable_active_h2_reuse(crate::limits::WINRT_H2_LEASES);
+        let route = tokio_util::sync::CancellationToken::new();
+        let current = AtomicBool::new(true);
+        let (client_io, peer_io) = tokio::io::duplex(64 * 1024);
+        let peer = tokio::spawn(async move {
+            if let Ok(mut connection) = h2::server::handshake(peer_io).await {
+                assert!(!matches!(connection.accept().await, Some(Ok(_))));
+            }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let result = client
+            .open_windows_active_h2(
+                deadline,
+                &route,
+                || {
+                    current
+                        .load(Ordering::SeqCst)
+                        .then_some(())
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::Interrupted))
+                },
+                async {
+                    current.store(false, Ordering::SeqCst);
+                    Ok(Box::new(client_io) as BoxStream)
+                },
+            )
+            .await;
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+        tokio::time::timeout_at(deadline, peer)
+            .await
+            .unwrap()
+            .unwrap();
+        client.stop().await;
     }
 
     async fn assert_full_shutdown(mode: XHttpMode, independent_download: bool) {

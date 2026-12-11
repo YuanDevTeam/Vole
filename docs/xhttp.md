@@ -11,6 +11,8 @@ H1/H2 可使用明文、标准 TLS 1.3、REALITY（经典默认、显式混合�
 
 `xhttp-opts.mode` 接受 `auto`（省略或空串默认）、`packet-up`、`stream-up`、`stream-one`。auto 在 REALITY 无下载配置时选择 stream-one，有下载配置时选择 stream-up，其余选择 packet-up。stream-one 是一条双工 POST，不允许 `download-settings`；其余模式以同一会话 ID 关联上传与下载。`path` 省略或空串默认 `/`，`host` 显式非空优先，否则使用该腿 servername/server；IPv6 authority 使用方括号。主腿与下载腿的 host 均禁止 userinfo（`@`）。
 
+Windows 的 TUN 直接选中 VLESS XHTTP/H2 `stream-one` 时，上行 TCP 中继缓冲最高为 16 KiB，并受 XHTTP 上传块上限约束。此路径要求未配置 sing-mux 或 `dialer-proxy`，且 VLESS Encryption 关闭。下行 TCP 中继缓冲为 4 KiB。
+
 ## 请求字段
 
 区间字段接受字符串 `"N"` 或 `"N-M"`；`uplink-chunk-size`、`sc-max-each-post-bytes`、`sc-min-posts-interval-ms` 还接受 YAML 整数，使用相同的范围与配套校验。空串或纯空白使用字段默认，字符串中的数字及区间两端允许外围空白和正号。其他区间字段不接受数字类型；所有字段均拒绝 null、浮点数、布尔值、负数、倒置区间或溢出。每次采样保持在闭区间内。
@@ -52,13 +54,21 @@ Android 上，VLESS UDP 关联独占外层 H2 连接时，每条物理连接为�
 Android 上，缺省配置为每条 VLESS UDP 关联分配独立的外层 H3 连接。关联内的目的地址继续共用该连接，独立下载腿按同一规则分配。每条关联的长响应流可使用该连接已有的 128 KiB 总接收信用。常规共享载体每流仍为 64 KiB。业务 TCP 仍共享活动载体，显式 `reuse-settings` 决定相应腿的复用方式。
 允许 UDP 的 sing-mux 将多条业务流放入同一条 H3 响应流。Android 在该接收腿使用合计 512 KiB 的 QUIC 接收额度，所有内层业务流共用。独立下载腿优先承担接收，显式 `reuse-settings` 使用配置对应的常规载体策略。
 
-packet-up 在发送间隔内聚合小块写入，而不是把每个 write 变成一个 POST。最多保留一个批次，包括 HTTP 正在发送的正文；H1 与普通 H3 单响应路径每批最多 48 KiB，H2 每批最多 64 KiB，下述共享 H3 双响应路径每批最多 128 KiB，均与本连接采样的 POST 上限取较小值。普通路径在 POST 在途时向写入方施加背压，不另外积累下一批；头部 payload 仍按请求预算拆分。write 完成只表示数据已进入有界缓冲，flush 等待对应 POST 确认；计时器无需调用方再次读写即可发送。shutdown 立即尝试 flush 未发送批次，卡住的 POST 仍受一秒上限控制。计时器/上传任务归节点所有，Stop 同步等待。
+packet-up 在发送间隔内聚合小块写入，而不是把每个 write 变成一个 POST。最多保留一个批次，包括 HTTP 正在发送的正文；H1 与普通 H3 单响应路径每批最多 48 KiB，H2 每批最多 64 KiB，下述共享 H3 多响应路径每批最多 128 KiB，均与本连接采样的 POST 上限取较小值。普通路径在 POST 在途时向写入方施加背压，不另外积累下一批；头部 payload 仍按请求预算拆分。write 完成只表示数据已进入有界缓冲，flush 等待对应 POST 确认；计时器无需调用方再次读写即可发送。shutdown 立即尝试 flush 未发送批次，卡住的 POST 仍受一秒上限控制。计时器/上传任务归节点所有，Stop 同步等待。
 
 批次缓冲按需扩容，分配容量也受该批次上限约束，避免不规则帧尺寸使倍增扩容超过预算；writer 不预分配完整批次。普通路径在 POST 确认后复用已独占的正文 backing；HTTP 尚持有引用时释放本地引用，不为回收再复制正文。每个 writer 至多保留这一批缓冲，逻辑连接关闭时释放。H3 的批次 backing 上限不等于进程 RSS 增量；HTTP/QUIC 编码及发送窗口可能同时持有其它有界数据。
 
-h2mux 接收信用为每流 128 KiB、每连接 1 MiB，帧上限 16 KiB。共享 H3 PacketUp 载体的连接信用为 1.5 MiB。连接信用由多个流共享，按实际消耗归还。业务 HTTP/2 和普通 gRPC 使用各自的窗口。
+节点创建时，实际载体声明写入是否可以自行推进，以及上传是否为 Packet-up 或单腿 H3 Packet-up Body。sing-mux 按该能力和自身的协议、padding 与流量设置选择自主写入、合并 flush 和独立 UDP 通道。VLESS 的 XUDP 与 packetaddr 写入使用同一份载体能力。加密写入器保留自己的最终 flush。
 
-无 Encryption、无显式下载、无 padding 且 `only-tcp: false` 的 VLESS h2mux／yamux，H3 PacketUp 的 body/auto 上传可持有两个有序响应槽。仅使用一个最多 128 KiB 的正文工作区，真实发送 FIN 和最后正文引用释放后才复用。两个槽满时暂停，按顺序收到 200 及读完最多 16 KiB 的响应体后确认连续前缀。错误取消未完成的上传，Stop 等待所有者退出。
+h2mux 接收信用为每流 128 KiB、每连接 1 MiB，帧上限 16 KiB。共享 H3 PacketUp 载体的连接信用为 1.5 MiB。Windows TUN 的单连接 h2mux 满足下述专项调参条件后，该连接使用 3 MiB 总接收信用，每流初始接收信用为 192 KiB，本地 H2 发送缓冲每流最多 64 KiB。12 条流各占满接收额度时，连接还可向其他流交付 768 KiB。其他 h2mux 载体的每流发送缓冲为 16 KiB。连接信用由多个流共享，按实际消耗归还。业务 HTTP/2 和普通 gRPC 使用各自的窗口。满足同一专项条件的 Windows TUN UDP 流按需直接读入逐包地址解析缓冲，每次最多读取一个 16 KiB H2 DATA 帧。短读立即交付，跨次接收保留未完成记录。
+
+Windows UWP TUN 可从已建立的 sing-mux 连接取得同源业务复用资格。单腿 H3 Body 使用固定标准 TLS 身份和隐式连接池时，驱动记录实际 IPv4 对端及接口代际；底层本身支持 WinRT 绑定同源复用的普通 TCP／流式载体在建链时绑定其路由与安全身份代际。每次复用按池的流数和连接数策略选取载体，并核对当前内层路由证明与协议本身的准入。h2mux 核对 H2 流额度，smux 核对流标识与仍在工作的写端，yamux 核对可用流配额与驱动。两者的建流命令队列满时，已选连接在原握手截止时间内等候空位。路由撤销或载体关闭时收回资格。H2 接收信用、Packet-up 应答重叠和 UDP 发送额度沿用各自的传输条件。
+
+h2mux 的专项参数另要求 `max-connections: 1`、无 padding、Brutal、MPTCP 或链式上游，且 `only-tcp: false`（覆盖单腿 H3 Packet-up Body 与 VLESS 普通 TCP 绑定载体）。使用默认聚合间隔时，写入一批的首字节和达到提前提交阈值时分别通知 POST 发送任务，部分批次由计时器提交。符合原站复用条件的其他连接数配置使用原有流控和批次参数。
+
+无 Encryption、无显式下载、无 padding 且 `only-tcp: false` 的 VLESS h2mux／yamux，H3 PacketUp 的 body/auto 上传可持有两个有序响应槽。仅使用一个最多 128 KiB 的正文工作区，真实发送 FIN 和最后正文引用释放后才复用。满足上述专项条件的 Windows h2mux 使用默认聚合间隔时可持有三个有序响应槽，并可在等待应答时填充已归还的同一个工作区。槽满时暂停提交新 POST，乱序到达的响应也占一个槽，直到前面的响应完成。按顺序收到 200 及读完最多 16 KiB 的响应体后确认连续前缀。错误取消未完成的上传，Stop 等待所有者退出。
+
+Windows TUN 的直连 VLESS XUDP 使用单腿 H3 Packet-up Body、默认发送间隔和隐式复用时，串行写入在等上次 POST 应答期间遇到背压，下一批从重新接收的首字节起计时 10 ms。48 KiB 满批和 shutdown 可立即提交。空闲期间没有写入受阻时，沿用上次 POST 开始时间。flush 仍须收到真实应答。
 
 macOS、iOS、tvOS 的 TUN XUDP 通过直连 VLESS 节点的 H3 PacketUp body/auto 上传时，也可使用两个有序响应槽。此路径要求无 VLESS Encryption、sing-mux、独立下载腿或显式复用设置，沿用单个最多 48 KiB 的正文工作区和 10 ms 默认聚合间隔。显式间隔照常生效，原物理载体池和 QUIC 发送预算保持。
 
@@ -80,6 +90,7 @@ H1 请求命令队列以指针槽持有完整请求，避免底层分块队列�
 省略或留空间隔时，普通路径的部分批次使用 10 ms 聚合，上述共享 H3 双响应路径使用 2 ms。
 Linux 或 Apple TUN 建立的 H2Mux 会话取得实际 VLESS H3 PacketUp Body 载体的 capture 且未启用 Brutal 时，
 部分批次使用 1 ms。该载体资格要求无独立下载腿、VLESS Encryption、padding 和 only-tcp。
+Windows TUN 的单连接 h2mux 在实际 H3 请求通道核验通过后，默认最多等 1 ms 聚合上传。累积到 64 KiB 或达到更小的配置容量时即可提交。如果发送任务尚未被调度，当前批次仍可继续填到原有的 128 KiB 上限。显式配置的间隔按原值执行。
 达到对应批次上限后立即提交，正文仍只使用一个有界工作区。
 显式配置的间隔与范围保持原值，满批仍遵守该间隔。
 未满批次及显式间隔以 POST 发起时间计时，前次交换和空闲时间计入间隔。
@@ -105,10 +116,18 @@ Linux 或 Apple TUN 建立的 H2Mux 会话取得实际 VLESS H3 PacketUp Body �
 ## HTTP transport 复用
 
 `reuse-settings` 缺省时，H1 和通用 H2 transport 构造保持独立物理连接；H3 只共享活动物理连接，每条最多承载 4 个活动逻辑租约。
-仅 VLESS packet-up 且存在显式 download-settings、上传和下载均为 H2 与静态普通 TLS、JLS 或 REALITY 时，可按每腿的字面 IP、固定直接上游和固定物理出口证明共享活动连接，每条最多 4 个逻辑租约。上传与显式下载腿各有独立池，不跨节点或资源代复用；单腿、stream-one/stream-up、明文和其它版本组合保持原路径。
+VLESS packet-up 存在显式 download-settings、上传和下载均为 H2 与静态普通 TLS、JLS 或 REALITY 时，可按每腿的字面 IP、固定直接上游和固定物理出口证明共享活动连接。上传与显式下载腿各有独立池。
+
+Windows WinRT VPN 的 VLESS XHTTP/H2 使用明文 H2 或固定的 TLS、REALITY、JLS 身份时，如果配置采用隐式复用且实际物理路由可验证，则默认共享节点内的活动 H2 连接。明文 H2 在配置的对端直接发送 H2 连接前言。三种请求模式均按各自的线格式开启新逻辑会话。独立下载使用各自的 H2 池，上下行须属于同一接口代际并核对各自的对端。Session Host 在建链及租用前后检查路由，路由失效时取消驱动。每条逻辑流仍发送独立的 VLESS 目标头。H1/H2 同源业务连接的准入与退役见[业务上游复用](http-processing.md#业务上游复用)。
+
+WinRT TUN 直接选中标准 TLS、隐式复用的 H3 叶节点时，三种 H3 Body 模式都支持同一下游的同源业务连接复用。Stream-one 在一条专属 QUIC 连接的同一条 POST 流上双向传输，按固定路由代际退役。Stream-up 的上传 POST 和下载 GET 共享会话标识。单腿配置在同一条专属 H3 连接上开启两个流，独立下载配置在各自的 H3 连接上开启对应的流。缓存未命中时，Session Host 在已验证的固定 IPv4 源地址、接口和同链路路由上新建专属 QUIC 载体。配置独立下载腿时，上下行都须满足这些条件并属于同一物理接口代际。它们分别校验按方向绑定的对端和路由，并各自建立专属 QUIC 连接。业务连接关闭或接口代际失效时，两条载体均退役。
+
+WinRT 单腿 H3 Packet-up Body 使用文件客户端证书时，同源业务连接还绑定已发布的证书与私钥代际。每次复用校验接口、对端和凭据代际，建链前后核对同一代际。完整的新凭据对发布后，后续请求使用新身份重新认证。轮换前已在传输的业务可以完成。
+
+这些池均按节点和资源代隔离。Windows 的 REALITY/H2 stream-one 每条物理连接最多承载 12 个活动逻辑租约，其他隐式 H2 池上限为 4。两者均受对端 HTTP/2 SETTINGS 的并发上限约束。
 REALITY 的公钥、short ID、SNI、指纹与混合密钥交换选项固定于各腿节点；新物理连接仍执行原生 REALITY 认证，不跨两腿或身份复用握手材料。
 实际租约同时受对端 HTTP/2 并发 stream 额度约束；收到 GOAWAY 后新逻辑请求另建物理连接，现有流继续排空，不重放已发送正文。
-域名、动态组/代理上游、文件客户端证书、动态 ECH、ShadowTLS、opaque protect、DNS/source/interface binding、自动出口发现、非 dual IP-version、非 Apple 平台的 `mptcp: true` 和 Windows adapter binding 保持原独立路径；请求 TCP-control 的逻辑建链也独立。它们仍受支持，不增加配置拒绝。
+域名、动态组/代理上游、文件客户端证书、动态 ECH、ShadowTLS、opaque protect、显式 DNS/source/interface binding 和请求 TCP-control 的逻辑建链不进入上述隐式 H2 载体池。Packet-up 复用仍要求固定物理出口、dual IP-version，并排除 Windows adapter binding 和非 Apple 平台的 `mptcp: true`。WinRT stream-one 还会校验地址族、端点转换和原拨号约束。
 每次逻辑租约保留原路径预检：LazyDirect 使用字面端点 resolver，预解析 Direct 保留其端点而不新增 resolver 依赖，两者均保留 deadline/cancellation/地址族/IP4P 检查；Dialer 停机、节点 Stop、物理连接退役及原建链期限也覆盖等待池创建与命中活动连接的路径。mark、TFO、TLS 参数、HTTP 请求模板及队列预算保持原腿配置，不通过新默认 Dialer 重拨。
 最后一个租约释放后立即移出候选池，并进入既有的有界传输收尾流程，不保留空闲候选。
 这限制了并行连接的重复开销，不是全节点业务准入额度。
@@ -125,6 +144,8 @@ REALITY 的公钥、short ID、SNI、指纹与混合密钥交换选项固定于�
 | `h-keep-alive-period` | 整数秒；0 为 H2 45 秒 / H3 10 秒，负数禁用，正数指定周期；H1 仅接受 0 |
 
 前五项接受 0–i32::MAX 的字符串区间。h-max-request-times 和 h-max-reusable-secs 只有最大值为零才禁用；例如 `"0-1"` 采样到零仍按零预算或立即到期处理。c-max-reuse-times 则与 Mihomo 一样，采样值为零即不启用该项限制。两腿池与计数独立。已建物理连接保持原上游选择；创建新连接时才使用当前选择。H1 仅复用完整结束的上传请求连接，不复用取消的下载 GET。节点空闲缓存有界；它不构成业务流数量额度。
+
+Windows 的 VLESS XHTTP/H3 按腿启用 UDP 发送前缀，要求未配置显式 `reuse-settings`，使用字面单播对端和 DIRECT UDP 出站。首包沿用原有的源地址与接口绑定流程。之后从发送队列取当前已就绪的 FIFO 前缀，每次最多 8 包且合计不超过 16 KiB。连续等长报文（以及紧随其后的单个更短尾包）在原 socket 上经 Dialer 的 Winsock 分段发送（`UDP_SEND_MSG_SIZE`）提交，其他前缀沿用逐包发送。Winsock 明确拒绝分段功能且尚未提交报文时，该载体在原 socket 上按原顺序逐包发送。分段短完成或其他终止错误会关闭载体，避免重复交付。只有完整发送的连续前缀离队，后缀保留原顺序。接收与停止仍由同一个 QUIC 载体所有者负责。
 
 ## 通用 sing-mux
 
@@ -171,7 +192,7 @@ Inner 记录。它的字节单独可见，不重复计入业务 uploadTotal/down
 
 合格的 VLESS H3 PacketUp body/auto Smux 可将已排队的显式 flush 票据合并到同一次底层 flush。每批受 16 个命令和 64 KiB 双重上限约束，保留 FIN 和控制命令的优先级。各票据在底层完成后确认。
 
-Smux v1 的单流 shutdown 先写入并 flush 已接受帧，再安排 FIN 并结束逻辑流。各物理连接的接收帧共用 4 MiB 分配预算，计入负载和管理费用。释放整帧即归还预算，本地关闭立即释放排队数据，远端 FIN 在已收 DATA 排空后返回 EOF。读写调度分轮处理，队列容量受同一预算约束。
+Smux v1 的单流 shutdown 先写入并 flush 已接受帧，再安排 FIN 并结束逻辑流。单批写帧受 16 个命令与 64 KiB 双重上限约束，共享单个有界写缓冲向底层一次提交，释放帧负载不增加第二队列。各物理连接的接收帧共用 4 MiB 分配预算，计入负载和管理费用。释放整帧即归还预算，本地关闭立即释放排队数据，远端 FIN 在已收 DATA 排空后返回 EOF。读写调度分轮处理，队列容量受同一预算约束。Windows TUN 单连接且无 padding、Brutal 的 smux UDP 流同时启用最多 16 KiB 按需读缓冲与不超过默认 TUN MTU（1500 字节）的写帧复用。
 
 无 Encryption 和 sing-mux padding 的 VLESS XHTTP Smux DATA 在完整交给自主驱动的底层 I/O 后返回。显式 flush 等待实际底层 flush，首 UDP 帧在建链期限内完成 setup flush，后续完整帧由 XHTTP 任务推进。
 
@@ -236,3 +257,5 @@ H3 的 QUIC 驱动、数据报适配器和后台任务归节点所有。物理�
 Apple TUN 的 VLESS XHTTP/H1/H2 可在每个配置腿都使用独占载体、固定 IPv4 直连对端和固定物理接口时复用业务 HTTP 逻辑流。支持明文、固定标准 TLS、REALITY 和固定 JLS 身份。标准 TLS 的文件客户端证书和动态 ECH、显式复用设置或活动载体池不符合此路径。新逻辑流所需的每条物理连接均验证自己的接口绑定。配置独立下载腿时，两腿保持并行建链，共用原绝对建链期限。
 
 Apple TUN 也可复用 VLESS XHTTP/H3 `packet-up` Body 的业务 HTTP 逻辑流，包括归一到该模式的 `auto`。上传与独立下载腿均要求 H3、固定标准 TLS 身份、字面 IPv4 直连对端和当前物理接口索引，且无显式 `reuse-settings`。此路径不启用 sing-mux 或 VLESS Encryption。新建业务流时，两腿在同一绝对期限内并行创建各自独占的 QUIC 连接，每个物理 UDP socket 设置并读回 `IP_BOUND_IF`。普通代理 TCP 和业务 UDP 沿用原有 H3 载体池策略。
+
+WinRT 的同源 HTTP 业务流使用路由已验证的专属 H3 连接时，隐式间隔的 `packet-up` Body 最多可等待两个有序 POST 应答。部分填充的正文默认按 2 ms 间隔提交，填满后可立即提交。两个应答均在等待时，写端可预填已归还的同一个正文缓冲。单个缓冲按需增长至 80 KiB，可以容纳一次 64 KiB 业务写入及其记录头，配置的较小上限优先。专属 Quinn 连接的本地发送窗口至少容纳这个正文和 16 KiB 请求头，最大为 96 KiB。前序应答完成后才可提交下一次 POST。先到达的后续应答必须等待前序确认才能完成 flush。显式配置的 POST 间隔继续按配置执行。

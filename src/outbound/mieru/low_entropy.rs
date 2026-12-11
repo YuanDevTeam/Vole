@@ -60,6 +60,14 @@ impl LowEntropyEncoding {
             return Err(invalid());
         }
         let count = self.source_bytes()?;
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("bmi2") {
+            // SAFETY: Runtime feature detection proved BMI2 is available.
+            unsafe {
+                self.expand_bmi2(body, source_len, count);
+            }
+            return Ok(());
+        }
         let plan = (source_len >= PLANNED_SOURCE_MIN).then(|| PackingPlan::new(self.half_mask));
         let mut chunks = source_len.div_ceil(count);
         while chunks != 0 {
@@ -139,6 +147,11 @@ impl LowEntropyEncoding {
             return Err(invalid());
         }
         let count = self.source_bytes()?;
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("bmi2") {
+            // SAFETY: Runtime feature detection proved BMI2 is available.
+            return unsafe { self.compact_bmi2(body, source_len, count) };
+        }
         let plan = (source_len >= PLANNED_SOURCE_MIN).then(|| PackingPlan::new(self.half_mask));
         let (start, mut polarity) = if let (4, Some(plan)) = (count, &plan) {
             let full = source_len / 4;
@@ -180,6 +193,74 @@ impl LowEntropyEncoding {
                 None => extract(word, mask),
             }
             .to_be_bytes();
+            body[offset..offset + len].copy_from_slice(&decoded[8 - len..]);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "bmi2")]
+    unsafe fn expand_bmi2(self, body: &mut [u8], source_len: usize, count: usize) {
+        use core::arch::x86_64::_pdep_u64;
+
+        let mut chunks = source_len.div_ceil(count);
+        while chunks != 0 {
+            chunks -= 1;
+            let chunk = chunks;
+            let offset = chunk * count;
+            let len = (source_len - offset).min(count);
+            let source = body[offset..offset + len]
+                .iter()
+                .fold(0u64, |word, byte| word << 8 | u64::from(*byte));
+            let mask = self.mask(chunk);
+            let mut encoded = _pdep_u64(source, mask);
+            if self.padding_bit == 1 {
+                let data_mask = if len == count {
+                    mask
+                } else {
+                    _pdep_u64((1u64 << (len * 8)) - 1, mask)
+                };
+                encoded |= !data_mask;
+            }
+            body[chunk * 8..chunk * 8 + 8].copy_from_slice(&encoded.to_be_bytes());
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "bmi2")]
+    unsafe fn compact_bmi2(
+        self,
+        body: &mut [u8],
+        source_len: usize,
+        count: usize,
+    ) -> io::Result<()> {
+        use core::arch::x86_64::{_pdep_u64, _pext_u64};
+
+        let mut polarity = None;
+        for chunk in 0..source_len.div_ceil(count) {
+            let offset = chunk * count;
+            let len = (source_len - offset).min(count);
+            let word = u64::from_be_bytes(body[chunk * 8..chunk * 8 + 8].try_into().unwrap());
+            let mask = self.mask(chunk);
+            let data_mask = if len == count {
+                mask
+            } else {
+                _pdep_u64((1u64 << (len * 8)) - 1, mask)
+            };
+            let padding_mask = !data_mask;
+            let padding = word & padding_mask;
+            let bit = if padding == 0 {
+                false
+            } else if padding == padding_mask {
+                true
+            } else {
+                return Err(invalid());
+            };
+            if polarity.is_some_and(|previous| previous != bit) {
+                return Err(invalid());
+            }
+            polarity = Some(bit);
+            let decoded = _pext_u64(word, mask).to_be_bytes();
             body[offset..offset + len].copy_from_slice(&decoded[8 - len..]);
         }
         Ok(())

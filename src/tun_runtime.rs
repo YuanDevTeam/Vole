@@ -12,7 +12,7 @@ use std::{
 
 use bytes::Bytes;
 use tokio::{
-    io::AsyncWriteExt as _,
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt as _},
     sync::mpsc,
     task::JoinSet,
     time::{Instant as TokioInstant, MissedTickBehavior, interval_at, timeout},
@@ -33,7 +33,7 @@ use crate::{
         runtime::{DnsQueryPermit, RuntimeDns},
     },
     http_processing::diagnostics::{Counter, increment, record_tun_ingress_header},
-    platform::{TUN_INGRESS_PACKET_BATCH_SIZE, TUN_PACKET_BATCH_SIZE, TunIo},
+    platform::{TUN_PACKET_BATCH_SIZE, TunIo},
     quic_sniffer::QuicSniffer,
     resources::{
         ResourceActivity, ResourceActivityGuard, ResourceQueue, RuntimeResourceStats, observation,
@@ -80,11 +80,10 @@ fn closed_echo_lane() -> mpsc::Receiver<QueuedEchoResponse> {
 
 #[cfg(test)]
 use crate::dns::{ClassifiedDnsQuery, synthesize_servfail_response};
+#[cfg(all(test, unix))]
+use crate::quic_sniffer::{QuicSniffOutcome, quic_connection_key, quic_has_unsupported_version};
 #[cfg(test)]
-use crate::{
-    quic_sniffer::{QuicSniffOutcome, quic_connection_key, quic_has_unsupported_version},
-    tcp_sniffer::SniffProtocol,
-};
+use crate::tcp_sniffer::SniffProtocol;
 
 #[cfg(test)]
 const TUN_MTU: usize = 1_500;
@@ -240,11 +239,20 @@ impl TunRuntime {
             fake_icmp_echo = self.fake_icmp_echo,
             "TUN runtime starting"
         );
+        let fair_egress = cfg!(windows);
         #[cfg(feature = "http-diagnostics")]
-        let parts =
-            NetStack::start_tcp_observed(config, observe_tun_driver).map_err(netstack_to_io)?;
+        let parts = if fair_egress {
+            NetStack::start_tcp_observed_with_fair_egress(config, observe_tun_driver)
+        } else {
+            NetStack::start_tcp_observed(config, observe_tun_driver)
+        };
         #[cfg(not(feature = "http-diagnostics"))]
-        let parts = NetStack::start_tcp(config).map_err(netstack_to_io)?;
+        let parts = if fair_egress {
+            NetStack::start_tcp_with_fair_egress(config)
+        } else {
+            NetStack::start_tcp(config)
+        };
+        let parts = parts.map_err(netstack_to_io)?;
         let control = parts.control.clone();
         let netstack_stats = parts.stats.clone();
         let mut tasks = JoinSet::new();
@@ -489,9 +497,9 @@ async fn tun_read_inner(
     cancellation: CancellationToken,
 ) -> io::Result<()> {
     let mtu = effective_tun_mtu(udp.context.limits);
-    let mut packets: [Vec<u8>; TUN_INGRESS_PACKET_BATCH_SIZE] =
+    let mut packets: [Vec<u8>; TUN_PACKET_BATCH_SIZE] =
         std::array::from_fn(|_| Vec::with_capacity(mtu));
-    let mut outcomes = Vec::with_capacity(TUN_INGRESS_PACKET_BATCH_SIZE);
+    let mut outcomes = Vec::with_capacity(TUN_PACKET_BATCH_SIZE);
     let cleanup_interval = UDP_CLEANUP_INTERVAL.min(udp.context.config.udp_timeout);
     let mut cleanup = interval_at(TokioInstant::now() + cleanup_interval, cleanup_interval);
     cleanup.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -781,6 +789,9 @@ async fn tun_write_loop_with_echo(
     cancellation: CancellationToken,
 ) -> io::Result<()> {
     let mut mux = TunOutputMux::new(packet_stream, responses, dns_responses, echo_responses);
+    if cfg!(windows) {
+        mux.raw.defer_receive_notifications();
+    }
     let mut first_write_logged = false;
     let mut frames: [Vec<u8>; TUN_PACKET_BATCH_SIZE] =
         std::array::from_fn(|_| Vec::with_capacity(mtu));
@@ -806,6 +817,7 @@ async fn tun_write_loop_with_echo(
         // cannot keep us in an unlimited ready-drain loop.
         for _ in 0..TUN_PACKET_BATCH_SIZE {
             if cancellation.is_cancelled() {
+                mux.raw.flush_receive_notification();
                 return Ok(());
             }
             let Some(output) = first.take().or_else(|| mux.try_next()) else {
@@ -833,6 +845,7 @@ async fn tun_write_loop_with_echo(
             }
             count += 1;
         }
+        mux.raw.flush_receive_notification();
         if count != 0 {
             let slices: [&[u8]; TUN_PACKET_BATCH_SIZE] = std::array::from_fn(|index| {
                 raw[index]
@@ -1009,22 +1022,27 @@ async fn relay_tcp(
     } else {
         Vec::new()
     };
+    let connect = dispatcher.connect_tcp(session);
+    #[cfg(all(windows, feature = "outbound-vless"))]
+    let connect = crate::dispatch::windows_tun_upload::capture(connect);
+    #[cfg(not(all(windows, feature = "outbound-vless")))]
+    let connect = async { (connect.await, None) };
     let connected = tokio::select! {
         biased;
         () = cancellation.cancelled() => return,
-        connected = timeout(OUTBOUND_OPEN_TIMEOUT, dispatcher.connect_tcp(session)) => connected,
+        connected = timeout(OUTBOUND_OPEN_TIMEOUT, connect) => connected,
     };
-    let mut outbound = match connected {
-        Ok(Ok(outbound)) => {
+    let (mut outbound, upload_buffer) = match connected {
+        Ok((Ok(outbound), upload_buffer)) => {
             tracing::debug!(
                 session_id,
                 ip_version,
                 destination_port,
                 "TUN TCP outbound connected"
             );
-            outbound
+            (outbound, upload_buffer)
         }
-        Ok(Err(error)) => {
+        Ok((Err(error), _)) => {
             tracing::warn!(
                 session_id,
                 ip_version,
@@ -1084,12 +1102,7 @@ async fn relay_tcp(
     let relayed = tokio::select! {
         biased;
         () = cancellation.cancelled() => Ok((0, 0)),
-        copied = tokio::io::copy_bidirectional_with_sizes(
-            &mut inbound,
-            &mut outbound,
-            TCP_RELAY_BUFFER,
-            TCP_RELAY_BUFFER,
-        ) => copied,
+        copied = copy_tcp_relay(&mut inbound, &mut outbound, upload_buffer) => copied,
     };
     match relayed {
         Ok((uploaded_bytes, downloaded_bytes)) => tracing::debug!(
@@ -1105,6 +1118,22 @@ async fn relay_tcp(
             "TUN TCP relay failed"
         ),
     }
+}
+
+async fn copy_tcp_relay(
+    inbound: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    outbound: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    upload_buffer: Option<usize>,
+) -> io::Result<(u64, u64)> {
+    tokio::io::copy_bidirectional_with_sizes(
+        inbound,
+        outbound,
+        upload_buffer
+            .unwrap_or(TCP_RELAY_BUFFER)
+            .max(TCP_RELAY_BUFFER),
+        TCP_RELAY_BUFFER,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1655,7 +1684,7 @@ enum AssociationEvent<'a> {
     ResponseCapacity(Result<mpsc::Permit<'a, QueuedUdpResponse>, mpsc::error::SendError<()>>),
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use crate::udp_sniffing::{
     QUIC_SNIFF_FLOW_MAX, QUIC_SNIFF_PENDING_BYTES_MAX, QUIC_SNIFF_PENDING_DATAGRAM_MAX,
     QUIC_SNIFF_TIMEOUT,
@@ -2151,6 +2180,98 @@ pub(crate) mod interop;
 #[cfg(all(test, target_vendor = "apple"))]
 #[path = "tun_runtime/tun_send_completion_memory_tests.rs"]
 mod tun_send_completion_memory_tests;
+
+#[cfg(all(test, windows, feature = "outbound-vless"))]
+mod windows_tun_upload_tests {
+    use super::*;
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::ReadBuf;
+
+    #[derive(Default)]
+    struct RelayEnd<'a> {
+        source: &'a [u8],
+        received: Vec<u8>,
+        write_sizes: Vec<usize>,
+        needs_flush: bool,
+        closed: bool,
+    }
+
+    impl AsyncRead for RelayEnd<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let source = self.source;
+            let amount = source.len().min(output.remaining());
+            let (ready, rest) = source.split_at(amount);
+            output.put_slice(ready);
+            self.source = rest;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for RelayEnd<'_> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            input: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            assert!(!self.closed);
+            self.received.extend_from_slice(input);
+            self.write_sizes.push(input.len());
+            self.needs_flush = true;
+            Poll::Ready(Ok(input.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.needs_flush = false;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            assert!(
+                !self.needs_flush,
+                "shutdown must follow the accepted data flush"
+            );
+            self.closed = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_tun_upload_relay_enlarges_only_upload() {
+        let upload = vec![0x12_u8; 32 * 1024];
+        let download = vec![0x34_u8; 8 * 1024];
+        for (hint, expected_write) in [(None, 4096), (Some(2048), 4096), (Some(16_384), 16_384)] {
+            let mut inbound = RelayEnd {
+                source: &upload,
+                ..RelayEnd::default()
+            };
+            let mut outbound = RelayEnd {
+                source: &download,
+                ..RelayEnd::default()
+            };
+            assert_eq!(
+                copy_tcp_relay(&mut inbound, &mut outbound, hint)
+                    .await
+                    .unwrap(),
+                (32_768, 8192)
+            );
+            assert_eq!(outbound.received, upload);
+            assert_eq!(inbound.received, download);
+            assert_eq!(
+                outbound.write_sizes,
+                vec![expected_write; upload.len() / expected_write]
+            );
+            assert_eq!(inbound.write_sizes, [4096, 4096]);
+            assert!(inbound.closed && outbound.closed);
+        }
+    }
+}
 
 #[cfg(all(test, unix))]
 mod tests;

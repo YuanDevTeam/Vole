@@ -72,11 +72,11 @@ entitlement、系统路由、设备生命周期及物理内存须独立验收。
   缓冲，也不重发已经成功写出的包。其他错误和部分写入仍失败关闭；
 - Apple PI 头不进入 netstack，也不计入流量。
 
-公共 TUN 循环等到首包后只收取已经就绪的包。Android reader 一批最多处理 32 包，
-Android writer 上限也是 32 包，其他平台 reader 和 writer 一批最多处理 8 包，
+公共 TUN 循环等到首包后只收取已经就绪的包。Android 和 Windows（含 UWP 与 Wintun）的 reader 和 writer
+一批最多处理 32 包，其余平台一批最多处理 8 包，
 不等待计时器或未来数据。Unix 在同一次 readiness guard 下逐包读写；每次系统调用仍
 对应一个独立 IP 包，不使用 `readv/writev` 拼接多个包。Windows 的包适配器在同一队列临界区内
-批量交接，保留非阻塞丢当前包与空到非空唤醒语义；Wintun reader 保留逐包边界。
+批量交接，保留非阻塞丢当前包的语义。UWP 出站队列每轮排空只唤醒一次，Wintun reader 保留逐包边界。
 
 Unix 读缓冲区和公共批次容器复用；非法包只丢该槽位，不丢合法邻包。批次中途发生错误或
 取消时保留已经完成的逐包结果，流量只统计有效的已完成前缀，未完成包不得重放已完成
@@ -90,12 +90,13 @@ Unix 读缓冲区和公共批次容器复用；非法包只丢该槽位，不丢
 
 唯一 writer 公平轮转 TCP/ICMP raw、普通 UDP 响应和 DNS 响应；Linux 真实 Echo 另有独立有界通道。
 UDP 直接在复用的 MTU frame 中构包，不再经过 response writer 和 raw output
-的二次交接；每批最多处理 32 个 Android 或 8 个其他平台的已就绪项目，非法响应也消耗工作预算。DNS permit
+的二次交接；Android 和 Windows 每批最多处理 32 个已就绪项目，其他平台最多 8 个，非法响应也消耗工作预算。DNS permit
 保留到对应包被平台接受、最终丢弃或取消，ENOBUFS 待重试时不释放；Windows
 WinRT Adapter 成功处理仍不承诺 Windows 框架最终交付。
 
-netstack 驱动最多连续消费 8 个已就绪入站包，Android 的服务端 raw-IP 路径最多
-连续消费 32 包。每批完成后执行全量 TCP
+netstack 驱动默认最多连续消费 8 个已就绪入站包。Android 的服务端 raw-IP 路径和
+Windows 的被动公平出队 TCP 路径最多连续消费 32 包，Windows 的主动客户端路径
+（WireGuard 与 MASQUE）最多连续消费 128 包。每批完成后执行全量 TCP
 socket / 应用缓冲维护及 egress polling。TCP 协议 ingress 仍逐包推进，保证相邻
 SYN 的连接归属，不让未推进的 TCP 包误抑制相邻 ICMP；不把 ingress 延迟到凑满批次。
 TCP egress 可延后到批次后的维护，不承诺 TCP 与即时 ICMP 响应之间的输出顺序不变。
@@ -112,12 +113,13 @@ token 归还容量。满输出保留尚未处理的 TCP 包和协议状态，低
 
 netstack 的 TCP 接收与发送缓冲可独立配置，各方向的容量包含 smoltcp 缓冲与应用
 队列，两层上限各占一半。Android TUN 的被动 TCP 套接字延迟 ACK 上限为 2 ms。
-生产 TUN 的默认接收总预算在 Android 为 64 KiB（每层 32 KiB），
-其他平台为 32 KiB（每层 16 KiB），
-发送总预算为 128 KiB（每层 64 KiB），合计每流 Android 192 KiB、其他平台 160 KiB。Rust `ResourceLimits` 的
+生产 TUN 的接收总预算在 Android 和 Windows WinRT Session Host 为 64 KiB（每层 32 KiB），
+其他生产路径默认 32 KiB（每层 16 KiB）。默认发送总预算为 128 KiB（每层 64 KiB），
+合计每流分别为 192 KiB 和 160 KiB。Rust `ResourceLimits` 的
 `tcp_buffer_per_direction` 与独立的 `tun_tcp_send_buffer` 分别映射到 TUN 接收与发送，
-保留调用者显式容量，不倍乘或钳制；通用 netstack 默认收发仍各 32 KiB，不新增 YAML 或
-Invoke 字段。资源入口拒绝零值，netstack 启动时继续要求每方向总预算为至少 4 KiB 的偶数。
+保留调用者显式容量。WinRT Session Host 在创建 TUN 运行时应用接收预算，出站节点使用共享流缓冲预算。
+通用 netstack 默认收发仍各 32 KiB，不新增 YAML 或 Invoke 字段。资源入口拒绝零值，
+netstack 启动时继续要求每方向总预算为至少 4 KiB 的偶数。
 应用队列有界并按需扩展。Unix 上的较大发送队列可使用匿名映射，分配不可用时继续使用有界 VecDeque。其缓存、停止顺序与内存覆盖范围见 [运行时资源策略](runtime-resource-policy.md#tcp-与握手)。
 
 Linux 创建或借用的 raw-IP TUN 保留原 MTU、包格式及 fd 标志，GRO、GSO 与 VNET header 均关闭；`recv_multiple` 本身只使用现有设备能力。
@@ -259,9 +261,10 @@ WinRT VPN 使用 `Windows.Networking.Vpn` 回调，不使用文件描述符或 W
 - Windows profile 固定覆盖所有应用；Provider 按 policy 设置本地子网旁路，并把最多 64 条规范目标 CIDR 加入 exclusion routes；
 - 系统和 Provider 创建的缓冲区都按 WinRT 所有权规则归还；
 - 回调不等待管道 I/O，入站和出站队列保持有界；
-- 空到非空的回环唤醒只通知 `Decapsulate` 排空响应队列；
-- Provider 与完全信任的 Session Host 通过安装包命名空间中的控制管道和数据管道交换原始 IP 包；
-- 数据帧为 `u16` 长度加 `1..=1500` 字节数据。写端最多合并 8 个已经就绪的帧，读端使用 64 KiB 缓冲区并逐帧校验；
+- Session Host 通过绑定物理地址的本地 UDP 传输唤醒 `Decapsulate`；触发条件为 Provider 出站队列新就绪，或实际回包在共享队列或 Provider 出站队列中积压且没有交付进展；
+- Provider 与完全信任的 Session Host 通过匿名共享映射交换原始 IP 包。安装包命名空间中的控制管道负责生命周期，DATA 管道传递队列进度和 Provider 出站就绪通知；
+- 每个方向的共享队列包含 64 个槽，每槽为 `u16` 长度加 `1..=1500` 字节数据。写端最多合并 32 个就绪包，读端每批提交至多 32 个已校验的包；
+- Provider 入站队列容纳 1024 个包，耗尽时在 Windows 回调内丢当前包；Provider 出站队列容纳 512 个包，Session Host 数据面队列各为 256，异步任务可等待容量并响应停止取消；
 - EOF、截断、超限、任务异常和进程退出都会停止当前会话。
 
 完整契约见 [Windows VPN 平台边界](windows-vpn.md) 和 [Windows 会话运行时](windows-vpn.md)。

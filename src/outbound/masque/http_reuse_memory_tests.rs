@@ -54,15 +54,35 @@ fn modes() -> [MasqueNetwork; 3] {
     ]
 }
 
-#[cfg(all(target_vendor = "apple", feature = "tun"))]
-#[test]
-fn apple_bound_ip_requires_a_warm_attested_engine() {
-    use crate::config::EgressOptions;
+#[cfg(all(
+    any(target_vendor = "apple", all(windows, feature = "windows-uwp")),
+    feature = "tun"
+))]
+fn bound_dialer() -> (Dialer, Option<CancellationToken>) {
+    #[cfg(target_vendor = "apple")]
+    {
+        (
+            Dialer::default().with_egress(&crate::config::EgressOptions {
+                interface: Some("lo0".into()),
+                ..Default::default()
+            }),
+            None,
+        )
+    }
+    #[cfg(windows)]
+    {
+        let (dialer, revoke) = crate::windows::route_epoch::memory_dialer();
+        (dialer, Some(revoke))
+    }
+}
 
-    let dialer = Dialer::default().with_egress(&EgressOptions {
-        interface: Some("lo0".into()),
-        ..Default::default()
-    });
+#[cfg(all(
+    any(target_vendor = "apple", all(windows, feature = "windows-uwp")),
+    feature = "tun"
+))]
+#[test]
+fn bound_ip_requires_a_warm_attested_engine() {
+    let (dialer, route_cancel) = bound_dialer();
     let session = StreamSession {
         inbound: InboundKind::Tun,
         source: "192.0.2.15:31000".parse().unwrap(),
@@ -72,11 +92,12 @@ fn apple_bound_ip_requires_a_warm_attested_engine() {
     };
     for network in [MasqueNetwork::H2, MasqueNetwork::Quic] {
         let outbound = Arc::new(node(&config(network), direct(dialer.clone())));
+        assert!(outbound.supports_bound_http_tcp());
         let factory = outbound.bind_ip_factory(InboundKind::Tun).unwrap();
         assert!(outbound.bind_ip_factory(InboundKind::Http).is_none());
         let generation = factory.bound_ip.as_ref().unwrap();
-        let binding = generation.binding;
-        assert!(!generation.recheck(Some(binding)));
+        let route = generation.route.clone();
+        assert!(!generation.recheck(Some(&route)));
         assert!(
             outbound
                 .clone()
@@ -85,31 +106,42 @@ fn apple_bound_ip_requires_a_warm_attested_engine() {
         );
 
         factory.witness_ip_carrier();
-        assert!(generation.recheck(Some(binding)));
-        assert!(!generation.recheck(Some((binding.0, binding.1 + 1))));
-        factory.witness_ip_carrier();
-        assert!(!generation.recheck(Some(binding)));
+        assert!(generation.recheck(Some(&route)));
+        #[cfg(target_vendor = "apple")]
+        {
+            let (peer, idx) = route.apple_binding();
+            let other = BoundRouteLease::from_apple((peer, idx + 1));
+            assert!(!generation.recheck(Some(&other)));
+            factory.witness_ip_carrier();
+            assert!(!generation.recheck(Some(&route)));
+        }
 
         // A fresh Engine could have the same literal peer and interface but
         // its plan must not inherit a cached stream of the previous Engine.
         let fresh = outbound.bind_ip_factory(InboundKind::Tun).unwrap();
         let fresh = fresh.bound_ip.as_ref().unwrap();
-        assert!(!fresh.recheck(Some(binding)));
-        let old_key = HttpTcpReuseKey::new(binding).with_generation(generation.clone());
-        let new_key = HttpTcpReuseKey::new(binding).with_generation(fresh.clone());
+        assert!(!fresh.recheck(Some(&route)));
+        let old_key = route.carrier_reuse_key(generation.clone(), &outbound.cancel);
+        let new_key = fresh
+            .route
+            .carrier_reuse_key(fresh.clone(), &outbound.cancel);
         assert!(!old_key.same(&new_key));
+    }
+    if let Some(route_cancel) = route_cancel {
+        route_cancel.cancel();
+        let revoked = Arc::new(node(&config(MasqueNetwork::Quic), direct(dialer)));
+        assert!(!revoked.supports_bound_http_tcp());
+        assert!(revoked.bind_ip_factory(InboundKind::Tun).is_none());
     }
 }
 
-#[cfg(all(target_vendor = "apple", feature = "tun"))]
+#[cfg(all(
+    any(target_vendor = "apple", all(windows, feature = "windows-uwp")),
+    feature = "tun"
+))]
 #[tokio::test]
-async fn apple_bound_l4_reuses_only_the_current_tun_epoch() {
-    use crate::config::EgressOptions;
-
-    let dialer = Dialer::default().with_egress(&EgressOptions {
-        interface: Some("lo0".into()),
-        ..Default::default()
-    });
+async fn bound_l4_reuses_only_the_current_tun_epoch() {
+    let (dialer, route_cancel) = bound_dialer();
     let mut config = config(MasqueNetwork::H3L4Proxy);
     let session = StreamSession {
         inbound: InboundKind::Tun,
@@ -118,7 +150,6 @@ async fn apple_bound_l4_reuses_only_the_current_tun_epoch() {
         metadata: crate::session::InboundMetadata::new(443),
         sniffed_domain: None,
     };
-    let node_dns = Arc::new(node(&config, direct(dialer.clone())));
     let prepare = |outbound: &Arc<MasqueOutbound>, session: StreamSession| {
         outbound
             .clone()
@@ -128,6 +159,8 @@ async fn apple_bound_l4_reuses_only_the_current_tun_epoch() {
         destination: Destination::domain("origin.memory.invalid", 443).unwrap(),
         ..session.clone()
     };
+    let node_dns = Arc::new(node(&config, direct(dialer.clone())));
+    assert!(node_dns.supports_bound_http_tcp());
     assert!(prepare(&node_dns, named.clone()).is_none());
     assert!(node_dns.bound_l4.lock().unwrap().current.is_none());
     let literal = prepare(&node_dns, session.clone()).unwrap();
@@ -145,14 +178,9 @@ async fn apple_bound_l4_reuses_only_the_current_tun_epoch() {
         .unwrap();
     assert_eq!(Destination::Ip(resolved), session.destination);
     assert!(node_dns.remote.get().is_none());
-    node_dns.shutdown().await;
-    config.dns.clear();
-    let fixed = Arc::new(node(&config, direct(dialer.clone())));
-    assert!(!fixed.permits_http_tcp_reuse());
-    assert!(prepare(&fixed, named).is_some());
     assert!(
         prepare(
-            &fixed,
+            &node_dns,
             StreamSession {
                 inbound: InboundKind::Http,
                 ..session.clone()
@@ -160,42 +188,57 @@ async fn apple_bound_l4_reuses_only_the_current_tun_epoch() {
         )
         .is_none()
     );
+    if let Some(route_cancel) = route_cancel {
+        route_cancel.cancel();
+        assert!(!node_dns.supports_bound_http_tcp());
+        assert!(prepare(&node_dns, session.clone()).is_none());
+    }
+    node_dns.shutdown().await;
+
+    config.dns.clear();
+    let (dialer, _) = bound_dialer();
+    let fixed = Arc::new(node(&config, direct(dialer.clone())));
+    assert!(!fixed.permits_http_tcp_reuse());
+    assert!(prepare(&fixed, named).is_some());
     let first = prepare(&fixed, session.clone()).unwrap();
     let same = prepare(&fixed, session.clone()).unwrap();
     assert!(first.reuse_key().unwrap().same(same.reuse_key().unwrap()));
+    #[cfg(target_vendor = "apple")]
     {
         // Simulate a previous epoch for a different interface index without
         // mutating host interfaces or creating any physical carrier.
         let mut state = fixed.bound_l4.lock().unwrap();
         let old = state.current.take().unwrap();
-        assert_eq!(old.factory.bound_peer, Some(old.binding.0));
+        let (peer, idx) = old.route.apple_binding();
+        assert_eq!(old.factory.bound_peer, Some(peer));
         assert!(!Arc::ptr_eq(&old.pool, &fixed.pool));
         state.current = Some(Arc::new(BoundL4Epoch {
-            binding: (old.binding.0, old.binding.1.wrapping_add(1)),
+            route: BoundRouteLease::from_apple((peer, idx.wrapping_add(1))),
             number: old.number,
             factory: old.factory.clone(),
             pool: old.pool.clone(),
         }));
+        drop(state);
+        assert!(prepare(&fixed, session.clone()).is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !fixed.retired.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let replacement = prepare(&fixed, session.clone()).unwrap();
+        assert!(
+            !first
+                .reuse_key()
+                .unwrap()
+                .same(replacement.reuse_key().unwrap())
+        );
+        assert!(matches!(
+            first.connect().await,
+            Err(DispatchError::NotAllowed)
+        ));
     }
-    assert!(prepare(&fixed, session.clone()).is_none());
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while !fixed.retired.is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let replacement = prepare(&fixed, session.clone()).unwrap();
-    assert!(
-        !first
-            .reuse_key()
-            .unwrap()
-            .same(replacement.reuse_key().unwrap())
-    );
-    assert!(matches!(
-        first.connect().await,
-        Err(DispatchError::NotAllowed)
-    ));
     dialer.begin_shutdown();
     assert!(prepare(&fixed, session).is_none());
     fixed.shutdown().await;

@@ -12,6 +12,14 @@ mod context;
 #[cfg(feature = "ech")]
 pub(crate) mod ech;
 mod identity;
+#[cfg(all(
+    windows,
+    feature = "windows-uwp",
+    feature = "outbound-vless",
+    feature = "inbound-http",
+    feature = "tun"
+))]
+pub(crate) use identity::IdentityEpoch;
 #[cfg(feature = "outbound-masque")]
 pub(crate) mod masque;
 #[cfg(feature = "quiche-h3-transport")]

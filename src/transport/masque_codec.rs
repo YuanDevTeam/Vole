@@ -205,6 +205,55 @@ impl CapsuleDecoder {
         result
     }
 
+    /// Zero-copy fast path when a complete capsule lies within one owned Bytes
+    /// buffer, falling back to incremental `feed` across chunk boundaries.
+    #[cfg(all(windows, feature = "outbound-masque"))]
+    pub(crate) fn feed_bytes(
+        &mut self,
+        input: &Bytes,
+        offset: &mut usize,
+    ) -> io::Result<Option<Capsule>> {
+        if self.retired {
+            return Err(invalid());
+        }
+        if self.kind.is_none() && self.length.is_none() && self.integer_len == 0 {
+            let slice = &input[*offset..];
+            if let Some((kind, klen)) = decode_varint(slice)?
+                && let Some((raw_len, llen)) = decode_varint(&slice[klen..])?
+            {
+                let length = usize::try_from(raw_len).map_err(|_| {
+                    self.retired = true;
+                    invalid()
+                })?;
+                if length > self.max_value_len {
+                    self.retired = true;
+                    return Err(invalid());
+                }
+                let header = klen + llen;
+                if slice.len() >= header + length {
+                    let start = *offset + header;
+                    let end = start + length;
+                    *offset = end;
+                    let capsule = matches!(
+                        kind,
+                        DATAGRAM | ADDRESS_ASSIGN | ADDRESS_REQUEST | ROUTE_ADVERTISEMENT
+                    )
+                    .then(|| Capsule {
+                        kind,
+                        value: input.slice(start..end),
+                    });
+                    return Ok(capsule);
+                }
+            }
+        }
+        let (consumed, capsule) = self.feed(&input[*offset..])?;
+        if consumed == 0 {
+            return Err(invalid());
+        }
+        *offset += consumed;
+        Ok(capsule)
+    }
+
     fn feed_inner(&mut self, input: &[u8]) -> io::Result<(usize, Option<Capsule>)> {
         let mut consumed = 0;
         if self.kind.is_none() {

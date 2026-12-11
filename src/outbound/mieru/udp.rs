@@ -18,7 +18,7 @@ use crate::{
     resources::observation::{self, ResourceKind},
     session::{Datagram, DatagramSession, Destination, StreamSession},
 };
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::FutureExt;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -38,6 +38,14 @@ const DATA_OVERHEAD: usize = super::wire::PACKET_OVERHEAD;
 const SEGMENTS: usize = 4096;
 const TX_LIMIT: u32 = 20;
 const ACK_DELAY: Duration = Duration::from_millis(1);
+#[cfg(windows)]
+const WINRT_ACK_DELAY: Duration = Duration::from_millis(4);
+#[cfg(windows)]
+const WINRT_ACK_SEGMENTS: u16 = 8;
+#[cfg(windows)]
+const WINRT_LOW_ENTROPY_ACK_SEGMENTS: u16 = 16;
+#[cfg(windows)]
+const WINRT_LOW_ENTROPY_MAX_RTO: Duration = Duration::from_millis(500);
 const FIRST_CHECK: Duration = Duration::from_millis(10);
 const CLOSE_RECEIVE_GRACE: Duration = Duration::from_millis(100);
 const RECEIVE_BATCH: u8 = 8;
@@ -71,11 +79,22 @@ struct Segment {
     metadata: Metadata,
     payload: Bytes,
     lease: Option<Arc<WriteLease>>,
+    extra_leases: Vec<Arc<WriteLease>>,
     sent: Option<Instant>,
     // Used after successful UDP-associate sends; the <=10s value is exact in u64 ns.
     timeout_nanos: u64,
     tx_count: u32,
     ack_count: u32,
+}
+impl Segment {
+    fn mark_sent(&self) {
+        if let Some(lease) = &self.lease {
+            lease.sent();
+        }
+        for lease in &self.extra_leases {
+            lease.sent();
+        }
+    }
 }
 struct Inbound {
     frame: Frame,
@@ -191,6 +210,10 @@ struct Reliable {
     // One timeout response for the pre-epoch flight across bounded TX slices.
     timeout_epoch: Option<Instant>,
     ack_due: Option<Instant>,
+    #[cfg(windows)]
+    unacked_rx: u16,
+    #[cfg(windows)]
+    low_entropy: bool,
     heartbeat: Instant,
     heartbeat_interval: Duration,
     first_check: Option<Instant>,
@@ -259,6 +282,10 @@ impl Reliable {
             cubic: Cubic::new(),
             timeout_epoch: None,
             ack_due: None,
+            #[cfg(windows)]
+            unacked_rx: 0,
+            #[cfg(windows)]
+            low_entropy: false,
             heartbeat: now + interval,
             heartbeat_interval: interval,
             first_check: None,
@@ -267,6 +294,37 @@ impl Reliable {
             remote_close: None,
             close_grace: None,
         }
+    }
+    #[cfg(windows)]
+    fn ack_segments(&self) -> u16 {
+        if self.low_entropy {
+            WINRT_LOW_ENTROPY_ACK_SEGMENTS
+        } else {
+            WINRT_ACK_SEGMENTS
+        }
+    }
+    #[cfg(windows)]
+    fn ack_delay(&self) -> Duration {
+        WINRT_ACK_DELAY
+    }
+    fn segment_retransmit_delay(
+        &self,
+        segment: &Segment,
+        saved_timeout: bool,
+        single_segment: bool,
+        base_rto: &mut Option<Duration>,
+    ) -> Duration {
+        #[cfg(windows)]
+        let cap_rto = self.low_entropy && self.state.business == super::tcp::Business::TcpConnect;
+        segment_retransmit_delay(
+            segment,
+            &self.rtt,
+            saved_timeout,
+            single_segment,
+            base_rto,
+            #[cfg(windows)]
+            cap_rto,
+        )
     }
     fn small_budget(&self) -> bool {
         self.state.receive_capacity() < self.receive_chunk
@@ -306,7 +364,10 @@ impl Reliable {
         segment_space.min(byte_space).min(u16::MAX as usize) as u16
     }
     fn request_ack(&mut self, now: Instant) {
-        let due = now + ACK_DELAY;
+        self.request_ack_in(now, ACK_DELAY);
+    }
+    fn request_ack_in(&mut self, now: Instant, delay: Duration) {
+        let due = now + delay;
         self.ack_due = Some(self.ack_due.map_or(due, |old| old.min(due)));
     }
     fn enqueue(&mut self, command: WriterCommand, chunk: usize, allow_piggyback: bool) {
@@ -317,10 +378,34 @@ impl Reliable {
             && command.piggyback
             && command.data.len() <= 1024
             && command.data.len() <= chunk;
+        #[cfg(windows)]
+        let coalesce_take = if !piggyback
+            && !first
+            && self.low_entropy
+            && !command.data.is_empty()
+            && let Some(back) = self.pending.back()
+            && matches!(
+                back.metadata,
+                Metadata::Data(meta) if meta.kind == DataKind::ClientData && meta.fragment == 0
+            )
+            && back.payload.len() < chunk
+        {
+            (chunk - back.payload.len()).min(command.data.len())
+        } else {
+            0
+        };
+        #[cfg(not(windows))]
+        let coalesce_take = 0usize;
+        let remaining_len = command.data.len() - coalesce_take;
+        let extra_fragments = if piggyback {
+            0
+        } else {
+            remaining_len.div_ceil(chunk)
+        };
         let count = if piggyback {
             1
         } else {
-            command.data.len().div_ceil(chunk)
+            usize::from(coalesce_take > 0) + extra_fragments
         };
         let lease = Arc::new(WriteLease {
             _bytes: command._bytes,
@@ -342,6 +427,7 @@ impl Reliable {
                     Bytes::new()
                 },
                 lease: if piggyback { Some(lease.clone()) } else { None },
+                extra_leases: Vec::new(),
                 sent: None,
                 timeout_nanos: 0,
                 tx_count: 0,
@@ -349,21 +435,29 @@ impl Reliable {
             });
         }
         if !piggyback {
-            let fragments = command.data.len().div_ceil(chunk);
-            for (index, part) in command.data.chunks(chunk).enumerate() {
-                let start = index * chunk;
+            if coalesce_take > 0 {
+                let back = self.pending.back_mut().expect("tail segment checked above");
+                let mut merged = BytesMut::with_capacity(back.payload.len() + coalesce_take);
+                merged.extend_from_slice(&back.payload);
+                merged.extend_from_slice(&command.data[..coalesce_take]);
+                back.payload = merged.freeze();
+                back.extra_leases.push(lease.clone());
+            }
+            for (index, part) in command.data[coalesce_take..].chunks(chunk).enumerate() {
+                let start = coalesce_take + index * chunk;
                 let metadata = Metadata::Data(DataMetadata {
                     kind: DataKind::ClientData,
                     session_id: self.state.id,
                     sequence: self.state.sequence.fetch_add(1, Ordering::AcqRel),
                     unack_sequence: self.state.next_receive.load(Ordering::Acquire),
                     window: 0,
-                    fragment: (fragments - index - 1) as u8,
+                    fragment: (extra_fragments - index - 1) as u8,
                 });
                 self.pending.push_back(Segment {
                     metadata,
                     payload: command.data.slice(start..start + part.len()),
                     lease: Some(lease.clone()),
+                    extra_leases: Vec::new(),
                     sent: None,
                     timeout_nanos: 0,
                     tx_count: 0,
@@ -415,9 +509,28 @@ impl Reliable {
                 return;
             }
         }
-        self.request_ack(now);
         let seq = sequence(frame.metadata);
         let next_receive = self.state.next_receive.load(Ordering::Acquire);
+        #[cfg(windows)]
+        {
+            let in_order_data = matches!(
+                frame.metadata,
+                Metadata::Data(meta) if meta.kind == DataKind::ServerData
+            ) && seq == next_receive
+                && !self.reorder.contains_key(&seq);
+            if in_order_data {
+                self.unacked_rx = self.unacked_rx.saturating_add(1);
+                if self.unacked_rx >= self.ack_segments() {
+                    self.request_ack_in(now, Duration::ZERO);
+                } else {
+                    self.request_ack_in(now, self.ack_delay());
+                }
+            } else {
+                self.request_ack(now);
+            }
+        }
+        #[cfg(not(windows))]
+        self.request_ack(now);
         if seq < next_receive || self.reorder.contains_key(&seq) {
             return;
         }
@@ -587,16 +700,12 @@ impl Reliable {
                 now
             } else {
                 segment.sent.unwrap()
-                    + if saved_timeout {
-                        Duration::from_nanos(segment.timeout_nanos)
-                    } else if single_segment {
-                        self.rtt.retransmit_delay(segment.tx_count)
-                    } else {
-                        Rtt::retransmit_delay_from_rto(
-                            *base_rto.get_or_insert_with(|| self.rtt.rto()),
-                            segment.tx_count,
-                        )
-                    }
+                    + self.segment_retransmit_delay(
+                        segment,
+                        saved_timeout,
+                        single_segment,
+                        &mut base_rto,
+                    )
             };
             next = next.min(due);
         }
@@ -673,6 +782,9 @@ pub(super) async fn drive(
     shared: &Arc<Shared>,
     commands: mpsc::Receiver<WriterCommand>,
     ready: oneshot::Sender<io::Result<()>>,
+    #[cfg(all(feature = "inbound-http", feature = "tun"))] bound_route: Option<
+        &crate::outbound::bound_route::BoundRouteLease,
+    >,
 ) {
     let setup = async {
         let _guard = observation::track(ResourceKind::Handshake);
@@ -687,9 +799,20 @@ pub(super) async fn drive(
             .resolve_ip(&destination)
             .await
             .map_err(|_| closed())?;
+        #[cfg(all(feature = "inbound-http", feature = "tun"))]
+        if let Some(route) = bound_route
+            && !route.matches_peer(peer)
+        {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
         let mut datagram = DatagramSession::new(session.inbound, session.source);
         datagram.metadata = session.metadata;
-        let request = DatagramRequest::new(datagram).with_udp_receive_buffer_size(512 * 1024);
+        let receive_buffer = if cfg!(windows) {
+            2 * 1024 * 1024
+        } else {
+            512 * 1024
+        };
+        let request = DatagramRequest::new(datagram).with_udp_receive_buffer_size(receive_buffer);
         let transport = upstream
             .open_datagram(request.with_budget(DatagramBudget::new(MTU, MTU)), &context)
             .await
@@ -708,14 +831,13 @@ pub(super) async fn drive(
             .plaintext_fragment_limit(MieruTransport::Udp, usize::from(budget.transmit()))?;
         shared.set_maximum_write((chunk * 255).min(32768));
         let key = crypto::derive_packet_key(&config.username, &config.password, super::tcp::now()?);
-        let low_entropy = pattern.low_entropy_enabled();
         Ok((
             transport,
             peer,
             budget,
             // BodyEncoding applies the pattern independently of the AEAD backend.
             PacketEncoder::new(&key, false)?,
-            PacketDecoder::new(&key, low_entropy)?,
+            PacketDecoder::new(&key, false)?,
         ))
     };
     let result = tokio::select! {biased;()=shared.cancel.cancelled()=>Err(closed()),result=timeout_at(context.deadline(),setup)=>result.map_err(|_|io::Error::from(io::ErrorKind::TimedOut)).and_then(|result|result)};
@@ -791,7 +913,7 @@ async fn send(
     Ok(())
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", windows))]
 fn accept_ready_data(
     state: &mut Reliable,
     metadata: Metadata,
@@ -815,17 +937,122 @@ fn accept_ready_data(
     }
     if let Metadata::Data(meta) = metadata {
         state.last_window = meta.window;
+        #[cfg(windows)]
+        {
+            state.ack_due = None;
+            state.unacked_rx = 0;
+        }
     }
-    if let Some(lease) = &segment.lease {
-        lease.sent();
-    }
+    segment.mark_sent();
     if state.outstanding.is_empty() {
         state.first_check = Some(Instant::now() + FIRST_CHECK);
     }
     state.outstanding.insert(sequence(metadata), segment);
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", windows))]
+#[allow(clippy::too_many_arguments)]
+fn encode_batch_packet(
+    peer: &Destination,
+    encoder: &mut PacketEncoder,
+    username: &str,
+    shared: &Shared,
+    pattern: &mut PacketPattern<'_>,
+    mut metadata: Metadata,
+    payload: &[u8],
+    unack_sequence: u32,
+    window: u16,
+    unix_secs: u64,
+    wire_bytes: &mut usize,
+    buffer: &mut Vec<u8>,
+) -> io::Result<(Metadata, Datagram)> {
+    if shared.cancel.is_cancelled() {
+        return Err(closed());
+    }
+    if let Metadata::Data(ref mut meta) = metadata {
+        meta.unack_sequence = unack_sequence;
+        meta.window = window;
+    }
+    let mut nonce = rand::random();
+    pattern
+        .pattern
+        .rewrite_nonce(&mut pattern.nonce, &mut nonce, MieruTransport::Udp);
+    let nonce = crypto::make_client_nonce(username, nonce);
+    let prepared = pattern.pattern.prepare_frame(
+        metadata,
+        payload.len(),
+        MieruTransport::Udp,
+        pattern.wire_budget,
+    )?;
+    encoder.encode_frame(
+        metadata,
+        payload,
+        prepared.encoding(),
+        nonce,
+        unix_secs,
+        buffer,
+    )?;
+    *wire_bytes = wire_bytes
+        .checked_add(buffer.len())
+        .filter(|size| *size <= crate::dispatch::DATAGRAM_SEND_BATCH_BYTES)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+    Ok((
+        metadata,
+        Datagram {
+            remote: peer.clone(),
+            payload: Bytes::copy_from_slice(buffer),
+            sniffed_domain: None,
+        },
+    ))
+}
+
+#[cfg(any(target_vendor = "apple", windows))]
+async fn send_encoded_batch<T>(
+    transport: &mut dyn DatagramTransport,
+    shared: &Shared,
+    packets: Vec<(T, Datagram)>,
+    #[cfg(windows)] batch_available: &mut bool,
+    mut on_sent: impl FnMut(T, usize),
+) -> io::Result<()> {
+    // Keep original ciphertext; the lease clones only Bytes handles.
+    let owned = packets.iter().map(|(_, packet)| packet.clone()).collect();
+    let mut accepted = 0usize;
+    if let Ok(operation) = transport.send_batch_owned(owned) {
+        let outcome = tokio::select! {biased;
+            () = shared.cancel.cancelled() => return Err(closed()),
+            result = tokio::time::timeout(Duration::from_secs(10), operation) => {
+                result.map_err(|_| io::ErrorKind::TimedOut)?
+            }
+        };
+        match crate::dispatch::classify_batch_send_result(outcome, packets.len()) {
+            Ok(crate::dispatch::BatchSendResult::Accepted(count)) => accepted = count,
+            #[cfg(windows)]
+            Ok(crate::dispatch::BatchSendResult::Unavailable) => {
+                // Winsock rejected the control message before accepting any datagram.
+                *batch_available = false;
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => return Err(error),
+            Err(_) => return Err(closed()),
+        }
+    }
+    // Capability refusal did no IO. A positive partial leaves only this exact
+    // ciphertext suffix; future errors/cancellation above never fall back here.
+    for (offset, (item, packet)) in packets.into_iter().enumerate() {
+        let wire_len = packet.payload.len();
+        if offset >= accepted {
+            tokio::select! {biased;
+                () = shared.cancel.cancelled() => return Err(closed()),
+                result = tokio::time::timeout(Duration::from_secs(10), transport.send(packet)) => {
+                    result.map_err(|_| io::ErrorKind::TimedOut)?.map_err(|_| closed())?
+                }
+            }
+        }
+        on_sent(item, wire_len);
+    }
+    Ok(())
+}
+
+#[cfg(any(target_vendor = "apple", windows))]
 #[allow(clippy::too_many_arguments)]
 async fn output_ready_data(
     transport: &mut dyn DatagramTransport,
@@ -838,6 +1065,7 @@ async fn output_ready_data(
     partial_available: bool,
     available: u32,
     buffer: &mut Vec<u8>,
+    #[cfg(windows)] batch_available: &mut bool,
 ) -> io::Result<u32> {
     // Preparation never admits another command or removes its byte lease.
     let limit = crate::dispatch::DATAGRAM_SEND_BATCH_LIMIT
@@ -845,85 +1073,49 @@ async fn output_ready_data(
         .min(pattern.remaining)
         .min(available as usize)
         .min((SEGMENTS - 1).saturating_sub(state.outstanding.len()));
-    let count = state.pending.iter().take(limit).take_while(|segment| {
-        matches!(segment.metadata, Metadata::Data(meta) if meta.kind == DataKind::ClientData)
-    }).count();
+    let count = state
+        .pending
+        .iter()
+        .take(limit)
+        .take_while(|segment| {
+            matches!(segment.metadata, Metadata::Data(meta) if meta.kind == DataKind::ClientData)
+        })
+        .count();
     if count < 2 {
         return Ok(0);
     }
     let mut packets = Vec::with_capacity(count);
     let mut wire_bytes = 0usize;
+    let unix_secs = super::tcp::now()?;
+    let window = state.window(partial_available);
     for segment in state.pending.iter().take(count) {
-        if shared.cancel.is_cancelled() {
-            return Err(closed());
-        }
-        let mut metadata = segment.metadata;
-        if let Metadata::Data(ref mut meta) = metadata {
-            meta.unack_sequence = state.state.next_receive.load(Ordering::Acquire);
-            meta.window = state.window(partial_available);
-        }
-        let mut nonce = rand::random();
-        pattern
-            .pattern
-            .rewrite_nonce(&mut pattern.nonce, &mut nonce, MieruTransport::Udp);
-        let nonce = crypto::make_client_nonce(username, nonce);
-        let prepared = pattern.pattern.prepare_frame(
-            metadata,
-            segment.payload.len(),
-            MieruTransport::Udp,
-            pattern.wire_budget,
-        )?;
-        encoder.encode_frame(
-            metadata,
+        packets.push(encode_batch_packet(
+            peer,
+            encoder,
+            username,
+            shared,
+            pattern,
+            segment.metadata,
             &segment.payload,
-            prepared.encoding(),
-            nonce,
-            super::tcp::now()?,
+            state.state.next_receive.load(Ordering::Acquire),
+            window,
+            unix_secs,
+            &mut wire_bytes,
             buffer,
-        )?;
-        wire_bytes = wire_bytes
-            .checked_add(buffer.len())
-            .filter(|size| *size <= crate::dispatch::DATAGRAM_SEND_BATCH_BYTES)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
-        packets.push((
-            metadata,
-            Datagram {
-                remote: peer.clone(),
-                payload: Bytes::copy_from_slice(buffer),
-                sniffed_domain: None,
-            },
-        ));
+        )?);
     }
-    // Keep original ciphertext; the lease clones only Bytes handles.
-    let owned = packets.iter().map(|(_, packet)| packet.clone()).collect();
-    if let Ok(operation) = transport.send_batch_owned(owned) {
-        let accepted = tokio::select! {biased;
-            () = shared.cancel.cancelled() => return Err(closed()),
-            result = tokio::time::timeout(Duration::from_secs(10), operation) => {
-                result.map_err(|_| io::ErrorKind::TimedOut)?.map_err(|_| closed())?
-            }
-        };
-        if accepted == 0 || accepted > packets.len() {
-            return Err(io::Error::from(io::ErrorKind::InvalidData));
-        }
-        for (metadata, packet) in packets.drain(..accepted) {
-            accept_ready_data(state, metadata, packet.payload.len(), shared, pattern);
-        }
-    }
-    // Capability refusal did no IO. A positive partial leaves only this exact
-    // ciphertext suffix; future errors/cancellation above never fall back here.
-    for (metadata, packet) in packets {
-        let wire_len = packet.payload.len();
-        tokio::select! {biased;
-            () = shared.cancel.cancelled() => return Err(closed()),
-            result = tokio::time::timeout(Duration::from_secs(10), transport.send(packet)) => {
-                result.map_err(|_| io::ErrorKind::TimedOut)?.map_err(|_| closed())?
-            }
-        }
-        accept_ready_data(state, metadata, wire_len, shared, pattern);
-    }
+    send_encoded_batch(
+        transport,
+        shared,
+        packets,
+        #[cfg(windows)]
+        batch_available,
+        |metadata, wire_len| accept_ready_data(state, metadata, wire_len, shared, pattern),
+    )
+    .await?;
     Ok(count as u32)
 }
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn output(
     transport: &mut dyn DatagramTransport,
@@ -936,6 +1128,58 @@ async fn output(
     partial_available: bool,
     buffer: &mut Vec<u8>,
 ) -> io::Result<bool> {
+    #[cfg(windows)]
+    let mut batch_available = true;
+    output_with_batch(
+        transport,
+        peer,
+        encoder,
+        username,
+        shared,
+        pattern,
+        state,
+        partial_available,
+        buffer,
+        #[cfg(windows)]
+        &mut batch_available,
+    )
+    .await
+}
+fn segment_retransmit_delay(
+    segment: &Segment,
+    rtt: &Rtt,
+    saved_timeout: bool,
+    single_segment: bool,
+    base_rto: &mut Option<Duration>,
+    #[cfg(windows)] cap_rto: bool,
+) -> Duration {
+    let delay = if saved_timeout {
+        Duration::from_nanos(segment.timeout_nanos)
+    } else if single_segment {
+        rtt.retransmit_delay(segment.tx_count)
+    } else {
+        Rtt::retransmit_delay_from_rto(*base_rto.get_or_insert_with(|| rtt.rto()), segment.tx_count)
+    };
+    #[cfg(windows)]
+    if cap_rto {
+        return delay.min(WINRT_LOW_ENTROPY_MAX_RTO);
+    }
+    delay
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn output_with_batch(
+    transport: &mut dyn DatagramTransport,
+    peer: &Destination,
+    encoder: &mut PacketEncoder,
+    username: &str,
+    shared: &Shared,
+    pattern: &mut PacketPattern<'_>,
+    state: &mut Reliable,
+    partial_available: bool,
+    buffer: &mut Vec<u8>,
+    #[cfg(windows)] batch_available: &mut bool,
+) -> io::Result<bool> {
     let now = Instant::now();
     let mut had_timeout = false;
     let mut new_timeout = false;
@@ -943,7 +1187,39 @@ async fn output(
     let mut had_loss = false;
     let mut new_sent = 0u32;
     state.first_check = None;
-    if state.established && (state.ack_due.is_some_and(|due| now >= due) || now >= state.heartbeat)
+    // This owner cannot process incoming ACKs while output holds the SID.
+    // Keep the base local to this scan, including across its physical sends.
+    let saved_timeout = state.state.business == super::tcp::Business::UdpAssociate;
+    let single_segment = state.outstanding.len() == 1;
+    let mut base_rto = None;
+    let has_retransmit = state.outstanding.values().any(|segment| {
+        (segment.ack_count >= 3 && segment.tx_count <= 1)
+            || now
+                >= segment.sent.unwrap()
+                    + state.segment_retransmit_delay(
+                        segment,
+                        saved_timeout,
+                        single_segment,
+                        &mut base_rto,
+                    )
+    });
+    let can_piggyback_ack = cfg!(windows)
+        && state.established
+        && !has_retransmit
+        && matches!(
+            state.pending.front().map(|segment| segment.metadata),
+            Some(Metadata::Data(meta)) if meta.kind == DataKind::ClientData
+        )
+        && state.outstanding.len() < SEGMENTS - 1
+        && state
+            .cubic
+            .window()
+            .saturating_sub(state.outstanding.len() as u32)
+            .min(state.remote_window)
+            > 0;
+    if state.established
+        && ((!can_piggyback_ack && state.ack_due.is_some_and(|due| now >= due))
+            || now >= state.heartbeat)
     {
         if pattern.remaining == 0 {
             pattern.truncated = true;
@@ -972,66 +1248,230 @@ async fn output(
         .await?;
         state.last_window = window;
         state.ack_due = None;
+        #[cfg(windows)]
+        {
+            state.unacked_rx = 0;
+        }
         state.heartbeat_interval = heartbeat_interval();
         state.heartbeat = Instant::now() + state.heartbeat_interval;
     }
-    // This owner cannot process incoming ACKs while output holds the SID.
-    // Keep the base local to this scan, including across its physical sends.
-    let rtt = &state.rtt;
-    let saved_timeout = state.state.business == super::tcp::Business::UdpAssociate;
-    let single_segment = state.outstanding.len() == 1;
-    let mut base_rto = None;
-    for segment in state.outstanding.values_mut() {
-        let fast = segment.ack_count >= 3 && segment.tx_count <= 1;
-        let sent = segment.sent.unwrap();
-        let timeout = now
-            >= sent
-                + if saved_timeout {
-                    Duration::from_nanos(segment.timeout_nanos)
-                } else if single_segment {
-                    rtt.retransmit_delay(segment.tx_count)
-                } else {
-                    Rtt::retransmit_delay_from_rto(
-                        *base_rto.get_or_insert_with(|| rtt.rto()),
-                        segment.tx_count,
-                    )
-                };
-        if !fast && !timeout {
-            continue;
+    let fresh_window = state.window(partial_available);
+    #[cfg(windows)]
+    let mut retransmitted_window = None;
+    let mut record_retransmit = |segment: &mut Segment,
+                                 rtt: &Rtt,
+                                 heartbeat_interval: Duration,
+                                 heartbeat: &mut Instant,
+                                 fast: bool,
+                                 sent: Instant| {
+        #[cfg(windows)]
+        if let Metadata::Data(meta) = segment.metadata {
+            retransmitted_window = Some(meta.window);
         }
-        if pattern.remaining == 0 {
-            pattern.truncated = true;
-            break;
-        }
-        if segment.tx_count >= TX_LIMIT {
-            return Ok(false);
-        }
-        if let Metadata::Data(ref mut meta) = segment.metadata {
-            meta.unack_sequence = state.state.next_receive.load(Ordering::Acquire);
-            meta.window = state.last_window;
-        }
-        send(
-            transport,
-            peer,
-            encoder,
-            username,
-            shared,
-            pattern,
-            segment.metadata,
-            &segment.payload,
-            buffer,
-        )
-        .await?;
         had_loss |= fast;
         had_timeout |= !fast;
         new_timeout |= !fast && timeout_epoch.is_none_or(|epoch| sent >= epoch);
         segment.ack_count = 0;
         segment.tx_count += 1;
         segment.sent = Some(Instant::now());
-        state.heartbeat = segment.sent.unwrap() + state.heartbeat_interval;
+        *heartbeat = segment.sent.unwrap() + heartbeat_interval;
         if saved_timeout {
             segment.timeout_nanos = rtt.retransmit_delay(segment.tx_count).as_nanos() as u64;
         }
+    };
+    #[cfg(windows)]
+    let ran_batch = if state.established && *batch_available {
+        let mut due_keys: Vec<(u32, bool, Instant)> = Vec::new();
+        let mut hit_tx_limit = false;
+        for (&seq, segment) in &state.outstanding {
+            let fast = segment.ack_count >= 3 && segment.tx_count <= 1;
+            let sent = segment.sent.unwrap();
+            let delay = state.segment_retransmit_delay(
+                segment,
+                saved_timeout,
+                single_segment,
+                &mut base_rto,
+            );
+            if !fast && now < sent + delay {
+                continue;
+            }
+            if due_keys.len() >= pattern.remaining {
+                pattern.truncated = true;
+                break;
+            }
+            if segment.tx_count >= TX_LIMIT {
+                hit_tx_limit = true;
+                break;
+            }
+            due_keys.push((seq, fast, sent));
+        }
+        let batch_cap = crate::dispatch::DATAGRAM_SEND_BATCH_LIMIT
+            .min(crate::dispatch::DATAGRAM_SEND_BATCH_BYTES / pattern.wire_budget.max(1));
+        let mut idx = 0usize;
+        while idx < due_keys.len() {
+            let chunk_end = if *batch_available && batch_cap >= 2 {
+                let mut end = idx;
+                while end < due_keys.len() && end - idx < batch_cap {
+                    let seg = &state.outstanding[&due_keys[end].0];
+                    if matches!(seg.metadata, Metadata::Data(meta) if meta.kind == DataKind::ClientData)
+                    {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                end
+            } else {
+                idx
+            };
+            if chunk_end >= idx + 2 {
+                let mut packets = Vec::with_capacity(chunk_end - idx);
+                let mut wire_bytes = 0usize;
+                let unix_secs = super::tcp::now()?;
+                for &(seq, fast, sent) in &due_keys[idx..chunk_end] {
+                    let segment = &state.outstanding[&seq];
+                    let (metadata, packet) = encode_batch_packet(
+                        peer,
+                        encoder,
+                        username,
+                        shared,
+                        pattern,
+                        segment.metadata,
+                        &segment.payload,
+                        state.state.next_receive.load(Ordering::Acquire),
+                        fresh_window,
+                        unix_secs,
+                        &mut wire_bytes,
+                        buffer,
+                    )?;
+                    packets.push(((seq, fast, sent, metadata), packet));
+                }
+                send_encoded_batch(
+                    transport,
+                    shared,
+                    packets,
+                    batch_available,
+                    |(seq, fast, sent, metadata), wire_len| {
+                        pattern.remaining -= 1;
+                        shared.count_output(wire_len);
+                        let segment = state.outstanding.get_mut(&seq).unwrap();
+                        segment.metadata = metadata;
+                        record_retransmit(
+                            segment,
+                            &state.rtt,
+                            state.heartbeat_interval,
+                            &mut state.heartbeat,
+                            fast,
+                            sent,
+                        );
+                    },
+                )
+                .await?;
+                idx = chunk_end;
+                continue;
+            }
+            let (seq, fast, sent) = due_keys[idx];
+            idx += 1;
+            let segment = state.outstanding.get_mut(&seq).unwrap();
+            if let Metadata::Data(ref mut meta) = segment.metadata {
+                meta.unack_sequence = state.state.next_receive.load(Ordering::Acquire);
+                meta.window = fresh_window;
+            }
+            send(
+                transport,
+                peer,
+                encoder,
+                username,
+                shared,
+                pattern,
+                segment.metadata,
+                &segment.payload,
+                buffer,
+            )
+            .await?;
+            record_retransmit(
+                segment,
+                &state.rtt,
+                state.heartbeat_interval,
+                &mut state.heartbeat,
+                fast,
+                sent,
+            );
+        }
+        if hit_tx_limit {
+            return Ok(false);
+        }
+        true
+    } else {
+        false
+    };
+    #[cfg(not(windows))]
+    let ran_batch = false;
+    if !ran_batch {
+        let next_receive = &state.state.next_receive;
+        let heartbeat_interval = state.heartbeat_interval;
+        #[cfg(windows)]
+        let cap_rto = state.low_entropy && state.state.business == super::tcp::Business::TcpConnect;
+        let rtt = &state.rtt;
+        let last_window = state.last_window;
+        for segment in state.outstanding.values_mut() {
+            let fast = segment.ack_count >= 3 && segment.tx_count <= 1;
+            let sent = segment.sent.unwrap();
+            let delay = segment_retransmit_delay(
+                segment,
+                rtt,
+                saved_timeout,
+                single_segment,
+                &mut base_rto,
+                #[cfg(windows)]
+                cap_rto,
+            );
+            if !fast && now < sent + delay {
+                continue;
+            }
+            if pattern.remaining == 0 {
+                pattern.truncated = true;
+                break;
+            }
+            if segment.tx_count >= TX_LIMIT {
+                return Ok(false);
+            }
+            if let Metadata::Data(ref mut meta) = segment.metadata {
+                meta.unack_sequence = next_receive.load(Ordering::Acquire);
+                meta.window = if cfg!(windows) {
+                    fresh_window
+                } else {
+                    last_window
+                };
+            }
+            send(
+                transport,
+                peer,
+                encoder,
+                username,
+                shared,
+                pattern,
+                segment.metadata,
+                &segment.payload,
+                buffer,
+            )
+            .await?;
+            record_retransmit(
+                segment,
+                rtt,
+                heartbeat_interval,
+                &mut state.heartbeat,
+                fast,
+                sent,
+            );
+        }
+    }
+    drop(record_retransmit);
+    #[cfg(windows)]
+    if let Some(window) = retransmitted_window {
+        state.last_window = window;
+        state.ack_due = None;
+        state.unacked_rx = 0;
     }
     if had_timeout {
         if new_timeout {
@@ -1063,24 +1503,32 @@ async fn output(
             pattern.truncated = true;
             break;
         }
-        #[cfg(target_vendor = "apple")]
-        if state.established && pattern.pattern.low_entropy_enabled() {
-            let sent = output_ready_data(
-                transport,
-                peer,
-                encoder,
-                username,
-                shared,
-                pattern,
-                state,
-                partial_available,
-                available - new_sent,
-                buffer,
-            )
-            .await?;
-            if sent != 0 {
-                new_sent += sent;
-                continue;
+        #[cfg(any(target_vendor = "apple", windows))]
+        {
+            #[cfg(target_vendor = "apple")]
+            let try_batch = pattern.pattern.low_entropy_enabled();
+            #[cfg(windows)]
+            let try_batch = *batch_available;
+            if state.established && try_batch {
+                let sent = output_ready_data(
+                    transport,
+                    peer,
+                    encoder,
+                    username,
+                    shared,
+                    pattern,
+                    state,
+                    partial_available,
+                    available - new_sent,
+                    buffer,
+                    #[cfg(windows)]
+                    batch_available,
+                )
+                .await?;
+                if sent != 0 {
+                    new_sent += sent;
+                    continue;
+                }
             }
         }
         let mut segment = state.pending.pop_front().unwrap();
@@ -1108,10 +1556,13 @@ async fn output(
         }
         if let Metadata::Data(meta) = segment.metadata {
             state.last_window = meta.window;
+            #[cfg(windows)]
+            {
+                state.ack_due = None;
+                state.unacked_rx = 0;
+            }
         }
-        if let Some(lease) = &segment.lease {
-            lease.sent();
-        }
+        segment.mark_sent();
         if state.outstanding.is_empty() {
             state.first_check = Some(Instant::now() + FIRST_CHECK);
         }
@@ -1167,12 +1618,13 @@ async fn input_packet(
     partial: &mut Option<Partial>,
     buffer: &mut Vec<u8>,
     close_retries: &mut CloseRetries,
+    unix_secs: u64,
 ) -> io::Result<bool> {
     if &packet.remote != peer || packet.payload.len() > usize::from(budget.receive()) {
         return Ok(false);
     }
     shared.count_input(packet.payload.len());
-    let frame = match decoder.decode_frame(packet.payload, super::tcp::now()?) {
+    let frame = match decoder.decode_frame(packet.payload, unix_secs) {
         Ok(frame) => frame,
         Err(_) => return Ok(false),
     };
@@ -1291,17 +1743,29 @@ async fn run(
 ) -> io::Result<()> {
     let chunk =
         pattern.plaintext_fragment_limit(MieruTransport::Udp, usize::from(budget.transmit()))?;
+    let low_entropy_winrt = cfg!(windows) && pattern.low_entropy_enabled();
+    let output_quantum = if low_entropy_winrt {
+        16
+    } else {
+        OUTPUT_QUANTUM
+    };
+    let receive_batch = if low_entropy_winrt {
+        24u8
+    } else {
+        RECEIVE_BATCH
+    };
     let mut packet_pattern = PacketPattern {
         pattern,
         nonce: NonceState::new(),
         wire_budget: usize::from(budget.transmit()),
-        remaining: OUTPUT_QUANTUM,
+        remaining: output_quantum,
         truncated: false,
     };
     let receive_chunk = usize::from(budget.receive())
         .saturating_sub(DATA_OVERHEAD)
         .max(1);
     let mut sessions = BTreeMap::<u32, Reliable>::new();
+    let mut ids = Vec::<u32>::new();
     let mut close_retries = CloseRetries::default();
     let mut partial = None;
     let mut buffer = Vec::with_capacity(usize::from(budget.transmit()));
@@ -1310,13 +1774,15 @@ async fn run(
     let mut received_since_yield = 0u8;
     let mut has_output = false;
     let mut last_output = None;
+    #[cfg(windows)]
+    let mut batch_available = true;
     'driver: loop {
         if sessions.is_empty() && shared.clean() {
             return Ok(());
         }
         // Direct receive requires its first successful physical send.
-        has_output |= packet_pattern.remaining < OUTPUT_QUANTUM;
-        packet_pattern.remaining = OUTPUT_QUANTUM;
+        has_output |= packet_pattern.remaining < output_quantum;
+        packet_pattern.remaining = output_quantum;
         packet_pattern.truncated = false;
         if let Some(id) = advance_partial(&mut partial, &mut sessions) {
             shared.sessions.lock().unwrap().remove(&id);
@@ -1325,7 +1791,30 @@ async fn run(
         let mut received = None;
         tokio::select! {biased;
             ()=shared.cancel.cancelled()=>return Ok(()),
-            command=commands.recv()=>{let Some(command)=command else{return Ok(());};close_retries.remove(command.state.id);input_command(command,&mut sessions,chunk,receive_chunk,!pattern.low_entropy_enabled());},
+            command=commands.recv()=>{
+                let Some(command)=command else{return Ok(());};
+                let id=command.state.id;
+                close_retries.remove(id);
+                input_command(command,&mut sessions,chunk,receive_chunk,!pattern.low_entropy_enabled());
+                #[cfg(windows)]
+                if let Some(state)=sessions.get_mut(&id){
+                    state.low_entropy=pattern.low_entropy_enabled();
+                }
+                if low_entropy_winrt {
+                    for _ in 0..7 {
+                        let Ok(command) = commands.try_recv() else {
+                            break;
+                        };
+                        let id = command.state.id;
+                        close_retries.remove(id);
+                        input_command(command, &mut sessions, chunk, receive_chunk, false);
+                        #[cfg(windows)]
+                        if let Some(state) = sessions.get_mut(&id) {
+                            state.low_entropy = true;
+                        }
+                    }
+                }
+            },
             ()=shared.activity.notified()=>{},
             ()=async {
                 let deadline = sessions
@@ -1340,7 +1829,8 @@ async fn run(
             packet=receive_packet(transport, &mut receive_scratch),if has_output=>{received=Some(packet.map_err(|_|closed())?);}
         }
         let mut received_in_turn = 0u8;
-        while received_in_turn < RECEIVE_BATCH {
+        let mut rx_unix_secs = None;
+        while received_in_turn < receive_batch {
             if shared.cancel.is_cancelled() {
                 return Ok(());
             }
@@ -1363,13 +1853,22 @@ async fn run(
             };
             received_in_turn += 1;
             received_since_yield += 1;
-            if received_since_yield == RECEIVE_BATCH {
+            let defer_yield = low_entropy_winrt && !sessions.is_empty();
+            if !defer_yield && received_since_yield >= receive_batch {
                 received_since_yield = 0;
                 tokio::task::yield_now().await;
             }
             if shared.cancel.is_cancelled() {
                 return Ok(());
             }
+            let unix_secs = match rx_unix_secs {
+                Some(secs) => secs,
+                None => {
+                    let secs = super::tcp::now()?;
+                    rx_unix_secs = Some(secs);
+                    secs
+                }
+            };
             if !input_packet(
                 packet,
                 transport,
@@ -1384,6 +1883,7 @@ async fn run(
                 &mut partial,
                 &mut buffer,
                 &mut close_retries,
+                unix_secs,
             )
             .await?
             {
@@ -1434,20 +1934,24 @@ async fn run(
         }
         // Reuse the ID scan with fresh post-await time, before OUTPUT_QUANTUM
         // can stop the following loop. No new timer task or receive budget.
-        let mut ids: Vec<_> = sessions
-            .iter_mut()
-            .map(|(id, state)| {
-                if state.close_grace.is_some() {
-                    state.converge_close_grace(Instant::now());
-                }
-                *id
-            })
-            .collect();
+        ids.clear();
+        let grace_now = sessions
+            .values()
+            .any(|state| state.close_grace.is_some())
+            .then(Instant::now);
+        ids.extend(sessions.iter_mut().map(|(id, state)| {
+            if let Some(now) = grace_now
+                && state.close_grace.is_some()
+            {
+                state.converge_close_grace(now);
+            }
+            *id
+        }));
         if let Some(last) = last_output {
             let first = ids.partition_point(|id| *id <= last);
             ids.rotate_left(first);
         }
-        for id in ids {
+        for &id in &ids {
             if packet_pattern.remaining == 0 {
                 packet_pattern.truncated = true;
                 break;
@@ -1486,6 +1990,13 @@ async fn run(
             // App reads notify this driver. Retry delivery before every window
             // calculation, including when the window floor would stay unchanged.
             if !state.small_budget() && state.deliver_contiguous() {
+                #[cfg(windows)]
+                if state.low_entropy {
+                    state.request_ack_in(Instant::now(), state.ack_delay());
+                } else {
+                    state.request_ack(Instant::now());
+                }
+                #[cfg(not(windows))]
                 state.request_ack(Instant::now());
             }
             if let Some(failure) = state.remote_close {
@@ -1502,10 +2013,23 @@ async fn run(
                 }
                 continue;
             }
-            if state.window(partial.is_none()) != state.last_window {
+            let window = state.window(partial.is_none());
+            #[cfg(windows)]
+            if window != state.last_window {
+                if state.last_window == 0 && window > 0 {
+                    state.request_ack_in(Instant::now(), Duration::ZERO);
+                } else if state.small_budget()
+                    || state.last_window < 16
+                    || window.saturating_sub(state.last_window) >= state.ack_segments()
+                {
+                    state.request_ack(Instant::now());
+                }
+            }
+            #[cfg(not(windows))]
+            if window != state.last_window {
                 state.request_ack(Instant::now());
             }
-            if !output(
+            if !output_with_batch(
                 transport,
                 peer,
                 encoder,
@@ -1515,6 +2039,8 @@ async fn run(
                 state,
                 partial.is_none(),
                 &mut buffer,
+                #[cfg(windows)]
+                &mut batch_available,
             )
             .await?
             {
@@ -1542,8 +2068,11 @@ async fn run(
         if packet_pattern.truncated {
             shared.activity.notify_one();
         }
-        // Yield after actual TX budget exhaustion for cooperative task fairness.
-        if packet_pattern.remaining == 0 {
+        // Yield after actual TX budget exhaustion (or deferred WinRT low-entropy RX batch).
+        if packet_pattern.remaining == 0
+            || (low_entropy_winrt && received_since_yield >= receive_batch)
+        {
+            received_since_yield = 0;
             tokio::task::yield_now().await;
         }
     }
@@ -3316,7 +3845,8 @@ mod tests {
                 &mut sessions,
                 &mut partial,
                 &mut Vec::new(),
-                &mut CloseRetries::default()
+                &mut CloseRetries::default(),
+                super::super::tcp::now().unwrap(),
             )
             .await
             .unwrap()
@@ -4237,6 +4767,62 @@ mod tests {
         }).await;
         assert!(probe.snapshot().is_idle());
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn mieru_udp_low_entropy_coalesces_pending_segments_and_preserves_leases() {
+        let cancel = CancellationToken::new();
+        let activity = Arc::new(tokio::sync::Notify::new());
+        let state = State::new(7, 32 * 1024, &cancel, activity);
+        let mut reliable = Reliable::new(state.clone(), 1324);
+        reliable.low_entropy = true;
+        let credit = Arc::new(Semaphore::new(4096));
+        let chunk = 656;
+        // First write opens the session (1 segment) + 1214 bytes -> 656 + 558.
+        let p1 = credit.clone().try_acquire_many_owned(1214).unwrap();
+        let (tx1, mut rx1) = oneshot::channel();
+        reliable.enqueue(
+            WriterCommand {
+                state: state.clone(),
+                data: Bytes::from(vec![b'A'; 1214]),
+                piggyback: false,
+                done: tx1,
+                _bytes: p1,
+            },
+            chunk,
+            false,
+        );
+        assert_eq!(reliable.pending.len(), 3); // Open + 656 + 558
+        // Second 1214-byte write packs 98 bytes into the 558-byte tail -> 656 + 656 + 460.
+        let p2 = credit.clone().try_acquire_many_owned(1214).unwrap();
+        let (tx2, mut rx2) = oneshot::channel();
+        reliable.enqueue(
+            WriterCommand {
+                state: state.clone(),
+                data: Bytes::from(vec![b'B'; 1214]),
+                piggyback: false,
+                done: tx2,
+                _bytes: p2,
+            },
+            chunk,
+            false,
+        );
+        assert_eq!(reliable.pending.len(), 5); // Open + 656 + 656 + 656 + 460 (saved 1 segment)
+        let _open = reliable.pending.pop_front().unwrap();
+        let mut combined = Vec::new();
+        let mut lengths = Vec::new();
+        while let Some(seg) = reliable.pending.pop_front() {
+            lengths.push(seg.payload.len());
+            combined.extend_from_slice(&seg.payload);
+            seg.mark_sent();
+        }
+        assert_eq!(lengths, vec![656, 656, 656, 460]);
+        assert_eq!(&combined[..1214], vec![b'A'; 1214].as_slice());
+        assert_eq!(&combined[1214..], vec![b'B'; 1214].as_slice());
+        rx1.try_recv().unwrap().unwrap();
+        rx2.try_recv().unwrap().unwrap();
+        assert_eq!(credit.available_permits(), 4096);
+    }
 }
 
 #[cfg(test)]
@@ -4245,6 +4831,6 @@ include!("udp_split_receive_tests.rs");
 #[cfg(test)]
 include!("udp_balanced_driver_tests.rs");
 
-#[cfg(all(test, target_vendor = "apple"))]
+#[cfg(all(test, any(target_vendor = "apple", windows)))]
 #[path = "udp_ready_batch_memory_tests.rs"]
 mod ready_batch_memory_tests;

@@ -17,6 +17,17 @@ pub(crate) struct QuicTransport {
     pub budget: DatagramBudget,
     pub tls: Arc<rustls::ClientConfig>,
     pub server_name: String,
+    #[cfg(windows)]
+    pub winrt_send_batch: bool,
+    #[cfg(all(
+        windows,
+        feature = "windows-uwp",
+        feature = "outbound-vless",
+        feature = "sing-mux",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    pub mux_route: Option<crate::windows::route_epoch::WindowsRouteLease>,
     #[cfg(all(
         target_vendor = "apple",
         feature = "inbound-http",
@@ -57,12 +68,59 @@ impl BoundH3Path {
 #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
 #[derive(Debug)]
 pub(crate) struct UdpAssociationControl {
+    pub(crate) udp_qualified: bool,
     connection: quinn::Connection,
     cancel: CancellationToken,
     raised: std::sync::atomic::AtomicBool,
+    #[cfg(all(
+        windows,
+        feature = "windows-uwp",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    mux_origin: Option<(
+        crate::windows::route_epoch::WindowsRouteLease,
+        std::sync::Mutex<quinn_h3::Client>,
+    )>,
 }
 #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
 impl UdpAssociationControl {
+    #[cfg(all(
+        test,
+        windows,
+        feature = "windows-uwp",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    pub(crate) fn winrt_http_peer(&self) -> Option<(SocketAddr, u32)> {
+        self.winrt_http_route().map(|(peer, _)| peer)
+    }
+
+    #[cfg(all(
+        windows,
+        feature = "windows-uwp",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    pub(crate) fn winrt_http_route(
+        &self,
+    ) -> Option<(
+        (SocketAddr, u32),
+        &crate::windows::route_epoch::WindowsRouteLease,
+    )> {
+        if self.cancel.is_cancelled() || self.connection.close_reason().is_some() {
+            return None;
+        }
+        let (route, requests) = self.mux_origin.as_ref()?;
+        if !requests.lock().unwrap().can_open_request() {
+            return None;
+        }
+        Some((
+            route.current_mux_peer(self.connection.remote_address())?,
+            route,
+        ))
+    }
+
     #[cfg(all(test, feature = "interop-test"))]
     pub(super) fn was_raised(&self) -> bool {
         self.raised.load(std::sync::atomic::Ordering::Acquire)
@@ -86,6 +144,14 @@ impl UdpAssociationControl {
 
 #[derive(Clone, Debug)]
 pub(super) struct Sender {
+    #[cfg(all(
+        windows,
+        feature = "windows-uwp",
+        feature = "outbound-vless",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    pub bound_http_packet_up: bool,
     pub requests: quinn_h3::Client,
     pub runtime: Arc<OwnedRuntime>,
     #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
@@ -107,6 +173,15 @@ pub(super) async fn connect(
     initial_send_window: u64,
     #[cfg(target_os = "android")] stream_receive_window: u32,
     #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))] udp_qualified: bool,
+    #[cfg(windows)] implicit_reuse: bool,
+    #[cfg(all(
+        windows,
+        feature = "windows-uwp",
+        feature = "outbound-vless",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    route: Option<CancellationToken>,
     owner: &DriverOwner,
 ) -> io::Result<(SendRequest, Arc<ConnectionGuard>)> {
     #[cfg(not(target_os = "android"))]
@@ -127,6 +202,17 @@ pub(super) async fn connect(
                 budget,
                 tls,
                 server_name,
+                #[cfg(windows)]
+                winrt_send_batch,
+                #[cfg(all(
+                    windows,
+                    feature = "windows-uwp",
+                    feature = "outbound-vless",
+                    feature = "sing-mux",
+                    feature = "inbound-http",
+                    feature = "tun"
+                ))]
+                mux_route,
                 #[cfg(all(
                     target_vendor = "apple",
                     feature = "inbound-http",
@@ -135,6 +221,16 @@ pub(super) async fn connect(
                 ))]
                 bound_smux_peer,
             } = raw;
+            #[cfg(all(
+                windows,
+                feature = "windows-uwp",
+                feature = "outbound-vless",
+                feature = "sing-mux",
+                feature = "inbound-http",
+                feature = "tun"
+            ))]
+            let route =
+                route.or_else(|| mux_route.as_ref().map(|lease| lease.cancellation().clone()));
             let mut upstream = Some(transport);
             let mut ready = Some(ready);
             let mut datagram = None;
@@ -153,8 +249,15 @@ pub(super) async fn connect(
                 budget
                     .intersect(upstream.as_ref().unwrap().payload_budget(&peer.into()))
                     .quic_payload_limit()?;
-                let (socket, driver) =
-                    quic::attach_quinn(upstream.take().unwrap(), peer, budget).await?;
+                let transport = upstream.take().unwrap();
+                #[cfg(windows)]
+                let (socket, driver) = if implicit_reuse && winrt_send_batch {
+                    quic::attach_windows_udp_batch(transport, peer, budget)?
+                } else {
+                    quic::attach_quinn(transport, peer, budget).await?
+                };
+                #[cfg(not(windows))]
+                let (socket, driver) = quic::attach_quinn(transport, peer, budget).await?;
                 datagram = Some(driver);
                 let path = socket.budget();
                 path.quic_payload_limit()?;
@@ -215,8 +318,26 @@ pub(super) async fn connect(
                 .map_err(failure)?;
                 Ok::<_, io::Error>((connection, requests, control, socket))
             };
+            let stopped = async {
+                #[cfg(all(
+                    windows,
+                    feature = "windows-uwp",
+                    feature = "outbound-vless",
+                    feature = "inbound-http",
+                    feature = "tun"
+                ))]
+                if let Some(route) = &route {
+                    tokio::select! { biased;
+                        () = stop.cancelled() => {},
+                        () = route.cancelled() => {},
+                    }
+                    return;
+                }
+                stop.cancelled().await;
+            };
+            tokio::pin!(stopped);
             let prepared = tokio::select! {biased;
-                () = stop.cancelled() => Err(connection_closed()),
+                () = &mut stopped => Err(connection_closed()),
                 result = prepared => result,
             };
             let error = match prepared {
@@ -237,18 +358,47 @@ pub(super) async fn connect(
                             requests: std::sync::Mutex::new(requests.clone()),
                         })
                     });
+                    #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
+                    let capture = udp_qualified;
+                    #[cfg(all(
+                        windows,
+                        feature = "windows-uwp",
+                        feature = "outbound-vless",
+                        feature = "sing-mux",
+                        feature = "inbound-http",
+                        feature = "tun"
+                    ))]
+                    let capture = capture || mux_route.is_some();
                     let published = ready
                         .take()
                         .unwrap()
                         .send(Ok(Sender {
+                            #[cfg(all(
+                                windows,
+                                feature = "windows-uwp",
+                                feature = "outbound-vless",
+                                feature = "inbound-http",
+                                feature = "tun"
+                            ))]
+                            bound_http_packet_up: false,
                             requests,
                             runtime: runtime.clone(),
                             #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
-                            udp_control: udp_qualified.then(|| {
+                            udp_control: capture.then(|| {
                                 Arc::new(UdpAssociationControl {
+                                    udp_qualified,
                                     connection: connection.clone(),
                                     cancel: stop.clone(),
                                     raised: std::sync::atomic::AtomicBool::new(false),
+                                    #[cfg(all(
+                                        windows,
+                                        feature = "windows-uwp",
+                                        feature = "inbound-http",
+                                        feature = "tun"
+                                    ))]
+                                    mux_origin: mux_route.map(|route| {
+                                        (route, std::sync::Mutex::new(keep_requests.clone()))
+                                    }),
                                 })
                             }),
                             #[cfg(feature = "interop-test")]
@@ -264,7 +414,7 @@ pub(super) async fn connect(
                         .is_ok();
                     if published {
                         let retiring = tokio::select! {biased;
-                            () = stop.cancelled() => true,
+                            () = &mut stopped => true,
                             _ = control.wait_idle() => false,
                         };
                         if retiring {

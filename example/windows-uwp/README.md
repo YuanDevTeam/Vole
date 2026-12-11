@@ -39,10 +39,11 @@ vole-windows-vpn-host.exe + vole.dll（AppContainer Provider）
 - `uv`、Visual Studio C++ 工具和 Windows 10/11 SDK；
 - 与当前处理器对应的 Rust Windows MSVC target：`aarch64-pc-windows-msvc` 或 `x86_64-pc-windows-msvc`；
 - 可用于目标 `Publisher` 的代码签名证书，并已由测试设备信任；
+- 与安装包架构一致的 `Microsoft.VCLibs.140.00` Visual C++ Runtime 框架包；
 - 旁加载需要开发者模式或组织允许的安装策略；
 - Store 发布需要正式 package identity、publisher、`networkingVpnProvider` 与 `runFullTrust` 审批。
 
-构建脚本要求显式传入 `-PfxPath`、`-PfxPassword` 和与证书 Subject 一致的 `-Publisher`。脚本只读取证书并签名，不生成、导入或删除证书。
+`-Publisher` 必须与签名证书的 Subject 一致。指定 `-Thumbprint` 可使用当前用户 `My` 存储中已有的代码签名证书，包括私钥不可导出的证书。使用 PFX 文件时改为传入 `-PfxPath` 和 `-PfxPassword`。两种签名参数互斥，证书准备由调用方负责。
 
 ## 构建与安装
 
@@ -62,6 +63,8 @@ powershell -ExecutionPolicy Bypass -File example/windows-uwp/build.ps1 `
 ```text
 dist/windows-uwp-demo/Vole.UwpDemo.Dev_<version>_<arch>.msix
 ```
+
+可以通过 `-SkipVoleBuild -VoleDist <目录>` 读取其他位置的同架构 UWP 产物。`-BuildDirectory <目录>` 和 `-OutputDirectory <目录>` 分别指定打包中间产物和签名 MSIX 的目录。省略 `-Install` 时只生成安装包。
 
 更新已安装包前必须先停止 VPN，并把四段式 MSIX 版本提高。架构必须在 demo、`vole.dll`、Provider Host、Session Host 和 manifest 中保持一致。
 
@@ -86,6 +89,8 @@ vole-uwp-demo.exe stop
 ```
 
 `start` 成功时返回 `connected` 和内容寻址的 `snapshotToken`。不要解析错误文本判断状态；使用 `success` 和 `data.status`。
+
+需要自定义桥接 payload 时，运行 `vole-uwp-demo.exe invoke <request.json>`。请求文件使用 UTF-8，可带 BOM，JSON 内容最多 1 MiB。命令沿用同一个串行锁和桥接入口，将 JSON 响应写到标准输出。
 
 `demo.yaml` 只用于 lifecycle smoke：
 

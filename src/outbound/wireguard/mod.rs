@@ -20,12 +20,8 @@ use crate::{
     resources::observation,
     session::{DatagramSession, Destination, StreamSession},
 };
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-use crate::{
-    dispatch::{HttpTcpPlan, HttpTcpReuseKey},
-    outbound::connector::BoundHttpTcpPlan,
-    session::InboundKind,
-};
+#[cfg(all(feature = "inbound-http", feature = "tun"))]
+use crate::{dispatch::HttpTcpPlan, outbound::connector::BoundHttpTcpPlan, session::InboundKind};
 use async_trait::async_trait;
 use engine::Engine;
 use std::{
@@ -150,7 +146,27 @@ impl OutboundConnector for WireGuardOutbound {
         fixed && !self.cancel.is_cancelled()
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn supports_bound_http_tcp(&self) -> bool {
+        if self.cancel.is_cancelled()
+            || !self.config.dns.is_empty()
+            || self.config.refresh_server_ip_interval != 0
+        {
+            return false;
+        }
+        let [peer] = self.config.peers.as_slice() else {
+            return false;
+        };
+        let Ok(server) = super::server_destination(&peer.address, peer.port) else {
+            return false;
+        };
+        self.upstream
+            .for_server(&server, false)
+            .bound_http_route(&server)
+            .is_some()
+    }
+
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     fn prepare_bound_http_tcp(
         self: Arc<Self>,
         session: StreamSession,
@@ -163,8 +179,8 @@ impl OutboundConnector for WireGuardOutbound {
             return None;
         }
         let engine = self.current.try_lock().ok()?.as_ref()?.clone();
-        let (_, binding) = engine.ready_bound_http(target.ip())?;
-        let key = HttpTcpReuseKey::new(*binding).with_generation(binding.clone());
+        let (channel, route) = engine.ready_bound_http(target.ip())?;
+        let key = route.carrier_reuse_key(Arc::clone(&route), &channel.cancel);
         Some(Box::new(BoundHttpTcpPlan::new(key, move || async move {
             let remote = resolver::resolve(
                 &engine,
@@ -176,12 +192,16 @@ impl OutboundConnector for WireGuardOutbound {
             let (channel, current) = engine
                 .ready_bound_http(remote.ip())
                 .ok_or(DispatchError::NotAllowed)?;
-            if !Arc::ptr_eq(&current, &binding) {
+            if !Arc::ptr_eq(&current, &route) {
                 return Err(DispatchError::NotAllowed);
             }
-            connect_tcp(&engine, &channel, remote, &context)
+            route
+                .connect_http(async {
+                    connect_tcp(&engine, &channel, remote, &context)
+                        .await
+                        .map(|connected| connected.io)
+                })
                 .await
-                .map(|connected| connected.io)
         })))
     }
 

@@ -82,7 +82,7 @@ dns-quic = ["quinn-h3-transport"]
 # scripts must not enable this feature.
 interop-test = ["outbound-anytls", "outbound-vless"]
 # Enables bounded, explicitly armed hop receipts for isolated tests only.
-interop-test-hy2-hop = ["outbound-hysteria2"]
+interop-test-hy2-hop = ["outbound-hysteria2", "windows?/Win32_Security_Authorization", "windows?/Win32_Storage_FileSystem", "windows?/Win32_System_Performance"]
 invoke = ["dep:libquickjs-ng-sys", "tun", "dns-quic", "tokio/rt-multi-thread", "tokio/signal"]
 ffi = ["invoke"]
 cli = ["invoke", "http-js-quickjs"]
@@ -229,6 +229,8 @@ windows = { version = "=0.62.2", optional = true, features = [
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
     "Win32_Security_Isolation",
     "Win32_System_Com",
     "Win32_System_JobObjects",

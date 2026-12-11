@@ -107,7 +107,7 @@ fn fixture_chunk(
     let (writer, commands) = mpsc::channel(WRITER_COMMANDS);
     let bytes = Arc::new(Semaphore::new(capacity));
     let carrier = Arc::new(Carrier {
-        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        #[cfg(all(feature = "inbound-http", feature = "tun"))]
         bound_http: None,
         shared,
         writer,
@@ -331,7 +331,7 @@ async fn mieru_udp_admission_packet_send_cancel_never_reuses_a_partial_record() 
             .unwrap();
     }
     let carrier = Arc::new(Carrier {
-        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        #[cfg(all(feature = "inbound-http", feature = "tun"))]
         bound_http: None,
         shared,
         writer,

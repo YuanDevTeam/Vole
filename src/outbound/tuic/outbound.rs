@@ -30,6 +30,13 @@ use tokio::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+#[cfg(all(feature = "inbound-http", feature = "tun"))]
+use crate::{
+    dispatch::HttpTcpPlan,
+    outbound::{bound_route::BoundRouteLease, connector::BoundHttpTcpPlan},
+    session::InboundKind,
+};
+
 pub struct TuicOutbound {
     config: Arc<TuicOutboundConfig>,
     server: Destination,
@@ -37,7 +44,7 @@ pub struct TuicOutbound {
     tls: StandardTlsClient,
     // Lazy native source stripes, or private TCP/UDP business lanes.
     // UoT enters the UDP lane only through its internal magic stream.
-    current: AsyncMutex<[Option<Arc<Session>>; 2]>,
+    current: [AsyncMutex<Option<Arc<Session>>>; 2],
     cancel: CancellationToken,
     admission: Mutex<()>,
     tasks: TaskTracker,
@@ -49,6 +56,16 @@ struct Session {
     datagrams: Arc<super::datagram::Registry>,
     runtime: Arc<OwnedRuntime>,
     activity: Arc<Activity>,
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    bound_http: Option<BoundRouteLease>,
+}
+
+impl Session {
+    fn is_open(&self) -> bool {
+        !self.cancel.is_cancelled()
+            && self.connection.close_reason().is_none()
+            && !self.datagrams.exhausted()
+    }
 }
 
 fn active_congestion(connection: &quinn::Connection) -> Option<TuicCongestion> {
@@ -100,15 +117,32 @@ impl TuicOutbound {
         )
     }
 
+    fn lane_for(&self, source: std::net::SocketAddr, datagram_business: bool) -> usize {
+        if self.native_source_stripes() {
+            // Keep TCP and UDP from the same source on the same physical
+            // stripe without constraining the configured per-session owners.
+            let mut hasher = DefaultHasher::new();
+            source.hash(&mut hasher);
+            (hasher.finish() & 1) as usize
+        } else if datagram_business {
+            self.datagram_lane()
+        } else {
+            0
+        }
+    }
+
     /// One actual Quinn datagram buffer, never a native stripe aggregate.
     #[cfg(feature = "interop-test")]
     pub async fn datagram_buffer_space(&self) -> Option<usize> {
-        let current = self.current.lock().await;
         let session = if self.native_source_stripes() {
-            current[0].as_ref().or(current[1].as_ref())
+            let first = self.current[0].lock().await.clone();
+            match first {
+                Some(session) => Some(session),
+                None => self.current[1].lock().await.clone(),
+            }
         } else {
             // In quic mode a TCP lane is never a UDP-buffer witness.
-            current[self.datagram_lane()].as_ref()
+            self.current[self.datagram_lane()].lock().await.clone()
         };
         session.map(|s| s.connection.datagram_send_buffer_space())
     }
@@ -116,17 +150,21 @@ impl TuicOutbound {
     /// Actual Quinn controller identity for acceptance; no peer or credential data.
     #[cfg(feature = "interop-test")]
     pub async fn congestion_observation(&self) -> Option<TuicCongestion> {
-        let current = self.current.lock().await;
         // Report one actual lane/stripe, not an owner or aggregate observation.
-        let session = current[1].as_ref().or(current[0].as_ref())?;
+        let session = match self.current[1].lock().await.clone() {
+            Some(session) => Some(session),
+            None => self.current[0].lock().await.clone(),
+        }?;
         active_congestion(&session.connection)
     }
 
     /// One actual path; never an aggregate or a specified owner's stripe.
     #[cfg(feature = "interop-test")]
     pub async fn path_observation(&self) -> Option<quinn::PathStats> {
-        let current = self.current.lock().await;
-        let session = current[1].as_ref().or(current[0].as_ref())?;
+        let session = match self.current[1].lock().await.clone() {
+            Some(session) => Some(session),
+            None => self.current[0].lock().await.clone(),
+        }?;
         Some(session.connection.stats().path)
     }
 
@@ -172,11 +210,29 @@ impl TuicOutbound {
             )?,
             upstream,
             tls,
-            current: AsyncMutex::new([None, None]),
+            current: [AsyncMutex::new(None), AsyncMutex::new(None)],
             cancel: CancellationToken::new(),
             admission: Mutex::new(()),
             tasks: TaskTracker::new(),
         })
+    }
+
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn ready_bound_http(
+        &self,
+        source: std::net::SocketAddr,
+    ) -> Option<(Arc<Session>, BoundRouteLease)> {
+        if !self.supports_bound_http_tcp() {
+            return None;
+        }
+        let lane = self.lane_for(source, false);
+        let session = self.current[lane].try_lock().ok()?.as_ref()?.clone();
+        if !session.is_open() || !session.activity.has_capacity(self.config.max_open_streams) {
+            return None;
+        }
+        let route = session.bound_http.as_ref()?.clone();
+        route.verify_current().ok()?;
+        Some((session, route))
     }
 
     async fn session(
@@ -193,24 +249,13 @@ impl TuicOutbound {
         if self.config.max_open_streams == 0 {
             return Err(DispatchError::NotAllowed);
         }
-        let lane = if self.native_source_stripes() {
-            // Keep TCP and UDP from the same source on the same physical
-            // stripe without constraining the configured per-session owners.
-            let mut source = DefaultHasher::new();
-            datagram.source.hash(&mut source);
-            (source.finish() & 1) as usize
-        } else if datagram_business {
-            self.datagram_lane()
-        } else {
-            0
-        };
+        let lane = self.lane_for(datagram.source, datagram_business);
         let _waiter = observation::track(ResourceKind::Waiter);
         tokio::select! { biased;
             () = self.cancel.cancelled() => Err(DispatchError::NotAllowed),
             result = context.run("TUIC session", async {
-                let mut lanes = self.current.lock().await;
-                let current = &mut lanes[lane];
-                if let Some(session) = current.as_ref().filter(|s| !s.cancel.is_cancelled() && s.connection.close_reason().is_none() && !s.datagrams.exhausted())
+                let mut current = self.current[lane].lock().await;
+                if let Some(session) = current.as_ref().filter(|s| s.is_open())
                     && let Some(lease) = session.activity.try_acquire(self.config.max_open_streams) { return Ok((session.clone(),lease)); }
                 if let Some(previous)=current.take() { previous.activity.retire(); }
                 let cancel = self.cancel.child_token();
@@ -223,11 +268,32 @@ impl TuicOutbound {
                     let upstream = self.upstream.clone();
                     let server = self.server.clone();
                     let tls = self.tls.clone();
+                    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+                    let bound_http = if datagram.inbound == InboundKind::Tun
+                        && self.supports_bound_http_tcp()
+                    {
+                        self.upstream.bound_http_route(&self.server)
+                    } else {
+                        None
+                    };
                     let context = context.clone();
                     let task = observation::track(ResourceKind::Task);
                     self.tasks.spawn(observation::bind(async move {
                         let _task = task;
-                        drive(config, upstream, server, tls, datagram, datagram_business, context, cancel, ready).await;
+                        drive(
+                            config,
+                            upstream,
+                            server,
+                            tls,
+                            datagram,
+                            datagram_business,
+                            context,
+                            cancel,
+                            #[cfg(all(feature = "inbound-http", feature = "tun"))]
+                            bound_http,
+                            ready,
+                        )
+                        .await;
                     }));
                 }
                 let session = reply.await.map_err(|_|DispatchError::ConnectionRefused)??;
@@ -253,16 +319,29 @@ impl TuicOutbound {
                 datagram_business,
             )
             .await?;
-        tokio::select! { biased;
-            () = shared.cancel.cancelled() => Err(DispatchError::ConnectionRefused),
-            result = context.run_io("TUIC Connect", async {
-                let pair = shared.connection.open_bi().await.map_err(failure)?;
-                let mut stream = Stream::new(pair,lease,shared.runtime.clone());
-                stream.write_all(&header).await?;
-                stream.flush().await?;
-                Ok(ConnectedStream { io: Box::new(OwnedStream::new(Box::new(stream), shared.cancel.child_token())), effective_peer:session.destination })
-            }) => result,
-        }
+        open_stream(&shared, lease, session.destination, header, context).await
+    }
+}
+
+async fn open_stream(
+    shared: &Session,
+    lease: Lease,
+    destination: Destination,
+    header: Vec<u8>,
+    context: &EstablishContext,
+) -> Result<ConnectedStream, DispatchError> {
+    tokio::select! { biased;
+        () = shared.cancel.cancelled() => Err(DispatchError::ConnectionRefused),
+        result = context.run_io("TUIC Connect", async {
+            let pair = shared.connection.open_bi().await.map_err(failure)?;
+            let mut stream = Stream::new(pair, lease, shared.runtime.clone());
+            stream.write_all(&header).await?;
+            stream.flush().await?;
+            Ok(ConnectedStream {
+                io: Box::new(OwnedStream::new(Box::new(stream), shared.cancel.child_token())),
+                effective_peer: destination,
+            })
+        }) => result,
     }
 }
 
@@ -273,6 +352,45 @@ impl OutboundConnector for TuicOutbound {
         !self.cancel.is_cancelled()
             && self.tls.permits_static_http_reuse()
             && self.upstream.permits_static_direct_http_reuse(&self.server)
+    }
+
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn supports_bound_http_tcp(&self) -> bool {
+        BoundRouteLease::is_winrt_platform()
+            && !self.cancel.is_cancelled()
+            && self.config.max_open_streams > 0
+            && self.tls.permits_static_http_reuse()
+            && self.upstream.bound_http_route(&self.server).is_some()
+    }
+
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn prepare_bound_http_tcp(
+        self: Arc<Self>,
+        session: StreamSession,
+        context: EstablishContext,
+    ) -> Option<Box<dyn HttpTcpPlan>> {
+        if session.inbound != InboundKind::Tun || !self.supports_bound_http_tcp() {
+            return None;
+        }
+        let (shared, route) = self.ready_bound_http(session.source)?;
+        let key = route.carrier_reuse_key(Arc::clone(&shared), &shared.cancel);
+        Some(Box::new(BoundHttpTcpPlan::new(key, move || async move {
+            route
+                .connect_http(async {
+                    if !self.supports_bound_http_tcp() || !shared.is_open() {
+                        return Err(DispatchError::ConnectionRefused);
+                    }
+                    let lease = shared
+                        .activity
+                        .try_acquire(self.config.max_open_streams)
+                        .ok_or(DispatchError::ConnectionRefused)?;
+                    let header = wire::connect(&session.destination)?;
+                    open_stream(&shared, lease, session.destination, header, &context)
+                        .await
+                        .map(|connected| connected.io)
+                })
+                .await
+        })))
     }
 
     async fn connect_stream(
@@ -351,8 +469,8 @@ impl OutboundConnector for TuicOutbound {
     async fn shutdown(&self) {
         self.begin_shutdown();
         self.tasks.wait().await;
-        for current in self.current.lock().await.iter_mut() {
-            let _ = current.take();
+        for current in &self.current {
+            let _ = current.lock().await.take();
         }
     }
 }
@@ -373,6 +491,19 @@ fn direct_literal_tun_datagrams(
         && upstream.literal_direct_dialer(&peer).is_some()
 }
 
+#[cfg(windows)]
+fn windows_udp_send_batch_enabled(
+    session: &DatagramSession,
+    upstream: &UpstreamPath,
+    server: &Destination,
+    peer: std::net::SocketAddr,
+) -> bool {
+    direct_literal_tun_datagrams(session, upstream, server, peer)
+        && upstream
+            .literal_direct_dialer(&peer)
+            .is_some_and(|dialer| dialer.permits_windows_udp_send_batch(peer))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive(
     config: Arc<TuicOutboundConfig>,
@@ -383,6 +514,7 @@ async fn drive(
     datagram_business: bool,
     context: EstablishContext,
     cancel: CancellationToken,
+    #[cfg(all(feature = "inbound-http", feature = "tun"))] bound_http: Option<BoundRouteLease>,
     ready: oneshot::Sender<Result<Arc<Session>, DispatchError>>,
 ) {
     let runtime = Arc::new(OwnedRuntime::new(CancellationToken::new()));
@@ -400,23 +532,32 @@ async fn drive(
         let handshake = observation::track(ResourceKind::Handshake);
         let destination = upstream.datagram_server(&server, &context).await?;
         let peer = context.resolve_ip(&destination).await?;
-        let wider_uni_scope = cfg!(target_vendor = "apple")
-            || direct_literal_tun_datagrams(&datagram, &upstream, &server, peer);
+        #[cfg(all(feature = "inbound-http", feature = "tun"))]
+        let bound_http = bound_http.filter(|route| route.matches_peer(peer));
+        let direct_tun = direct_literal_tun_datagrams(&datagram, &upstream, &server, peer);
+        let wider_uni_scope = cfg!(target_vendor = "apple") || direct_tun;
+        #[cfg(windows)]
+        let windows_send_batch =
+            windows_udp_send_batch_enabled(&datagram, &upstream, &server, peer);
         let budget = DatagramBudget::new(
             crate::limits::TUIC_QUIC_PAYLOAD as u16,
             crate::limits::TUIC_QUIC_PAYLOAD as u16,
         );
         let request = DatagramRequest::new(datagram).with_budget(budget);
-        let request = match (config.udp_mode, config.udp_over_stream) {
-            (crate::config::TuicUdpMode::Native, false) => {
-                request.with_udp_receive_buffer_size(512 * 1024)
+        let request = if cfg!(windows) && direct_tun {
+            request.with_udp_receive_buffer_size(1024 * 1024)
+        } else {
+            match (config.udp_mode, config.udp_over_stream) {
+                (crate::config::TuicUdpMode::Native, false) => {
+                    request.with_udp_receive_buffer_size(512 * 1024)
+                }
+                #[cfg(target_os = "android")]
+                (crate::config::TuicUdpMode::Quic, false) if wider_uni_scope => {
+                    // Both the reliable and UDP lanes receive bursts on their physical sockets.
+                    request.with_udp_receive_buffer_size(2 * 1024 * 1024)
+                }
+                _ => request,
             }
-            #[cfg(target_os = "android")]
-            (crate::config::TuicUdpMode::Quic, false) if wider_uni_scope => {
-                // Both the reliable and UDP lanes receive bursts on their physical sockets.
-                request.with_udp_receive_buffer_size(2 * 1024 * 1024)
-            }
-            _ => request,
         };
         #[cfg(target_vendor = "apple")]
         let raw = if config.udp_mode == crate::config::TuicUdpMode::Quic && !config.udp_over_stream
@@ -431,6 +572,13 @@ async fn drive(
         };
         #[cfg(not(target_vendor = "apple"))]
         let raw = upstream.open_datagram(request, &context).await?;
+        #[cfg(windows)]
+        let (socket, owned) = if windows_send_batch {
+            quic::attach_windows_udp_batch(raw, peer, budget)?
+        } else {
+            quic::attach_quinn(raw, peer, budget).await?
+        };
+        #[cfg(not(windows))]
         let (socket, owned) = quic::attach_quinn(raw, peer, budget).await?;
         driver = Some(owned);
         let mtu = socket.budget().quic_payload_limit()?;
@@ -532,6 +680,8 @@ async fn drive(
             datagrams: datagrams.clone(),
             runtime: runtime.clone(),
             activity: activity.clone(),
+            #[cfg(all(feature = "inbound-http", feature = "tun"))]
+            bound_http: bound_http.clone(),
         });
         ready
             .take()
@@ -544,6 +694,14 @@ async fn drive(
         tokio::select! {
             _=connection.closed()=>{},
             ()=activity.retired_and_idle()=>{},
+            _ = async {
+                #[cfg(all(feature = "inbound-http", feature = "tun"))]
+                if let Some(route) = &bound_http {
+                    route.cancelled().await;
+                    return;
+                }
+                std::future::pending::<()>().await;
+            } => {},
             result=super::datagram::receive(&connection,&datagrams)=>{ result?; },
             result=async { loop { beat.tick().await; connection.send_datagram(bytes::Bytes::from_static(&[5,4])).map_err(failure)?; } #[allow(unreachable_code)] Ok::<_,io::Error>(()) }=>{ result?; },
         }
@@ -769,5 +927,120 @@ mod p08_tests {
             connection.write_hs(&mut hello);
             assert_eq!(sni_extension(&hello), !disable);
         }
+    }
+}
+
+#[cfg(all(
+    test,
+    windows,
+    feature = "windows-uwp",
+    feature = "inbound-http",
+    feature = "tun"
+))]
+mod winrt_bound_http_memory_tests {
+    use super::*;
+    use crate::config::{Config, ProxyProtocol};
+
+    fn config(server: &str, fields: &str) -> TuicOutboundConfig {
+        let config = Config::parse_yaml(
+            format!(
+                "proxies:\n  - name: synthetic\n    type: tuic\n    server: {server}\n    port: 443\n    uuid: 01234567-89ab-cdef-0123-456789abcdef\n    password: synthetic\n{fields}"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let ProxyProtocol::Tuic(config) = &config.proxies[0].protocol else {
+            panic!("TUIC fixture configuration")
+        };
+        config.clone()
+    }
+
+    #[test]
+    fn winrt_bound_http_admits_direct_static_tuic_profiles_and_revokes_on_route_change() {
+        let (dialer, revoke) = crate::windows::route_epoch::memory_dialer();
+        let direct = UpstreamPath::LazyDirect { dialer };
+
+        for fields in [
+            "",
+            "    udp-relay-mode: quic\n",
+            "    udp-over-stream: true\n",
+        ] {
+            let outbound =
+                TuicOutbound::new_with_path(&config("192.0.2.10", fields), direct.clone()).unwrap();
+            assert!(
+                outbound.supports_bound_http_tcp(),
+                "expected WinRT bound HTTP reuse for {fields:?}"
+            );
+            assert!(
+                outbound
+                    .ready_bound_http("198.18.0.2:40000".parse().unwrap())
+                    .is_none(),
+                "no warm carrier before first dial"
+            );
+        }
+
+        let zero_open = TuicOutbound::new_with_path(
+            &config("192.0.2.10", "    max-open-streams: 1\n"),
+            direct.clone(),
+        )
+        .unwrap();
+        assert!(!zero_open.supports_bound_http_tcp());
+
+        let domain =
+            TuicOutbound::new_with_path(&config("quic.invalid", ""), direct.clone()).unwrap();
+        assert!(!domain.supports_bound_http_tcp());
+
+        let proxy = TuicOutbound::new_with_path(
+            &config("192.0.2.10", ""),
+            UpstreamPath::proxy(Arc::new(crate::outbound::RejectOutbound::default())),
+        )
+        .unwrap();
+        assert!(!proxy.supports_bound_http_tcp());
+
+        let uot = TuicOutbound::new_with_path(
+            &config("192.0.2.10", "    udp-over-stream: true\n"),
+            direct,
+        )
+        .unwrap();
+        assert!(uot.supports_bound_http_tcp());
+        revoke.cancel();
+        assert!(!uot.supports_bound_http_tcp());
+    }
+
+    #[test]
+    fn winrt_udp_send_batch_requires_bound_physical_direct_literal_tun_peer() {
+        use std::net::{Ipv4Addr, SocketAddr};
+        use std::num::NonZeroU32;
+
+        let peer: SocketAddr = "192.0.2.10:443".parse().unwrap();
+        let server = Destination::Ip(peer);
+        let source: SocketAddr = "198.18.0.2:40000".parse().unwrap();
+        let tun = DatagramSession::new(InboundKind::Tun, source);
+        let socks = DatagramSession::new(InboundKind::Socks5, source);
+        let bound = crate::dialer::Dialer::default()
+            .with_windows_interface(
+                Some((Ipv4Addr::new(192, 0, 2, 1), NonZeroU32::new(7).unwrap())),
+                None,
+            )
+            .with_physical_adapter("test-provider".into());
+        let direct = UpstreamPath::LazyDirect {
+            dialer: bound.clone(),
+        };
+        assert!(windows_udp_send_batch_enabled(&tun, &direct, &server, peer));
+        assert!(!windows_udp_send_batch_enabled(
+            &socks, &direct, &server, peer
+        ));
+        let domain = Destination::domain("quic.invalid", 443).unwrap();
+        assert!(!windows_udp_send_batch_enabled(
+            &tun, &direct, &domain, peer
+        ));
+        let mut no_gso = bound.connections();
+        no_gso.quic.disable_gso = true;
+        let disabled = UpstreamPath::LazyDirect {
+            dialer: bound.with_connections(no_gso),
+        };
+        assert!(!windows_udp_send_batch_enabled(
+            &tun, &disabled, &server, peer
+        ));
     }
 }

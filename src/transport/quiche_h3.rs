@@ -28,7 +28,8 @@ const CHUNK: usize = crate::transport::STREAM_CHUNK_BYTES;
 const BODY_LIMIT: usize = crate::transport::STREAM_BUFFER_BYTES;
 const DATAGRAM_QUEUE: usize = 64;
 const WORK: usize = 32;
-const RECEIVE_BATCH: usize = 16;
+const RECEIVE_BATCH: usize = if cfg!(windows) { 64 } else { 16 };
+const DATAGRAM_WORK: usize = if cfg!(windows) { 64 } else { WORK };
 
 #[derive(Clone, Debug, Default)]
 struct OwnedBuffers;
@@ -149,6 +150,7 @@ struct State {
     goaway: bool,
     ready: bool,
     datagram_budget: Option<usize>,
+    datagram_limit: usize,
     settings: Option<Vec<(u64, u64)>>,
 }
 struct Shared {
@@ -242,8 +244,17 @@ impl Driver {
             config.set_max_connection_window(max_connection_window);
             config.set_max_stream_window(max_stream_window);
             config.set_cc_algorithm(options.congestion);
+            if cfg!(windows) && options.datagrams {
+                config.set_initial_congestion_window_packets(64);
+                config.set_max_ack_delay(5);
+            }
             config.set_send_capacity_factor(options.send_capacity_factor);
-            config.enable_dgram(options.datagrams, DATAGRAM_QUEUE, DATAGRAM_QUEUE);
+            let (dgram_recv_queue, dgram_send_queue) = if cfg!(windows) && options.datagrams {
+                (256, 32)
+            } else {
+                (DATAGRAM_QUEUE, DATAGRAM_QUEUE)
+            };
+            config.enable_dgram(options.datagrams, dgram_recv_queue, dgram_send_queue);
             let mut cid = [0_u8; 20];
             boring::rand::rand_bytes(&mut cid).map_err(failure)?;
             let mut connection = quiche::connect_with_buffer_factory::<OwnedBuffers>(
@@ -255,15 +266,22 @@ impl Driver {
             )
             .map_err(failure)?;
             raw.tls.prepare_connection(&mut connection)?;
-            Ok::<_, io::Error>((connection, budget, local, mtu))
+            Ok::<_, io::Error>((connection, budget, local, mtu, dgram_recv_queue))
         })();
-        let (connection, budget, local, mtu) = match prepared {
+        let (connection, budget, local, mtu, dgram_recv_queue) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 let _ = tokio::time::timeout(quic::CLOSE_TIMEOUT, raw.transport.close()).await;
                 return Err(error);
             }
         };
+        #[cfg(windows)]
+        let (socket, datagram) = if options.datagrams {
+            quic::attach_windows_h3_datagrams(raw.transport, raw.peer, budget)?
+        } else {
+            quic::attach_windows_udp_batch(raw.transport, raw.peer, budget)?
+        };
+        #[cfg(not(windows))]
         let (socket, datagram) = quic::attach(raw.transport, raw.peer, budget)?;
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -277,6 +295,7 @@ impl Driver {
                 goaway: false,
                 ready: false,
                 datagram_budget: None,
+                datagram_limit: dgram_recv_queue,
                 settings: None,
             }),
             changed: Notify::new(),
@@ -313,6 +332,9 @@ impl Driver {
         // fallback. Unique packets can be decrypted in their owned storage.
         let mut incoming = Vec::new();
         let mut output = vec![0; self.mtu];
+        let mut send_batch = Vec::new();
+        let mut send_lens = Vec::with_capacity(WORK);
+        let mut ready_send = VecDeque::with_capacity(WORK);
         let mut pending: Option<(usize, std::time::Instant)> = None;
         let mut writable = self.socket.clone().create_io_poller();
         let mut closing = None;
@@ -327,7 +349,7 @@ impl Driver {
         loop {
             // One native-pop allowance for the complete owner turn, including
             // the outer H3 pass, inline RX and the publication pass below.
-            let mut datagram_work = WORK;
+            let mut datagram_work = DATAGRAM_WORK;
             let mut retirement_work = WORK;
             if cancel.is_cancelled() && closing.is_none() {
                 closing = Some(tokio::time::Instant::now() + quic::CLOSE_TIMEOUT);
@@ -394,38 +416,41 @@ impl Driver {
                 self.shared.status.notify_waiters();
             }
             let mut native_idle = false;
+            let mut drained_native = false;
+            let mut send_blocked = false;
             let mut timeout = {
                 let mut sending = self.shared.state.lock().unwrap();
-                for _ in 0..WORK {
-                    if pending.is_none() {
-                        let sent = sending.connection.as_mut().unwrap().send(&mut output);
-                        match sent {
-                            Ok((n, info)) if info.to == self.peer => pending = Some((n, info.at)),
-                            Ok(_) => return Err(invalid()),
-                            Err(quiche::Error::Done) => {
-                                native_idle = true;
-                                break;
+                if ready_send.is_empty() {
+                    send_batch.clear();
+                    send_lens.clear();
+                    let send_work = if cfg!(windows) && self.options.datagrams {
+                        8
+                    } else {
+                        WORK
+                    };
+                    for _ in 0..send_work {
+                        if pending.is_none() {
+                            let sent = sending.connection.as_mut().unwrap().send(&mut output);
+                            match sent {
+                                Ok((n, info)) if info.to == self.peer => {
+                                    pending = Some((n, info.at));
+                                    drained_native = true;
+                                }
+                                Ok(_) => return Err(invalid()),
+                                Err(quiche::Error::Done) => {
+                                    native_idle = true;
+                                    break;
+                                }
+                                Err(error) => return Err(failure(error)),
                             }
-                            Err(error) => return Err(failure(error)),
                         }
-                    }
-                    let (n, at) = pending.unwrap();
-                    if at > std::time::Instant::now() {
-                        break;
-                    }
-                    match self.socket.try_send(&quinn::udp::Transmit {
-                        destination: self.peer,
-                        ecn: None,
-                        contents: &output[..n],
-                        segment_size: None,
-                        src_ip: None,
-                    }) {
-                        Ok(()) => {
-                            pending = None;
-                            queued += 1;
+                        let (n, at) = pending.unwrap();
+                        if pacing_delay_needed(at, std::time::Instant::now()) {
+                            break;
                         }
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(error) => return Err(error),
+                        send_batch.extend_from_slice(&output[..n]);
+                        send_lens.push(n);
+                        pending = None;
                     }
                 }
                 // Native send arms recovery timers, including an isolated PTO.
@@ -436,6 +461,37 @@ impl Driver {
                     .timeout()
                     .map(|delay| tokio::time::Instant::now() + delay)
             };
+            if ready_send.is_empty() && !send_lens.is_empty() {
+                let slab = Bytes::copy_from_slice(&send_batch);
+                let mut offset = 0;
+                for len in send_lens.drain(..) {
+                    ready_send.push_back(slab.slice(offset..offset + len));
+                    offset += len;
+                }
+            }
+            if !ready_send.is_empty() {
+                match self.socket.try_send_owned_batch(&mut ready_send) {
+                    Ok(accepted) => {
+                        queued += accepted;
+                        if !ready_send.is_empty() {
+                            send_blocked = true;
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        send_blocked = true;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if self.options.datagrams && drained_native {
+                // Native send drained dgram_send_queue space; wake blocked senders.
+                self.shared.status.notify_waiters();
+            }
+            if !native_idle && pending.is_none() && !send_blocked {
+                // WORK was exhausted with more native output ready and without
+                // WouldBlock or pacing delay; check RX first, then resume sending.
+                self.shared.changed.notify_one();
+            }
             let sent = self.socket.stats().sent;
             if sent != transmitted {
                 transmitted = sent;
@@ -451,6 +507,7 @@ impl Driver {
                 && !close_sent
                 && native_idle
                 && pending.is_none()
+                && ready_send.is_empty()
                 && transmitted >= queued
                 && quiet_until.is_some_and(|at| tokio::time::Instant::now() >= at)
             {
@@ -473,11 +530,15 @@ impl Driver {
                 .chain(closing)
                 .chain(keepalive.filter(|_| closing.is_none()))
                 .chain(quiet_until.filter(|_| {
-                    closing.is_some() && !close_sent && pending.is_none() && transmitted >= queued
+                    closing.is_some()
+                        && !close_sent
+                        && pending.is_none()
+                        && ready_send.is_empty()
+                        && transmitted >= queued
                 }))
                 .chain(
                     pending
-                        .filter(|(_, at)| *at > std::time::Instant::now())
+                        .filter(|(_, at)| pacing_delay_needed(*at, std::time::Instant::now()))
                         .map(|(_, at)| tokio::time::Instant::from_std(at)),
                 )
                 .min();
@@ -602,8 +663,8 @@ impl Driver {
                 () = cancel.cancelled(), if closing.is_none() => {},
                 received = recv => { received?; },
                 () = notify => {},
-                result = poll_fn(|cx| self.socket.poll_transmitted(cx, queued)), if closing.is_some() && !close_sent && pending.is_none() && transmitted < queued => { result?; },
-                result = poll_fn(|cx| writable.as_mut().poll_writable(cx)), if pending.is_some_and(|(_, at)| at <= std::time::Instant::now()) => { result?; },
+                result = poll_fn(|cx| self.socket.poll_transmitted(cx, queued)), if closing.is_some() && !close_sent && pending.is_none() && ready_send.is_empty() && transmitted < queued => { result?; },
+                result = poll_fn(|cx| writable.as_mut().poll_writable(cx)), if send_blocked || pending.is_some_and(|(_, at)| !pacing_delay_needed(at, std::time::Instant::now())) => { result?; },
                 () = async { match deadline { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => {
                     let mut state = self.shared.state.lock().unwrap();
                     if state.connection.as_mut().unwrap().timeout().is_some_and(|delay| delay.is_zero()) { state.connection.as_mut().unwrap().on_timeout(); }
@@ -613,6 +674,16 @@ impl Driver {
         Ok(())
     }
 }
+// Windows timers quantize sub-millisecond sleep_until calls to 1-2ms. Let
+// quiche's pacer accumulate send time up to one millisecond before sleeping.
+fn pacing_delay_needed(at: std::time::Instant, now: std::time::Instant) -> bool {
+    if cfg!(windows) {
+        at.saturating_duration_since(now) >= Duration::from_millis(1)
+    } else {
+        at > now
+    }
+}
+
 // A retirement grace follows real transport progress and measured RTT. It is
 // only an opportunity to deliver queued data, never proof of remote receipt.
 fn retire_grace(connection: &NativeConnection) -> Duration {
@@ -815,13 +886,14 @@ fn drain_datagrams(state: &mut State, remaining: &mut usize) -> io::Result<()> {
                 let Some(id) = flow.checked_mul(4) else {
                     continue;
                 };
+                let limit = state.datagram_limit;
                 let Some(body) = state.streams.get_mut(&id) else {
                     continue;
                 };
                 let Some(queue) = body.datagrams.as_mut() else {
                     continue;
                 };
-                if queue.len() < DATAGRAM_QUEUE {
+                if queue.len() < limit {
                     let wake = queue.is_empty();
                     queue.push_back(frame);
                     if wake {
@@ -993,6 +1065,55 @@ impl Client {
             notified.await;
         }
     }
+    pub(crate) async fn send_datagrams_wait(
+        &self,
+        frames: &[Bytes],
+    ) -> Result<(), (usize, io::Error)> {
+        let mut index = 0;
+        while index < frames.len() {
+            let notified = self.shared.status.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let mut pushed = false;
+            {
+                let mut state = self.shared.state.lock().unwrap();
+                if state.closed {
+                    return Err((index, closed()));
+                }
+                let connection = state.connection.as_mut().unwrap();
+                while index < frames.len() {
+                    match connection.dgram_send_buf(frames[index].clone()) {
+                        Ok(()) => {
+                            index += 1;
+                            pushed = true;
+                        }
+                        Err(quiche::Error::Done) => break,
+                        Err(quiche::Error::BufferTooShort) => {
+                            drop(state);
+                            if pushed {
+                                self.shared.changed.notify_one();
+                            }
+                            return Err((index, io::ErrorKind::InvalidInput.into()));
+                        }
+                        Err(error) => {
+                            drop(state);
+                            if pushed {
+                                self.shared.changed.notify_one();
+                            }
+                            return Err((index, failure(error)));
+                        }
+                    }
+                }
+            }
+            if pushed {
+                self.shared.changed.notify_one();
+            }
+            if index < frames.len() {
+                notified.await;
+            }
+        }
+        Ok(())
+    }
     pub(crate) async fn read_datagrams(&self, id: u64, frames: &mut [Bytes]) -> io::Result<usize> {
         if frames.is_empty() {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -1022,7 +1143,6 @@ impl Client {
         })
         .await
     }
-
     #[cfg(test)]
     pub(crate) async fn read_datagram(&self, id: u64) -> io::Result<Bytes> {
         let mut frame = Bytes::new();
@@ -1842,7 +1962,7 @@ mod tests {
                 std::sync::atomic::Ordering::Relaxed,
             );
             assert_eq!(state.streams.len(), 1);
-            assert!(state.streams[&id].datagrams.as_ref().unwrap().len() <= DATAGRAM_QUEUE);
+            assert!(state.streams[&id].datagrams.as_ref().unwrap().len() <= state.datagram_limit);
             assert_eq!(
                 state
                     .settings

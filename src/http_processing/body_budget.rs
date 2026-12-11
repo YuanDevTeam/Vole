@@ -16,7 +16,7 @@ pub(crate) const WORKSPACE: usize = 4 * 1024 * 1024;
 #[cfg(feature = "inbound-http")]
 pub(crate) const API_TEXT_VIEW: usize = 3 * MAX_BODY;
 
-#[cfg(all(feature = "inbound-http", test))]
+#[cfg(all(feature = "inbound-http", target_vendor = "apple", test))]
 pub(crate) fn bridge_workspace_cost(input: usize, text: bool) -> Option<usize> {
     BridgePlan::new(input, text, MAX_BODY)?.cost()
 }
@@ -413,14 +413,7 @@ impl BudgetedBytes {
     /// use an empty buffer until the backend knows that a result has a body.
     #[cfg(all(
         feature = "inbound-http",
-        any(
-            test,
-            target_vendor = "apple",
-            all(
-                feature = "http-js-quickjs",
-                any(target_os = "android", target_os = "linux", windows)
-            )
-        )
+        any(test, target_vendor = "apple", feature = "http-js-quickjs")
     ))]
     pub(crate) fn prepare_output(&mut self, length: usize) -> io::Result<()> {
         if length > MAX_BODY {
@@ -521,6 +514,10 @@ impl BudgetedBytes {
         // Mapped backing is private to bounded byte writers/collectors. Do not
         // silently allocate an unpaid String copy if that internal boundary is
         // accidentally crossed; all existing String-capable constructors use Vec.
+        #[cfg_attr(
+            not(all(unix, feature = "inbound-http")),
+            allow(clippy::infallible_destructuring_match)
+        )]
         let bytes = match &mut self.bytes {
             Backing::Vector(bytes) => bytes,
             #[cfg(all(unix, feature = "inbound-http"))]
@@ -570,7 +567,7 @@ mod tests {
                 assert!(plan.view_capacity >= 3 * output);
                 assert!(plan.cost().unwrap() <= old);
                 if plan.allows_utf8_input(input) {
-                    assert!(plan.view_capacity >= 3 * input + 1);
+                    assert!(plan.view_capacity > 3 * input);
                 }
             }
         }

@@ -3,30 +3,41 @@ use super::*;
 use crate::transport::h2_write::{Sender, Writes};
 use std::time::Duration;
 
-const CONNECTION_RECEIVE_WINDOW: u32 = 1024 * 1024;
-const H3_PACKET_UP_CONNECTION_RECEIVE_WINDOW: u32 = 1536 * 1024;
+#[derive(Clone, Copy)]
+#[repr(u32)]
+pub(super) enum ReceiveCredit {
+    Ordinary = 1024 * 1024,
+    SharedH3 = 1536 * 1024,
+    #[cfg(all(windows, feature = "outbound-vless"))]
+    BoundWinrtH3 = 3 * 1024 * 1024,
+}
 
 pub(super) async fn new(
     raw: BoxStream,
-    h3_packet_up: bool,
+    credit: ReceiveCredit,
 ) -> io::Result<(Sender, impl Future<Output = ()> + Send)> {
     let last_read = Arc::new(Mutex::new(Instant::now()));
     let (raw, writes) = Writes::wrap(raw);
-    let connection_window = if h3_packet_up {
-        H3_PACKET_UP_CONNECTION_RECEIVE_WINDOW
-    } else {
-        CONNECTION_RECEIVE_WINDOW
-    };
+    let (stream_receive_window, stream_send_buffer) = (128 * 1024, 16 * 1024);
+    #[cfg(all(windows, feature = "outbound-vless"))]
+    let (stream_receive_window, stream_send_buffer) =
+        if matches!(credit, ReceiveCredit::BoundWinrtH3) {
+            // Twelve streams at their individual limit still leave connection
+            // credit for a sibling while the WinRT carrier delivers window updates.
+            (192 * 1024, 64 * 1024)
+        } else {
+            (stream_receive_window, stream_send_buffer)
+        };
     let (sender, mut connection) = h2::client::Builder::new()
         .enable_push(false)
-        .initial_window_size(131072)
+        .initial_window_size(stream_receive_window)
         // Leave bounded connection credit for other streams when a few TCP
         // consumers hold their individual receive windows.
-        .initial_connection_window_size(connection_window)
+        .initial_connection_window_size(credit as u32)
         .max_frame_size(16384)
         .max_header_list_size(16384)
         .max_concurrent_streams(0)
-        .max_send_buffer_size(16384)
+        .max_send_buffer_size(stream_send_buffer)
         .handshake(ActivityIo {
             raw: Box::new(raw),
             last_read: last_read.clone(),
@@ -188,7 +199,7 @@ mod prequeued_flush_memory_tests {
         peer_eof: bool,
     }
     impl Fixture {
-        async fn open() -> Self {
+        async fn open(credit: ReceiveCredit) -> Self {
             let (raw, peer) = tokio::io::duplex(65536);
             let gate = Arc::new(Gate::default());
             let peer_gate = Arc::new(Gate::default());
@@ -198,7 +209,7 @@ mod prequeued_flush_memory_tests {
                         raw,
                         gate: gate.clone(),
                     }),
-                    false,
+                    credit,
                 ),
                 h2::server::Builder::new().handshake::<_, Bytes>(MemoryIo {
                     raw: peer,
@@ -394,9 +405,51 @@ mod prequeued_flush_memory_tests {
         }
     }
 
+    #[cfg(all(windows, feature = "outbound-vless"))]
+    #[tokio::test]
+    async fn bound_windows_h2mux_buffers_more_data_until_the_same_peer_credit_is_exhausted() {
+        for (carrier, expected) in [
+            (ReceiveCredit::Ordinary, 16 * 1024),
+            (ReceiveCredit::SharedH3, 16 * 1024),
+            // The peer grants the default 65,535 bytes to this stream.
+            (ReceiveCredit::BoundWinrtH3, 65_535),
+        ] {
+            let mut fixture = Fixture::open(carrier).await;
+            let mut admitted = 0;
+            let bytes = [0x55_u8; 1024];
+            let mut cx = Context::from_waker(&fixture.caller_waker);
+            // No connection or peer poll can release buffered DATA in this phase.
+            loop {
+                match Pin::new(fixture.stream.as_mut().unwrap()).poll_write(&mut cx, &bytes) {
+                    Poll::Ready(Ok(n)) if n > 0 => {
+                        admitted += n;
+                        assert!(admitted <= expected);
+                    }
+                    Poll::Pending => break,
+                    other => panic!("unexpected admission result: {other:?}"),
+                }
+            }
+            assert_eq!(admitted, expected);
+            assert!(fixture.received.is_empty());
+            for _ in 0..128 {
+                // The manually polled client, peer, and body share one Tokio task budget.
+                tokio::task::yield_now().await;
+                fixture.drive();
+                fixture.collect();
+                if fixture.received.len() == admitted {
+                    break;
+                }
+            }
+            assert_eq!(fixture.received.len(), admitted);
+            assert!(fixture.received.iter().all(|&byte| byte == 0x55));
+            tokio::task::yield_now().await;
+            fixture.finish();
+        }
+    }
+
     #[tokio::test]
     async fn already_queued_large_data_progresses_before_pending_raw_flush_completes() {
-        let mut fixture = Fixture::open().await;
+        let mut fixture = Fixture::open(ReceiveCredit::Ordinary).await;
         let peer_before = fixture.peer_gate.written.load(Ordering::SeqCst);
         fixture.gate.blocked.store(true, Ordering::SeqCst);
         fixture.driver_count.take();

@@ -45,6 +45,10 @@ pub struct NetStackConfig {
     pub tcp_send_buffer: usize,
     /// Inactive TCP socket timeout enforced by smoltcp.
     pub tcp_idle_timeout: Duration,
+    /// Optional lower bound for active client TCP RTO (defaults to 200ms).
+    pub tcp_min_rto: Option<Duration>,
+    /// Optional TCP delayed-ACK timer override (defaults to 10ms, or 2ms on passive Android TUN).
+    pub tcp_ack_delay: Option<Duration>,
     /// Maximum delay before the driver polls sockets again.
     pub max_poll_interval: Duration,
     /// Locally answer ICMPv4/ICMPv6 echo requests received from TUN.
@@ -65,6 +69,8 @@ impl Default for NetStackConfig {
             map_tcp_recv_buffer: false,
             tcp_send_buffer: 32 * 1024,
             tcp_idle_timeout: Duration::from_mins(2),
+            tcp_min_rto: None,
+            tcp_ack_delay: None,
             max_poll_interval: Duration::from_millis(100),
             fake_icmp_echo: false,
         }

@@ -60,6 +60,13 @@ pub(crate) struct SessionSnapshot {
         deserialize_with = "deserialize_session_backend"
     )]
     session_backend: Option<SessionBackend>,
+    #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::http_processing::config::nonnull"
+    )]
+    hy2_hop_witness: Option<super::hy2_hop_witness::HopWitness>,
 }
 
 /// A transient publication input. The ordinary snapshot receives only the
@@ -115,6 +122,8 @@ impl SessionReference {
         config_yaml: String,
         session_backend: Option<SessionBackend>,
         http: Option<HttpSessionInput<'_>>,
+        #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
+        hy2_hop_witness: Option<super::hy2_hop_witness::HopWitness>,
     ) -> Result<Self> {
         validate_config_yaml(&config_yaml)?;
         let public_http = http
@@ -140,6 +149,8 @@ impl SessionReference {
             config_yaml,
             session_backend,
             http: public_http,
+            #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
+            hy2_hop_witness,
         };
         let bytes = snapshot.to_canonical_json()?;
         let reference = Self {
@@ -347,12 +358,24 @@ impl SessionSnapshot {
         self.session_backend.as_ref()
     }
 
+    #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
+    pub(crate) fn hy2_hop_witness(&self) -> Option<&super::hy2_hop_witness::HopWitness> {
+        self.hy2_hop_witness.as_ref()
+    }
+
     fn validate(&self, install_root: &Path) -> Result<()> {
         if self.revision != SESSION_REVISION {
             return Err(invalid_snapshot());
         }
         validate_config_yaml(&self.config_yaml)?;
         validate_http_snapshot(self.http.as_ref())?;
+        #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
+        if let Some(witness) = self.hy2_hop_witness() {
+            witness.validate_scope().map_err(|_| invalid_snapshot())?;
+            if self.session_backend.is_some() {
+                return Err(invalid_snapshot());
+            }
+        }
         if let Some(backend) = &self.session_backend {
             backend.validate(install_root).map_err(windows_error)?;
         }
@@ -524,6 +547,24 @@ fn windows_error(error: impl std::fmt::Display) -> Error {
 mod tests {
     use super::*;
 
+    fn publish_snapshot(
+        local_folder: &Path,
+        install_root: &Path,
+        config_yaml: String,
+        session_backend: Option<SessionBackend>,
+        http: Option<HttpSessionInput<'_>>,
+    ) -> Result<SessionReference> {
+        SessionReference::publish(
+            local_folder,
+            install_root,
+            config_yaml,
+            session_backend,
+            http,
+            #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
+            None,
+        )
+    }
+
     #[test]
     fn snapshot_json_budget_counts_actual_escaping_before_allocation() {
         let value = "\\\n\"\u{0000}é";
@@ -538,6 +579,8 @@ mod tests {
             config_yaml: "x".repeat(MAX_CONFIG_BYTES + 1),
             http: None,
             session_backend: None,
+            #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
+            hy2_hop_witness: None,
         };
         assert!(snapshot.to_canonical_json().is_err());
     }
@@ -561,6 +604,8 @@ mod tests {
                 ca_identity: None,
             }),
             session_backend: None,
+            #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
+            hy2_hop_witness: None,
         };
         snapshot.validate(Path::new(".")).unwrap();
         let encoded = snapshot.to_canonical_json().unwrap();
@@ -612,7 +657,7 @@ mod tests {
     fn publication_covers_process_order_and_arguments() {
         let local = tempfile::tempdir().unwrap();
         let install = install_root();
-        let first = SessionReference::publish(
+        let first = publish_snapshot(
             local.path(),
             install.path(),
             "tun:\n  enable: true\n".to_owned(),
@@ -620,7 +665,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let same = SessionReference::publish(
+        let same = publish_snapshot(
             local.path(),
             install.path(),
             "tun:\n  enable: true\n".to_owned(),
@@ -628,7 +673,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let changed = SessionReference::publish(
+        let changed = publish_snapshot(
             local.path(),
             install.path(),
             "tun:\n  enable: true\n".to_owned(),
@@ -652,7 +697,7 @@ mod tests {
     fn read_rejects_tampering_and_noncanonical_json() {
         let local = tempfile::tempdir().unwrap();
         let install = install_root();
-        let reference = SessionReference::publish(
+        let reference = publish_snapshot(
             local.path(),
             install.path(),
             "tun:\n  enable: true\n".to_owned(),
@@ -688,8 +733,7 @@ mod tests {
         let local = tempfile::tempdir().unwrap();
         let install = install_root();
         let publish = |yaml: &str| {
-            SessionReference::publish(local.path(), install.path(), yaml.to_owned(), None, None)
-                .unwrap()
+            publish_snapshot(local.path(), install.path(), yaml.to_owned(), None, None).unwrap()
         };
         let first = publish("first");
         let second = publish("second");
@@ -714,10 +758,9 @@ mod tests {
         let install = install_root();
         let main = "tun: {enable: true}".to_owned();
         let initial =
-            SessionReference::publish(local.path(), install.path(), main.clone(), None, None)
-                .unwrap();
+            publish_snapshot(local.path(), install.path(), main.clone(), None, None).unwrap();
         let http = vec!["targets: [{origins: ['http://example.com'], rules: [{request: {url: {reject: true}}}]}]".into()];
-        let updated = SessionReference::publish(
+        let updated = publish_snapshot(
             local.path(),
             install.path(),
             main,
@@ -752,7 +795,7 @@ mod tests {
             ..Default::default()
         };
         let publish = |main: &str| {
-            SessionReference::publish(
+            publish_snapshot(
                 local.path(),
                 install.path(),
                 main.to_owned(),

@@ -111,7 +111,7 @@ pub(super) struct ClientIdentitySource {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct IdentityEpoch {
+pub(crate) struct IdentityEpoch {
     generation: u64,
     source: Option<Weak<ClientIdentitySource>>,
 }
@@ -121,13 +121,30 @@ impl IdentityEpoch {
         self.generation
     }
 
-    pub(super) fn is_current(&self) -> bool {
+    pub(crate) fn is_current(&self) -> bool {
         self.source.as_ref().is_none_or(|source| {
             source.upgrade().is_some_and(|source| {
                 !source.stopped.load(Ordering::Acquire)
                     && source.current.load().generation == self.generation
             })
         })
+    }
+
+    #[cfg(all(
+        windows,
+        feature = "windows-uwp",
+        feature = "outbound-vless",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    pub(crate) fn same_live_file(&self, other: &Self) -> bool {
+        self.generation == other.generation
+            && self
+                .source
+                .as_ref()
+                .zip(other.source.as_ref())
+                .is_some_and(|(left, right)| Weak::ptr_eq(left, right))
+            && self.is_current()
     }
 }
 

@@ -240,7 +240,11 @@ impl State {
     ) -> Poll<io::Result<()>> {
         self.read.register(cx.waker());
         let mut input = self.input.lock().unwrap();
-        if let Some(mut chunk) = input.queue.pop_front() {
+        let mut read_any = false;
+        while buffer.remaining() > 0 {
+            let Some(mut chunk) = input.queue.pop_front() else {
+                break;
+            };
             let count = chunk.bytes.len().min(buffer.remaining());
             buffer.put_slice(&chunk.bytes[..count]);
             drop(chunk.permit.split(count).unwrap());
@@ -248,6 +252,9 @@ impl State {
                 chunk.bytes = chunk.bytes.slice(count..);
                 input.queue.push_front(chunk);
             }
+            read_any = true;
+        }
+        if read_any {
             drop(input);
             self.space.notify_one();
             self.activity.notify_one();

@@ -11,7 +11,7 @@ use std::{
 };
 
 use smoltcp::{
-    iface::{Config as InterfaceConfig, Interface, SocketHandle, SocketSet},
+    iface::{Config as InterfaceConfig, Interface, PollResult, SocketHandle, SocketSet},
     socket::tcp,
     time::Instant,
     wire::{
@@ -140,6 +140,7 @@ impl NetStack {
             config,
             true,
             None,
+            false,
             #[cfg(feature = "diagnostics")]
             None,
         )
@@ -156,6 +157,7 @@ impl NetStack {
             config,
             false,
             None,
+            false,
             #[cfg(feature = "diagnostics")]
             None,
         )
@@ -172,7 +174,42 @@ impl NetStack {
         config: NetStackConfig,
         observer: crate::diagnostics::DriverObserver,
     ) -> Result<TcpNetStackParts, NetStackError> {
-        Self::start_parts(config, false, None, Some(observer)).map(DriverParts::into_tcp)
+        Self::start_parts(config, false, None, false, Some(observer)).map(DriverParts::into_tcp)
+    }
+
+    /// Starts passive TCP/ICMP and leaves output capacity for a complete
+    /// TCP socket sweep when the downstream packet queue applies backpressure.
+    ///
+    /// With more sockets than packet slots, a sweep can still end early.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same configuration and runtime errors as [`Self::start`].
+    pub fn start_tcp_with_fair_egress(
+        config: NetStackConfig,
+    ) -> Result<TcpNetStackParts, NetStackError> {
+        Self::start_parts(
+            config,
+            false,
+            None,
+            true,
+            #[cfg(feature = "diagnostics")]
+            None,
+        )
+        .map(DriverParts::into_tcp)
+    }
+
+    /// Starts passive TCP/ICMP with reserved sweep capacity and a diagnostic observer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same configuration and runtime errors as [`Self::start`].
+    #[cfg(feature = "diagnostics")]
+    pub fn start_tcp_observed_with_fair_egress(
+        config: NetStackConfig,
+        observer: crate::diagnostics::DriverObserver,
+    ) -> Result<TcpNetStackParts, NetStackError> {
+        Self::start_parts(config, false, None, true, Some(observer)).map(DriverParts::into_tcp)
     }
 
     /// Starts active TCP using only the supplied local IP addresses.
@@ -193,6 +230,28 @@ impl NetStack {
             config,
             false,
             Some(addresses),
+            false,
+            #[cfg(feature = "diagnostics")]
+            None,
+        )
+        .map(DriverParts::into_client)
+    }
+
+    /// Starts active TCP with fair TCP egress sweeps across active flows.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same configuration and runtime errors as [`Self::start_client`].
+    pub fn start_client_with_fair_egress(
+        config: NetStackConfig,
+        addresses: impl Into<ClientConfig>,
+    ) -> Result<ClientNetStackParts, NetStackError> {
+        let addresses = addresses.into().validate(config.mtu)?;
+        Self::start_parts(
+            config,
+            false,
+            Some(addresses),
+            true,
             #[cfg(feature = "diagnostics")]
             None,
         )
@@ -203,6 +262,7 @@ impl NetStack {
         config: NetStackConfig,
         with_udp: bool,
         addresses: Option<ClientConfig>,
+        fair_tcp_egress: bool,
         #[cfg(feature = "diagnostics")] observer: Option<crate::diagnostics::DriverObserver>,
     ) -> Result<DriverParts, NetStackError> {
         if let Some(client) = &addresses {
@@ -276,6 +336,7 @@ impl NetStack {
             stats.clone(),
             stopped_tx,
         );
+        driver.fair_tcp_egress = fair_tcp_egress;
         #[cfg(feature = "diagnostics")]
         {
             driver.observer = observer;
@@ -296,6 +357,7 @@ impl NetStack {
                 receiver: raw_outbound_rx,
                 cancellation: cancellation.clone(),
                 notify,
+                deferred_notification: None,
             },
             tcp_listener,
             tcp_connector,
@@ -386,9 +448,35 @@ pub struct PacketStream {
     receiver: mpsc::Receiver<Packet>,
     cancellation: CancellationToken,
     notify: Arc<Notify>,
+    deferred_notification: Option<bool>,
 }
 
 impl PacketStream {
+    /// Coalesces driver notifications across a bounded receive turn.
+    ///
+    /// Call [`Self::flush_receive_notification`] after draining each ready
+    /// prefix, before the consumer waits for more input or output space.
+    pub fn defer_receive_notifications(&mut self) {
+        self.deferred_notification.get_or_insert(false);
+    }
+
+    /// Wakes the driver if at least one packet was received since the last flush.
+    pub fn flush_receive_notification(&mut self) {
+        if let Some(pending) = &mut self.deferred_notification
+            && std::mem::take(pending)
+        {
+            self.notify.notify_one();
+        }
+    }
+
+    fn packet_dequeued(&mut self) {
+        if let Some(pending) = &mut self.deferred_notification {
+            *pending = true;
+        } else {
+            self.notify.notify_one();
+        }
+    }
+
     pub async fn recv(&mut self) -> Option<Packet> {
         let packet = tokio::select! {
             biased;
@@ -396,7 +484,7 @@ impl PacketStream {
             packet = self.receiver.recv() => packet,
         };
         if packet.is_some() {
-            self.notify.notify_one();
+            self.packet_dequeued();
         }
         packet
     }
@@ -412,7 +500,7 @@ impl PacketStream {
             return Err(mpsc::error::TryRecvError::Disconnected);
         }
         let packet = self.receiver.try_recv()?;
-        self.notify.notify_one();
+        self.packet_dequeued();
         Ok(packet)
     }
 
@@ -435,7 +523,7 @@ impl PacketStream {
             _ = self.receiver.recv_many(packets, max_packets) => {}
         }
         if !packets.is_empty() {
-            self.notify.notify_one();
+            self.packet_dequeued();
         }
         if self.cancellation.is_cancelled() {
             packets.clear();
@@ -597,6 +685,7 @@ struct Driver {
     sockets: SocketSet<'static>,
     tcp_entries: HashMap<FlowKey, TcpEntry>,
     half_open: HashSet<FlowKey>,
+    fair_tcp_egress: bool,
     tx_map_cache: Arc<MapCache>,
     rx_map_cache: Option<Arc<MapCache>>,
     #[cfg(feature = "diagnostics")]
@@ -668,6 +757,7 @@ impl Driver {
             sockets: SocketSet::new(Vec::new()),
             tcp_entries: HashMap::new(),
             half_open: HashSet::new(),
+            fair_tcp_egress: false,
             tx_map_cache,
             rx_map_cache,
             #[cfg(feature = "diagnostics")]
@@ -812,13 +902,19 @@ impl Driver {
     }
 
     fn handle_packet_batch(&mut self, first: Packet) -> usize {
-        let batch_limit = if cfg!(target_os = "android") && self.client.is_none() {
+        // UWP is the Windows TUN caller that enables fair TCP egress.
+        let batch_limit = if cfg!(windows) && self.client.is_some() && self.fair_tcp_egress {
+            128
+        } else if (cfg!(target_os = "android") && self.client.is_none())
+            || (cfg!(windows) && self.fair_tcp_egress)
+        {
             32
         } else {
             RAW_INGRESS_BATCH
         };
         let mut packet = first;
         let mut count = 0;
+        let now = Instant::now();
         loop {
             if self.cancellation.is_cancelled() {
                 break;
@@ -830,11 +926,8 @@ impl Driver {
             // keeps queued TCP ingress from spuriously suppressing ICMP echo.
             // Socket/app-buffer maintenance and egress polling stay in drive().
             if !self.device.rx_is_empty() {
-                self.interface.poll_ingress_single(
-                    Instant::now(),
-                    &mut self.device,
-                    &mut self.sockets,
-                );
+                self.interface
+                    .poll_ingress_single(now, &mut self.device, &mut self.sockets);
             }
             if count == batch_limit
                 || self.cancellation.is_cancelled()
@@ -1017,22 +1110,29 @@ impl Driver {
         );
         socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(28)));
         socket.set_timeout(Some(self.config.tcp_idle_timeout.into()));
-        let ack_delay_ms = if cfg!(target_os = "android")
+        let ack_delay = if let Some(delay) = self.config.tcp_ack_delay {
+            delay.into()
+        } else if cfg!(target_os = "android")
             && self.client.is_none()
             && self.udp_outbound.is_none()
         {
             // The passive VpnService TUN peer is in the same kernel. Return
             // credit promptly for a short burst's last segment.
-            2
+            smoltcp::time::Duration::from_millis(2)
         } else {
-            10
+            smoltcp::time::Duration::from_millis(10)
         };
-        socket.set_ack_delay(Some(smoltcp::time::Duration::from_millis(ack_delay_ms)));
+        socket.set_ack_delay(Some(ack_delay));
         socket.set_nagle_enabled(false);
         socket.set_congestion_control(tcp::CongestionControl::Cubic);
         if self.client.is_some() {
-            // The initial SYN timeout stays unchanged; RTT samples set the lower floor.
-            socket.set_min_rto(smoltcp::time::Duration::from_millis(200));
+            if let Some(min_rto) = self.config.tcp_min_rto {
+                socket.set_initial_rto(smoltcp::time::Duration::from_millis(200));
+                socket.set_min_rto(min_rto.into());
+            } else {
+                // The initial SYN timeout stays unchanged; RTT samples set the lower floor.
+                socket.set_min_rto(smoltcp::time::Duration::from_millis(200));
+            }
         }
         socket
     }
@@ -1175,24 +1275,34 @@ impl Driver {
             };
             self.handle_client_request(request);
         }
-        if !self.device.tx_is_full() {
+        let now = Instant::now();
+        if self.fair_tcp_egress {
+            self.interface.poll_maintenance(now);
+            if !self.device.rx_is_empty() {
+                self.interface
+                    .poll_ingress_single(now, &mut self.device, &mut self.sockets);
+            }
+            self.poll_fair_tcp_egress(now);
+        } else if !self.device.tx_is_full() {
             self.interface
-                .poll(Instant::now(), &mut self.device, &mut self.sockets);
+                .poll(now, &mut self.device, &mut self.sockets);
         } else if !self.device.rx_is_empty() {
             // ACK/window progress must not wait for outbound DATA capacity.
             // Device::receive allows only a pure ACK on this path and keeps
             // any immediate response in the same existing pending slot.
             self.interface
-                .poll_ingress_single(Instant::now(), &mut self.device, &mut self.sockets);
+                .poll_ingress_single(now, &mut self.device, &mut self.sockets);
         }
         #[cfg(feature = "diagnostics")]
         let observation = self.drive_tcp_sockets();
         #[cfg(not(feature = "diagnostics"))]
         self.drive_tcp_sockets();
         self.device.flush_pending();
-        if !self.device.tx_is_full() {
+        if self.fair_tcp_egress {
+            self.poll_fair_tcp_egress(now);
+        } else if !self.device.tx_is_full() {
             self.interface
-                .poll(Instant::now(), &mut self.device, &mut self.sockets);
+                .poll(now, &mut self.device, &mut self.sockets);
         }
         self.device.flush_pending();
         #[cfg(feature = "diagnostics")]
@@ -1206,14 +1316,38 @@ impl Driver {
         });
     }
 
+    fn has_capacity_for_tcp_sweep(&self) -> bool {
+        // The passive driver owns all raw output. In one smoltcp egress
+        // pass, each TCP socket can emit once. Starting only when the raw
+        // queue has that many slots avoids repeatedly serving its prefix.
+        let slots = self.tcp_entries.len().clamp(1, self.config.packet_queue);
+        self.device.has_tx_capacity(slots)
+    }
+
+    fn poll_fair_tcp_egress(&mut self, now: Instant) {
+        while !self.cancellation.is_cancelled() && self.has_capacity_for_tcp_sweep() {
+            if self
+                .interface
+                .poll_egress(now, &mut self.device, &mut self.sockets)
+                == PollResult::None
+            {
+                break;
+            }
+        }
+    }
+
     fn drive_tcp_sockets(&mut self) -> MaintenanceObservation {
         #[cfg(feature = "diagnostics")]
         let mut observation = [0_u64; 3];
-        let pending_flow = self
-            .device
-            .pending_rx()
-            .and_then(parse_tcp_flow)
-            .map(|(flow, _, _)| flow);
+        let pending_flow = if self.client.is_some() {
+            None
+        } else {
+            self.device
+                .pending_rx()
+                .and_then(parse_tcp_flow)
+                .map(|(flow, _, _)| flow)
+        };
+        let mut stats_dirty = false;
         let mut inactive = Vec::new();
         for (flow, entry) in &mut self.tcp_entries {
             #[cfg(feature = "diagnostics")]
@@ -1222,51 +1356,19 @@ impl Driver {
             Self::finish_connect(*flow, entry, socket);
             let handle = &entry.handle;
 
-            let mut received = false;
-            while socket.can_recv() {
-                match socket.recv(|bytes| {
-                    let count = handle.app_recv.write(bytes);
-                    (count, count)
-                }) {
-                    Ok(0) | Err(_) => break,
-                    Ok(count) => {
-                        received = count > 0;
-                        #[cfg(feature = "diagnostics")]
-                        add_observed_count(&mut observation[1], count);
-                    }
-                }
-            }
-            if received {
-                handle.recv_waker.wake();
-            }
-
-            let mut sent = false;
-            // The hint skips only an empty application copy. New writes still
-            // notify this driver; FIN/flush and socket maintenance use their
-            // existing authoritative checks below.
-            while handle.app_send.may_have_data() && socket.can_send() {
-                match socket.send(|bytes| {
-                    let count = handle.app_send.read(bytes);
-                    (count, count)
-                }) {
-                    Ok(0) | Err(_) => break,
-                    Ok(count) => {
-                        sent = count > 0;
-                        #[cfg(feature = "diagnostics")]
-                        add_observed_count(&mut observation[2], count);
-                    }
-                }
-            }
-            if sent {
-                handle.send_waker.wake();
-            }
+            Self::pump_tcp_buffers(
+                socket,
+                handle,
+                #[cfg(feature = "diagnostics")]
+                &mut observation,
+            );
 
             let past_handshake = !matches!(
                 socket.state(),
                 tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived
             );
-            if past_handshake && !self.half_open.is_empty() {
-                self.half_open.remove(flow);
+            if past_handshake && !self.half_open.is_empty() && self.half_open.remove(flow) {
+                stats_dirty = true;
             }
             if past_handshake && !socket.may_recv() && !socket.can_recv() {
                 handle.read_closed.store(true, Ordering::Release);
@@ -1306,6 +1408,9 @@ impl Driver {
             }
         }
 
+        if !inactive.is_empty() {
+            stats_dirty = true;
+        }
         for flow in inactive {
             if let Some(entry) = self.tcp_entries.remove(&flow) {
                 self.device.forget_flow(flow);
@@ -1316,10 +1421,61 @@ impl Driver {
                 entry.handle.wake_all();
             }
         }
-        self.update_flow_stats();
+        if stats_dirty {
+            self.update_flow_stats();
+        }
         #[cfg(feature = "diagnostics")]
         {
             observation
+        }
+    }
+
+    fn pump_tcp_buffers(
+        socket: &mut tcp::Socket<'_>,
+        handle: &TcpStreamHandle,
+        #[cfg(feature = "diagnostics")] observation: &mut [u64; 3],
+    ) {
+        let mut wake_recv = false;
+        while socket.can_recv() {
+            match socket.recv(|bytes| {
+                let (count, was_empty) = handle.app_recv.write_with_was_empty(bytes);
+                (count, (count, was_empty))
+            }) {
+                Ok((0, _)) | Err(_) => break,
+                Ok((count, was_empty)) => {
+                    if count > 0 && was_empty {
+                        wake_recv = true;
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    add_observed_count(&mut observation[1], count);
+                }
+            }
+        }
+        if wake_recv {
+            handle.recv_waker.wake();
+        }
+
+        let mut wake_send = false;
+        // The hint skips only an empty application copy. New writes still
+        // notify this driver; FIN/flush and socket maintenance use their
+        // existing authoritative checks in `drive_tcp_sockets`.
+        while handle.app_send.may_have_data() && socket.can_send() {
+            match socket.send(|bytes| {
+                let (count, wake) = handle.app_send.read_with_wake_hint(bytes);
+                (count, (count, wake))
+            }) {
+                Ok((0, _)) | Err(_) => break,
+                Ok((count, wake)) => {
+                    if count > 0 && wake {
+                        wake_send = true;
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    add_observed_count(&mut observation[2], count);
+                }
+            }
+        }
+        if wake_send {
+            handle.send_waker.wake();
         }
     }
 
@@ -1380,11 +1536,19 @@ impl Driver {
         // A ready egress timer cannot make progress while output is full.
         // PacketStream notifies on capacity recovery; retain a bounded timer
         // for lifecycle maintenance instead of repeatedly sleeping for zero.
-        let delay = if smoltcp_delay.is_zero() && self.device.tx_is_full() {
+        let egress_blocked = if self.fair_tcp_egress {
+            !self.has_capacity_for_tcp_sweep()
+        } else {
+            self.device.tx_is_full()
+        };
+        let delay = if smoltcp_delay.is_zero() && egress_blocked {
             self.config.max_poll_interval
         } else {
             smoltcp_delay.min(self.config.max_poll_interval)
         };
+        if self.half_open.is_empty() {
+            return delay;
+        }
         self.tcp_entries
             .values()
             .filter_map(|entry| entry.connecting.as_ref())
@@ -1506,6 +1670,7 @@ mod tests {
             receiver,
             cancellation: cancellation.clone(),
             notify: Arc::new(Notify::new()),
+            deferred_notification: None,
         };
         (sender, stream, cancellation)
     }
@@ -1728,6 +1893,77 @@ mod tests {
         assert_eq!(driver.tx_map_cache.retained_for_test(), 0);
         drop(driver);
         assert!(cache.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn fair_tcp_egress_waits_for_room_to_serve_both_sockets() {
+        use crate::segmentation::tests::tcp_packet;
+        use tokio::io::AsyncWriteExt;
+
+        let config = NetStackConfig {
+            packet_queue: 2,
+            ..NetStackConfig::default()
+        };
+        let (_inbound, receiver) = mpsc::channel(config.packet_queue);
+        let (outbound, mut packets) = mpsc::channel(config.packet_queue);
+        let (accept, mut streams) = mpsc::channel(config.tcp_accept_queue);
+        let (stopped, _) = watch::channel(false);
+        let mut driver = Driver::new(
+            config,
+            receiver,
+            outbound.clone(),
+            Some(accept),
+            None,
+            CancellationToken::new(),
+            Arc::new(Notify::new()),
+            NetStackStats::default(),
+            stopped,
+        );
+        driver.fair_tcp_egress = true;
+
+        let flows = [
+            FlowKey {
+                source: "10.0.0.2:12000".parse().unwrap(),
+                destination: "192.0.2.1:12001".parse().unwrap(),
+            },
+            FlowKey {
+                source: "10.0.0.3:12002".parse().unwrap(),
+                destination: "192.0.2.2:12001".parse().unwrap(),
+            },
+        ];
+        for flow in flows {
+            driver.handle_packet_batch(tcp_packet(flow, 100, 0, 2, 0));
+            driver.drive();
+            let syn_ack = packets.try_recv().unwrap();
+            let ip = Ipv4Packet::new_checked(syn_ack.data()).unwrap();
+            let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+            assert!(tcp.syn() && tcp.ack());
+            let acknowledgment =
+                u32::from_be_bytes(ip.payload()[4..8].try_into().unwrap()).wrapping_add(1);
+            driver.handle_packet_batch(tcp_packet(flow, 101, acknowledgment, 16, 0));
+            driver.drive();
+            assert!(packets.try_recv().is_err());
+        }
+        let mut first = streams.try_recv().unwrap();
+        let mut second = streams.try_recv().unwrap();
+        first.write_all(b"first").await.unwrap();
+        second.write_all(b"second").await.unwrap();
+
+        let occupied = Packet::new(vec![0x45; 40]);
+        outbound.try_send(occupied.clone()).unwrap();
+        driver.drive();
+        assert_eq!(packets.try_recv().unwrap().data(), occupied.data());
+        assert!(packets.try_recv().is_err(), "no partial socket sweep");
+
+        driver.drive();
+        for (port, body) in [(12000, b"first".as_slice()), (12002, b"second".as_slice())] {
+            let packet = packets.try_recv().unwrap();
+            let ip = Ipv4Packet::new_checked(packet.data()).unwrap();
+            let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+            assert_eq!(tcp.dst_port(), port);
+            assert_eq!(tcp.payload(), body);
+        }
+        assert!(packets.try_recv().is_err());
     }
 
     // Keep both real handshakes and the failed-emit timeline in one regression.
@@ -2447,6 +2683,52 @@ mod tests {
         assert_eq!(driver.stats.snapshot().invalid_packets, 2);
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_fair_tcp_driver_drains_a_32_packet_ready_prefix() {
+        let config = NetStackConfig {
+            packet_queue: 40,
+            ..NetStackConfig::default()
+        };
+        let (sender, inbound) = mpsc::channel(config.packet_queue);
+        let (outbound, _packets) = mpsc::channel(config.packet_queue);
+        let (accept, _streams) = mpsc::channel(config.tcp_accept_queue);
+        let (stopped, _) = watch::channel(false);
+        let mut driver = Driver::new(
+            config,
+            inbound,
+            outbound,
+            Some(accept),
+            None,
+            CancellationToken::new(),
+            Arc::new(Notify::new()),
+            NetStackStats::default(),
+            stopped,
+        );
+        driver.fair_tcp_egress = true;
+        for id in 0..34_u8 {
+            sender.try_send(packet(id)).unwrap();
+        }
+        drop(sender);
+
+        let first = driver.raw_inbound.try_recv().unwrap();
+        assert_eq!(driver.handle_packet_batch(first), 32);
+        assert_eq!(driver.raw_inbound.len(), 2);
+        assert_eq!(driver.stats.snapshot().invalid_packets, 32);
+
+        for _ in 0..40 {
+            driver.raw_outbound.try_send(packet(0)).unwrap();
+        }
+        let first = driver.raw_inbound.try_recv().unwrap();
+        assert_eq!(first.data(), packet(32).data());
+        assert_eq!(driver.handle_packet_batch(first), 1);
+        assert_eq!(driver.raw_inbound.len(), 1);
+        let last = driver.raw_inbound.try_recv().unwrap();
+        assert_eq!(last.data(), packet(33).data());
+        assert_eq!(driver.handle_packet_batch(last), 1);
+        assert_eq!(driver.stats.snapshot().invalid_packets, 34);
+    }
+
     #[tokio::test]
     async fn full_output_defers_an_immediate_reset_timer_without_losing_the_reset() {
         let config = NetStackConfig {
@@ -2602,6 +2884,36 @@ mod tests {
         assert_eq!(stream.recv_batch(&mut packets, 8).await, 1);
         assert_eq!(packets, vec![packet(2)]);
         assert_eq!(notify.notified().now_or_never(), Some(()));
+    }
+
+    #[tokio::test]
+    async fn deferred_receive_notifies_once_for_the_consumed_prefix() {
+        let (sender, mut stream, cancellation) = packet_stream();
+        let notify = stream.notify.clone();
+        stream.defer_receive_notifications();
+        for id in 0..4 {
+            sender.try_send(packet(id)).unwrap();
+        }
+
+        assert_eq!(stream.recv().await, Some(packet(0)));
+        assert_eq!(stream.try_recv().unwrap(), packet(1));
+        assert!(notify.notified().now_or_never().is_none());
+        stream.flush_receive_notification();
+        assert_eq!(notify.notified().now_or_never(), Some(()));
+        stream.flush_receive_notification();
+        assert!(notify.notified().now_or_never().is_none());
+
+        assert_eq!(stream.try_recv().unwrap(), packet(2));
+        cancellation.cancel();
+        assert_eq!(
+            stream.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        );
+        assert_eq!(stream.receiver.len(), 1);
+        stream.flush_receive_notification();
+        assert_eq!(notify.notified().now_or_never(), Some(()));
+        stream.flush_receive_notification();
+        assert!(notify.notified().now_or_never().is_none());
     }
 
     #[tokio::test]

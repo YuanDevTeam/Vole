@@ -7,7 +7,7 @@ use crate::{
     http_processing::diagnostics::{Counter, increment},
 };
 
-use super::{TUN_INGRESS_PACKET_BATCH_SIZE, TUN_PACKET_BATCH_SIZE, TunFd};
+use super::{TUN_PACKET_BATCH_SIZE, TunFd};
 
 #[cfg(all(test, target_os = "linux"))]
 use tests::Device;
@@ -235,7 +235,7 @@ impl TunRsIo {
         packets: &mut [Vec<u8>],
         outcomes: &mut Vec<Result<IpVersion>>,
     ) -> Result<()> {
-        debug_assert!(!packets.is_empty() && packets.len() <= TUN_INGRESS_PACKET_BATCH_SIZE);
+        debug_assert!(!packets.is_empty() && packets.len() <= TUN_PACKET_BATCH_SIZE);
         outcomes.clear();
         while outcomes.len() < packets.len() {
             let mut ready = self.device.readable().await?;

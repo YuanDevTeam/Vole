@@ -113,6 +113,8 @@ pub(crate) struct PreparedCore {
     provider_cache: std::sync::Mutex<Option<crate::resource::cache::ProviderCache>>,
     endpoints: Vec<PreparedProxyEndpoints>,
     limits: ResourceLimits,
+    #[cfg(windows)]
+    tun_tcp_receive_buffer: Option<usize>,
     rules: RuleSet,
     geodata_manager: Arc<GeoDataManager>,
     geodata_registration: GeoDataRegistration,
@@ -373,6 +375,8 @@ impl PreparedCore {
             provider_cache: std::sync::Mutex::new(provider_cache),
             endpoints,
             limits,
+            #[cfg(windows)]
+            tun_tcp_receive_buffer: None,
             rules,
             geodata_manager,
             geodata_registration,
@@ -597,6 +601,15 @@ impl PreparedCore {
         self.start_tun(TunIo::from_wintun(device), dialer).await
     }
 
+    /// Sets the WinRT Session Host's TUN receive budget without changing
+    /// the shared limits used to build outbound nodes.
+    #[cfg(windows)]
+    #[cfg_attr(not(feature = "windows-uwp"), allow(dead_code))]
+    pub(crate) fn with_tun_tcp_receive_buffer(mut self, buffer: usize) -> Self {
+        self.tun_tcp_receive_buffer = Some(buffer);
+        self
+    }
+
     /// Starts the configured TUN listener and any loopback HTTP listener in the
     /// same cancellation domain.
     #[cfg(all(
@@ -688,9 +701,17 @@ impl PreparedCore {
                 let controller = controller.with_dns_network(proxy_graph.dialer.dns_sources());
                 controller
             });
+        let tun_limits = self.limits;
+        #[cfg(windows)]
+        let tun_limits = ResourceLimits {
+            tcp_buffer_per_direction: self
+                .tun_tcp_receive_buffer
+                .unwrap_or(tun_limits.tcp_buffer_per_direction),
+            ..tun_limits
+        };
         let tun_runtime = TunRuntime::new_with_stats(
             tun,
-            self.limits,
+            tun_limits,
             self.tun_config().expect("validated TUN configuration"),
             dispatcher.clone(),
             dns,
@@ -946,6 +967,11 @@ impl GraphBuilder {
         for (proxy, connector) in self.config.proxies.iter().zip(connectors) {
             let dispatcher = ConnectorDispatcher::with_udp_capability(connector.clone(), proxy.udp)
                 .with_resolution(resolution.clone());
+            #[cfg(all(windows, feature = "outbound-vless"))]
+            let dispatcher = dispatcher.with_windows_tun_upload_buffer(windows_tun_upload_buffer(
+                proxy,
+                self.limits.xhttp_upload_chunk_size,
+            ));
             #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
             let dispatcher = dispatcher.with_http_network(dialer);
             dispatchers.push(observe_handshakes_with_stats(
@@ -955,6 +981,23 @@ impl GraphBuilder {
         }
         Ok(dispatchers)
     }
+}
+
+#[cfg(all(windows, feature = "outbound-vless"))]
+fn windows_tun_upload_buffer(
+    proxy: &crate::config::ProxyConfig,
+    xhttp_limit: usize,
+) -> Option<usize> {
+    let ProxyProtocol::Vless(config) = &proxy.protocol else {
+        return None;
+    };
+    let xhttp = config.xhttp()?;
+    (proxy.smux.is_none()
+        && proxy.dialer_proxy.is_none()
+        && config.encryption == crate::config::VlessEncryption::None
+        && xhttp.http_version == crate::config::XHttpVersion::Http2
+        && xhttp.mode == crate::config::XHttpMode::StreamOne)
+        .then_some((16 * 1024).min(xhttp_limit))
 }
 
 #[cfg(feature = "invoke")]
@@ -1487,8 +1530,11 @@ fn build_proxy_graph(
 
         #[cfg(feature = "sing-mux")]
         let connector: Arc<dyn OutboundConnector> = if let Some(options) = &proxy.smux {
-            let mut mux = crate::outbound::SingMuxConnector::new(connector, options.clone())
-                .with_autonomous_xhttp(proxy);
+            let mut mux = crate::outbound::SingMuxConnector::new(connector, options.clone());
+            #[cfg(all(windows, feature = "outbound-vless"))]
+            {
+                mux = mux.with_winrt_h2mux_tuning(proxy.permits_winrt_h2mux_tuning());
+            }
             #[cfg(target_os = "linux")]
             {
                 mux = mux.with_physical_tcp_control(proxy);
@@ -2163,13 +2209,7 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    #[cfg(all(
-        feature = "tun",
-        any(
-            unix,
-            all(windows, any(feature = "windows-wintun", feature = "windows-uwp"))
-        )
-    ))]
+    #[cfg(all(feature = "tun", any(unix, all(windows, feature = "windows-uwp"))))]
     use std::net::Ipv4Addr;
 
     #[cfg(all(unix, feature = "tun"))]
@@ -2184,7 +2224,7 @@ mod tests {
     #[cfg(all(unix, feature = "tun"))]
     use crate::config::TunInboundConfig;
     use crate::dialer::ResolvedEndpoint;
-    #[cfg(all(windows, feature = "tun"))]
+    #[cfg(all(windows, feature = "tun", feature = "windows-uwp"))]
     use crate::platform::TunIo;
 
     fn live_fake_ip_configuration(enabled: bool, persistent: bool) -> Config {
@@ -2602,6 +2642,95 @@ proxies:
 rules:
   - MATCH,proxy
 "#;
+
+    #[cfg(all(windows, feature = "outbound-vless"))]
+    #[test]
+    fn windows_upload_buffer_only_tunes_h2_stream_one() {
+        let yaml = CONFIG.replace("mode: packet-up", "mode: stream-one");
+        let parsed = Config::parse_yaml(yaml.as_bytes()).unwrap();
+        let proxy = &parsed.proxies[0];
+        assert_eq!(windows_tun_upload_buffer(proxy, 64 * 1024), Some(16 * 1024));
+        assert_eq!(windows_tun_upload_buffer(proxy, 8 * 1024), Some(8 * 1024));
+        for yaml in [
+            CONFIG.to_owned(),
+            yaml.replace("alpn: [h2]", "alpn: [h3]"),
+            yaml.replace("alpn: [h2]", "alpn: [http/1.1]"),
+        ] {
+            let parsed = Config::parse_yaml(yaml.as_bytes()).unwrap();
+            assert_eq!(
+                windows_tun_upload_buffer(&parsed.proxies[0], 64 * 1024),
+                None
+            );
+        }
+        let mut chained = proxy.clone();
+        chained.dialer_proxy = Some(RouteTargetId::Proxy(ProxyId::new(0).unwrap()));
+        assert_eq!(windows_tun_upload_buffer(&chained, 64 * 1024), None);
+        let mut multiplexed = proxy.clone();
+        multiplexed.smux = Some(crate::config::SingMuxConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        assert_eq!(windows_tun_upload_buffer(&multiplexed, 64 * 1024), None);
+        let mut encrypted = proxy.clone();
+        let ProxyProtocol::Vless(config) = &mut encrypted.protocol else {
+            panic!("expected VLESS proxy");
+        };
+        config.encryption = crate::config::VlessEncryption::MlKem768X25519Plus(String::new());
+        assert_eq!(windows_tun_upload_buffer(&encrypted, 64 * 1024), None);
+    }
+
+    #[cfg(all(windows, feature = "outbound-vless", feature = "sing-mux"))]
+    #[test]
+    fn winrt_h2mux_tuning_requires_one_plain_h3_packet_up_carrier() {
+        use crate::config::{SingMuxConfig, SingMuxProtocol};
+        let yaml = CONFIG.replace("alpn: [h2]", "alpn: [h3]");
+        let mux = SingMuxConfig {
+            enabled: true,
+            max_connections: 1,
+            ..Default::default()
+        };
+        let path = |yaml: &str, options: SingMuxConfig| {
+            let mut proxy = Config::parse_yaml(yaml.as_bytes())
+                .unwrap()
+                .proxies
+                .remove(0);
+            proxy.smux = Some(options);
+            proxy.permits_winrt_h2mux_tuning()
+        };
+        assert!(path(&yaml, mux.clone()));
+        for options in [
+            SingMuxConfig {
+                protocol: SingMuxProtocol::Yamux,
+                ..mux.clone()
+            },
+            SingMuxConfig {
+                protocol: SingMuxProtocol::Smux,
+                ..mux.clone()
+            },
+            SingMuxConfig {
+                padding: true,
+                ..mux.clone()
+            },
+            SingMuxConfig {
+                only_tcp: true,
+                ..mux.clone()
+            },
+            SingMuxConfig {
+                max_connections: 2,
+                ..mux.clone()
+            },
+        ] {
+            assert!(!path(&yaml, options));
+        }
+        for field in ["download-settings: {}", "reuse-settings: {}"] {
+            let changed = yaml.replace(
+                "mode: packet-up",
+                &format!("mode: packet-up\n      {field}"),
+            );
+            assert!(!path(&changed, mux.clone()));
+        }
+        assert!(!path(CONFIG, mux));
+    }
 
     #[test]
     fn disabled_ipv6_filters_proxy_bootstrap_addresses() {
@@ -3393,7 +3522,7 @@ rules:
         )
         .await
         .unwrap();
-        let (tun, adapter) = TunIo::new(4, 1400, || Ok(())).unwrap();
+        let (tun, adapter) = TunIo::new(4, 4, 1400, || Ok(())).unwrap();
         let running = prepared.start_tun(tun, Dialer::default()).await.unwrap();
 
         assert!(adapter.try_send(icmpv4_echo_request()));
@@ -3592,13 +3721,7 @@ rules:
         drop(crate::inbound::listen::bind_udp(address).unwrap());
     }
 
-    #[cfg(all(
-        feature = "tun",
-        any(
-            unix,
-            all(windows, any(feature = "windows-wintun", feature = "windows-uwp"))
-        )
-    ))]
+    #[cfg(all(feature = "tun", any(unix, all(windows, feature = "windows-uwp"))))]
     const CURRENT_TUN_CONFIG: &str = r#"tun:
   enable: true
 proxies:
@@ -3642,13 +3765,7 @@ rules:
         }
     }
 
-    #[cfg(all(
-        feature = "tun",
-        any(
-            unix,
-            all(windows, any(feature = "windows-wintun", feature = "windows-uwp"))
-        )
-    ))]
+    #[cfg(all(feature = "tun", any(unix, all(windows, feature = "windows-uwp"))))]
     fn icmpv4_echo_request() -> Vec<u8> {
         let mut message = vec![8, 0, 0, 0, 0x12, 0x34, 0x56, 0x78, b'o', b'd', b'd'];
         let checksum = test_checksum(&message);
@@ -3669,13 +3786,7 @@ rules:
         packet
     }
 
-    #[cfg(all(
-        feature = "tun",
-        any(
-            unix,
-            all(windows, any(feature = "windows-wintun", feature = "windows-uwp"))
-        )
-    ))]
+    #[cfg(all(feature = "tun", any(unix, all(windows, feature = "windows-uwp"))))]
     fn test_checksum(bytes: &[u8]) -> u16 {
         let mut sum = 0_u32;
         let (chunks, remainder) = bytes.as_chunks::<2>();

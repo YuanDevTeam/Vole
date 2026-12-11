@@ -15,7 +15,7 @@ fn install(client: &Client, business: Business) -> (Arc<Carrier>, mpsc::Receiver
     shared.sessions.lock().unwrap().insert(1, state);
     let (writer, receiver) = mpsc::channel(WRITER_COMMANDS);
     let carrier = Arc::new(Carrier {
-        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        #[cfg(all(feature = "inbound-http", feature = "tun"))]
         bound_http: None,
         shared,
         writer,
@@ -267,7 +267,7 @@ fn install_counted(
     }
     let (writer, receiver) = mpsc::channel(WRITER_COMMANDS);
     let carrier = Arc::new(Carrier {
-        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        #[cfg(all(feature = "inbound-http", feature = "tun"))]
         bound_http: None,
         shared,
         writer,
@@ -525,10 +525,13 @@ fn bound_udp_pool_rejects_unbound_and_previous_generations() {
     };
     let client = Client::new(&settings, upstream.clone(), CREDIT).unwrap();
     let (mut carrier, _receiver) = install(&client, Business::TcpConnect);
-    let binding = Arc::new(("192.0.2.10:443".parse().unwrap(), 2));
+    let route = Arc::new(crate::outbound::bound_route::BoundRouteLease::from_apple((
+        "192.0.2.10:443".parse().unwrap(),
+        2,
+    )));
     let path = CarrierPath::BoundHttp {
-        upstream: upstream.clone(),
-        binding: binding.clone(),
+        upstream: Box::new(upstream.clone()),
+        route: route.clone(),
     };
     assert!(
         client
@@ -539,12 +542,14 @@ fn bound_udp_pool_rejects_unbound_and_previous_generations() {
 
     let mut registry = client.registry.lock().unwrap();
     registry.carriers.clear();
-    Arc::get_mut(&mut carrier).unwrap().bound_http = Some(binding.clone());
+    Arc::get_mut(&mut carrier).unwrap().bound_http = Some(route.clone());
     registry.carriers.insert(1, carrier.clone());
     drop(registry);
     let stale = CarrierPath::BoundHttp {
-        upstream,
-        binding: Arc::new(*binding),
+        upstream: Box::new(upstream),
+        route: Arc::new(crate::outbound::bound_route::BoundRouteLease::from_apple(
+            route.apple_binding(),
+        )),
     };
     assert!(
         client

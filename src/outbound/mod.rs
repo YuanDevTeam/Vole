@@ -18,6 +18,8 @@ pub mod wireguard;
 
 #[cfg(feature = "outbound-anytls")]
 mod anytls;
+#[cfg(all(feature = "inbound-http", feature = "tun"))]
+pub(crate) mod bound_route;
 mod connector;
 mod control;
 pub(crate) use control::RuleControlConnector;
@@ -51,6 +53,9 @@ mod vless;
 
 #[cfg(feature = "outbound-anytls")]
 pub use anytls::{AnyTlsLifecycle, AnyTlsOutbound, AnyTlsStream, AnyTlsTlsConnector};
+#[cfg(any(feature = "outbound-vless", feature = "sing-mux"))]
+#[doc(hidden)]
+pub use connector::CarrierWrites;
 #[cfg(any(feature = "invoke", test))]
 pub(crate) use connector::SelectUpstreamMember;
 pub use connector::{

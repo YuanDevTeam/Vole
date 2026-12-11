@@ -128,6 +128,15 @@ cargo test --locked --target x86_64-pc-windows-msvc --profile ci-release --no-de
 适配器回归覆盖字节视图偏移和 Unicode 输出、文本转换分配前的预算准入，以及
 未插桩脚本的超时、取消和后续调用恢复。
 
+WinRT 同源复用的回归使用内存路由表、双工流和内存 H3 对端，覆盖无调参提示的叶节点、失效凭据、取消唤醒及 h2mux 的独立调参。可在相同的 MSVC 环境下运行以下筛选。
+
+```powershell
+cargo test --locked --profile ci-release --no-default-features --features ffi,windows-uwp,interop-test --lib windows_bound_origin
+cargo test --locked --profile ci-release --no-default-features --features ffi,windows-uwp,interop-test --lib bound_connect_reuse_preserves_leaf_and_ingress
+cargo test --locked --profile ci-release --no-default-features --features ffi,windows-uwp,interop-test --lib windows::route_epoch::tests::
+cargo test --locked --profile ci-release --no-default-features --features ffi,windows-uwp,interop-test --lib winrt_bound_carrier_origin
+```
+
 内存 profile 的名称选择测试使用 Windows UWP feature：
 
 ```sh

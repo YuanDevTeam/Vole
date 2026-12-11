@@ -1,6 +1,4 @@
 use std::io;
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-use std::sync::Arc;
 
 use crate::outbound::owned_stream::OwnedStream;
 use async_trait::async_trait;
@@ -17,13 +15,6 @@ use crate::{
     security::{SecurityClient, SecurityContext, TLS_RESUMPTION_SESSION_BUDGET},
     session::{Destination, StreamSession},
     transport::{GrpcPool, WebSocketOptions, connect_websocket},
-};
-
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-use crate::{
-    dispatch::{HttpTcpPlan, HttpTcpReuseKey},
-    outbound::connector::BoundHttpTcpPlan,
-    session::InboundKind,
 };
 
 use super::{TrojanAuth, TrojanCommand, TrojanDatagram};
@@ -166,27 +157,28 @@ impl OutboundConnector for TrojanOutbound {
             && self.upstream.permits_static_http_reuse(&self.server)
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn supports_bound_http_tcp(&self) -> bool {
+        !self.cancellation.is_cancelled()
+            && matches!(self.transport, Transport::Tcp | Transport::WebSocket(_))
+            && self.security.permits_static_tls_http_reuse()
+    }
+
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     fn prepare_bound_http_tcp(
-        self: Arc<Self>,
+        self: std::sync::Arc<Self>,
         session: StreamSession,
         context: EstablishContext,
-    ) -> Option<Box<dyn HttpTcpPlan>> {
-        if session.inbound != InboundKind::Tun
-            || self.cancellation.is_cancelled()
-            || !matches!(self.transport, Transport::Tcp | Transport::WebSocket(_))
-            || !self.security.permits_static_tls_http_reuse()
-        {
+    ) -> Option<Box<dyn crate::dispatch::HttpTcpPlan>> {
+        if session.inbound != crate::session::InboundKind::Tun || !self.supports_bound_http_tcp() {
             return None;
         }
-        let (upstream, binding) = self.upstream.bind_for_http_reuse(&self.server)?;
-        Some(Box::new(BoundHttpTcpPlan::new(
-            HttpTcpReuseKey::new(binding),
-            move || async move {
-                self.connect_on(&upstream, session, TrojanCommand::Tcp, &context)
+        let node = self.clone();
+        self.upstream
+            .prepare_exclusive_http(&self.server, move |upstream| async move {
+                node.connect_on(&upstream, session, TrojanCommand::Tcp, &context)
                     .await
-            },
-        )))
+            })
     }
 
     async fn connect_stream(
@@ -247,24 +239,21 @@ impl Drop for TrojanOutbound {
 
 #[cfg(all(
     test,
-    target_vendor = "apple",
+    any(target_vendor = "apple", all(windows, feature = "windows-uwp")),
     feature = "inbound-http",
     feature = "tun"
 ))]
 mod bound_http_tests {
     use super::*;
     use crate::{
-        config::{Config, EgressOptions, ProxyProtocol, SecurityConfig},
-        dialer::Dialer,
-        session::InboundMetadata,
+        config::{Config, ProxyProtocol, SecurityConfig},
+        session::{InboundKind, InboundMetadata},
     };
+    use std::sync::Arc;
 
     #[test]
-    fn apple_bound_plan_requires_live_trojan_tcp_or_websocket_tls() {
-        let dialer = Dialer::default().with_egress(&EgressOptions {
-            interface: Some("lo0".into()),
-            ..Default::default()
-        });
+    fn bound_plan_requires_live_trojan_tcp_or_websocket_tls() {
+        let dialer = crate::outbound::connector::test_bound_http_dialer();
         let outbound = |config| {
             Arc::new(
                 TrojanOutbound::new_with_path(

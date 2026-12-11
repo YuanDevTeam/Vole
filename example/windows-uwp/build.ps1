@@ -1,14 +1,21 @@
+[CmdletBinding(DefaultParameterSetName = 'Pfx')]
 param(
     [string] $IdentityName = 'Vole.UwpDemo.Dev',
     [Parameter(Mandatory = $true)]
     [string] $Publisher,
     [string] $Version = '1.0.0.0',
-    [Parameter(Mandatory = $true)]
+    [Parameter(Mandatory = $true, ParameterSetName = 'Pfx')]
     [string] $PfxPath,
-    [Parameter(Mandatory = $true)]
+    [Parameter(Mandatory = $true, ParameterSetName = 'Pfx')]
     [string] $PfxPassword,
     [switch] $SkipVoleBuild,
-    [switch] $Install
+    [switch] $Install,
+    [Parameter(Mandatory = $true, ParameterSetName = 'CertificateStore')]
+    [ValidatePattern('^[0-9A-Fa-f]{40}$')]
+    [string] $Thumbprint,
+    [string] $VoleDist,
+    [string] $BuildDirectory,
+    [string] $OutputDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,16 +34,35 @@ if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
 if (($Version.Split('.') | ForEach-Object { [int] $_ }) | Where-Object { $_ -gt 65535 }) {
     throw 'each Version component must fit 0..65535'
 }
-if (-not (Test-Path $PfxPath -PathType Leaf)) {
-    throw "signing certificate not found: $PfxPath"
+if ($PSCmdlet.ParameterSetName -eq 'CertificateStore') {
+    $signingArguments = @('/s', 'My', '/sha1', $Thumbprint)
+} else {
+    if (-not (Test-Path -LiteralPath $PfxPath -PathType Leaf)) {
+        throw "signing certificate not found: $PfxPath"
+    }
+    $PfxPath = (Resolve-Path -LiteralPath $PfxPath).Path
+    $signingArguments = @('/f', $PfxPath, '/p', $PfxPassword)
 }
-$PfxPath = (Resolve-Path $PfxPath).Path
 
-$voleDist = Join-Path $root "dist\windows\$Architecture\uwp"
+$paths = $ExecutionContext.SessionState.Path
+$voleDist = if ($VoleDist) {
+    if (-not $SkipVoleBuild) { throw '-VoleDist requires -SkipVoleBuild' }
+    $paths.GetUnresolvedProviderPathFromPSPath($VoleDist)
+} else {
+    Join-Path $root "dist\windows\$Architecture\uwp"
+}
 $importLibrary = Join-Path $voleDist 'vole.dll.lib'
-$build = Join-Path $root "target\windows-uwp-demo\$Architecture"
-$stage = Join-Path $build 'stage'
-$packageDir = Join-Path $root 'dist\windows-uwp-demo'
+$build = if ($BuildDirectory) {
+    $paths.GetUnresolvedProviderPathFromPSPath($BuildDirectory)
+} else {
+    Join-Path $root "target\windows-uwp-demo\$Architecture"
+}
+$stage = Join-Path $build ('stage-' + [Guid]::NewGuid().ToString('N'))
+$packageDir = if ($OutputDirectory) {
+    $paths.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+} else {
+    Join-Path $root 'dist\windows-uwp-demo'
+}
 
 Push-Location $root
 try {
@@ -59,11 +85,10 @@ try {
         throw "missing Vole import library: $importLibrary"
     }
 
-    Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
     New-Item $stage, (Join-Path $stage 'Assets'), $packageDir -ItemType Directory -Force | Out-Null
     $demoExe = Join-Path $stage 'VoleUwpDemo.exe'
     $compile = 'call "{0}" {1} >nul && cl.exe /nologo /std:c++20 /EHsc /O2 /MT /utf-8 /Fo"{2}" "{3}" /I"{4}" /link /out:"{5}" "{6}"' -f `
-        $vcvars, $vcTarget, (Join-Path $build 'demo.obj'), (Join-Path $example 'demo.cpp'), (Join-Path $root 'include'), $demoExe, $importLibrary
+        $vcvars, $vcTarget, "$stage.obj", (Join-Path $example 'demo.cpp'), (Join-Path $root 'include'), $demoExe, $importLibrary
     & $env:ComSpec /d /s /c $compile
     if ($LASTEXITCODE) { throw "demo compile failed: $LASTEXITCODE" }
 
@@ -90,7 +115,7 @@ try {
     Remove-Item $package -Force -ErrorAction SilentlyContinue
     & (Join-Path $sdk 'makeappx.exe') pack /d $stage /p $package /o
     if ($LASTEXITCODE) { throw "makeappx failed: $LASTEXITCODE" }
-    & (Join-Path $sdk 'signtool.exe') sign /fd SHA256 /f $PfxPath /p $PfxPassword $package
+    & (Join-Path $sdk 'signtool.exe') sign /fd SHA256 @signingArguments $package
     if ($LASTEXITCODE) { throw "signtool failed: $LASTEXITCODE" }
 
     if ($Install) {
