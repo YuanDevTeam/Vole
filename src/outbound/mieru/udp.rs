@@ -18,7 +18,7 @@ use crate::{
     resources::observation::{self, ResourceKind},
     session::{Datagram, DatagramSession, Destination, StreamSession},
 };
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures_util::FutureExt;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -79,6 +79,7 @@ struct Segment {
     metadata: Metadata,
     payload: Bytes,
     lease: Option<Arc<WriteLease>>,
+    #[cfg(windows)]
     extra_leases: Vec<Arc<WriteLease>>,
     sent: Option<Instant>,
     // Used after successful UDP-associate sends; the <=10s value is exact in u64 ns.
@@ -91,6 +92,7 @@ impl Segment {
         if let Some(lease) = &self.lease {
             lease.sent();
         }
+        #[cfg(windows)]
         for lease in &self.extra_leases {
             lease.sent();
         }
@@ -427,6 +429,7 @@ impl Reliable {
                     Bytes::new()
                 },
                 lease: if piggyback { Some(lease.clone()) } else { None },
+                #[cfg(windows)]
                 extra_leases: Vec::new(),
                 sent: None,
                 timeout_nanos: 0,
@@ -435,9 +438,10 @@ impl Reliable {
             });
         }
         if !piggyback {
+            #[cfg(windows)]
             if coalesce_take > 0 {
                 let back = self.pending.back_mut().expect("tail segment checked above");
-                let mut merged = BytesMut::with_capacity(back.payload.len() + coalesce_take);
+                let mut merged = bytes::BytesMut::with_capacity(back.payload.len() + coalesce_take);
                 merged.extend_from_slice(&back.payload);
                 merged.extend_from_slice(&command.data[..coalesce_take]);
                 back.payload = merged.freeze();
@@ -457,6 +461,7 @@ impl Reliable {
                     metadata,
                     payload: command.data.slice(start..start + part.len()),
                     lease: Some(lease.clone()),
+                    #[cfg(windows)]
                     extra_leases: Vec::new(),
                     sent: None,
                     timeout_nanos: 0,
@@ -1192,20 +1197,10 @@ async fn output_with_batch(
     let saved_timeout = state.state.business == super::tcp::Business::UdpAssociate;
     let single_segment = state.outstanding.len() == 1;
     let mut base_rto = None;
-    let has_retransmit = state.outstanding.values().any(|segment| {
-        (segment.ack_count >= 3 && segment.tx_count <= 1)
-            || now
-                >= segment.sent.unwrap()
-                    + state.segment_retransmit_delay(
-                        segment,
-                        saved_timeout,
-                        single_segment,
-                        &mut base_rto,
-                    )
-    });
-    let can_piggyback_ack = cfg!(windows)
-        && state.established
-        && !has_retransmit
+    #[cfg(windows)]
+    let can_piggyback_ack = state.established
+        && state.ack_due.is_some_and(|due| now >= due)
+        && now < state.heartbeat
         && matches!(
             state.pending.front().map(|segment| segment.metadata),
             Some(Metadata::Data(meta)) if meta.kind == DataKind::ClientData
@@ -1216,7 +1211,20 @@ async fn output_with_batch(
             .window()
             .saturating_sub(state.outstanding.len() as u32)
             .min(state.remote_window)
-            > 0;
+            > 0
+        && !state.outstanding.values().any(|segment| {
+            (segment.ack_count >= 3 && segment.tx_count <= 1)
+                || now
+                    >= segment.sent.unwrap()
+                        + state.segment_retransmit_delay(
+                            segment,
+                            saved_timeout,
+                            single_segment,
+                            &mut base_rto,
+                        )
+        });
+    #[cfg(not(windows))]
+    let can_piggyback_ack = false;
     if state.established
         && ((!can_piggyback_ack && state.ack_due.is_some_and(|due| now >= due))
             || now >= state.heartbeat)
@@ -1255,6 +1263,7 @@ async fn output_with_batch(
         state.heartbeat_interval = heartbeat_interval();
         state.heartbeat = Instant::now() + state.heartbeat_interval;
     }
+    #[cfg(windows)]
     let fresh_window = state.window(partial_available);
     #[cfg(windows)]
     let mut retransmitted_window = None;
@@ -1413,6 +1422,7 @@ async fn output_with_batch(
         #[cfg(windows)]
         let cap_rto = state.low_entropy && state.state.business == super::tcp::Business::TcpConnect;
         let rtt = &state.rtt;
+        #[cfg(not(windows))]
         let last_window = state.last_window;
         for segment in state.outstanding.values_mut() {
             let fast = segment.ack_count >= 3 && segment.tx_count <= 1;
@@ -1438,11 +1448,14 @@ async fn output_with_batch(
             }
             if let Metadata::Data(ref mut meta) = segment.metadata {
                 meta.unack_sequence = next_receive.load(Ordering::Acquire);
-                meta.window = if cfg!(windows) {
-                    fresh_window
-                } else {
-                    last_window
-                };
+                #[cfg(windows)]
+                {
+                    meta.window = fresh_window;
+                }
+                #[cfg(not(windows))]
+                {
+                    meta.window = last_window;
+                }
             }
             send(
                 transport,
