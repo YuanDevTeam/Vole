@@ -44,6 +44,7 @@ type InvokeTun = (TunFd, TunFraming, u16);
 type InvokeTun = ();
 
 mod age;
+mod ca;
 mod compose;
 /// Maximum JSON transport size of a composition payload, including escaped inline strings.
 pub const MAX_COMPOSE_PAYLOAD_BYTES: usize = compose::MAX_PAYLOAD;
@@ -433,9 +434,25 @@ pub(crate) struct InvokeResponse {
 
 #[derive(serde::Serialize)]
 #[serde(untagged)]
+enum SensitiveData {
+    Age(age::SensitiveResponse),
+    Ca(ca::SensitiveResponse),
+}
+
+impl SensitiveData {
+    fn text_bytes(&self) -> usize {
+        match self {
+            Self::Age(data) => data.text_bytes(),
+            Self::Ca(data) => data.text_bytes(),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
 enum ResponseData {
     Public(Value),
-    Sensitive(age::SensitiveResponse),
+    Sensitive(SensitiveData),
 }
 
 impl InvokeResponse {
@@ -451,7 +468,16 @@ impl InvokeResponse {
     fn sensitive(data: age::SensitiveResponse) -> Self {
         Self {
             success: true,
-            data: ResponseData::Sensitive(data),
+            data: ResponseData::Sensitive(SensitiveData::Age(data)),
+            error: String::new(),
+            _http_test: None,
+        }
+    }
+
+    fn sensitive_ca(data: ca::SensitiveResponse) -> Self {
+        Self {
+            success: true,
+            data: ResponseData::Sensitive(SensitiveData::Ca(data)),
             error: String::new(),
             _http_test: None,
         }
@@ -1067,6 +1093,7 @@ fn bounded_json_string_len(raw: &str, limit: usize) -> Result<usize, InvokeFailu
 
 enum DecodedRequest {
     Age(age::Request),
+    Ca(ca::Request),
     Complete(InvokeResponse),
     Envelope(RequestEnvelope, Option<http::TestResources>),
 }
@@ -1092,6 +1119,9 @@ fn decode_request(request: &[u8]) -> Result<DecodedRequest, InvokeFailure> {
     if let Some(request) = age::decode_request(&raw, request.len())? {
         return Ok(DecodedRequest::Age(request));
     }
+    if let Some(request) = ca::decode_request(&raw, request.len())? {
+        return Ok(DecodedRequest::Ca(request));
+    }
     check_dns_network_envelope(&raw, request.len())?;
     let http_test = http::check_envelope(request)?;
     foreground::check_envelope(request)?;
@@ -1110,6 +1140,7 @@ fn decode_request(request: &[u8]) -> Result<DecodedRequest, InvokeFailure> {
 fn dispatch_request(request: DecodedRequest) -> Result<InvokeResponse, InvokeFailure> {
     let (envelope, http_test) = match request {
         DecodedRequest::Age(request) => return request.execute(),
+        DecodedRequest::Ca(request) => return request.execute(),
         DecodedRequest::Complete(response) => return Ok(response),
         DecodedRequest::Envelope(envelope, http_test) => (envelope, http_test),
     };
