@@ -421,6 +421,70 @@ async fn wireguard_bound_http_uses_only_the_ready_channel_generation() {
     assert!(prepare(InboundKind::Tun).is_none());
 }
 
+#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[tokio::test]
+async fn wireguard_bound_http_route_loss_still_cancels_stale_channel_via_dispatcher() {
+    use super::WireGuardOutbound;
+    use crate::{
+        config::EgressOptions,
+        dialer::Dialer,
+        dispatch::Dispatcher,
+        outbound::{ConnectorDispatcher, OutboundConnector},
+        session::{Destination, InboundMetadata, StreamSession},
+    };
+
+    let dialer = Dialer::default().with_egress(&EgressOptions {
+        interface: Some("lo0".into()),
+        ..Default::default()
+    });
+    let node = Arc::new(
+        WireGuardOutbound::new_with_path(
+            &super::tests::config(),
+            UpstreamPath::LazyDirect {
+                dialer: dialer.clone(),
+            },
+        )
+        .unwrap(),
+    );
+    let adapted = ConnectorDispatcher::new(node.clone());
+    let context = EstablishContext::default();
+    let engine = node.engine(&context).await.unwrap();
+    let (_, lease) = engine.bound_http_path(InboundKind::Tun).unwrap();
+    let (mut channel, _) = Channel::memory_ready(engine.cancel.child_token());
+    Arc::get_mut(&mut channel).unwrap().bound_http = Some(Arc::new(lease));
+    *engine.slots[0].current.lock().unwrap() = Some(channel.clone());
+
+    let session = StreamSession {
+        inbound: InboundKind::Tun,
+        source: "198.18.0.2:31001".parse().unwrap(),
+        destination: Destination::Ip("10.0.0.1:443".parse().unwrap()),
+        metadata: InboundMetadata::new(443),
+        sniffed_domain: None,
+    };
+    assert!(Dispatcher::may_prepare_bound_http_leaf(&adapted));
+    assert!(
+        Dispatcher::prepare_http_tcp(&adapted, session.clone())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Revoking the bound route must not short-circuit leaf preparation before
+    // ready_bound_http can cancel the stale WireGuard channel.
+    dialer.begin_shutdown();
+    assert!(Dispatcher::may_prepare_bound_http_leaf(&adapted));
+    assert!(
+        Dispatcher::prepare_http_tcp(&adapted, session)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(channel.cancel.is_cancelled());
+
+    node.shutdown().await;
+    assert!(!Dispatcher::may_prepare_bound_http_leaf(&adapted));
+}
+
 #[cfg(test)]
 pub(super) fn pending_memory_pump(
     packets: PacketStream,

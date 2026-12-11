@@ -157,12 +157,14 @@ impl OutboundConnector for WireGuardOutbound {
         let [peer] = self.config.peers.as_slice() else {
             return false;
         };
-        let Ok(server) = super::server_destination(&peer.address, peer.port) else {
+        let Ok(server @ Destination::Ip(address @ SocketAddr::V4(_))) =
+            super::server_destination(&peer.address, peer.port)
+        else {
             return false;
         };
         self.upstream
             .for_server(&server, false)
-            .bound_http_route(&server)
+            .literal_direct_dialer(&address)
             .is_some()
     }
 
