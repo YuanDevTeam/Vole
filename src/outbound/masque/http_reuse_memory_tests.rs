@@ -210,7 +210,12 @@ async fn bound_l4_reuses_only_the_current_tun_epoch() {
         let mut state = fixed.bound_l4.lock().unwrap();
         let old = state.current.take().unwrap();
         let (peer, idx) = old.route.apple_binding();
-        assert_eq!(old.factory.bound_peer, Some(peer));
+        assert!(
+            old.factory
+                .bound_route
+                .as_ref()
+                .is_some_and(|route| route.matches_peer(peer))
+        );
         assert!(!Arc::ptr_eq(&old.pool, &fixed.pool));
         state.current = Some(Arc::new(BoundL4Epoch {
             route: BoundRouteLease::from_apple((peer, idx.wrapping_add(1))),

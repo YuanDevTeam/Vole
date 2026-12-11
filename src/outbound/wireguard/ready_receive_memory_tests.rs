@@ -72,12 +72,13 @@ async fn wireguard_memory_ready_rx_single_poll_keeps_context_and_drops_pending()
         facts: facts.clone(),
         expected_waker: Some(original_waker.clone()),
     });
+    let mut recv_scratch = Vec::new();
     // Construction is not a poll. A single actual helper poll observes inner
     // Pending and drops that receive wrapper without waiting or self-waking.
-    let unpolled = Box::pin(poll_ready_datagram(&mut transport));
+    let unpolled = Box::pin(poll_ready_datagram(&mut transport, &mut recv_scratch));
     drop(unpolled);
     let before = facts.lock().unwrap().polls;
-    let mut operation = Box::pin(poll_ready_datagram(&mut transport));
+    let mut operation = Box::pin(poll_ready_datagram(&mut transport, &mut recv_scratch));
     let observed = operation.as_mut().poll(&mut context);
     drop(operation);
     let closed = transport.close().await.is_ok();
@@ -103,6 +104,7 @@ async fn wireguard_memory_ready_rx_real_noise_cap_and_ingress_cancel_boundaries(
             let endpoint: SocketAddr = "198.51.100.1:51820".parse().unwrap();
             let mut scratch = vec![0; 1440];
             let mut normalization = vec![0; 1440];
+            let mut recv_scratch = Vec::new();
             let mut incoming = VecDeque::new();
             for sequence in 0_u8..5 {
                 let mut raw = Vec::new();
@@ -163,6 +165,7 @@ async fn wireguard_memory_ready_rx_real_noise_cap_and_ingress_cancel_boundaries(
                 deadline,
                 &mut scratch,
                 &mut normalization,
+                &mut recv_scratch,
             )
             .await
             .is_ok();
@@ -181,6 +184,7 @@ async fn wireguard_memory_ready_rx_real_noise_cap_and_ingress_cancel_boundaries(
                 deadline,
                 &mut scratch,
                 &mut normalization,
+                &mut recv_scratch,
             )
             .await
             .is_ok();
@@ -197,6 +201,7 @@ async fn wireguard_memory_ready_rx_real_noise_cap_and_ingress_cancel_boundaries(
                 deadline,
                 &mut scratch,
                 &mut normalization,
+                &mut recv_scratch,
             )
             .await
             .is_ok();
@@ -213,6 +218,7 @@ async fn wireguard_memory_ready_rx_real_noise_cap_and_ingress_cancel_boundaries(
                     deadline,
                     &mut scratch,
                     &mut normalization,
+                    &mut recv_scratch,
                 )
                 .await,
                 Err(DispatchError::ConnectionRefused)
