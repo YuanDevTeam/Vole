@@ -1453,44 +1453,40 @@ impl CoreController {
                     .and_then(|input| input.cancellation.clone());
                 let prepared_http = match http_input {
                     Some(input) => Some((
-                        http::HttpInputs::new(
+                        http::parse_inputs(http::HttpInputs::new(
                             input.http_config_yaml,
                             input.http_config_yamls,
                             input.http_plugins,
                             input.http_parameter_overrides,
-                        )?,
+                        )?)?,
                         input.http_context,
                         input.cancellation,
                     )),
                     None => None,
                 };
-                // Platform TLS roots do not depend on HTTP attachment, provider
-                // resolution, or routing compilation. Start loading them up front
-                // and always join before leaving this runtime.
-                let trust = config.tls.clone();
-                let security = tokio::task::spawn_blocking(move || {
-                    crate::security::SecurityContext::load(&trust)
-                });
-                if let Some((inputs, http_context, http_cancellation)) = prepared_http {
-                    if let Err(error) = http::attach(
+                // Reject malformed plugins before starting blocking OS trust
+                // I/O. Overlap the load with platform binding and routing.
+                let security = PreparedCore::load_security(&config);
+                if let Some((candidate, http_context, http_cancellation)) = prepared_http
+                    && let Err(error) = http::attach(
                         &mut config,
-                        inputs,
+                        candidate,
                         http_context,
                         http_cancellation.as_ref(),
-                    ) {
-                        let _ = security.await;
-                        return Err(error);
-                    }
+                    )
+                {
+                    let _ = security.await;
+                    return Err(error);
                 }
                 let prepared = match resolved_resources {
-                    Some(cache) => {
+                    Some(resources) => {
                         PreparedCore::prepare_resolved_with_security(
                             config,
-                            cache,
+                            resources,
                             geodata_manager,
                             &SystemResolver,
                             limits,
-                            Some(security),
+                            security,
                         )
                         .await
                     }
@@ -1500,7 +1496,7 @@ impl CoreController {
                             geodata_manager,
                             &SystemResolver,
                             limits,
-                            Some(security),
+                            security,
                         )
                         .await
                     }
@@ -1571,16 +1567,14 @@ impl CoreController {
                 })?
         };
         let running = apply
-            .recovery_snapshot()
+            .snapshot(ConfigUpdate::ReconnectInputs)
             .map_err(|error| InvokeFailure::new(error.message()))?;
         let mut config =
             parse_config_yaml_with_overrides(&input.config_yaml, input.runtime_overrides.as_ref())?;
         if let (Some(template), Some(paths)) = (&mut config.providers, input.provider_paths) {
             Arc::make_mut(template).resource_paths = paths;
-        } else if let (Some(template), Some(active)) =
-            (&mut config.providers, &running.config.providers)
-        {
-            Arc::make_mut(template).resource_paths = active.resource_paths.clone();
+        } else if let (Some(template), Some(active)) = (&mut config.providers, &running.paths) {
+            Arc::make_mut(template).resource_paths = active.clone();
         }
         let inputs = http::HttpInputs::new(
             input.http_config_yaml,
@@ -1590,12 +1584,12 @@ impl CoreController {
         )?;
         if inputs.is_none() && input.http_context.is_none() {
             config
-                .set_http_policy(running.config.http_policy())
+                .set_http_policy(running.policy.clone())
                 .map_err(InvokeFailure::from)?;
         } else {
             http::attach(
                 &mut config,
-                inputs,
+                http::parse_inputs(inputs)?,
                 input.http_context,
                 input.cancellation.as_ref(),
             )?;
@@ -1616,7 +1610,7 @@ impl CoreController {
             resources: crate::runtime::ResolvedResources::candidate(provider_cache),
         });
         let previous = apply
-            .recovery_snapshot()
+            .snapshot(ConfigUpdate::RecoverySnapshot)
             .map_err(|error| InvokeFailure::new(error.message()))?;
         self.stop_locked()?;
         let result = self
@@ -3888,7 +3882,11 @@ rules:
                 .config_apply
                 .clone()
                 .unwrap();
-            apply.recovery_snapshot().unwrap().config.http_policy()
+            apply
+                .snapshot(ConfigUpdate::RecoverySnapshot)
+                .unwrap()
+                .config
+                .http_policy()
         };
         let assert_frozen_http = || {
             let current = active().expect("the original HTTP plugin remains active");

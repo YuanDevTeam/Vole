@@ -357,7 +357,10 @@ mod tests {
             .unwrap();
         let created_at = data["createdAt"].as_i64().unwrap();
         let expires_at = data["expiresAt"].as_i64().unwrap();
-        assert_eq!(expires_at - created_at, i64::from(DEFAULT_VALIDITY_DAYS) * 86_400);
+        assert_eq!(
+            expires_at - created_at,
+            i64::from(DEFAULT_VALIDITY_DAYS) * 86_400
+        );
 
         // Verify parsed CA extensions & Core MITM compatibility.
         let (remaining, parsed) = parse_x509_certificate(&cert_der).unwrap();
@@ -370,7 +373,10 @@ mod tests {
                 x509_parser::extensions::ParsedExtension::SubjectKeyIdentifier(_)
             )
         });
-        assert!(has_ski, "CA certificate should include SubjectKeyIdentifier");
+        assert!(
+            has_ski,
+            "CA certificate should include SubjectKeyIdentifier"
+        );
 
         // Verify trust-check leaf issuance using the generated CA.
         let leaf_request = json!({
@@ -384,15 +390,33 @@ mod tests {
         let leaf_response = invoke(&leaf_request.to_string());
         assert_eq!(leaf_response["success"], true);
         let leaf_der = STANDARD
-            .decode(leaf_response["data"]["certificateDerBase64"].as_str().unwrap())
+            .decode(
+                leaf_response["data"]["certificateDerBase64"]
+                    .as_str()
+                    .unwrap(),
+            )
             .unwrap();
         let (leaf_rem, leaf_parsed) = parse_x509_certificate(&leaf_der).unwrap();
         assert!(leaf_rem.is_empty());
         assert!(!leaf_parsed.is_ca());
         let san = leaf_parsed.subject_alternative_name().unwrap().unwrap();
-        assert!(!san.critical, "SAN must not be critical when Subject DN is non-empty");
-        assert!(leaf_parsed.extended_key_usage().unwrap().unwrap().value.server_auth);
-        assert!(leaf_parsed.verify_signature(Some(parsed.public_key())).is_ok());
+        assert!(
+            !san.critical,
+            "SAN must not be critical when Subject DN is non-empty"
+        );
+        assert!(
+            leaf_parsed
+                .extended_key_usage()
+                .unwrap()
+                .unwrap()
+                .value
+                .server_auth
+        );
+        assert!(
+            leaf_parsed
+                .verify_signature(Some(parsed.public_key()))
+                .is_ok()
+        );
     }
 
     #[test]

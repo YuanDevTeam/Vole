@@ -31,10 +31,7 @@ const DEFAULT_PROXY_SERVER_DNS: &[&str] = &[
     "https://8.8.8.8/dns-query",
 ];
 const DEFAULT_DIRECT_DNS: &[&str] = &["223.5.5.5", "119.29.29.29", "1.1.1.1", "8.8.8.8"];
-const DEFAULT_NAMESERVER_DNS: &[&str] = &[
-    "https://1.1.1.1/dns-query",
-    "https://8.8.8.8/dns-query",
-];
+const DEFAULT_NAMESERVER_DNS: &[&str] = &["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"];
 
 fn looks_like_uri_list(text: &str) -> bool {
     let Some(first) = text.lines().map(str::trim).find(|line| !line.is_empty()) else {
@@ -82,8 +79,12 @@ pub(super) fn parse_source(
 ) -> Result<(Value, bool), InvokeFailure> {
     let control = DecodeControl::new(None, until);
     if looks_like_uri_list(source_yaml) {
-        let nodes = provider_input::parse(source_yaml.as_bytes(), &control)
-            .map_err(|_| fail("source", "invalid or unsupported proxy subscription content"))?;
+        let nodes = provider_input::parse(source_yaml.as_bytes(), &control).map_err(|_| {
+            fail(
+                "source",
+                "invalid or unsupported proxy subscription content",
+            )
+        })?;
         return Ok((wrap_proxy_nodes(nodes), true));
     }
 
@@ -114,11 +115,14 @@ pub(super) fn parse_source(
 /// in `merge.proxies` and `merge.proxy-groups`, so synthesized default group
 /// names never collide with user-declared overrides. Malformed documents are
 /// skipped here and reported in exact evaluation order by the main loop.
-pub(super) fn scan_override_target_names(yamls: impl IntoIterator<Item = impl AsRef<str>>) -> HashSet<String> {
+pub(super) fn scan_override_target_names(
+    yamls: impl IntoIterator<Item = impl AsRef<str>>,
+) -> HashSet<String> {
     let mut names = HashSet::new();
     for text in yamls {
         let mut budget = crate::config::MAX_CONFIG_BYTES;
-        let Ok(Value::Mapping(doc)) = yaml::parse_with_budget(text.as_ref().as_bytes(), &mut budget)
+        let Ok(Value::Mapping(doc)) =
+            yaml::parse_with_budget(text.as_ref().as_bytes(), &mut budget)
         else {
             continue;
         };
@@ -160,7 +164,11 @@ fn is_absent_or_null(map: &Mapping, key: &str) -> bool {
     matches!(map.get(key), None | Some(Value::Null))
 }
 
-fn pick_unique_name(preferred: &str, fallback_prefix: &str, occupied: &mut HashSet<String>) -> String {
+fn pick_unique_name(
+    preferred: &str,
+    fallback_prefix: &str,
+    occupied: &mut HashSet<String>,
+) -> String {
     if occupied.insert(preferred.to_owned()) {
         return preferred.to_owned();
     }
@@ -177,7 +185,12 @@ fn pick_unique_name(preferred: &str, fallback_prefix: &str, occupied: &mut HashS
 }
 
 fn string_seq(items: &[&str]) -> Value {
-    Value::Sequence(items.iter().map(|s| Value::String((*s).to_owned())).collect())
+    Value::Sequence(
+        items
+            .iter()
+            .map(|s| Value::String((*s).to_owned()))
+            .collect(),
+    )
 }
 
 fn default_dns_mapping() -> Value {
@@ -185,7 +198,10 @@ fn default_dns_mapping() -> Value {
     dns.insert("enable".into(), Value::Bool(true));
     dns.insert("enhanced-mode".into(), Value::String("redir-host".into()));
     dns.insert("respect-rules".into(), Value::Bool(true));
-    dns.insert("default-nameserver".into(), string_seq(DEFAULT_BOOTSTRAP_DNS));
+    dns.insert(
+        "default-nameserver".into(),
+        string_seq(DEFAULT_BOOTSTRAP_DNS),
+    );
     dns.insert(
         "proxy-server-nameserver".into(),
         string_seq(DEFAULT_PROXY_SERVER_DNS),
@@ -199,20 +215,29 @@ fn default_sniffer_mapping() -> Value {
     let mut http = Mapping::new();
     http.insert(
         "ports".into(),
-        Value::Sequence(vec![Value::Number(80u64.into()), Value::String("8080-8880".into())]),
+        Value::Sequence(vec![
+            Value::Number(80u64.into()),
+            Value::String("8080-8880".into()),
+        ]),
     );
     http.insert("override-destination".into(), Value::Bool(true));
 
     let mut tls = Mapping::new();
     tls.insert(
         "ports".into(),
-        Value::Sequence(vec![Value::Number(443u64.into()), Value::Number(8443u64.into())]),
+        Value::Sequence(vec![
+            Value::Number(443u64.into()),
+            Value::Number(8443u64.into()),
+        ]),
     );
 
     let mut quic = Mapping::new();
     quic.insert(
         "ports".into(),
-        Value::Sequence(vec![Value::Number(443u64.into()), Value::Number(8443u64.into())]),
+        Value::Sequence(vec![
+            Value::Number(443u64.into()),
+            Value::Number(8443u64.into()),
+        ]),
     );
 
     let mut sniff = Mapping::new();
@@ -240,10 +265,7 @@ fn default_sniffer_mapping() -> Value {
 /// - `sniffer`: `enable: true` for HTTP/TLS/QUIC (if absent)
 ///
 /// Returns `true` when defaults were synthesized.
-pub(super) fn apply_node_only_defaults(
-    root: &mut Value,
-    override_names: &HashSet<String>,
-) -> bool {
+pub(super) fn apply_node_only_defaults(root: &mut Value, override_names: &HashSet<String>) -> bool {
     let Some(map) = root.as_mapping_mut() else {
         return false;
     };
@@ -331,7 +353,10 @@ pub(super) fn apply_node_only_defaults(
             auto_group.insert("empty-fallback".into(), Value::String("DIRECT".into()));
         }
         auto_group.insert("url".into(), Value::String(DEFAULT_URL_TEST_TARGET.into()));
-        auto_group.insert("interval".into(), Value::Number(DEFAULT_URL_TEST_INTERVAL.into()));
+        auto_group.insert(
+            "interval".into(),
+            Value::Number(DEFAULT_URL_TEST_INTERVAL.into()),
+        );
         auto_group.insert(
             "tolerance".into(),
             Value::Number(DEFAULT_URL_TEST_TOLERANCE.into()),

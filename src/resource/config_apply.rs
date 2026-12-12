@@ -10,7 +10,13 @@ pub(crate) struct ConfigApplyHandle {
     requests: async_mpsc::Sender<ApplyRequest>,
     cancel: CancellationToken,
 }
+pub(crate) struct ReconnectInputs {
+    pub(crate) paths: Option<Arc<crate::resource::paths::ProviderPaths>>,
+    pub(crate) policy: Option<Arc<crate::http_processing::Policy>>,
+}
+
 pub(crate) enum ConfigUpdate {
+    ReconnectInputs(mpsc::SyncSender<ReconnectInputs>),
     #[cfg(any(
         feature = "outbound-http",
         feature = "outbound-anytls",
@@ -122,13 +128,12 @@ impl ConfigApplyHandle {
         feature = "outbound-tuic",
         feature = "outbound-wireguard"
     ))]
-    pub(crate) fn recovery_snapshot(
+    pub(crate) fn snapshot<T>(
         &self,
-    ) -> Result<Box<crate::runtime::ResolvedConfig>, ApplyError> {
+        request: impl FnOnce(mpsc::SyncSender<T>) -> ConfigUpdate,
+    ) -> Result<T, ApplyError> {
         let (send, receive) = mpsc::sync_channel(1);
-        self.try_admit()?
-            .submit(ConfigUpdate::RecoverySnapshot(send))?
-            .wait_blocking()?;
+        self.try_admit()?.submit(request(send))?.wait_blocking()?;
         receive.recv().map_err(|_| ApplyError::Stopped)
     }
     pub(crate) fn channel(cancel: CancellationToken) -> (Self, async_mpsc::Receiver<ApplyRequest>) {

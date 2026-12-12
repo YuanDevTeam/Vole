@@ -734,6 +734,16 @@ Core 验证原文摘要、已有参数声明及权限范围，并逐实例应用
 
 `validateConfig` 的 `httpPlugins` 输出每份文档的名称、说明、类型化参数声明及固定的跨源上游。`httpTargets` 输出规则路径、ID、内容摘要、请求／响应阶段的原生动作、正文及 JS 正文模式，以及可静态确定的客户端重定向目标。规则摘要用于比较版本，授权校验使用整个插件原文的摘要。原文未获准执行时仍可校验并预览。
 
+### `generateCertificateAuthority`
+
+运行时级离线操作，省略 `instanceId`。`payload` 可传 `commonName`（默认 `Vole VPN`，去除首尾空白后为 1–128 个 UTF-8 字节，不含控制字符）和 `validityDays`（1–3650，默认 3650）。
+
+成功返回 `certificatePem`、`certificateDerBase64`、`privateKeyPem` 和按 Unix 秒表示的 `createdAt`、`expiresAt`。私钥仅交给调用方保存，请勿写入日志、分享配置或发送至服务端。
+
+### `issueTrustCheckLeaf`
+
+运行时级离线操作，省略 `instanceId`。`payload` 要求匹配的 `certificatePem` 与 `privateKeyPem`，每项最多 32 KiB，以及 DNS 主机名 `hostname`。不接受 IP 地址。成功返回临时服务端证书 `certificateDerBase64`，供宿主调用系统信任评估。此操作不安装证书，也不代表系统已经信任对应 CA。
+
 ### `reconnect`
 
 实例级、只允许 running，payload 与 start 相同。省略 HTTP 输入时继承活动会话的插件原文、本机设置与 CA。显式传 `httpPlugins: []` 或 `httpConfigYamls: []` 清除 HTTP 插件。先准备新候选，再经过停止屏障切换。准备失败保留旧会话，切换后启动失败则尝试恢复停止前最后一次快照中的配置、Provider 内容、已编译分流规则、GeoData 需求、临时规则开关、组选择和 HTTP 策略。快照与 Controller 写入串行，快照之后对旧会话的修改不进入回退。成功发布新规则会重置临时规则开关。普通 Stop 释放私密材料。

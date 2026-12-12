@@ -509,17 +509,22 @@ pub(crate) fn bind(
         .map_err(|_| InvokeFailure::new("invalid HTTP settings or private CA"))
 }
 
+pub(super) fn parse_inputs(
+    inputs: Option<HttpInputs>,
+) -> Result<Option<Arc<PolicyCandidate>>, InvokeFailure> {
+    inputs
+        .as_ref()
+        .map(HttpInputs::candidate)
+        .transpose()
+        .map(Option::flatten)
+}
+
 pub(super) fn attach(
     config: &mut Config,
-    inputs: Option<HttpInputs>,
+    candidate: Option<Arc<PolicyCandidate>>,
     context: Option<HttpContextInput>,
     cancellation: Option<&CancellationToken>,
 ) -> Result<(), InvokeFailure> {
-    let candidate = inputs
-        .as_ref()
-        .map(HttpInputs::candidate)
-        .transpose()?
-        .flatten();
     let policy = bind(
         candidate.as_ref(),
         context,
@@ -532,12 +537,7 @@ pub(super) fn static_policy(
     inputs: Option<HttpInputs>,
     context: Option<HttpContextInput>,
 ) -> Result<Option<Arc<Policy>>, InvokeFailure> {
-    let Some(candidate) = inputs
-        .as_ref()
-        .map(HttpInputs::candidate)
-        .transpose()?
-        .flatten()
-    else {
+    let Some(candidate) = parse_inputs(inputs)? else {
         return if context.is_some() {
             Err(InvokeFailure::invalid_request(
                 "httpContext requires at least one HTTP plugin",

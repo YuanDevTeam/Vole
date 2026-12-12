@@ -480,7 +480,10 @@ async fn handle_request<S: ControllerIo>(
     }
 
     if request.target == "/configs/geo" && request.method == "GET" {
-        let Some(value) = resources.as_ref().and_then(|resources| resources.geodata_state()) else {
+        let Some(value) = resources
+            .as_ref()
+            .and_then(|resources| resources.geodata_state())
+        else {
             return write_error(&mut stream, 404, "Resource not found", &[]).await;
         };
         return write_json(&mut stream, 200, &value, &[]).await;

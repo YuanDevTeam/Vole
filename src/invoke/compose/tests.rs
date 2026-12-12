@@ -958,7 +958,10 @@ fn node_only_yaml_synthesizes_groups_match_redir_host_dns_and_sniffer() {
     assert_eq!(res_single["success"], true, "{res_single}");
     let out_single = res_single["data"]["configYaml"].as_str().unwrap();
     let parsed_single: serde_yaml_ng::Value = serde_yaml_ng::from_str(out_single).unwrap();
-    assert_eq!(parsed_single["proxy-groups"].as_sequence().unwrap().len(), 1);
+    assert_eq!(
+        parsed_single["proxy-groups"].as_sequence().unwrap().len(),
+        1
+    );
     assert_eq!(
         serde_json::to_value(&parsed_single["proxy-groups"][0]["proxies"]).unwrap(),
         json!(["Solo", "DIRECT"])
@@ -1065,8 +1068,14 @@ fn node_only_defaults_preserve_explicit_dns_sniffer_handle_providers_and_avoid_n
     assert_eq!(prov_res["success"], true, "{prov_res}");
     let prov_out = prov_res["data"]["configYaml"].as_str().unwrap();
     let prov_parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(prov_out).unwrap();
-    assert_eq!(prov_parsed["proxy-groups"][0]["include-all-providers"], true);
-    assert_eq!(prov_parsed["proxy-groups"][1]["include-all-providers"], true);
+    assert_eq!(
+        prov_parsed["proxy-groups"][0]["include-all-providers"],
+        true
+    );
+    assert_eq!(
+        prov_parsed["proxy-groups"][1]["include-all-providers"],
+        true
+    );
     assert_eq!(prov_parsed["proxy-groups"][1]["empty-fallback"], "DIRECT");
     assert_eq!(prov_parsed["rules"][0], "MATCH,PROXY");
     assert!(crate::config::Config::parse_yaml(prov_out.as_bytes()).is_ok());

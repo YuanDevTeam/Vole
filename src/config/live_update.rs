@@ -75,11 +75,7 @@ impl RuntimeOverrides {
         (!copy.is_empty()).then_some(copy)
     }
 
-    pub(crate) fn apply_to_mapping(
-        &self,
-        base: &mut Mapping,
-        include_mode: bool,
-    ) -> Result<()> {
+    pub(crate) fn apply_to_mapping(&self, base: &mut Mapping, include_mode: bool) -> Result<()> {
         if include_mode && let Some(mode) = &self.mode {
             base.insert("mode".into(), Value::String(mode.clone()));
         }
@@ -334,14 +330,18 @@ mod tests {
             26790
         );
         assert_eq!(
-            started.external_controller.as_ref().unwrap().secret.as_deref(),
+            started
+                .external_controller
+                .as_ref()
+                .unwrap()
+                .secret
+                .as_deref(),
             Some("secret-token")
         );
         assert!(started.runtime_overrides().unwrap().mode.is_none());
 
         // Live reload changing rules only stays compatible when startup overrides are replayed.
-        let same_mtu =
-            b"mode: rule\nipv6: true\ntun: {enable: false}\nrules: ['MATCH,REJECT']\n";
+        let same_mtu = b"mode: rule\nipv6: true\ntun: {enable: false}\nrules: ['MATCH,REJECT']\n";
         let next_ok =
             Config::parse_yaml_with_overrides(same_mtu, None, started.runtime_overrides()).unwrap();
         assert!(startup_compatible(&started, &next_ok));

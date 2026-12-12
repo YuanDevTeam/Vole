@@ -62,6 +62,19 @@ impl ProviderRuntime {
             return Err(ApplyError::Stopped);
         }
         match &update {
+            ConfigUpdate::ReconnectInputs(reply) => {
+                // Both values are immutable and come from the same publication.
+                let current = self.current.load();
+                let inputs = crate::resource::config_apply::ReconnectInputs {
+                    paths: current
+                        .config
+                        .providers
+                        .as_ref()
+                        .map(|p| p.resource_paths.clone()),
+                    policy: current.config.http_policy(),
+                };
+                return reply.send(inputs).map_err(|_| ApplyError::Stopped);
+            }
             ConfigUpdate::RecoverySnapshot(reply) => {
                 let cache = self.cache.lock().await.clone();
                 let _publication = self.publication.lock().unwrap();
@@ -197,6 +210,7 @@ impl ProviderRuntime {
                     .patched(&patch),
                 ConfigUpdate::RefreshGeoData
                 | ConfigUpdate::FlushFakeIp
+                | ConfigUpdate::ReconnectInputs(_)
                 | ConfigUpdate::RecoverySnapshot(_) => {
                     unreachable!("maintenance handled before candidate construction")
                 }
@@ -454,13 +468,14 @@ sub-rules: {child: ['DOMAIN,via.test,chosen', 'MATCH,REJECT']}
         live.shutdown().await;
         drop(parts);
         drop(prepared);
+        let security = PreparedCore::load_security(&snapshot.config);
         let restored = PreparedCore::prepare_resolved_with_security(
             snapshot.config,
             snapshot.resources,
             manager,
             &SystemResolver,
             ResourceLimits::default(),
-            None,
+            security,
         )
         .await
         .unwrap();

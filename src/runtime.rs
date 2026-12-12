@@ -316,17 +316,21 @@ impl PreparedCore {
         Self::prepare_config(config, manager, resolver, limits).await
     }
 
-    /// Completes bootstrap preparation for a configuration that has already
-    /// passed strict schema validation. The Invoke layer uses this split to
-    /// claim runtime-local resources, notably the unique TUN lease, before a
-    /// potentially blocking DNS lookup.
+    pub(crate) fn load_security(config: &Config) -> JoinHandle<SecurityContext> {
+        let trust = config.tls.clone();
+        tokio::task::spawn_blocking(move || SecurityContext::load(&trust))
+    }
+
+    #[cfg(any(test, all(windows, feature = "windows-uwp")))]
     pub(crate) async fn prepare_config(
         config: Config,
         geodata_manager: Arc<GeoDataManager>,
         resolver: &dyn Resolver,
         limits: ResourceLimits,
     ) -> io::Result<Self> {
-        Self::prepare_config_with_security(config, geodata_manager, resolver, limits, None).await
+        let security = Self::load_security(&config);
+        Self::prepare_config_with_security(config, geodata_manager, resolver, limits, security)
+            .await
     }
 
     pub(crate) async fn prepare_config_with_security(
@@ -334,12 +338,8 @@ impl PreparedCore {
         geodata_manager: Arc<GeoDataManager>,
         resolver: &dyn Resolver,
         limits: ResourceLimits,
-        preloaded_security: Option<JoinHandle<SecurityContext>>,
+        security: JoinHandle<SecurityContext>,
     ) -> io::Result<Self> {
-        let security = preloaded_security.unwrap_or_else(|| {
-            let trust = config.tls.clone();
-            tokio::task::spawn_blocking(move || SecurityContext::load(&trust))
-        });
         let resolved = Self::resolve_config(config, &geodata_manager).await;
         match resolved {
             Ok((config, provider_cache)) => {
@@ -349,7 +349,7 @@ impl PreparedCore {
                     geodata_manager,
                     resolver,
                     limits,
-                    Some(security),
+                    security,
                 )
                 .await
             }
@@ -403,12 +403,8 @@ impl PreparedCore {
         geodata_manager: Arc<GeoDataManager>,
         resolver: &dyn Resolver,
         limits: ResourceLimits,
-        preloaded_security: Option<JoinHandle<SecurityContext>>,
+        security: JoinHandle<SecurityContext>,
     ) -> io::Result<Self> {
-        let security = preloaded_security.unwrap_or_else(|| {
-            let trust = config.tls.clone();
-            tokio::task::spawn_blocking(move || SecurityContext::load(&trust))
-        });
         let routing = (|| {
             limits
                 .validate()
