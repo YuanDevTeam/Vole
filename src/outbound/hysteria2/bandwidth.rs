@@ -146,8 +146,42 @@ impl DatagramTransport for Paced {
         &mut self,
         packet: Datagram,
     ) -> Result<crate::dispatch::OwnedDatagramSend, Datagram> {
+        if self.bandwidth.rate.load(Ordering::Relaxed) == 0 {
+            return self.inner.send_owned(packet);
+        }
         let bytes = packet.payload.len();
         let send = self.inner.send_owned(packet)?;
+        let bandwidth = self.bandwidth.clone();
+        let mtu = self.mtu;
+        Ok(Box::pin(async move {
+            bandwidth.pace(bytes, mtu).await;
+            send.await
+        }))
+    }
+    #[cfg(windows)]
+    fn send_batch_owned(
+        &mut self,
+        mut datagrams: Vec<Datagram>,
+    ) -> Result<crate::dispatch::OwnedDatagramBatchSend, Vec<Datagram>> {
+        if self.bandwidth.rate.load(Ordering::Relaxed) == 0 {
+            return self.inner.send_batch_owned(datagrams);
+        }
+        let count = crate::dispatch::windows_segmented_prefix_len(
+            datagrams.iter().map(|packet| packet.payload.len()),
+            crate::dispatch::DATAGRAM_SEND_BATCH_LIMIT,
+        );
+        if count < 2 {
+            return Err(datagrams);
+        }
+        let tail = datagrams.split_off(count);
+        let bytes: usize = datagrams.iter().map(|packet| packet.payload.len()).sum();
+        let send = match self.inner.send_batch_owned(datagrams) {
+            Ok(send) => send,
+            Err(mut prefix) => {
+                prefix.extend(tail);
+                return Err(prefix);
+            }
+        };
         let bandwidth = self.bandwidth.clone();
         let mtu = self.mtu;
         Ok(Box::pin(async move {

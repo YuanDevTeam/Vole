@@ -604,10 +604,9 @@ mod tests {
         assert_eq!(output.as_ref(), "🦕\0é".as_bytes());
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    #[test]
-    fn closed_text_plan_matches_quickjs_guards_and_unicode_output() {
-        use crate::http_processing::scripts::Backend;
+    #[tokio::test]
+    async fn closed_text_plan_matches_quickjs_guards_and_unicode_output() {
+        use crate::http_processing::scripts::{Backend, evaluate_backend_until};
 
         let script = validate_source(
             r#"function rewrite(input) {
@@ -648,27 +647,32 @@ mod tests {
             let budget = Budget::default();
             let input = BudgetedBytes::copy(&budget, text.as_bytes()).unwrap();
             let witness = Some(input.borrowed_body());
-            let Backend::Plan(plan) = script.backend(&metadata, witness) else {
+            let selected = script.backend(&metadata, witness);
+            let Backend::Plan(plan) = selected else {
                 panic!("closed guarded script must select the static plan");
             };
             assert!(matches!(
                 fallback.backend(&metadata, witness),
                 Backend::Engine(_)
             ));
+            assert!(matches!(
+                script.backend(&metadata, None),
+                Backend::Engine(_)
+            ));
 
             let bound = plan.maximum_output_bytes(text.len()).unwrap();
             let mut output = BudgetedBytes::new_fixed_output(&budget, bound).unwrap();
-            let plan_result = plan
-                .try_execute(
-                    &metadata,
-                    witness,
-                    &mut output,
-                    &cancellation,
-                    Instant::now() + Duration::from_secs(3),
-                )
-                .unwrap()
-                .result
-                .unwrap();
+            let plan_result = evaluate_backend_until(
+                selected,
+                &metadata,
+                witness,
+                &mut output,
+                None,
+                &cancellation,
+                Instant::now() + Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
             let mut vm_output = BudgetedBytes::empty(&budget);
             let vm_result = evaluate(
                 &script,

@@ -83,18 +83,18 @@ VLESS/Vision/Encryption/JLS/ECH 见 [VLESS](vless.md)，XHTTP/sing-mux 见[专�
   凭据、UUID、业务目标和完整请求不进入 Debug/错误；资源与 Stop 见[公共策略](runtime-resource-policy.md)。
 
 `experimental.quic-go-disable-gso` 缺省 false，`quic-go-disable-ecn` 缺省 true。
-这两个会话配置只由 Linux 上 TUIC、XHTTP H3、DoQ/DoH H3 的 DIRECT 物理首跳消费，
+Linux 上 TUIC、XHTTP H3、DoQ/DoH H3 的 DIRECT 物理首跳读取这两个会话配置，
 使用共享 Dialer 已保护、已绑定的同一 socket；不修改宿主进程环境。
-GSO 分段批次依实际路径与预算每次最多 10 段、整批最多 65,507 字节，每段保留原 UDP 预算。
+Linux GSO 分段批次依实际路径与预算每次最多 10 段、整批最多 65,507 字节，每段保留原 UDP 预算。
 未分段的数据报沿用原方向预算，IPv6 可达 65,527 字节；关闭 GSO 后只发独立数据报。
 DoQ/DoH H3 的当前 DIRECT 发送预算为 IPv4 65,507、IPv6 65,527 字节，接收预算为 4 KiB，分段能力为 1；
 这些 DNS 路径使用同 socket 的原生收发与 ECN 元数据，不据此声称实际 GSO 批量发送。
 ECN 开启时传递实际发送标记和接收元数据；关闭时不发送/交付 ECN 标记。
 系统无法开启 ECN 接收元数据时，保留同一受保护 socket，沿用原单包、无元数据路径。
-GRO 保持关闭，接收仍使用一个有界完整包，不放大 QUIC 接收区或 socket 缓冲。
+Windows DIRECT UDP 载体（含 UWP 与 Wintun）支持最多 8 包、合计不超过 16 KiB 的 FIFO 发送前缀（支持等长前缀后附带一个更短尾包），通过 Dialer 的 Windows Winsock 分段发送（`UDP_SEND_MSG_SIZE`）提交，覆盖隐式 XHTTP/H3、HY2（含带宽 pacer 与 Salamander，不含 Gecko）、TUIC、Mieru、WireGuard 与 `quiche_h3`。发送队列为全部分段预留位置，每段单独计数；首包建立物理 socket；系统拒绝分段时在同一 socket 按序逐包发送。`quic-go-disable-gso: true` 关闭所有此类路径的发送批处理与 Quinn 分段能力。
+GRO 保持关闭，接收仍使用一个有界完整包，不放大非 Windows 的 QUIC 接收区或 socket 缓冲。
 Apple 平台的 DIRECT QUIC 适配器可提交当前就绪的最多 4 个独立数据报、合计 8 KiB。只确认实际提交的 FIFO 前缀，保留未发送后缀。能力不可用时逐包发送，物理错误关闭原 owner。此能力适用于 Quinn 和 quiche，使用 Tokio 公共发送接口。
-代理 hop、HY2 的 pacer/混淆/Realm、quiche 后端以及非 Linux 平台仍保持独立数据报边界且不保留 ECN；
-这些路径不消费上述Linux元数据能力。Linux原生路径停止时撤销物理 socket 的共同租约；保留已关闭的 QUIC
+代理 hop、非 Windows 的 HY2 pacer/混淆/Realm 与 quiche 后端以及非 Linux 平台不消费 Linux GSO/ECN 元数据能力，仍保持各自的数据报边界；Linux 原生路径停止时撤销物理 socket 的共同租约；保留已关闭的 QUIC
 连接或写就绪 poller 不会延长物理 fd 的生命周期。GSO 的明确能力错误只关闭后续批量发送，失败批次
 作为 UDP 丢失交给 Quinn 的正常 ACK/重传；不会立即重发该批次，不掩盖地址、策略或 ECN 错误。H3 的正常传输、认证、PMTUD、取消及同步 Stop 仍沿原所有者。
 
@@ -205,8 +205,7 @@ H2 不消费 congestion-controller。
 `type: mieru` 使用 `outbound-mieru`，底层 transport 必填 TCP 或 UDP，
 两者均承载 TCP 和 `udp: true` 的多目标 UDP Associate。用户名、密码各为1–64 UTF-8字节，
 不 trim；XChaCha20-Poly1305 分段认证使用物理连接建立时的时间派生密钥。
-UDP 载体发送复用既有 boring 的原位 AEAD；接收在启用低熵编码时保留 RustCrypto，
-其余接收使用 boring。收发方向各独占认证上下文，后端选择不改变低熵编码或协议字节。
+UDP 载体收发（含低熵编码）统一复用既有 boring 的原位 AEAD；x86_64 路径在运行时检测到 BMI2 时使用 `pdep`/`pext` 加速低熵位打包，后端与指令选择不改变协议字节。
 TCP 载体保留 RustCrypto，均使用原 ring PBKDF2 派生规则，不启用 TLS。
 业务目标通过协议内 SOCKS 请求传递，不进行 SOCKS 认证方法协商。
 

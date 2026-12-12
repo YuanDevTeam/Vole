@@ -4077,9 +4077,12 @@ async fn tun_writer_services_ready_raw_ordinary_and_dns_lanes_fairly_across_batc
     drop((ordinary_tx, dns_tx));
     let cancellation = CancellationToken::new();
     let stats = Arc::new(TunTrafficStats::default());
+    let mut packet_stream = parts.packet_stream;
+    // Exercise UWP's deferred raw capacity wake with the memory-backed TUN.
+    packet_stream.defer_receive_notifications();
     let task = tokio::spawn(tun_write_loop(
         tun,
-        parts.packet_stream,
+        packet_stream,
         ordinary_rx,
         dns_rx,
         TUN_MTU,

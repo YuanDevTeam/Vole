@@ -138,11 +138,11 @@ impl State {
 }
 impl Pool {
     pub(super) fn new(options: Option<Arc<XHttpReuseConfig>>, version: XHttpVersion) -> Self {
-        Self::build(options, version, false)
+        Self::build(options, version, None)
     }
     #[cfg(feature = "outbound-vless")]
-    pub(super) fn active_h2() -> Self {
-        Self::build(None, XHttpVersion::Http2, true)
+    pub(super) fn active_h2(leases: usize) -> Self {
+        Self::build(None, XHttpVersion::Http2, Some(leases))
     }
     #[cfg(feature = "outbound-vless")]
     pub(super) fn shares_active(&self) -> bool {
@@ -151,28 +151,26 @@ impl Pool {
     fn build(
         options: Option<Arc<XHttpReuseConfig>>,
         version: XHttpVersion,
-        active_h2: bool,
+        active_h2_leases: Option<usize>,
     ) -> Self {
-        let share_active = options.is_none() && (version == XHttpVersion::Http3 || active_h2);
+        let implicit_leases = match version {
+            XHttpVersion::Http3 => Some(crate::limits::XHTTP_ACTIVE_H3_LEASES),
+            XHttpVersion::Http2 => active_h2_leases,
+            XHttpVersion::Http1 => None,
+        };
+        let share_active = options.is_none() && implicit_leases.is_some();
         Self {
-            concurrency: options.as_ref().map_or(
-                if share_active {
-                    if version == XHttpVersion::Http2 {
-                        crate::limits::XHTTP_ACTIVE_H2_LEASES
-                    } else {
-                        crate::limits::XHTTP_ACTIVE_H3_LEASES
-                    }
-                } else {
-                    0
-                },
-                |options| options.concurrency.sample(),
-            ),
+            concurrency: options
+                .as_ref()
+                .map_or(implicit_leases.unwrap_or(0), |options| {
+                    options.concurrency.sample()
+                }),
             connections: options
                 .as_ref()
                 .map_or(0, |options| options.connections.sample()),
             options,
             share_active,
-            private_active_h2: active_h2,
+            private_active_h2: active_h2_leases.is_some(),
             state: Arc::new(Mutex::new(State {
                 idle_limit: if share_active { 0 } else { MAX_IDLE_ENTRIES },
                 ..State::default()

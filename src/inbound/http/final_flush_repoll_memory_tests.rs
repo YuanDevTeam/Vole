@@ -19,10 +19,15 @@ enum Case {
     Error,
     MissingSource,
     LastWritePending,
+    ClosingReply,
+    RejectedReply,
+    ReadyAtCheckout,
+    ErrorAtCheckout,
 }
 #[derive(Default)]
 struct Control {
     mode: AtomicU8,
+    head_only_flushes: AtomicUsize,
     tail_polls: AtomicUsize,
     body_written: AtomicUsize,
     body_write_polls: AtomicUsize,
@@ -48,7 +53,7 @@ impl AsyncRead for SourceIo {
 struct TailIo {
     io: DuplexStream,
     control: Arc<Control>,
-    head_flushed: bool,
+    head_written: bool,
     block_last: bool,
     first_tail: Option<oneshot::Sender<()>>,
 }
@@ -67,7 +72,7 @@ impl AsyncWrite for TailIo {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let body = self.head_flushed;
+        let body = self.head_written;
         if body {
             self.control
                 .body_write_polls
@@ -85,20 +90,19 @@ impl AsyncWrite for TailIo {
             data
         };
         let result = Pin::new(&mut self.io).poll_write(cx, data);
-        if body && let Poll::Ready(Ok(count)) = &result {
-            self.control
-                .body_written
-                .fetch_add(*count, Ordering::Release);
+        if let Poll::Ready(Ok(count)) = &result {
+            if body {
+                self.control.body_written.fetch_add(*count, Ordering::Release);
+            } else if data[..*count].ends_with(b"\r\n\r\n") {
+                self.head_written = true;
+            }
         }
         result
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if !self.head_flushed {
-            let result = Pin::new(&mut self.io).poll_flush(cx);
-            if matches!(&result, Poll::Ready(Ok(()))) {
-                self.head_flushed = true;
-            }
-            return result;
+        if self.control.body_written.load(Ordering::Acquire) == 0 {
+            self.control.head_only_flushes.fetch_add(1, Ordering::Release);
+            return Pin::new(&mut self.io).poll_flush(cx);
         }
         self.control.tail_polls.fetch_add(1, Ordering::Release);
         self.control.wake.register(cx.waker());
@@ -185,7 +189,7 @@ async fn exercise(case: Case) -> (bool, bool, Vec<u8>, usize) {
     let mut upstream = UpstreamIo::new(Box::new(TailIo {
         io: upstream_io,
         control: control.clone(),
-        head_flushed: false,
+        head_written: false,
         block_last: case == Case::LastWritePending,
         first_tail: Some(first_tail),
     }));
@@ -223,6 +227,7 @@ async fn exercise(case: Case) -> (bool, bool, Vec<u8>, usize) {
     );
     source_result.unwrap().unwrap();
     let (head, body, trailing, polls_before_response) = peer_result.unwrap().unwrap();
+    assert_eq!(control.head_only_flushes.load(Ordering::Acquire), 1);
     assert_eq!(
         polls_after_response, polls_before_response,
         "candidate polled source/body write after final head: {case:?}"
@@ -253,7 +258,7 @@ async fn exercise(case: Case) -> (bool, bool, Vec<u8>, usize) {
         .unwrap();
     (
         outcome.downstream_keep_alive,
-        outcome.upstream_reusable,
+        matches!(outcome.origin_upload, Some(OriginUpload::Flushed)),
         response,
         tail_polls,
     )

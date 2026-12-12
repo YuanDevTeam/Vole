@@ -29,13 +29,13 @@ use tokio::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[cfg(all(feature = "inbound-http", feature = "tun"))]
 use crate::{
-    dispatch::{HttpTcpPlan, HttpTcpReuseKey},
-    outbound::connector::BoundHttpTcpPlan,
+    dispatch::HttpTcpPlan,
+    outbound::{bound_route::BoundRouteLease, connector::BoundHttpTcpPlan},
     session::InboundKind,
 };
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[cfg(all(feature = "inbound-http", feature = "tun"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A node owns its authenticated sessions and all their drivers. Individual
@@ -58,13 +58,13 @@ struct Session {
     cancel: CancellationToken,
     udp_enabled: bool,
     datagrams: Arc<super::datagram::Registry>,
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     bound_http: Option<Arc<BoundHttpGeneration>>,
     #[cfg(feature = "interop-test")]
     bandwidth: Arc<super::bandwidth::Bandwidth>,
     #[cfg(all(
-        any(target_os = "android", target_os = "linux", target_vendor = "apple"),
-        feature = "interop-test-hy2-hop"
+        feature = "interop-test-hy2-hop",
+        any(unix, all(windows, feature = "windows-uwp", feature = "interop-test"))
     ))]
     hop_observer: Option<super::hop_observer::Generation>,
 }
@@ -75,31 +75,37 @@ impl Session {
     }
 }
 
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[cfg(all(feature = "inbound-http", feature = "tun"))]
 struct BoundHttpGeneration {
-    binding: (SocketAddr, u32),
+    route: BoundRouteLease,
     revoked: AtomicBool,
 }
 
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[cfg(all(feature = "inbound-http", feature = "tun"))]
 impl BoundHttpGeneration {
-    fn authenticated(binding: Option<(SocketAddr, u32)>, rate: u64) -> Option<Arc<Self>> {
+    fn authenticated(route: Option<BoundRouteLease>, rate: u64) -> Option<Arc<Self>> {
+        let route = if cfg!(target_vendor = "apple") {
+            route.filter(|_| rate > 0)?
+        } else {
+            route?
+        };
         Some(Arc::new(Self {
-            binding: binding.filter(|_| rate > 0)?,
+            route,
             revoked: AtomicBool::new(false),
         }))
     }
 
-    fn recheck(&self, binding: Option<(SocketAddr, u32)>) -> bool {
-        if binding != Some(self.binding) {
+    fn recheck(&self, current: Option<&BoundRouteLease>) -> bool {
+        let valid = if cfg!(target_vendor = "apple") {
+            current.is_some_and(|lease| self.route.same(lease))
+        } else {
+            self.route.verify_current().is_ok()
+        };
+        if !valid {
             self.revoked.store(true, Ordering::Release);
             return false;
         }
         !self.revoked.load(Ordering::Acquire)
-    }
-
-    fn key(self: &Arc<Self>) -> HttpTcpReuseKey {
-        HttpTcpReuseKey::new(self.binding).with_generation(self.clone())
     }
 }
 
@@ -303,22 +309,26 @@ impl Hysteria2Outbound {
         (hash.finish() % self.current.len() as u64) as usize
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-    fn bound_http_path(&self, inbound: InboundKind) -> Option<(UpstreamPath, (SocketAddr, u32))> {
-        if inbound != InboundKind::Tun
-            || !bound_http_profile(&self.config)
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn bound_http_path(&self, inbound: InboundKind) -> Option<(UpstreamPath, BoundRouteLease)> {
+        if self.cancel.is_cancelled()
+            || inbound != InboundKind::Tun
             || !self.tls.permits_static_http_reuse()
+            || (cfg!(target_vendor = "apple") && !apple_bound_http_profile(&self.config))
         {
             return None;
         }
-        self.upstream.bind_for_http_reuse(&self.server)
+        self.upstream.acquire_bound_http_route(&self.server)
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     fn ready_bound_http(
         &self,
         source: SocketAddr,
     ) -> Option<(Arc<Session>, Arc<BoundHttpGeneration>)> {
+        if !self.supports_bound_http_tcp() {
+            return None;
+        }
         let session = {
             let slot = self.current[self.session_index(source, Network::Tcp)]
                 .try_lock()
@@ -329,11 +339,18 @@ impl Hysteria2Outbound {
             };
             session.clone()
         };
+        if !session.is_open() {
+            return None;
+        }
         let generation = session.bound_http.as_ref()?.clone();
-        let binding = self
-            .bound_http_path(InboundKind::Tun)
-            .map(|(_, binding)| binding);
-        if !generation.recheck(binding) || self.cancel.is_cancelled() || !session.is_open() {
+        let current = if cfg!(target_vendor = "apple") {
+            self.bound_http_path(InboundKind::Tun)
+                .map(|(_, route)| route)
+        } else {
+            None
+        };
+        if !generation.recheck(current.as_ref()) || self.cancel.is_cancelled() || !session.is_open()
+        {
             return None;
         }
         Some((session, generation))
@@ -402,12 +419,12 @@ impl Hysteria2Outbound {
             ready: receive,
         });
         let config = self.config.clone();
-        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        #[cfg(all(feature = "inbound-http", feature = "tun"))]
         let (upstream, bound_http) = self.bound_http_path(datagram.inbound).map_or_else(
             || (self.upstream.clone(), None),
-            |(upstream, binding)| (upstream, Some(binding)),
+            |(upstream, route)| (upstream, Some(route)),
         );
-        #[cfg(not(all(target_vendor = "apple", feature = "inbound-http", feature = "tun")))]
+        #[cfg(not(all(feature = "inbound-http", feature = "tun")))]
         let upstream = self.upstream.clone();
         let server = self.server.clone();
         let tls = self.tls.clone();
@@ -432,7 +449,7 @@ impl Hysteria2Outbound {
                 bandwidth,
                 receive_rate,
                 count as usize,
-                #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+                #[cfg(all(feature = "inbound-http", feature = "tun"))]
                 bound_http,
             )
             .await;
@@ -441,8 +458,8 @@ impl Hysteria2Outbound {
     }
 }
 
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-fn bound_http_profile(config: &Hysteria2OutboundConfig) -> bool {
+#[cfg(all(feature = "inbound-http", feature = "tun"))]
+fn apple_bound_http_profile(config: &Hysteria2OutboundConfig) -> bool {
     config.up > 0
         && config.down > 0
         && config.hopping.is_none()
@@ -465,28 +482,59 @@ impl OutboundConnector for Hysteria2Outbound {
             && self.upstream.permits_static_direct_http_reuse(&self.server)
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn supports_bound_http_tcp(&self) -> bool {
+        if self.cancel.is_cancelled() || !self.tls.permits_static_http_reuse() {
+            return false;
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            apple_bound_http_profile(&self.config)
+                && self.upstream.bound_http_route(&self.server).is_some()
+        }
+        #[cfg(all(windows, feature = "windows-uwp"))]
+        {
+            if self.config.realm.is_some() {
+                self.upstream.has_windows_route_epoch()
+            } else {
+                self.upstream.bound_http_route(&self.server).is_some()
+            }
+        }
+        #[cfg(not(any(target_vendor = "apple", all(windows, feature = "windows-uwp"))))]
+        {
+            false
+        }
+    }
+
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     fn prepare_bound_http_tcp(
         self: Arc<Self>,
         session: StreamSession,
         context: EstablishContext,
     ) -> Option<Box<dyn HttpTcpPlan>> {
-        if session.inbound != InboundKind::Tun {
+        if session.inbound != InboundKind::Tun || !self.supports_bound_http_tcp() {
             return None;
         }
-        let (_, generation) = self.ready_bound_http(session.source)?;
-        let key = generation.key();
+        let (shared, generation) = self.ready_bound_http(session.source)?;
+        let key = generation
+            .route
+            .carrier_reuse_key(Arc::clone(&generation), &shared.cancel);
         Some(Box::new(BoundHttpTcpPlan::new(key, move || async move {
-            let (shared, current) = self
-                .ready_bound_http(session.source)
-                .ok_or(DispatchError::NotAllowed)?;
-            if !Arc::ptr_eq(&current, &generation) {
-                return Err(DispatchError::NotAllowed);
-            }
-            let request = super::wire::tcp_request(&session.destination)?;
-            open_stream(&shared, session.destination, request, &context)
+            generation
+                .route
+                .connect_http(async {
+                    let (shared, current) = self
+                        .ready_bound_http(session.source)
+                        .ok_or(DispatchError::NotAllowed)?;
+                    if !Arc::ptr_eq(&current, &generation) {
+                        return Err(DispatchError::NotAllowed);
+                    }
+                    let request = super::wire::tcp_request(&session.destination)?;
+                    open_stream(&shared, session.destination, request, &context)
+                        .await
+                        .map(|connected| connected.io)
+                })
                 .await
-                .map(|connected| connected.io)
         })))
     }
 
@@ -524,8 +572,8 @@ impl OutboundConnector for Hysteria2Outbound {
             self.config.udp_mtu,
             request.budget(),
             #[cfg(all(
-                any(target_os = "android", target_os = "linux", target_vendor = "apple"),
-                feature = "interop-test-hy2-hop"
+                feature = "interop-test-hy2-hop",
+                any(unix, all(windows, feature = "windows-uwp", feature = "interop-test"))
             ))]
             session
                 .hop_observer
@@ -589,12 +637,11 @@ async fn drive(
     bandwidth: Arc<super::bandwidth::Bandwidth>,
     receive_rate: u64,
     session_count: usize,
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-    bound_http: Option<(SocketAddr, u32)>,
+    #[cfg(all(feature = "inbound-http", feature = "tun"))] bound_http: Option<BoundRouteLease>,
 ) {
     #[cfg(all(
-        any(target_os = "android", target_os = "linux", target_vendor = "apple"),
-        feature = "interop-test-hy2-hop"
+        feature = "interop-test-hy2-hop",
+        any(unix, all(windows, feature = "windows-uwp", feature = "interop-test"))
     ))]
     let hop_observer = super::hop_observer::Generation::begin(&config, &upstream, &server);
     let runtime = Arc::new(OwnedRuntime::new(CancellationToken::new()));
@@ -608,6 +655,12 @@ async fn drive(
     let deadline = context.deadline();
     let operation = async {
         let _handshake = observation::track(ResourceKind::Handshake);
+        #[cfg(all(feature = "inbound-http", feature = "tun"))]
+        let (lease_upstream, datagram_inbound, tls_static_http) = (
+            upstream.clone(),
+            datagram.inbound,
+            tls.permits_static_http_reuse(),
+        );
         let (tls, _) = tls
             .quic_config_with_context(&context)
             .await
@@ -624,15 +677,15 @@ async fn drive(
                 pending: &mut realm_pending,
             },
             #[cfg(all(
-                any(target_os = "android", target_os = "linux", target_vendor = "apple"),
-                feature = "interop-test-hy2-hop"
+                feature = "interop-test-hy2-hop",
+                any(unix, all(windows, feature = "windows-uwp", feature = "interop-test"))
             ))]
             hop_observer,
         )
         .await;
         #[cfg(all(
-            any(target_os = "android", target_os = "linux", target_vendor = "apple"),
-            feature = "interop-test-hy2-hop"
+            feature = "interop-test-hy2-hop",
+            any(unix, all(windows, feature = "windows-uwp", feature = "interop-test"))
         ))]
         let path = path.inspect_err(|_| {
             if let Some(observer) = hop_observer {
@@ -645,10 +698,25 @@ async fn drive(
         paths = Some(path);
         // The DIRECT transport opens its socket on the first send. The bound
         // dialer verifies the interface before that first packet leaves.
-        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-        if bound_http.is_some_and(|(expected, _)| expected != peer) {
+        #[cfg(all(feature = "inbound-http", feature = "tun"))]
+        let bound_http = if config.realm.is_some() && BoundRouteLease::is_winrt_platform() {
+            if datagram_inbound == InboundKind::Tun && tls_static_http {
+                lease_upstream
+                    .for_server(&Destination::Ip(peer), false)
+                    .bound_http_route(&Destination::Ip(peer))
+                    .filter(|route| route.matches_peer(peer))
+            } else {
+                None
+            }
+        } else if cfg!(target_vendor = "apple")
+            && bound_http
+                .as_ref()
+                .is_some_and(|route| !route.matches_peer(peer))
+        {
             return Err(DispatchError::NotAllowed);
-        }
+        } else {
+            bound_http.filter(|route| route.matches_peer(peer))
+        };
         let mut limits = quinn::TransportConfig::default();
         quic::configure_receive_windows(
             &mut limits,
@@ -660,6 +728,7 @@ async fn drive(
             .initial_mtu(mtu)
             .min_mtu(mtu)
             .mtu_discovery_config(None)
+            .enable_segmentation_offload(quinn::AsyncUdpSocket::max_transmit_segments(&*socket) > 1)
             .max_concurrent_bidi_streams(0_u8.into())
             .max_concurrent_uni_streams((crate::limits::HY2_UNI_STREAMS as u32).into())
             .send_window((crate::limits::HY2_SEND_WINDOW / session_count) as u64)
@@ -735,16 +804,16 @@ async fn drive(
             cancel: cancel.clone(),
             udp_enabled,
             datagrams: datagrams.clone(),
-            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            #[cfg(all(feature = "inbound-http", feature = "tun"))]
             bound_http: BoundHttpGeneration::authenticated(
-                bound_http,
+                bound_http.clone(),
                 bandwidth.rate.load(Ordering::Relaxed),
             ),
             #[cfg(feature = "interop-test")]
             bandwidth: bandwidth.clone(),
             #[cfg(all(
-                any(target_os = "android", target_os = "linux", target_vendor = "apple"),
-                feature = "interop-test-hy2-hop"
+                feature = "interop-test-hy2-hop",
+                any(unix, all(windows, feature = "windows-uwp", feature = "interop-test"))
             ))]
             hop_observer,
         });
@@ -752,8 +821,8 @@ async fn drive(
             return Err(DispatchError::TimedOut);
         }
         #[cfg(all(
-            any(target_os = "android", target_os = "linux", target_vendor = "apple"),
-            feature = "interop-test-hy2-hop"
+            feature = "interop-test-hy2-hop",
+            any(unix, all(windows, feature = "windows-uwp", feature = "interop-test"))
         ))]
         if udp_enabled
             && connection.max_datagram_size().is_some()
@@ -768,8 +837,16 @@ async fn drive(
             _ = control.wait_idle() => {},
             _ = super::datagram::receive(&connection, &datagrams) => {},
             _ = super::datagram::transmit(&connection, &datagrams, submissions) => {},
+            _ = async {
+                #[cfg(all(feature = "inbound-http", feature = "tun"))]
+                if let Some(route) = &bound_http {
+                    route.cancelled().await;
+                    return;
+                }
+                std::future::pending::<()>().await;
+            } => {},
             _hop_result = paths.as_mut().unwrap().hopping(endpoint.as_ref().unwrap()) => {
-                #[cfg(all(any(target_os = "android", target_os = "linux", target_vendor = "apple"), feature = "interop-test-hy2-hop"))]
+                #[cfg(all(feature = "interop-test-hy2-hop", any(unix, all(windows, feature = "windows-uwp", feature = "interop-test"))))]
                 if _hop_result.is_err() && let Some(observer) = hop_observer {
                     observer.error("hopping_failed");
                 }
@@ -795,8 +872,8 @@ async fn drive(
         paths.stop().await;
     }
     #[cfg(all(
-        any(target_os = "android", target_os = "linux", target_vendor = "apple"),
-        feature = "interop-test-hy2-hop"
+        feature = "interop-test-hy2-hop",
+        any(unix, all(windows, feature = "windows-uwp", feature = "interop-test"))
     ))]
     if let Some(observer) = hop_observer {
         observer.end();
@@ -812,21 +889,18 @@ fn failure(_: impl std::fmt::Display) -> io::Error {
 
 #[cfg(all(
     test,
-    target_vendor = "apple",
+    any(target_vendor = "apple", all(windows, feature = "windows-uwp")),
     feature = "inbound-http",
     feature = "tun"
 ))]
 mod bound_http_memory_tests {
     use super::*;
-    use crate::{
-        config::{Config, EgressOptions, ProxyProtocol, TlsIdentityPem},
-        dialer::Dialer,
-    };
+    use crate::config::{Config, ProxyProtocol};
 
-    fn config(fields: &str) -> Hysteria2OutboundConfig {
+    fn config(server: &str, fields: &str) -> Hysteria2OutboundConfig {
         let config = Config::parse_yaml(
             format!(
-                "proxies:\n  - name: synthetic\n    type: hysteria2\n    server: 192.0.2.10\n    port: 443\n    password: synthetic\n{fields}"
+                "proxies:\n  - name: synthetic\n    type: hysteria2\n    server: {server}\n    port: 443\n    password: synthetic\n{fields}"
             )
             .as_bytes(),
         )
@@ -837,10 +911,15 @@ mod bound_http_memory_tests {
         config.as_ref().clone()
     }
 
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn apple_bound_brutal_http_requires_exact_path_and_profile() {
+        use crate::{
+            config::{EgressOptions, TlsIdentityPem},
+            dialer::Dialer,
+        };
         let bandwidth = "    up: 2000\n    down: 2000\n";
-        assert!(!bound_http_profile(&config("")));
+        assert!(!apple_bound_http_profile(&config("192.0.2.10", "")));
         for fields in [
             "    ports: '443,8443'\n",
             "    obfs: salamander\n    obfs-password: synthetic\n",
@@ -849,18 +928,19 @@ mod bound_http_memory_tests {
             "    sni: peer.invalid\n    ech-opts: {enable: true}\n",
             "    skip-cert-verify: true\n",
         ] {
-            assert!(!bound_http_profile(&config(&format!(
-                "{bandwidth}{fields}"
-            ))));
+            assert!(!apple_bound_http_profile(&config(
+                "192.0.2.10",
+                &format!("{bandwidth}{fields}")
+            )));
         }
-        let positive = config(bandwidth);
+        let positive = config("192.0.2.10", bandwidth);
         let mut mtls = positive.clone();
         mtls.tls.identity = Some(TlsIdentityPem {
             certificate: String::new(),
             private_key: String::new(),
             origin: None,
         });
-        assert!(!bound_http_profile(&mtls));
+        assert!(!apple_bound_http_profile(&mtls));
 
         let dialer = Dialer::default().with_egress(&EgressOptions {
             interface: Some("lo0".into()),
@@ -885,24 +965,87 @@ mod bound_http_memory_tests {
         assert!(outbound.bound_http_path(InboundKind::Tun).is_none());
     }
 
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn apple_bound_brutal_http_uses_revocable_authenticated_generations() {
         let peer = "192.0.2.10:443".parse().unwrap();
-        let binding = Some((peer, 7));
+        let route = BoundRouteLease::from_apple((peer, 7));
+        let other = BoundRouteLease::from_apple((peer, 8));
         assert!(BoundHttpGeneration::authenticated(None, 1).is_none());
-        assert!(BoundHttpGeneration::authenticated(binding, 0).is_none());
+        assert!(BoundHttpGeneration::authenticated(Some(route.clone()), 0).is_none());
 
-        let first = BoundHttpGeneration::authenticated(binding, 1).unwrap();
-        let replacement = BoundHttpGeneration::authenticated(binding, 1).unwrap();
-        assert!(first.key().same(&first.key()));
-        assert!(!first.key().same(&replacement.key()));
+        let cancel = CancellationToken::new();
+        let first = BoundHttpGeneration::authenticated(Some(route.clone()), 1).unwrap();
+        let replacement = BoundHttpGeneration::authenticated(Some(route.clone()), 1).unwrap();
+        let first_key = first.route.carrier_reuse_key(Arc::clone(&first), &cancel);
+        let replacement_key = replacement
+            .route
+            .carrier_reuse_key(Arc::clone(&replacement), &cancel);
+        assert!(first_key.same(&first_key));
+        assert!(!first_key.same(&replacement_key));
 
-        assert!(first.recheck(binding));
-        assert!(!first.recheck(Some((peer, 8))));
-        assert!(!first.recheck(binding));
-        assert!(replacement.recheck(binding));
+        assert!(first.recheck(Some(&route)));
+        assert!(!first.recheck(Some(&other)));
+        assert!(!first.recheck(Some(&route)));
+        assert!(replacement.recheck(Some(&route)));
         assert!(!replacement.recheck(None));
-        assert!(!replacement.recheck(binding));
+        assert!(!replacement.recheck(Some(&route)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn winrt_bound_http_admits_direct_static_and_gecko_profiles_and_revokes_on_route_change() {
+        let (dialer, revoke) = crate::windows::route_epoch::memory_dialer();
+        let direct = UpstreamPath::LazyDirect { dialer };
+
+        for fields in [
+            "",
+            "    up: 2000\n    down: 2000\n",
+            "    obfs: salamander\n    obfs-password: synthetic\n",
+            "    obfs: gecko\n    obfs-password: synthetic\n",
+            "    ports: '443,8443'\n",
+            "    realm-opts: {enable: true, server-url: 'http://realm.invalid', realm-id: synthetic, stun-servers: ['192.0.2.30:3478']}\n",
+        ] {
+            let outbound =
+                Hysteria2Outbound::new_with_path(&config("192.0.2.10", fields), direct.clone())
+                    .unwrap();
+            assert!(
+                outbound.supports_bound_http_tcp(),
+                "expected WinRT bound HTTP reuse for {fields:?}"
+            );
+            assert!(
+                outbound
+                    .ready_bound_http("198.18.0.2:40000".parse().unwrap())
+                    .is_none(),
+                "no warm carrier before first dial"
+            );
+        }
+
+        let domain =
+            Hysteria2Outbound::new_with_path(&config("quic.invalid", ""), direct.clone()).unwrap();
+        assert!(!domain.supports_bound_http_tcp());
+
+        let gecko = Hysteria2Outbound::new_with_path(
+            &config(
+                "192.0.2.10",
+                "    obfs: gecko\n    obfs-password: synthetic\n",
+            ),
+            direct.clone(),
+        )
+        .unwrap();
+        let realm = Hysteria2Outbound::new_with_path(
+            &config(
+                "203.0.113.250",
+                "    realm-opts: {enable: true, server-url: 'http://realm.invalid', realm-id: synthetic, stun-servers: ['192.0.2.30:3478']}\n",
+            ),
+            direct,
+        )
+        .unwrap();
+        assert!(gecko.supports_bound_http_tcp());
+        assert!(realm.supports_bound_http_tcp());
+        revoke.cancel();
+        assert!(!gecko.supports_bound_http_tcp());
+        assert!(!realm.supports_bound_http_tcp());
     }
 }
 

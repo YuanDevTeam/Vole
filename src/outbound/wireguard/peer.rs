@@ -80,6 +80,8 @@ struct PeerState {
     established: bool,
     handshake_deadline: Instant,
     ingress: Option<PendingIngress>,
+    #[cfg(windows)]
+    segmentation_available: bool,
 }
 impl PeerState {
     fn new(handshake_deadline: Instant, ingress: Option<PendingIngress>) -> Self {
@@ -90,6 +92,8 @@ impl PeerState {
             established: false,
             handshake_deadline,
             ingress,
+            #[cfg(windows)]
+            segmentation_available: true,
         }
     }
     fn discard_for_timer(&mut self) {
@@ -200,12 +204,13 @@ impl Driver {
         let size = self.config.mtu + 32;
         // The physical WireGuard socket multiplexes every inner TCP and UDP flow.
         // Give a TUN peer the same burst headroom as routed Android UDP.
-        let receive_buffer = if cfg!(target_os = "android")
-            && self.session.inbound == crate::session::InboundKind::Tun
-            && matches!(
-                path,
-                UpstreamPath::Direct { .. } | UpstreamPath::LazyDirect { .. }
-            ) {
+        let receive_buffer = if cfg!(windows)
+            || (cfg!(target_os = "android")
+                && self.session.inbound == crate::session::InboundKind::Tun
+                && matches!(
+                    path,
+                    UpstreamPath::Direct { .. } | UpstreamPath::LazyDirect { .. }
+                )) {
             2 * 1024 * 1024
         } else {
             512 * 1024
@@ -237,42 +242,58 @@ impl Driver {
             sniffed_domain: None,
         }
     }
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", windows))]
     async fn send_network_batch(
         &self,
-        mut packets: Vec<Datagram>,
+        packets: Vec<Datagram>,
         transport: &mut dyn DatagramTransport,
         deadline: Instant,
+        #[cfg(windows)] segmentation_available: &mut bool,
     ) -> Result<(), DispatchError> {
-        if packets.len() >= 2 {
-            // Keep the original ciphertext FIFO until a positive physical
-            // completion confirms its prefix. Clone only Bytes handles.
-            if let Ok(operation) = transport.send_batch_owned(packets.clone()) {
-                let accepted = tokio::select! {biased;
-                    () = self.cancel.cancelled() => return Err(DispatchError::ConnectionRefused),
-                    result = tokio::time::timeout_at(deadline, operation) => {
-                        result.map_err(|_| DispatchError::TimedOut)?.map_err(DispatchError::from)?
+        let mut offset = 0usize;
+        while offset < packets.len() {
+            let remaining = &packets[offset..];
+            #[cfg(windows)]
+            let try_batch = remaining.len() >= 2 && *segmentation_available;
+            #[cfg(not(windows))]
+            let try_batch = remaining.len() >= 2;
+            if try_batch {
+                // Keep the original ciphertext FIFO until a positive physical
+                // completion confirms its prefix. Clone only Bytes handles.
+                if let Ok(operation) = transport.send_batch_owned(remaining.to_vec()) {
+                    let result = tokio::select! {biased;
+                        () = self.cancel.cancelled() => return Err(DispatchError::ConnectionRefused),
+                        result = tokio::time::timeout_at(deadline, operation) => {
+                            result.map_err(|_| DispatchError::TimedOut)?
+                        }
+                    };
+                    match crate::dispatch::classify_batch_send_result(result, remaining.len()) {
+                        Ok(crate::dispatch::BatchSendResult::Accepted(accepted)) => {
+                            offset += accepted;
+                            continue;
+                        }
+                        #[cfg(windows)]
+                        Ok(crate::dispatch::BatchSendResult::Unavailable) => {
+                            *segmentation_available = false;
+                        }
+                        Err(error) => return Err(DispatchError::from(error)),
                     }
-                };
-                if accepted == 0 || accepted > packets.len() {
-                    return Err(std::io::Error::from(std::io::ErrorKind::InvalidData).into());
                 }
-                drop(packets.drain(..accepted));
             }
-        }
-        // Unsupported admission performs no IO. A short success sends only
-        // its untouched suffix here; an IO error above is never replayed.
-        for datagram in packets {
+            // Unsupported admission performs no IO. Send only the untouched
+            // head datagram here so any aligned suffix can still batch.
+            let datagram = packets[offset].clone();
             tokio::select! {biased;
                 () = self.cancel.cancelled() => return Err(DispatchError::ConnectionRefused),
                 result = tokio::time::timeout_at(deadline, transport.send(datagram)) => {
                     result.map_err(|_| DispatchError::TimedOut)??;
                 }
             }
+            offset += 1;
         }
         Ok(())
     }
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", windows))]
     #[allow(clippy::too_many_arguments)]
     async fn send_ready_data_batch(
         &self,
@@ -284,6 +305,7 @@ impl Driver {
         pending: &mut Option<PendingIngress>,
         packets: &mut mpsc::Receiver<Packet>,
         scratch: &mut [u8],
+        #[cfg(windows)] segmentation_available: &mut bool,
     ) -> Result<(), DispatchError> {
         let mut batch = Vec::with_capacity(crate::dispatch::DATAGRAM_SEND_BATCH_LIMIT);
         batch.push(first);
@@ -302,14 +324,28 @@ impl Driver {
                     // Rekey/control, Done and errors keep their original
                     // handling after every preceding data ciphertext is sent.
                     // Never re-encapsulate a dequeued packet or wait to fill.
-                    self.send_network_batch(batch, transport, deadline).await?;
+                    self.send_network_batch(
+                        batch,
+                        transport,
+                        deadline,
+                        #[cfg(windows)]
+                        segmentation_available,
+                    )
+                    .await?;
                     return self
                         .handle(other, endpoint, transport, deadline, pending)
                         .await;
                 }
             }
         }
-        self.send_network_batch(batch, transport, deadline).await
+        self.send_network_batch(
+            batch,
+            transport,
+            deadline,
+            #[cfg(windows)]
+            segmentation_available,
+        )
+        .await
     }
     async fn handle(
         &self,
@@ -382,8 +418,9 @@ pub(super) async fn drive(
     registry: Arc<Registry>,
     routes: Arc<Routes>,
     updated: Arc<Mutex<Instant>>,
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-    bound_peer: Option<SocketAddr>,
+    #[cfg(all(feature = "inbound-http", feature = "tun"))] bound_route: Option<
+        super::channel::BoundHttpRoute,
+    >,
 ) {
     let driver = Driver {
         config,
@@ -401,8 +438,10 @@ pub(super) async fn drive(
     };
     let setup = async {
         let (endpoint, path) = driver.endpoint(&context, false).await?;
-        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-        if bound_peer.is_some_and(|expected| expected != endpoint) {
+        #[cfg(all(feature = "inbound-http", feature = "tun"))]
+        if let Some(route) = &bound_route
+            && !route.matches_peer(endpoint)
+        {
             return Err(DispatchError::NotAllowed);
         }
         Ok((endpoint, driver.transport(endpoint, &path, &context).await?))
@@ -465,7 +504,7 @@ async fn handle_peer_datagram(
     network: &mut [u8],
     datagram: Datagram,
 ) -> Result<(), DispatchError> {
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", windows))]
     if driver.cancel.is_cancelled() {
         return Err(DispatchError::ConnectionRefused);
     }
@@ -521,17 +560,24 @@ async fn handle_peer_datagram(
     Ok(())
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", windows))]
 async fn poll_ready_datagram(
     transport: &mut Box<dyn DatagramTransport>,
+    recv_scratch: &mut Vec<u8>,
 ) -> std::task::Poll<Result<Datagram, DispatchError>> {
+    if transport.supports_poll_receive() {
+        return std::future::poll_fn(|context| {
+            std::task::Poll::Ready(transport.poll_receive(context, recv_scratch))
+        })
+        .await;
+    }
     // Exactly one poll with the caller's real Context. Pending drops only the
     // cancellation-safe receive wrapper, then returns to the original select.
     let mut receive = std::pin::pin!(transport.receive());
     std::future::poll_fn(|context| std::task::Poll::Ready(receive.as_mut().poll(context))).await
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", windows))]
 #[allow(clippy::too_many_arguments)]
 async fn drain_ready_datagrams(
     driver: &Driver,
@@ -542,17 +588,20 @@ async fn drain_ready_datagrams(
     deadline: Instant,
     scratch: &mut [u8],
     network: &mut [u8],
+    recv_scratch: &mut Vec<u8>,
 ) -> Result<(), DispatchError> {
+    let extra = if cfg!(windows) { 31 } else { 3 };
     // The selected packet was already processed. Every complete extra outer
-    // datagram, including invalid input and keepalives, consumes one of three.
-    for _ in 0..3 {
+    // datagram, including invalid input and keepalives, consumes one slot.
+    for _ in 0..extra {
         if driver.cancel.is_cancelled() {
             return Err(DispatchError::ConnectionRefused);
         }
         if !state.established || state.ingress.is_some() {
             break;
         }
-        let std::task::Poll::Ready(datagram) = poll_ready_datagram(transport).await else {
+        let std::task::Poll::Ready(datagram) = poll_ready_datagram(transport, recv_scratch).await
+        else {
             break;
         };
         handle_peer_datagram(
@@ -561,6 +610,17 @@ async fn drain_ready_datagrams(
         .await?;
     }
     Ok(())
+}
+
+async fn receive_datagram(
+    transport: &mut Box<dyn DatagramTransport>,
+    recv_scratch: &mut Vec<u8>,
+) -> Result<Datagram, DispatchError> {
+    if transport.supports_poll_receive() {
+        std::future::poll_fn(|context| transport.poll_receive(context, recv_scratch)).await
+    } else {
+        transport.receive().await
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -582,6 +642,7 @@ async fn run_peer(
         Ingress(Result<(), NetStackError>),
         Timer,
     }
+    let mut recv_scratch = Vec::with_capacity(network.len());
     loop {
         let deadline = if state.established {
             Instant::now() + DEFAULT_ESTABLISH_TIMEOUT
@@ -596,7 +657,7 @@ async fn run_peer(
             ()=tokio::time::sleep_until(state.handshake_deadline),if !state.established=>return Err(DispatchError::TimedOut),
             event=async {
                 tokio::select! {
-                    datagram=async { transport.receive().await },if !has_pending=>Event::Datagram(datagram),
+                    datagram=receive_datagram(transport, &mut recv_scratch),if !has_pending=>Event::Datagram(datagram),
                     result=async { state.ingress.as_mut().expect("pending ingress branch").admit().await },if has_pending=>Event::Ingress(result),
                     packet=packets.recv(),if state.established=>Event::Packet(packet),
                     command=commands.recv(),if state.established=>Event::Command(command),
@@ -606,17 +667,25 @@ async fn run_peer(
         };
         match event {
             Event::Datagram(datagram) => {
-                #[cfg(target_vendor = "apple")]
+                #[cfg(any(target_vendor = "apple", windows))]
                 let was_established = state.established;
                 handle_peer_datagram(
                     driver, tunn, endpoint, transport, &mut state, deadline, scratch, network,
                     datagram?,
                 )
                 .await?;
-                #[cfg(target_vendor = "apple")]
+                #[cfg(any(target_vendor = "apple", windows))]
                 if was_established {
                     drain_ready_datagrams(
-                        driver, tunn, endpoint, transport, &mut state, deadline, scratch, network,
+                        driver,
+                        tunn,
+                        endpoint,
+                        transport,
+                        &mut state,
+                        deadline,
+                        scratch,
+                        network,
+                        &mut recv_scratch,
                     )
                     .await?;
                 }
@@ -624,7 +693,7 @@ async fn run_peer(
             Event::Packet(packet) => {
                 let packet = packet.ok_or(DispatchError::ConnectionRefused)?;
                 let result = tunn.encapsulate(packet.data(), scratch);
-                #[cfg(target_vendor = "apple")]
+                #[cfg(any(target_vendor = "apple", windows))]
                 let result = match result {
                     TunnResult::WriteToNetwork(wire)
                         if state.established
@@ -633,9 +702,9 @@ async fn run_peer(
                                     / crate::dispatch::DATAGRAM_SEND_BATCH_LIMIT
                             && wire.first() == Some(&4) =>
                     {
-                        // Only the existing ready FIFO is drained, at most
-                        // four MTU-bounded ciphertexts and 8 KiB. RX/control
-                        // selection and every original deadline stay outside.
+                        // Only the existing ready FIFO is drained, bounded by
+                        // DATAGRAM_SEND_BATCH_LIMIT and DATAGRAM_SEND_BATCH_BYTES.
+                        // RX/control selection and every original deadline stay outside.
                         let first = driver.network_datagram(wire, endpoint);
                         driver
                             .send_ready_data_batch(
@@ -647,6 +716,8 @@ async fn run_peer(
                                 &mut state.ingress,
                                 packets,
                                 scratch,
+                                #[cfg(windows)]
+                                &mut state.segmentation_available,
                             )
                             .await?;
                         continue;
@@ -685,6 +756,10 @@ async fn run_peer(
                         let mut old = std::mem::replace(transport, new);
                         endpoint = next;
                         state.established = false;
+                        #[cfg(windows)]
+                        {
+                            state.segmentation_available = true;
+                        }
                         state.handshake_deadline = command.context.deadline();
                         driver.ready.send_replace(Ready::Waiting);
                         let _ = tokio::time::timeout(Duration::from_secs(1), old.close()).await;

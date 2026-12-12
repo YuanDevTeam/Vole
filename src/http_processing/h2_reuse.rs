@@ -20,7 +20,9 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) const SETUP: Duration = Duration::from_secs(10);
 pub(super) const CONNECTION_WINDOW: u32 = 64 * 1024;
-const REUSED_CONNECTION_WINDOW: u32 = if cfg!(target_os = "android") {
+const REUSED_CONNECTION_WINDOW: u32 = if cfg!(windows) {
+    256 * 1024
+} else if cfg!(target_os = "android") {
     128 * 1024
 } else {
     CONNECTION_WINDOW
@@ -40,14 +42,20 @@ pub(super) async fn handshake(
     deadline: Instant,
     connection_window: u32,
 ) -> io::Result<(h2::client::SendRequest<Bytes>, Driver)> {
+    let (stream_window, send_buffer) =
+        if cfg!(windows) && connection_window >= REUSED_CONNECTION_WINDOW {
+            (128 * 1024, 64 * 1024)
+        } else {
+            (64 * 1024, 16 * 1024)
+        };
     let mut builder = h2::client::Builder::new();
     builder
-        .initial_window_size(64 * 1024)
+        .initial_window_size(stream_window)
         .initial_connection_window_size(connection_window)
         .header_table_size(0)
         .max_header_list_size(32 * 1024)
         .max_frame_size(16 * 1024)
-        .max_send_buffer_size(16 * 1024)
+        .max_send_buffer_size(send_buffer)
         .enable_push(false)
         // This advertises receive concurrency. Peer SETTINGS / ready() still
         // govern our sends; downstream admission remains eight requests.

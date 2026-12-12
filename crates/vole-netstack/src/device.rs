@@ -78,6 +78,10 @@ impl RawIpDevice {
         self.pending_tx.is_some() || self.output.capacity() == 0
     }
 
+    pub(crate) fn has_tx_capacity(&self, slots: usize) -> bool {
+        self.pending_tx.is_none() && self.output.capacity() >= slots
+    }
+
     pub(crate) fn enable_path_mtu(&mut self) {
         self.path_mtu = Some(PathMtu::default());
     }

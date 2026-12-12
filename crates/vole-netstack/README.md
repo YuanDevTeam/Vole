@@ -58,10 +58,15 @@ fragment or IPv6 extension-header validation. Encoding emits checksums, reuses
 the caller's `Vec`, and leaves it unchanged on address-family or MTU errors.
 UDP mistakenly sent into the TCP-only driver is ignored.
 
-The optional `diagnostics` feature exposes `NetStack::start_tcp_observed`.
-Its synchronous, nonblocking, nonpanicking callback reports completed drive passes,
-entries visited, bytes moved, and ingress, notification, or timer wake counts.
-Observations contain counters and wake sources only and use the existing stop barrier.
+The optional `diagnostics` feature exposes `NetStack::start_tcp_observed` and
+`NetStack::start_tcp_observed_with_fair_egress`. Its synchronous, nonblocking,
+nonpanicking callback reports completed drive passes, entries visited, bytes
+moved, and ingress, notification, or timer wake counts. Observations contain
+counters and wake sources only and use the existing stop barrier.
+
+`NetStack::start_tcp_with_fair_egress` and `NetStack::start_client_with_fair_egress`
+reserve raw output capacity for a full TCP socket sweep under downstream
+backpressure so high-rate flows do not starve sibling TCP sockets.
 
 ## Generic TCP and UDP API
 
@@ -137,12 +142,15 @@ budgets, increases, expired deadlines or an already started TCP flow fail.
 
 ## Driver buffering and scheduling
 
-On Apple platforms, a TCP write or flush that remains pending after registering its
-waker and rechecking the queue does not request another driver pass. Successful
-reads and writes, shutdown, Drop, packet ingress, output-capacity recovery and
-protocol timers retain their existing wakeups. Flush still completes when the
-application send queue is empty, without waiting for remote acknowledgement.
-Other targets retain their existing pending-write and pending-flush wakeups.
+`ByteQueue` drains both wrapped `VecDeque` slices in a single lock acquisition
+and tracks empty-to-nonempty and backpressure transitions so `TcpStream` wakes
+the driver only when new data transitions an empty send queue or when a read
+relieves receive backpressure. A TCP write or flush that remains pending after
+registering its waker and rechecking the queue does not request another driver
+pass. Successful reads and writes, shutdown, Drop, packet ingress,
+output-capacity recovery and protocol timers retain their existing wakeups.
+Flush still completes when the application send queue is empty, without waiting
+for remote acknowledgement.
 
 TCP uses the official unmodified smoltcp engine. Active clients initialize its
 device with the known transport MTU; callers should use their actual packet
@@ -153,8 +161,12 @@ uses smoltcp's own retransmission/congestion timers; no immediate retransmission
 or Mihomo timer equality is promised.
 
 Active clients retain the engine's one-second initial retransmission timeout
-and use a 200 ms minimum after RTT sampling. Passive TUN sockets keep the
-engine defaults; RTT estimates and timeout backoff remain engine-owned.
+and use a 200 ms minimum after RTT sampling by default. When
+`NetStackConfig::tcp_min_rto` is set, active clients configure a 200 ms initial
+RTO together with that minimum RTO floor. `NetStackConfig::tcp_ack_delay`
+optionally overrides the default 10 ms delayed-ACK timer (passive Android TUN
+defaults to 2 ms). Passive TUN sockets keep the engine RTO defaults; RTT
+estimates and timeout backoff remain engine-owned.
 
 Passive TUN TCP enables this bounded fallback as well; an incoming error must
 identify an active intercepted flow. Active clients additionally require a
@@ -186,17 +198,21 @@ pending output, including resets, until a token is available. Low-priority ICMP 
 replies are dropped when output is full, without waiting or retaining a reply.
 
 `PacketStream::recv`, `recv_batch` and `try_recv` wake the driver when they
-restore output capacity. An immediate protocol timer is deferred while output
-is full, avoiding a zero-delay retry loop; the wakeup resumes it promptly.
-Bounded periodic polling still performs lifecycle maintenance.
-Stop releases the pending original and all PMTU metadata before reporting
-completion; it never waits for a blocked output consumer.
+restore output capacity; callers draining a batch may call
+`defer_receive_notifications()` and `flush_receive_notification()` to coalesce
+those wakeups into one notification per drain. An immediate protocol timer is
+deferred while output is full, avoiding a zero-delay retry loop; the wakeup
+resumes it promptly. Bounded periodic polling still performs lifecycle
+maintenance. Stop releases the pending original and all PMTU metadata before
+reporting completion; it never waits for a blocked output consumer.
 
 The driver consumes at most eight already-ready ingress packets before full
-socket maintenance. TCP ingress still advances packet by packet; cancellation
-or a full output queue leaves the unconsumed suffix in the existing ingress
-queue. One TCP packet may remain in the device pending output capacity.
-It neither waits to fill a batch nor introduces another packet queue.
-Cooperative scheduling is charged per consumed packet, including the ready
-suffix. TCP egress can be deferred to batch maintenance; relative ordering with
-an immediate ICMP reply is not guaranteed.
+socket maintenance by default, 32 on passive Android TUN or Windows passive
+fair-egress drivers, and 128 on Windows active client fair-egress drivers. TCP
+ingress still advances packet by packet; cancellation or a full output queue
+leaves the unconsumed suffix in the existing ingress queue. One TCP packet may
+remain in the device pending output capacity. It neither waits to fill a batch
+nor introduces another packet queue. Cooperative scheduling is charged per
+consumed packet, including the ready suffix. TCP egress can be deferred to
+batch maintenance; relative ordering with an immediate ICMP reply is not
+guaranteed.

@@ -19,15 +19,16 @@ fn config(cipher: ShadowsocksCipher) -> ShadowsocksOutboundConfig {
     }
 }
 
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[cfg(all(
+    any(target_vendor = "apple", all(windows, feature = "windows-uwp")),
+    feature = "inbound-http",
+    feature = "tun"
+))]
 #[tokio::test]
-async fn apple_bound_plan_requires_exclusive_shadowsocks_tcp() {
-    use crate::config::{EgressOptions, ShadowsocksPlugin, StreamTransport, WebSocketHandshake};
+async fn bound_plan_requires_exclusive_shadowsocks_tcp() {
+    use crate::config::{ShadowsocksPlugin, StreamTransport, WebSocketHandshake};
 
-    let dialer = Dialer::default().with_egress(&EgressOptions {
-        interface: Some("lo0".into()),
-        ..Default::default()
-    });
+    let dialer = crate::outbound::connector::test_bound_http_dialer();
     let session = StreamSession {
         inbound: InboundKind::Tun,
         source: "198.18.0.2:31000".parse().unwrap(),

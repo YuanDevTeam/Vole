@@ -95,6 +95,7 @@ impl Fixture {
             &owner,
             false,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -619,6 +620,14 @@ async fn ordinary_h3_batch_boundary_keeps_eager_progress_receipts_and_owner_stop
         });
         let owner = Arc::new(DriverOwner::default());
         let sender = SendRequest::H3(super::super::h3_driver::Sender {
+            #[cfg(all(
+                windows,
+                feature = "windows-uwp",
+                feature = "outbound-vless",
+                feature = "inbound-http",
+                feature = "tun"
+            ))]
+            bound_http_packet_up: false,
             requests,
             runtime: pair.client_runtime.clone(),
             #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]

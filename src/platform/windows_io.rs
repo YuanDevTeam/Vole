@@ -19,12 +19,14 @@ pub(crate) enum TunIo {
 impl TunIo {
     #[cfg(feature = "windows-uwp")]
     pub(crate) fn new(
-        capacity: usize,
+        ingress_capacity: usize,
+        egress_capacity: usize,
         mtu: u16,
         wake: impl Fn() -> io::Result<()> + Send + Sync + 'static,
     ) -> io::Result<(Self, WindowsPacketAdapter)> {
         validate_packet_channel_mtu(mtu)?;
-        let (io, adapter) = WindowsTunIo::new(capacity, mtu, wake)?;
+        let (io, adapter) =
+            WindowsTunIo::with_queue_capacities(ingress_capacity, egress_capacity, mtu, wake)?;
         Ok((Self::PacketChannel(io), adapter))
     }
 
@@ -71,9 +73,13 @@ impl TunIo {
     }
 
     #[cfg(feature = "windows-uwp")]
-    pub(crate) async fn write_packet(&self, packet: &[u8]) -> Result<IpVersion> {
+    pub(crate) async fn write_ordered_packet_batch(
+        &self,
+        packets: &mut [Vec<u8>],
+        on_armed: impl Fn(),
+    ) -> Result<()> {
         match self {
-            Self::PacketChannel(io) => io.write_packet(packet).await,
+            Self::PacketChannel(io) => io.write_ordered_packet_batch_with(packets, on_armed).await,
         }
     }
 }

@@ -17,7 +17,14 @@ use std::{
 };
 use tokio::{io::AsyncWrite, sync::Notify, time::Instant};
 
+#[derive(Default)]
+struct BackpressuredBatch {
+    waiting_writer: bool,
+    first_byte: Option<Instant>,
+}
+
 struct State {
+    after_backpressure: Option<BackpressuredBatch>,
     buffer: Vec<u8>,
     accepted: u64,
     committed: u64,
@@ -83,20 +90,37 @@ pub(super) struct Writer {
     shared: Arc<Shared>,
     capacity: usize,
     chunk: usize,
+    notify_at_bytes: Option<usize>,
     _task: ConnectionGuard,
 }
 pub(super) const DEFAULT_OVERLAP_DELAY: Duration = Duration::from_millis(2);
 
+pub(super) const DEFAULT_OVERLAP: Overlap = Overlap::shared(DEFAULT_OVERLAP_DELAY);
+
+#[cfg(all(windows, feature = "outbound-vless", feature = "sing-mux"))]
+pub(super) const WINRT_H2MUX_OVERLAP: Overlap = Overlap {
+    default_delay: Duration::from_millis(1),
+    early_post_bytes: Some(64 * 1024),
+    prefill_response_slots: Some(3),
+    ..DEFAULT_OVERLAP
+};
+
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) struct Overlap {
     pub(super) default_delay: Duration,
     pub(super) batch_limit: usize,
+    pub(super) early_post_bytes: Option<usize>,
+    // Allow the returned body to fill while this many responses await ordered ACKs.
+    pub(super) prefill_response_slots: Option<u8>,
 }
 
 impl Overlap {
-    pub(super) fn shared(default_delay: Duration) -> Self {
+    pub(super) const fn shared(default_delay: Duration) -> Self {
         Self {
             default_delay,
             batch_limit: crate::limits::XHTTP_H3_PACKET_BATCH_BYTES,
+            early_post_bytes: None,
+            prefill_response_slots: None,
         }
     }
 }
@@ -146,6 +170,7 @@ impl Writer {
         let capacity = request.options.post_bytes.sample().min(batch_limit);
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
+                after_backpressure: None,
                 buffer: Vec::new(),
                 accepted: 0,
                 committed: 0,
@@ -166,22 +191,24 @@ impl Writer {
             flush: AtomicWaker::new(),
             reader: AtomicWaker::new(),
         });
-        let eager_capacity = (!request.options.post_interval_explicit).then_some(capacity);
+        // Early submission changes the wake threshold only. A producer can still
+        // fill the entire sampled POST capacity before this worker runs.
+        let notify_at_bytes = overlap
+            .as_ref()
+            .and_then(|policy| policy.early_post_bytes)
+            .filter(|_| !request.options.post_interval_explicit)
+            .map(|early| capacity.min(early));
+        let eager_capacity = (!request.options.post_interval_explicit)
+            .then_some(notify_at_bytes.unwrap_or(capacity));
         let lifetime = Lifetime(shared.clone());
         let worker = shared.clone();
         // Branch before spawning: ordinary writers keep the original future layout.
-        let task = if let Some(Overlap { default_delay, .. }) = overlap {
+        let task = if let Some(policy) = overlap {
             owner.spawn(async move {
                 let _lifetime = lifetime;
-                if let Err(error) = overlap::transmit(
-                    &worker,
-                    sender,
-                    request,
-                    session,
-                    eager_capacity,
-                    default_delay,
-                )
-                .await
+                if let Err(error) =
+                    overlap::transmit(&worker, sender, request, session, eager_capacity, policy)
+                        .await
                 {
                     worker.state.lock().unwrap().error = Some(Arc::new(error));
                 }
@@ -200,9 +227,22 @@ impl Writer {
             shared,
             capacity,
             chunk,
+            notify_at_bytes,
             _task: task,
         })
     }
+    #[cfg(all(windows, feature = "outbound-vless", feature = "tun"))]
+    pub(super) fn coalesce_after_backpressure(self) -> Self {
+        self.shared.state.lock().unwrap().after_backpressure = Some(BackpressuredBatch::default());
+        self
+    }
+
+    #[cfg(all(test, windows))]
+    pub(super) fn take_change_notification(&self) -> bool {
+        use futures_util::FutureExt;
+        self.shared.changed.notified().now_or_never().is_some()
+    }
+
     #[cfg(test)]
     pub(super) fn snapshot(&self) -> Snapshot {
         let state = self.shared.state.lock().unwrap();
@@ -240,6 +280,9 @@ impl AsyncWrite for Writer {
             return Poll::Ready(Ok(0));
         }
         if state.in_flight {
+            if let Some(batch) = &mut state.after_backpressure {
+                batch.waiting_writer = true;
+            }
             return Poll::Pending;
         }
         let count = input
@@ -253,7 +296,20 @@ impl AsyncWrite for Writer {
             .accepted
             .checked_add(count as u64)
             .ok_or_else(connection_closed)?;
-        let needed = state.buffer.len() + count;
+        let previous = state.buffer.len();
+        if previous == 0
+            && let Some(batch) = &mut state.after_backpressure
+            && std::mem::take(&mut batch.waiting_writer)
+        {
+            batch.first_byte = Some(Instant::now());
+        }
+        let needed = previous + count;
+        // The partial-batch timer stays armed between the first byte and the
+        // early POST threshold. Only these two transitions need its owner.
+        let notify = previous == 0
+            || self
+                .notify_at_bytes
+                .is_none_or(|threshold| previous < threshold && needed >= threshold);
         if state.buffer.capacity() < needed {
             // Irregular packet sizes must not double the allocation past the
             // batch limit. Keep amortized growth without reserving an idle
@@ -265,7 +321,9 @@ impl AsyncWrite for Writer {
         state.buffer.extend_from_slice(&input[..count]);
         state.accepted = accepted;
         drop(state);
-        self.shared.changed.notify_one();
+        if notify {
+            self.shared.changed.notify_one();
+        }
         Poll::Ready(Ok(count))
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -295,15 +353,24 @@ async fn transmit(
     let mut sequence = 0_u64;
     let mut last_post_started = None;
     loop {
-        loop {
+        let interval_start = loop {
             let changed = shared.changed.notified();
-            if !shared.state.lock().unwrap().buffer.is_empty() {
-                break;
+            {
+                let mut state = shared.state.lock().unwrap();
+                if !state.buffer.is_empty() {
+                    // A blocked producer could not aggregate while HTTP held the
+                    // only body. Use the first byte it admitted after the ACK.
+                    break state
+                        .after_backpressure
+                        .as_mut()
+                        .and_then(|batch| batch.first_byte.take())
+                        .or(last_post_started);
+                }
             }
             changed.await;
-        }
+        };
         let delay = || Duration::from_millis(request.options.post_interval_ms.sample() as u64);
-        wait_interval(shared, last_post_started, delay(), eager_capacity).await;
+        wait_interval(shared, interval_start, delay(), eager_capacity).await;
         // Only one bounded batch, including while HTTP owns its immutable body.
         // Keep writes backpressured until the POSTs have acknowledged this batch.
         let mut batch = {
@@ -340,13 +407,13 @@ async fn transmit(
 
 async fn wait_interval(
     shared: &Shared,
-    last_post_started: Option<Instant>,
+    interval_start: Option<Instant>,
     delay: Duration,
     eager_capacity: Option<usize>,
 ) {
     // A partial default batch keeps its original deadline; filling it need not
     // pay another aggregation delay. Explicit user intervals remain unchanged.
-    let deadline = last_post_started.unwrap_or_else(Instant::now) + delay;
+    let deadline = interval_start.unwrap_or_else(Instant::now) + delay;
     loop {
         let finish = shared.finish.notified();
         let changed = shared.changed.notified();

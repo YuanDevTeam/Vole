@@ -106,3 +106,90 @@ impl Dialer {
         Ok(())
     }
 }
+
+pub(crate) mod udp_batch {
+    use super::PhysicalDatagram;
+    use socket2::{MsgHdr, SockAddr, SockRef};
+    use std::{
+        io::{self, IoSlice},
+        mem::{align_of, offset_of, size_of},
+        net::SocketAddr,
+    };
+    use windows::Win32::Networking::WinSock::{
+        CMSGHDR, IPPROTO_UDP, UDP_SEND_MSG_SIZE, WSAENOPROTOOPT, WSAEOPNOTSUPP,
+    };
+
+    // The SDK's WSA_CMSG_LEN and WSA_CMSG_SPACE differ by trailing alignment.
+    const DATA_OFFSET: usize = size_of::<CMSGHDR>().next_multiple_of(align_of::<usize>());
+    const CONTROL_LEN: usize = DATA_OFFSET + size_of::<u32>();
+    const CONTROL_SPACE: usize = (size_of::<CMSGHDR>()
+        + size_of::<u32>().next_multiple_of(align_of::<CMSGHDR>()))
+    .next_multiple_of(align_of::<usize>());
+
+    #[repr(C)]
+    struct SegmentControl {
+        _align: [CMSGHDR; 0],
+        bytes: [u8; CONTROL_SPACE],
+    }
+
+    impl SegmentControl {
+        fn new(segment_len: u32) -> Self {
+            let mut bytes = [0; CONTROL_SPACE];
+            let len = offset_of!(CMSGHDR, cmsg_len);
+            let level = offset_of!(CMSGHDR, cmsg_level);
+            let kind = offset_of!(CMSGHDR, cmsg_type);
+            bytes[len..len + size_of::<usize>()].copy_from_slice(&CONTROL_LEN.to_ne_bytes());
+            bytes[level..level + size_of::<i32>()].copy_from_slice(&IPPROTO_UDP.0.to_ne_bytes());
+            bytes[kind..kind + size_of::<i32>()].copy_from_slice(&UDP_SEND_MSG_SIZE.to_ne_bytes());
+            bytes[DATA_OFFSET..CONTROL_LEN].copy_from_slice(&segment_len.to_ne_bytes());
+            Self { _align: [], bytes }
+        }
+    }
+
+    pub(crate) fn is_udp_segmentation_unavailable(error: &io::Error) -> bool {
+        error.raw_os_error() == Some(WSAENOPROTOOPT.0)
+            || error.raw_os_error() == Some(WSAEOPNOTSUPP.0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unsupported_udp_segmentation_errors() -> [io::Error; 2] {
+        [
+            io::Error::from_raw_os_error(WSAENOPROTOOPT.0),
+            io::Error::from_raw_os_error(WSAEOPNOTSUPP.0),
+        ]
+    }
+
+    pub(crate) fn send_segmented_datagrams(
+        socket: &PhysicalDatagram,
+        peer: SocketAddr,
+        buffers: &[IoSlice<'_>],
+        segment_len: u32,
+    ) -> io::Result<usize> {
+        let address = SockAddr::from(peer);
+        let control = SegmentControl::new(segment_len);
+        let message = MsgHdr::new()
+            .with_addr(&address)
+            .with_buffers(buffers)
+            .with_control(&control.bytes);
+        // No socket option is persisted. Only this message has a segment size.
+        SockRef::from(&**socket).sendmsg(&message, 0)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn segment_control_uses_the_windows_send_message_layout() {
+            let control = SegmentControl::new(1200);
+            assert!((control.bytes.as_ptr() as usize).is_multiple_of(align_of::<CMSGHDR>()));
+            let (header, value) = control.bytes.split_at(DATA_OFFSET);
+            assert_eq!(
+                usize::from_ne_bytes(header[..size_of::<usize>()].try_into().unwrap()),
+                CONTROL_LEN
+            );
+            assert_eq!(&value[..size_of::<u32>()], &1200u32.to_ne_bytes());
+            assert!(value[size_of::<u32>()..].iter().all(|&byte| byte == 0));
+        }
+    }
+}

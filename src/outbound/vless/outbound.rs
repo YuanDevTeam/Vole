@@ -46,12 +46,12 @@ use super::{VlessCommand, VlessStream};
 mod fingerprint_leg_tests;
 #[cfg(all(test, feature = "outbound-socks5"))]
 use crate::outbound::Socks5Outbound;
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-use crate::outbound::connector::BoundHttpTcpPlan;
 use crate::outbound::{
     ConnectedStream, DatagramRequest, EstablishContext, OutboundConnector, UpstreamPath,
     server_destination,
 };
+#[cfg(all(feature = "inbound-http", feature = "tun"))]
+use crate::outbound::{bound_route::BoundRouteLease, connector::BoundHttpTcpPlan};
 
 // Classification is fixed only by this module's trusted constructors, which
 // construct each concrete SecurityClient from the same normalized leg config.
@@ -87,8 +87,8 @@ struct VlessTransportLeg {
     #[cfg(feature = "inbound-http")]
     http_reuse_security: HttpReuseSecurity,
     // Set only on legs owned by an eligible bound H3 HTTP plan.
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-    exclusive_http_h3: bool,
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    http_h3_route: Option<BoundRouteLease>,
 }
 
 fn static_h2_security(config: &crate::config::SecurityConfig) -> bool {
@@ -105,22 +105,24 @@ fn static_h2_security(config: &crate::config::SecurityConfig) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn winrt_h2_security(config: &crate::config::SecurityConfig) -> bool {
+    matches!(config, crate::config::SecurityConfig::None) || static_h2_security(config)
+}
+
 impl VlessTransportLeg {
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-    fn bind_for_http_reuse(
-        &self,
-        exclusive_http_h3: bool,
-    ) -> Option<(Self, (std::net::SocketAddr, u32))> {
-        let (upstream, binding) = self.upstream.bind_for_http_reuse(&self.server)?;
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn bind_for_http_reuse(&self, exclusive_http_h3: bool) -> Option<(Self, BoundRouteLease)> {
+        let (upstream, route) = self.upstream.acquire_bound_http_route(&self.server)?;
         Some((
             Self {
                 server: self.server.clone(),
                 upstream,
                 security: self.security.clone(),
                 http_reuse_security: self.http_reuse_security,
-                exclusive_http_h3,
+                http_h3_route: exclusive_http_h3.then(|| route.clone()),
             },
-            binding,
+            route,
         ))
     }
 
@@ -137,16 +139,33 @@ impl VlessTransportLeg {
         }
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     fn permits_bound_xhttp_reuse(&self, carrier: &XHttpClient) -> bool {
         carrier.permits_bound_tcp_http_reuse() && self.permits_http_security_reuse(false)
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     fn permits_bound_h3_reuse(&self, carrier: &XHttpClient) -> bool {
         matches!(self.http_reuse_security, HttpReuseSecurity::Standard)
             && carrier.permits_bound_h3_http_reuse()
             && self.permits_http_security_reuse(true)
+    }
+
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn prove_http_h3_route(&self, route: &BoundRouteLease) -> io::Result<()> {
+        if !BoundRouteLease::is_winrt_platform()
+            || self
+                .upstream
+                .bound_http_route(&self.server)
+                .is_some_and(|current| route.same(&current))
+        {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Windows XHTTP/3 route lease changed",
+            ))
+        }
     }
 
     #[cfg(feature = "inbound-http")]
@@ -248,13 +267,90 @@ impl std::fmt::Debug for VlessDownloadLeg {
     }
 }
 
+#[cfg(windows)]
+enum WindowsH2Route {
+    #[cfg(feature = "windows-uwp")]
+    Winrt {
+        route: crate::windows::route_epoch::WindowsRouteLease,
+        download: Option<crate::windows::route_epoch::WindowsRouteLease>,
+    },
+    Static,
+}
+
+#[cfg(windows)]
+struct WindowsH2Carrier {
+    route: WindowsH2Route,
+    download: Option<XHttpClient>,
+    scope: CancellationToken,
+    client: XHttpClient,
+}
+
+#[cfg(windows)]
+impl WindowsH2Carrier {
+    fn matches_route(&self, leg: &VlessTransportLeg, download: Option<&VlessDownloadLeg>) -> bool {
+        if self.scope.is_cancelled() {
+            return false;
+        }
+        match &self.route {
+            #[cfg(feature = "windows-uwp")]
+            WindowsH2Route::Winrt {
+                route,
+                download: expected_download,
+            } => {
+                leg.upstream
+                    .windows_route_lease(&leg.server)
+                    .is_some_and(|current| route.same(&current))
+                    && match (expected_download, download) {
+                        (None, None) => true,
+                        (Some(expected), Some(leg)) => leg
+                            .transport
+                            .upstream
+                            .windows_route_lease(&leg.transport.server)
+                            .is_some_and(|current| expected.same(&current)),
+                        _ => false,
+                    }
+            }
+            WindowsH2Route::Static => {
+                leg.upstream.static_h2_dialer(&leg.server).is_some()
+                    && match (&self.download, download) {
+                        (None, None) => true,
+                        (Some(_), Some(leg)) => leg
+                            .transport
+                            .upstream
+                            .static_h2_dialer(&leg.transport.server)
+                            .is_some(),
+                        _ => false,
+                    }
+            }
+        }
+    }
+
+    fn prove(
+        &self,
+        leg: &VlessTransportLeg,
+        download: Option<&VlessDownloadLeg>,
+    ) -> io::Result<()> {
+        if self.matches_route(leg, download) {
+            return Ok(());
+        }
+        self.scope.cancel();
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Windows XHTTP route lease changed",
+        ))
+    }
+}
+
 pub struct VlessOutbound {
+    carrier_writes: crate::outbound::CarrierWrites,
     uuid: uuid::Uuid,
     encryption: Option<super::encryption::Client>,
     upload: VlessTransportLeg,
     xhttp: Option<XHttpClient>,
     download: Option<VlessDownloadLeg>,
-    #[cfg(all(target_vendor = "apple", feature = "tun"))]
+    #[cfg(windows)]
+    windows_h2: Option<(usize, std::sync::Mutex<Option<Arc<WindowsH2Carrier>>>)>,
+    #[cfg(all(any(target_vendor = "apple", windows), feature = "tun"))]
     sing_mux_enabled: bool,
     encoding: VlessPacketEncoding,
     transport: StreamTransport,
@@ -406,42 +502,25 @@ impl VlessOutbound {
         &mut self,
         smux: Option<&crate::config::SingMuxConfig>,
     ) {
-        #[cfg(all(target_vendor = "apple", feature = "tun"))]
+        #[cfg(all(any(target_vendor = "apple", windows), feature = "tun"))]
         {
             self.sing_mux_enabled = smux.is_some_and(|options| options.enabled);
         }
-        let shared = self.encryption.is_none()
-            && self.download.is_none()
-            && smux.is_some_and(|options| {
+        let mux = smux
+            .filter(|options| {
                 options.enabled
-                    && options.protocol == crate::config::SingMuxProtocol::H2Mux
                     && !options.only_tcp
                     && !options.padding
-            });
-        // Yamux channel readiness does not prove a physical metadata flush.
-        // Share only the bounded POST geometry, never H2Mux's UDP budget proof.
-        let response_overlap = self.encryption.is_none()
-            && self.download.is_none()
-            && smux.is_some_and(|options| {
-                options.enabled
-                    && options.protocol == crate::config::SingMuxProtocol::Yamux
-                    && !options.only_tcp
-                    && !options.padding
-            });
-        // Smux gets the existing Body response geometry only. Keep its
-        // physical send retention and UDP control on the original path.
-        let smux_response_overlap = self.encryption.is_none()
-            && self.download.is_none()
-            && smux.is_some_and(|options| {
-                options.enabled
-                    && options.protocol == crate::config::SingMuxProtocol::Smux
-                    && !options.only_tcp
-                    && !options.padding
-            });
+                    && self.carrier_writes != crate::outbound::CarrierWrites::Buffered
+                    && self.download.is_none()
+            })
+            .map(|options| options.protocol);
         if let Some(upload) = &mut self.xhttp {
-            upload.set_shared_packet_up_transport(shared);
-            upload.set_packet_up_response_overlap(response_overlap || smux_response_overlap);
-            upload.set_yamux_packet_up_send_retention(response_overlap);
+            use crate::config::SingMuxProtocol::{H2Mux, Smux, Yamux};
+            upload.set_shared_packet_up_transport(mux == Some(H2Mux));
+            upload.set_packet_up_response_overlap(matches!(mux, Some(Smux | Yamux)));
+            // Only H2Mux proves the UDP metadata flush. Yamux owns its send budget separately.
+            upload.set_yamux_packet_up_send_retention(mux == Some(Yamux));
         }
         #[cfg(all(target_os = "android", feature = "sing-mux"))]
         if let Some(receive) = self
@@ -454,7 +533,7 @@ impl VlessOutbound {
         }
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "tun"))]
+    #[cfg(all(any(target_vendor = "apple", windows), feature = "tun"))]
     pub(crate) fn tun_xudp_xhttp(
         &self,
         inbound: crate::session::InboundKind,
@@ -734,12 +813,8 @@ impl VlessOutbound {
                     security,
                     #[cfg(feature = "inbound-http")]
                     http_reuse_security: HttpReuseSecurity::from_config(&config.security),
-                    #[cfg(all(
-                        target_vendor = "apple",
-                        feature = "inbound-http",
-                        feature = "tun"
-                    ))]
-                    exclusive_http_h3: false,
+                    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+                    http_h3_route: None,
                 },
                 xhttp: {
                     let mut request =
@@ -758,7 +833,30 @@ impl VlessOutbound {
                 ));
             }
         };
+        #[cfg(windows)]
+        let windows_h2 = (winrt_h2_security(&config.security)
+            && config
+                .download()
+                .is_none_or(|leg| winrt_h2_security(&leg.security))
+            && download
+                .as_ref()
+                .is_none_or(|leg| leg.xhttp.permits_windows_active_h2())
+            && xhttp
+                .as_ref()
+                .is_some_and(XHttpClient::permits_windows_active_h2))
+        .then(|| {
+            let leases = if download.is_none()
+                && matches!(config.security, crate::config::SecurityConfig::Reality(_))
+                && xhttp.as_ref().is_some_and(XHttpClient::is_stream_one)
+            {
+                crate::limits::WINRT_H2_LEASES
+            } else {
+                crate::limits::XHTTP_ACTIVE_H2_LEASES
+            };
+            (leases, std::sync::Mutex::new(None))
+        });
         let mut outbound = Self {
+            carrier_writes: crate::outbound::CarrierWrites::for_vless(config),
             uuid: config.id,
             encryption,
             upload: VlessTransportLeg {
@@ -767,12 +865,14 @@ impl VlessOutbound {
                 security: upload_security,
                 #[cfg(feature = "inbound-http")]
                 http_reuse_security: HttpReuseSecurity::from_config(&config.security),
-                #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-                exclusive_http_h3: false,
+                #[cfg(all(feature = "inbound-http", feature = "tun"))]
+                http_h3_route: None,
             },
             xhttp,
             download,
-            #[cfg(all(target_vendor = "apple", feature = "tun"))]
+            #[cfg(windows)]
+            windows_h2,
+            #[cfg(all(any(target_vendor = "apple", windows), feature = "tun"))]
             sing_mux_enabled: false,
             encoding: config.packet_encoding,
             cancellation: CancellationToken::new(),
@@ -804,7 +904,7 @@ impl VlessOutbound {
                 .is_some()
                 && let Some(client) = &mut outbound.xhttp
             {
-                client.enable_active_h2_reuse();
+                client.enable_active_h2_reuse(crate::limits::XHTTP_ACTIVE_H2_LEASES);
             }
             if let Some(download) = &mut outbound.download
                 && download
@@ -813,7 +913,9 @@ impl VlessOutbound {
                     .static_h2_dialer(&download.transport.server)
                     .is_some()
             {
-                download.xhttp.enable_active_h2_reuse();
+                download
+                    .xhttp
+                    .enable_active_h2_reuse(crate::limits::XHTTP_ACTIVE_H2_LEASES);
             }
         }
         Ok(outbound)
@@ -826,45 +928,91 @@ impl VlessOutbound {
         xhttp: Option<&'a XHttpClient>,
         session: StreamSession,
         context: &'a EstablishContext,
+        #[cfg(windows)] windows_h2: Option<&'a WindowsH2Carrier>,
     ) -> futures_util::future::BoxFuture<'a, Result<BoxStream, DispatchError>> {
+        #[cfg(windows)]
+        if let Some(carrier) = windows_h2 {
+            // Select the operation before creating its future. Keeping two TLS dials
+            // inline in the common poll frame exhausted a Windows worker's stack on H3.
+            let prove = move || carrier.prove(upload_leg, download);
+            let dial = |leg: &'a VlessTransportLeg,
+                        session|
+             -> futures_util::future::BoxFuture<'a, io::Result<BoxStream>> {
+                Box::pin(async move {
+                    Self::connect_transport_leg(leg, session, context)
+                        .await
+                        .map_err(io::Error::other)
+                })
+            };
+            if let (Some(client), Some(leg)) = (&carrier.download, download) {
+                return Box::pin(context.run_io(
+                    "VLESS XHTTP handshake",
+                    carrier.client.open_windows_split_h2(
+                        context.deadline(),
+                        client,
+                        &carrier.scope,
+                        prove,
+                        dial(upload_leg, session.clone()),
+                        dial(&leg.transport, session),
+                    ),
+                ));
+            }
+            return Box::pin(context.run_io(
+                "VLESS XHTTP handshake",
+                carrier.client.open_windows_active_h2(
+                    context.deadline(),
+                    &carrier.scope,
+                    prove,
+                    dial(upload_leg, session),
+                ),
+            ));
+        }
         Box::pin(async move {
             let Some(xhttp) = xhttp else {
                 return Self::connect_transport_leg(upload_leg, session, context).await;
             };
-            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-            if upload_leg.exclusive_http_h3 {
+            #[cfg(all(feature = "inbound-http", feature = "tun"))]
+            if let Some(route) = &upload_leg.http_h3_route {
+                upload_leg.prove_http_h3_route(route)?;
                 let deadline = context.deadline();
-                return context
-                    .run_io("VLESS XHTTP handshake", async {
-                        let connect = |leg: &'a VlessTransportLeg, version, session| async move {
-                            Self::connect_xhttp_leg(leg, version, session, context)
-                                .await
-                                .map_err(io::Error::other)
-                        };
-                        let Some(download) = download else {
-                            return xhttp
-                                .open_exclusive_bound_h3(
-                                    deadline,
-                                    connect(upload_leg, xhttp.http_version(), session),
-                                )
-                                .await;
-                        };
-                        if !download.transport.exclusive_http_h3 {
-                            return Err(io::ErrorKind::InvalidInput.into());
-                        }
-                        xhttp
-                            .open_exclusive_bound_h3_with_download(
+                let connect = |leg: &'a VlessTransportLeg, version, session| async move {
+                    Self::connect_xhttp_leg(leg, version, session, context)
+                        .await
+                        .map_err(io::Error::other)
+                };
+                if let Some(download) = download {
+                    let download_route = download
+                        .transport
+                        .http_h3_route
+                        .as_ref()
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+                    download.transport.prove_http_h3_route(download_route)?;
+                    return context
+                        .run_io(
+                            "VLESS XHTTP handshake",
+                            xhttp.open_exclusive_bound_h3_with_download(
                                 deadline,
                                 &download.xhttp,
+                                route.cancellation(),
                                 connect(upload_leg, xhttp.http_version(), session.clone()),
                                 connect(
                                     &download.transport,
                                     download.xhttp.http_version(),
                                     session,
                                 ),
-                            )
-                            .await
-                    })
+                            ),
+                        )
+                        .await;
+                }
+                return context
+                    .run_io(
+                        "VLESS XHTTP handshake",
+                        xhttp.open_exclusive_bound_h3(
+                            deadline,
+                            route.cancellation(),
+                            connect(upload_leg, xhttp.http_version(), session),
+                        ),
+                    )
                     .await;
             }
             let (upload_client, upload_scope) = upload_leg.h2_lease(xhttp, context).await?;
@@ -946,6 +1094,7 @@ impl VlessOutbound {
         xhttp: Option<&XHttpClient>,
         session: StreamSession,
         context: &EstablishContext,
+        #[cfg(windows)] windows_h2: Option<&WindowsH2Carrier>,
     ) -> Result<PreparedStream, DispatchError> {
         if tokio::time::Instant::now() >= context.deadline() {
             return Err(DispatchError::TimedOut);
@@ -961,10 +1110,16 @@ impl VlessOutbound {
                     (raw,StreamTransport::Tcp)
                 } else if let StreamTransport::Grpc{uri,..}=&self.transport {
                     let io=self.grpc_pool.as_ref().expect("gRPC pool").open(uri,context.deadline(),||async {
-                        self.connect_transport(upload,download,xhttp,session,context).await.map_err(io::Error::other)
+                        self.connect_transport(upload,download,xhttp,session,context,
+                            #[cfg(windows)]
+                            windows_h2,
+                        ).await.map_err(io::Error::other)
                     }).await?;
                     (io,StreamTransport::Tcp)
-                } else {(self.connect_transport(upload,download,xhttp,session,context).await?,self.transport.clone())};
+                } else {(self.connect_transport(upload,download,xhttp,session,context,
+                    #[cfg(windows)]
+                    windows_h2,
+                ).await?,self.transport.clone())};
                 if self.vision && self.encryption.is_some() {
                     vision_control=Some(crate::security::vision::SpliceControl::default());
                 }
@@ -1053,7 +1208,7 @@ impl VlessOutbound {
                 .and_then(|capture| capture.bound_smux_peer())
                 .and_then(|expected| {
                     leg.bind_for_http_reuse(false)
-                        .filter(|(_, peer)| *peer == expected)
+                        .filter(|(_, route)| route.apple_binding() == expected)
                 });
             #[cfg(all(
                 target_vendor = "apple",
@@ -1065,10 +1220,34 @@ impl VlessOutbound {
             let (tls, server_name) = leg.security.quic_config_with_context(context).await?;
             let server = leg.upstream.datagram_server(&leg.server, context).await?;
             let peer = context.resolve_ip(&server).await?;
+            #[cfg(windows)]
+            let winrt_send_batch = leg.server == crate::session::Destination::Ip(peer)
+                && leg
+                    .upstream
+                    .literal_direct_dialer(&peer)
+                    .is_some_and(|dialer| dialer.permits_windows_udp_send_batch(peer));
             let budget = DatagramBudget::new(1400, 1400);
             let request =
                 DatagramRequest::new(DatagramSession::new(session.inbound, session.source))
                     .with_budget(budget);
+            #[cfg(all(
+                windows,
+                feature = "windows-uwp",
+                feature = "inbound-http",
+                feature = "tun",
+                feature = "sing-mux"
+            ))]
+            let mux_route = if context
+                .h3_udp_capture()
+                .is_some_and(|capture| capture.prove_winrt_origin)
+                && matches!(&leg.server, crate::session::Destination::Ip(address) if *address == peer)
+                && matches!(leg.http_reuse_security, HttpReuseSecurity::Standard)
+                && leg.permits_http_security_reuse(true)
+            {
+                leg.upstream.windows_route_lease(&leg.server)
+            } else {
+                None
+            };
             let transport = leg.upstream.open_datagram(request, context).await?;
             Ok(TransportIo::Quic(Box::new(QuicTransport {
                 transport,
@@ -1076,13 +1255,26 @@ impl VlessOutbound {
                 budget,
                 tls,
                 server_name,
+                #[cfg(windows)]
+                winrt_send_batch,
+                #[cfg(all(
+                    windows,
+                    feature = "windows-uwp",
+                    feature = "inbound-http",
+                    feature = "tun",
+                    feature = "sing-mux"
+                ))]
+                mux_route: mux_route.filter(|route| {
+                    leg.prove_http_h3_route(&BoundRouteLease::from_winrt(route.clone()))
+                        .is_ok()
+                }),
                 #[cfg(all(
                     target_vendor = "apple",
                     feature = "inbound-http",
                     feature = "tun",
                     feature = "sing-mux"
                 ))]
-                bound_smux_peer: bound.map(|(_, binding)| binding),
+                bound_smux_peer: bound.map(|(_, route)| route.apple_binding()),
             })))
         })
     }
@@ -1206,26 +1398,238 @@ impl PreparedStream {
     }
 }
 impl VlessOutbound {
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn permits_exclusive_tcp_http(&self) -> bool {
+        let route = (
+            &self.transport,
+            &self.xhttp,
+            self.upload.http_reuse_security,
+            &self.download,
+        );
+        match &self.encryption {
+            Some(client)
+                if !client.permits_http_tcp_reuse()
+                    || !matches!(
+                        route,
+                        (StreamTransport::Tcp, None, HttpReuseSecurity::Plain, None)
+                    ) =>
+            {
+                return false;
+            }
+            None if self.vision
+                && !matches!(
+                    route,
+                    (
+                        StreamTransport::Tcp,
+                        None,
+                        HttpReuseSecurity::Standard | HttpReuseSecurity::Reality,
+                        None
+                    )
+                ) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+        match route {
+            (StreamTransport::Tcp | StreamTransport::WebSocket { .. }, None, _, None)
+                if self.upload.permits_http_security_reuse(false) =>
+            {
+                true
+            }
+            (StreamTransport::Http { uris, headers, .. }, None, HttpReuseSecurity::Plain, None)
+                if uris.len() == 1 && headers.values().all(|values| values.len() == 1) =>
+            {
+                true
+            }
+            (StreamTransport::Tcp, Some(carrier), _, download)
+                if self.upload.permits_bound_xhttp_reuse(carrier)
+                    && download.as_ref().is_none_or(|download| {
+                        download
+                            .transport
+                            .permits_bound_xhttp_reuse(&download.xhttp)
+                    }) =>
+            {
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(windows)]
+    fn windows_h2_for(
+        &self,
+        upload: &VlessTransportLeg,
+        download: Option<&VlessDownloadLeg>,
+        context: &EstablishContext,
+    ) -> Result<Option<Arc<WindowsH2Carrier>>, DispatchError> {
+        let (Some((upload_leases, cache)), Some(client)) = (&self.windows_h2, &self.xhttp) else {
+            return Ok(None);
+        };
+        if context.captures_tcp_control() {
+            return Ok(None);
+        }
+        let mut cache = cache.lock().unwrap();
+        #[cfg(feature = "windows-uwp")]
+        let winrt_bound = upload.upstream.has_windows_route_epoch()
+            || download.is_some_and(|leg| leg.transport.upstream.has_windows_route_epoch());
+        #[cfg(not(feature = "windows-uwp"))]
+        let winrt_bound = false;
+        let selected = if winrt_bound {
+            #[cfg(feature = "windows-uwp")]
+            {
+                let route = upload.upstream.windows_route_lease(&upload.server);
+                route.and_then(|route| {
+                    let secondary = match download {
+                        Some(leg) => {
+                            let other = leg
+                                .transport
+                                .upstream
+                                .windows_route_lease(&leg.transport.server)?;
+                            if !route.shares_interface(&other) {
+                                return None;
+                            }
+                            Some(other)
+                        }
+                        None => None,
+                    };
+                    let scope = route.cancellation().child_token();
+                    Some((
+                        WindowsH2Route::Winrt {
+                            route,
+                            download: secondary,
+                        },
+                        scope,
+                    ))
+                })
+            }
+            #[cfg(not(feature = "windows-uwp"))]
+            {
+                None
+            }
+        } else if !client.uses_active_h2_reuse() {
+            upload
+                .upstream
+                .static_h2_dialer(&upload.server)
+                .and_then(|dialer| {
+                    if let Some(leg) = download {
+                        leg.transport
+                            .upstream
+                            .static_h2_dialer(&leg.transport.server)?;
+                    }
+                    Some((
+                        WindowsH2Route::Static,
+                        dialer.h2_reuse_cancellation().child_token(),
+                    ))
+                })
+        } else {
+            None
+        };
+        let Some((route, scope)) = selected else {
+            if let Some(previous) = cache.take() {
+                previous.scope.cancel();
+                return Err(h2_scope_closed());
+            }
+            // A newly planned connection without a reuse proof keeps the
+            // original bound dial and its existing fail-closed policy.
+            return Ok(None);
+        };
+        if let Some(previous) = cache.as_ref() {
+            if previous.matches_route(upload, download) {
+                return Ok(Some(previous.clone()));
+            }
+            previous.scope.cancel();
+        }
+        let mut client = client.clone();
+        client.enable_active_h2_reuse(*upload_leases);
+        let download = download.map(|leg| {
+            let mut client = leg.xhttp.clone();
+            client.enable_active_h2_reuse(crate::limits::XHTTP_ACTIVE_H2_LEASES);
+            client
+        });
+        let carrier = Arc::new(WindowsH2Carrier {
+            scope,
+            route,
+            download,
+            client,
+        });
+        *cache = Some(carrier.clone());
+        Ok(Some(carrier))
+    }
+
     async fn connect_on(
         &self,
         upload: &VlessTransportLeg,
         download: Option<&VlessDownloadLeg>,
         session: StreamSession,
         context: &EstablishContext,
+        #[cfg(windows)] required_carrier: Option<Arc<WindowsH2Carrier>>,
     ) -> Result<ConnectedStream, DispatchError> {
         let effective_peer = session.destination.clone();
+        #[cfg(windows)]
+        let windows_h2 = if let Some(carrier) = required_carrier {
+            carrier.prove(upload, download)?;
+            Some(carrier)
+        } else if matches!(
+            session.inbound,
+            crate::session::InboundKind::Tun
+                | crate::session::InboundKind::Http
+                | crate::session::InboundKind::Https
+                | crate::session::InboundKind::Socks5
+        ) {
+            self.windows_h2_for(upload, download, context)?
+        } else {
+            None
+        };
         let prepared = self
-            .prepare(upload, download, self.xhttp.as_ref(), session, context)
+            .prepare(
+                upload,
+                download,
+                self.xhttp.as_ref(),
+                session,
+                context,
+                #[cfg(windows)]
+                windows_h2.as_deref(),
+            )
             .await?;
         let io = prepared
             .finish(VlessCommand::Tcp, Some(&effective_peer))
             .await?;
+        #[cfg(windows)]
+        if let Some(carrier) = windows_h2 {
+            carrier.prove(upload, download)?;
+        }
         Ok(ConnectedStream { io, effective_peer })
     }
 }
 
 #[async_trait]
 impl OutboundConnector for VlessOutbound {
+    #[cfg(feature = "sing-mux")]
+    fn carrier_writes(&self) -> crate::outbound::CarrierWrites {
+        self.carrier_writes
+    }
+
+    #[cfg(all(
+        windows,
+        feature = "windows-uwp",
+        feature = "inbound-http",
+        feature = "tun",
+        feature = "sing-mux"
+    ))]
+    fn can_capture_winrt_mux_origin(&self) -> bool {
+        !self.cancellation.is_cancelled()
+            && !self.vision
+            && self.encryption.is_none()
+            && self.download.is_none()
+            && matches!(self.upload.http_reuse_security, HttpReuseSecurity::Standard)
+            && self.upload.permits_http_security_reuse(true)
+            && self
+                .xhttp
+                .as_ref()
+                .is_some_and(XHttpClient::permits_winrt_mux_origin)
+    }
+
     #[cfg(feature = "inbound-http")]
     fn permits_http_tcp_reuse(&self) -> bool {
         if self.cancellation.is_cancelled()
@@ -1309,98 +1713,185 @@ impl OutboundConnector for VlessOutbound {
             .map(|(_, binding)| binding)
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn supports_bound_http_tcp(&self) -> bool {
+        !self.cancellation.is_cancelled()
+            && (self.xhttp.is_some() || self.permits_exclusive_tcp_http())
+    }
+
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     fn prepare_bound_http_tcp(
         self: Arc<Self>,
         session: StreamSession,
         context: EstablishContext,
     ) -> Option<Box<dyn crate::dispatch::HttpTcpPlan>> {
-        if session.inbound != crate::session::InboundKind::Tun || self.cancellation.is_cancelled() {
+        if session.inbound != crate::session::InboundKind::Tun
+            || self.cancellation.is_cancelled()
+            || context.captures_tcp_control()
+        {
             return None;
         }
-
-        let route = (
-            &self.transport,
-            &self.xhttp,
-            self.upload.http_reuse_security,
-            &self.download,
-        );
-        match &self.encryption {
-            Some(client)
-                if !client.permits_http_tcp_reuse()
-                    || !matches!(
-                        route,
-                        (StreamTransport::Tcp, None, HttpReuseSecurity::Plain, None)
-                    ) =>
+        let report_outcome =
+            |context: &EstablishContext, result: Result<BoxStream, DispatchError>| {
+                if !matches!(result, Err(DispatchError::NotAllowed)) {
+                    context.report_group_outcome(result.is_ok());
+                }
+                result
+            };
+        #[cfg(all(windows, feature = "windows-uwp"))]
+        {
+            let cached = self
+                .windows_h2
+                .as_ref()
+                .and_then(|(_, cache)| cache.lock().unwrap().clone());
+            if let Some(carrier) = cached
+                && matches!(carrier.route, WindowsH2Route::Winrt { .. })
+            {
+                if self.encryption.is_some()
+                    || self.vision
+                    || !carrier.matches_route(&self.upload, self.download.as_ref())
+                {
+                    return None;
+                }
+                let key = crate::dispatch::HttpTcpReuseKey::new(())
+                    .with_generation(carrier.clone())
+                    .with_winrt_revocation(&carrier.scope);
+                return Some(Box::new(BoundHttpTcpPlan::new(key, move || async move {
+                    let result = self
+                        .connect_on(
+                            &self.upload,
+                            self.download.as_ref(),
+                            session,
+                            &context,
+                            Some(carrier),
+                        )
+                        .await
+                        .map(|connected| connected.io);
+                    report_outcome(&context, result)
+                })));
+            }
+            if self.windows_h2.is_some()
+                && matches!(self.upload.http_reuse_security, HttpReuseSecurity::Reality)
             {
                 return None;
             }
-            None if self.vision
-                && !matches!(
-                    route,
-                    (
-                        StreamTransport::Tcp,
-                        None,
-                        HttpReuseSecurity::Standard | HttpReuseSecurity::Reality,
-                        None
-                    )
-                ) =>
-            {
-                return None;
-            }
-            _ => {}
         }
-        let exclusive_http_h3 = match route {
-            (StreamTransport::Tcp | StreamTransport::WebSocket { .. }, None, _, None)
-                if self.upload.permits_http_security_reuse(false) =>
+        let exclusive_tcp = self.permits_exclusive_tcp_http();
+        #[cfg(all(windows, feature = "windows-uwp"))]
+        let mut file_identity = None;
+        if !exclusive_tcp {
+            if self.vision
+                || self.encryption.is_some()
+                || !matches!(self.transport, StreamTransport::Tcp)
+                || !matches!(self.upload.http_reuse_security, HttpReuseSecurity::Standard)
+                || !self.xhttp.as_ref()?.permits_bound_h3_http_reuse()
+                || self
+                    .download
+                    .as_ref()
+                    .is_some_and(|leg| !leg.transport.permits_bound_h3_reuse(&leg.xhttp))
             {
-                false
+                return None;
             }
-            (StreamTransport::Http { uris, headers, .. }, None, HttpReuseSecurity::Plain, None)
-                if uris.len() == 1 && headers.values().all(|values| values.len() == 1) =>
-            {
-                false
+            if !self.upload.permits_http_security_reuse(true) {
+                #[cfg(all(windows, feature = "windows-uwp"))]
+                if self.download.is_none()
+                    && self
+                        .xhttp
+                        .as_ref()
+                        .is_some_and(crate::transport::xhttp::XHttpClient::is_packet_up)
+                {
+                    file_identity = Some(self.upload.security.winrt_h3_file_identity()?);
+                } else {
+                    return None;
+                }
+                #[cfg(not(all(windows, feature = "windows-uwp")))]
+                return None;
             }
-            (StreamTransport::Tcp, Some(carrier), _, download)
-                if self.upload.permits_bound_xhttp_reuse(carrier)
-                    && download.as_ref().is_none_or(|download| {
-                        download
-                            .transport
-                            .permits_bound_xhttp_reuse(&download.xhttp)
-                    }) =>
-            {
-                false
-            }
-            (StreamTransport::Tcp, Some(carrier), _, download)
-                if self.upload.permits_bound_h3_reuse(carrier)
-                    && download.as_ref().is_none_or(|download| {
-                        download.transport.permits_bound_h3_reuse(&download.xhttp)
-                    }) =>
-            {
-                true
-            }
-            _ => return None,
-        };
-        let (upload, upload_binding) = self.upload.bind_for_http_reuse(exclusive_http_h3)?;
-        let (download, key) = match &self.download {
-            Some(download) => {
-                let (transport, download_binding) =
-                    download.transport.bind_for_http_reuse(exclusive_http_h3)?;
-                let download = VlessDownloadLeg {
-                    transport,
-                    xhttp: download.xhttp.clone(),
-                };
+        }
+        let (upload, route) = self.upload.bind_for_http_reuse(!exclusive_tcp)?;
+        let (download, download_route, key) = match &self.download {
+            None => (None, None, route.http_reuse_key()),
+            Some(leg) => {
+                let (transport, other) = leg.transport.bind_for_http_reuse(!exclusive_tcp)?;
+                let key = route.download_reuse_key(&other)?;
                 (
-                    Some(download),
-                    crate::dispatch::HttpTcpReuseKey::new((upload_binding, download_binding)),
+                    Some(VlessDownloadLeg {
+                        transport,
+                        xhttp: leg.xhttp.clone(),
+                    }),
+                    Some(other),
+                    key,
                 )
             }
-            None => (None, crate::dispatch::HttpTcpReuseKey::new(upload_binding)),
+        };
+        if exclusive_tcp {
+            return Some(Box::new(BoundHttpTcpPlan::new(key, move || async move {
+                let result = route
+                    .connect_http(async {
+                        if let Some(other) = &download_route {
+                            other.verify_current()?;
+                        }
+                        let connected = self
+                            .connect_on(
+                                &upload,
+                                download.as_ref(),
+                                session,
+                                &context,
+                                #[cfg(windows)]
+                                None,
+                            )
+                            .await?;
+                        if let Some(other) = &download_route {
+                            other.verify_current()?;
+                        }
+                        Ok(connected.io)
+                    })
+                    .await;
+                report_outcome(&context, result)
+            })));
+        }
+        #[cfg(all(windows, feature = "windows-uwp"))]
+        let key = match &file_identity {
+            Some(identity) => key.with_winrt_h3_file_identity(identity.clone()),
+            None => key,
         };
         Some(Box::new(BoundHttpTcpPlan::new(key, move || async move {
-            self.connect_on(&upload, download.as_ref(), session, &context)
-                .await
-                .map(|connected| connected.io)
+            #[cfg(all(windows, feature = "windows-uwp"))]
+            let check_identity = || {
+                file_identity
+                    .as_ref()
+                    .is_none_or(|epoch| epoch.is_current())
+                    .then_some(())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "XHTTP/3 client identity changed",
+                        )
+                    })
+            };
+            let result = async {
+                #[cfg(all(windows, feature = "windows-uwp"))]
+                check_identity()?;
+                let connected = self
+                    .connect_on(
+                        &upload,
+                        download.as_ref(),
+                        session,
+                        &context,
+                        #[cfg(windows)]
+                        None,
+                    )
+                    .await?;
+                upload.prove_http_h3_route(&route)?;
+                if let Some((leg, proof)) = download.as_ref().zip(download_route.as_ref()) {
+                    leg.transport.prove_http_h3_route(proof)?;
+                }
+                #[cfg(all(windows, feature = "windows-uwp"))]
+                check_identity()?;
+                Ok::<_, DispatchError>(connected.io)
+            }
+            .await;
+            report_outcome(&context, result)
         })))
     }
 
@@ -1409,8 +1900,15 @@ impl OutboundConnector for VlessOutbound {
         session: StreamSession,
         context: &EstablishContext,
     ) -> Result<ConnectedStream, DispatchError> {
-        self.connect_on(&self.upload, self.download.as_ref(), session, context)
-            .await
+        self.connect_on(
+            &self.upload,
+            self.download.as_ref(),
+            session,
+            context,
+            #[cfg(windows)]
+            None,
+        )
+        .await
     }
     async fn open_datagram(
         &self,
@@ -1419,9 +1917,9 @@ impl OutboundConnector for VlessOutbound {
     ) -> Result<Box<dyn DatagramTransport>, DispatchError> {
         let prepared = {
             let xhttp = self.xhttp.as_ref();
-            #[cfg(all(target_vendor = "apple", feature = "tun"))]
+            #[cfg(all(any(target_vendor = "apple", windows), feature = "tun"))]
             let xudp_client = self.tun_xudp_xhttp(request.session.inbound);
-            #[cfg(all(target_vendor = "apple", feature = "tun"))]
+            #[cfg(all(any(target_vendor = "apple", windows), feature = "tun"))]
             let xhttp = xudp_client.as_ref().or(xhttp);
             let download = self.download.as_ref();
             #[cfg(target_os = "android")]
@@ -1452,6 +1950,8 @@ impl OutboundConnector for VlessOutbound {
                     sniffed_domain: None,
                 },
                 context,
+                #[cfg(windows)]
+                None,
             )
             .await?
         };
@@ -1463,11 +1963,13 @@ impl OutboundConnector for VlessOutbound {
             // through bounded queues. Per-frame flush would serialize XUDP
             // packets into separate timer-delayed packet-up POSTs. Encryption
             // may add a buffered writer, so retain its conservative contract.
-            Box::new(if self.encryption.is_none() && self.xhttp.is_some() {
-                transport.with_autonomous_writes()
-            } else {
-                transport
-            })
+            Box::new(
+                if self.carrier_writes != crate::outbound::CarrierWrites::Buffered {
+                    transport.with_autonomous_writes()
+                } else {
+                    transport
+                },
+            )
         } else if self.encoding == VlessPacketEncoding::PacketAddr {
             let transport = super::datagram::VlessDatagram::packet_addr(
                 prepared,
@@ -1475,11 +1977,13 @@ impl OutboundConnector for VlessOutbound {
                 context.resolution(),
             )
             .await?;
-            Box::new(if self.encryption.is_none() && self.xhttp.is_some() {
-                transport.with_autonomous_writes()
-            } else {
-                transport
-            })
+            Box::new(
+                if self.carrier_writes != crate::outbound::CarrierWrites::Buffered {
+                    transport.with_autonomous_writes()
+                } else {
+                    transport
+                },
+            )
         } else {
             Box::new(super::datagram::VlessDatagram::new(
                 prepared,
@@ -1491,6 +1995,12 @@ impl OutboundConnector for VlessOutbound {
     }
     fn begin_shutdown(&self) {
         self.cancellation.cancel();
+        #[cfg(windows)]
+        if let Some((_, cache)) = &self.windows_h2
+            && let Some(carrier) = cache.lock().unwrap().as_ref()
+        {
+            carrier.scope.cancel();
+        }
         if let Some(encryption) = &self.encryption {
             encryption.close();
         }

@@ -113,6 +113,9 @@ struct StartPayload {
     policy: WindowsVpnPolicy,
     #[serde(default, deserialize_with = "deserialize_session_backend")]
     session_backend: Option<SessionBackend>,
+    #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
+    #[serde(default, deserialize_with = "crate::invoke::http::present")]
+    hy2_hop_witness: Option<super::hy2_hop_witness::HopWitness>,
 }
 
 fn deserialize_session_backend<'de, D>(
@@ -207,7 +210,7 @@ fn invoke_bytes(request: &[u8]) -> Result<Value, String> {
             get_environment()
         }
         "getVpnStatus" => get_vpn_status(decode_payload(request.payload)?),
-        "startVpn" => start_vpn(decode_payload(request.payload)?),
+        "startVpn" => start_vpn(decode_start_payload(request.payload)?),
         "stopVpn" => stop_vpn(decode_payload(request.payload)?),
         "getStartupTaskStatus" => {
             decode_payload::<EmptyPayload>(request.payload)?;
@@ -243,6 +246,8 @@ fn start_vpn(payload: StartPayload) -> Result<Value, String> {
         network_settings,
         policy,
         session_backend,
+        #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
+        hy2_hop_witness,
     } = payload;
     let config = Config::parse_yaml(config_yaml.as_bytes())
         .map_err(|_| "invalid Vole configuration".to_owned())?;
@@ -253,10 +258,21 @@ fn start_vpn(payload: StartPayload) -> Result<Value, String> {
     policy
         .validate_for(
             config.ipv6,
+            network_settings.ipv4_address(),
             network_settings.dns_ipv4_address(),
             network_settings.dns_ipv6_address(),
         )
         .map_err(str::to_owned)?;
+    #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
+    if let Some(witness) = &hy2_hop_witness {
+        let egress = policy
+            .test_ipv4_egress()
+            .filter(|egress| egress.capture_only_destinations && session_backend.is_none())
+            .ok_or_else(|| "Windows HY2 witness requires an isolated VPN session".to_owned())?;
+        witness
+            .validate_inputs(&config, &egress.destinations)
+            .map_err(|error| error.to_string())?;
+    }
 
     let environment = package_environment()?;
     let agent = VpnManagementAgent::new().map_err(display_error)?;
@@ -307,6 +323,8 @@ fn start_vpn(payload: StartPayload) -> Result<Value, String> {
         config_yaml,
         session_backend,
         http,
+        #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
+        hy2_hop_witness,
     )
     .map_err(display_error)?;
     let profile_configuration =
@@ -612,6 +630,20 @@ fn decode_payload<T: for<'de> Deserialize<'de>>(payload: Value) -> Result<T, Str
     serde_json::from_value(payload).map_err(|_| "invalid Windows host payload".to_owned())
 }
 
+fn decode_start_payload(payload: Value) -> Result<StartPayload, String> {
+    let payload: StartPayload = decode_payload(payload)?;
+    #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
+    if payload.hy2_hop_witness.is_some()
+        && payload
+            .policy
+            .test_ipv4_egress()
+            .is_some_and(|test| test.tun_capture_aliases().is_some())
+    {
+        return Err("Windows HY2 witness cannot use test TUN capture aliases".to_owned());
+    }
+    Ok(payload)
+}
+
 unsafe fn read_request<'a>(request: *const c_char) -> Result<&'a [u8], String> {
     if request.is_null() {
         return Err("Windows host request is null".to_owned());
@@ -687,6 +719,42 @@ mod tests {
             },
             "policy": default_policy()
         })
+    }
+
+    #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
+    #[test]
+    fn start_payload_keeps_hy2_witness_and_capture_aliases_separate() {
+        let mut input = start_payload();
+        input["networkSettings"]["dnsIpv4Address"] = json!("198.19.254.2");
+        input["policy"]["allowLocalNetwork"] = json!(false);
+        input["policy"]["testIpv4Egress"] = json!({
+            "adapterId": "c2afe445-9ed9-423d-8c29-6b2cd49691d2",
+            "destinations": ["10.200.0.10", "10.200.0.11", "10.200.0.12"],
+            "captureOnlyDestinations": true,
+            "tunCaptureAliases": ["198.19.254.4", "198.19.254.5"]
+        });
+        assert!(decode_start_payload(input.clone()).is_ok());
+
+        input["hy2HopWitness"] = json!({
+            "runID": "0123456789abcdef0123456789abcdef",
+            "windowID": "w0123456789abcdef0123456789abcdef",
+            "acceptanceWindowID": "hy2-hop-fixture::mode-a",
+            "profileID": "hy2-hop-fixture",
+            "processingMode": "mode-a"
+        });
+        assert_eq!(
+            decode_start_payload(input.clone()).err().as_deref(),
+            Some("Windows HY2 witness cannot use test TUN capture aliases")
+        );
+
+        assert!(
+            input["policy"]["testIpv4Egress"]
+                .as_object_mut()
+                .unwrap()
+                .remove("tunCaptureAliases")
+                .is_some()
+        );
+        assert!(decode_start_payload(input).is_ok());
     }
 
     #[test]

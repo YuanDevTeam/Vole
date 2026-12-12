@@ -12,13 +12,6 @@ use async_trait::async_trait;
 use shadowsocks::{ServerConfig, config::ServerType, context::Context};
 use std::{io, sync::Arc};
 
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-use crate::{
-    dispatch::{HttpTcpPlan, HttpTcpReuseKey},
-    outbound::connector::BoundHttpTcpPlan,
-    session::InboundKind,
-};
-
 mod datagram;
 mod datagram_codec;
 #[cfg(test)]
@@ -155,29 +148,29 @@ impl OutboundConnector for ShadowsocksOutbound {
             && self.upstream.permits_static_http_reuse(&self.server)
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn supports_bound_http_tcp(&self) -> bool {
+        self.plugin
+            .as_ref()
+            .is_none_or(|owner| owner.permits_bound_http_tcp_reuse())
+    }
+
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     fn prepare_bound_http_tcp(
-        self: Arc<Self>,
+        self: std::sync::Arc<Self>,
         session: StreamSession,
         context: EstablishContext,
-    ) -> Option<Box<dyn HttpTcpPlan>> {
-        if session.inbound != InboundKind::Tun
-            || self
-                .plugin
-                .as_ref()
-                .is_some_and(|owner| !owner.permits_bound_http_tcp_reuse())
-        {
+    ) -> Option<Box<dyn crate::dispatch::HttpTcpPlan>> {
+        if session.inbound != crate::session::InboundKind::Tun || !self.supports_bound_http_tcp() {
             return None;
         }
-        let (upstream, binding) = self.upstream.bind_for_http_reuse(&self.server)?;
-        Some(Box::new(BoundHttpTcpPlan::new(
-            HttpTcpReuseKey::new(binding),
-            move || async move {
-                self.connect_stream_on(&upstream, session, &context)
+        let node = self.clone();
+        self.upstream
+            .prepare_exclusive_http(&self.server, move |upstream| async move {
+                node.connect_stream_on(&upstream, session, &context)
                     .await
-                    .map(|stream| stream.io)
-            },
-        )))
+                    .map(|connected| connected.io)
+            })
     }
 
     async fn connect_stream(

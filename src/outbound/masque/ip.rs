@@ -1,4 +1,4 @@
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+#[cfg(all(feature = "inbound-http", feature = "tun"))]
 use super::BoundIpGeneration;
 use super::{ConnectionFactory, datagram::Registry, packet, resolver};
 use crate::{
@@ -49,7 +49,7 @@ pub(super) struct Engine {
     pub tx: mpsc::Sender<Packet>,
     pub registry: Arc<Registry>,
     ready: watch::Receiver<Ready>,
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     bound_http: Option<Arc<BoundIpGeneration>>,
     control: NetStackControl,
     job: AsyncMutex<Option<JoinHandle<()>>>,
@@ -80,39 +80,50 @@ impl Engine {
         }
         .validate(mtu)
         .map_err(|_| DispatchError::Other("invalid MASQUE IP stack".into()))?;
+        let windows = cfg!(windows);
+        let netstack_config = NetStackConfig {
+            mtu,
+            packet_queue: if windows { 256 } else { 32 },
+            tcp_recv_buffer: if windows {
+                512 * 1024
+            } else if config.network == MasqueNetwork::H2 {
+                96 * 1024
+            } else {
+                128 * 1024
+            },
+            map_tcp_recv_buffer: cfg!(target_vendor = "apple")
+                && config.network == MasqueNetwork::Quic,
+            tcp_send_buffer: if windows {
+                if config.network == MasqueNetwork::H2 {
+                    16 * 1024
+                } else {
+                    32 * 1024
+                }
+            } else if config.network == MasqueNetwork::H2
+                || (cfg!(target_os = "android") && config.network == MasqueNetwork::Quic)
+            {
+                64 * 1024
+            } else {
+                NetStackConfig::default().tcp_send_buffer
+            },
+            tcp_min_rto: (windows && config.network == MasqueNetwork::Quic)
+                .then_some(std::time::Duration::from_millis(15)),
+            tcp_ack_delay: windows.then_some(std::time::Duration::from_millis(2)),
+            ..Default::default()
+        };
         let ClientNetStackParts {
             packet_sink,
             packet_stream,
             tcp_connector,
             control,
             ..
-        } = NetStack::start_client(
-            NetStackConfig {
-                mtu,
-                packet_queue: 32,
-                tcp_recv_buffer: if config.network == MasqueNetwork::H2 {
-                    96 * 1024
-                } else {
-                    128 * 1024
-                },
-                map_tcp_recv_buffer: cfg!(target_vendor = "apple")
-                    && config.network == MasqueNetwork::Quic,
-                // The inner TCP stack divides this budget between the application
-                // and the wire. Give Android CONNECT-IP enough in-flight data
-                // to advance an upload while earlier segments await an ACK.
-                tcp_send_buffer: if config.network == MasqueNetwork::H2
-                    || (cfg!(target_os = "android") && config.network == MasqueNetwork::Quic)
-                {
-                    64 * 1024
-                } else {
-                    NetStackConfig::default().tcp_send_buffer
-                },
-                ..Default::default()
-            },
-            client,
-        )
+        } = if windows {
+            NetStack::start_client_with_fair_egress(netstack_config, client)
+        } else {
+            NetStack::start_client(netstack_config, client)
+        }
         .map_err(|_| DispatchError::Other("MASQUE IP stack initialization failed".into()))?;
-        let (tx, output) = mpsc::channel(32);
+        let (tx, output) = mpsc::channel(if windows { 512 } else { 32 });
         let (ready_sender, ready) = watch::channel(Ready::Pending);
         let registry = Arc::new(Registry::default());
         let engine = Arc::new(Self {
@@ -127,7 +138,7 @@ impl Engine {
             tx,
             registry: registry.clone(),
             ready,
-            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            #[cfg(all(feature = "inbound-http", feature = "tun"))]
             bound_http: factory.bound_ip.clone(),
             control: control.clone(),
             job: AsyncMutex::new(None),
@@ -137,10 +148,23 @@ impl Engine {
         // The worker owns endpoint handles, never its Engine Arc. Publication
         // precedes authentication, so Stop owns setup as well as packet I/O.
         *engine.job.try_lock().unwrap() = Some(observation::spawn(async move {
-            let result = tokio::select! {biased;
-                ()=cancel.cancelled()=>Err(closed()),
-                result=run(config,factory,pool,h2_pool,session,context,client,tcp,packet_sink,packet_stream,output,registry,&ready_sender)=>result,
-            };
+            let result = run(
+                config,
+                factory,
+                pool,
+                h2_pool,
+                session,
+                context,
+                client,
+                tcp,
+                packet_sink,
+                packet_stream,
+                output,
+                registry,
+                &ready_sender,
+                &cancel,
+            )
+            .await;
             let _ = result;
             ready_sender.send_replace(Ready::Failed);
             cancel.cancel();
@@ -167,7 +191,7 @@ impl Engine {
     pub(super) fn initializing(&self) -> bool {
         *self.ready.borrow() == Ready::Pending
     }
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     pub(super) fn ready_bound_http(&self) -> Option<&Arc<BoundIpGeneration>> {
         if self.cancel.is_cancelled() || *self.ready.borrow() != Ready::Open {
             return None;
@@ -320,33 +344,45 @@ async fn run(
     output: mpsc::Receiver<Packet>,
     registry: Arc<Registry>,
     ready: &watch::Sender<Ready>,
+    cancel: &CancellationToken,
 ) -> io::Result<()> {
     enum Tunnel {
+        #[cfg(windows)]
+        H2Split(
+            crate::transport::H2ConnectRead,
+            crate::transport::H2ConnectWrite,
+        ),
+        #[cfg(not(windows))]
         H2(crate::dispatch::BoxStream),
         H3(h3_connect::IpConnect),
     }
-    let tunnel = tokio::time::timeout_at(context.deadline(), async {
+    let setup_fut = tokio::time::timeout_at(context.deadline(), async {
         let setup = context.clone();
         if config.network == MasqueNetwork::H2 {
             let request = h2_request(&config.uri)?;
-            let io = h2_pool
-                .open_connect_admitted(request, context.deadline(), move || async move {
-                    factory.connect_h2(session, &setup).await
-                })
-                .await?;
-            return Ok(Tunnel::H2(io));
+            #[cfg(windows)]
+            {
+                let (read, write) = h2_pool
+                    .open_connect_admitted_split(request, context.deadline(), move || async move {
+                        factory.connect_h2(session, &setup).await
+                    })
+                    .await?;
+                return Ok(Tunnel::H2Split(read, write));
+            }
+            #[cfg(not(windows))]
+            {
+                let io = h2_pool
+                    .open_connect_admitted(request, context.deadline(), move || async move {
+                        factory.connect_h2(session, &setup).await
+                    })
+                    .await?;
+                return Ok(Tunnel::H2(io));
+            }
         }
         let request = request(&config.uri)?;
         let mut tunnel = pool
             .open_ip_connect(request, context.deadline(), move || async move {
-                #[cfg(target_vendor = "apple")]
-                {
-                    factory.connect_ip(session, &setup).await
-                }
-                #[cfg(not(target_vendor = "apple"))]
-                {
-                    factory.connect(session, &setup).await
-                }
+                factory.connect_ip(session, &setup).await
             })
             .await?;
         tunnel.capsules.write_all(&routes()?).await?;
@@ -356,11 +392,25 @@ async fn run(
                 .datagrams
                 .wait_packet_budget(1280, context.deadline())
                 .await?;
+        } else if let Ok(configured) = usize::try_from(config.mtu) {
+            let pmtu_deadline =
+                (Instant::now() + std::time::Duration::from_millis(200)).min(context.deadline());
+            match tunnel
+                .datagrams
+                .wait_packet_budget(configured, pmtu_deadline)
+                .await
+            {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok::<_, io::Error>(Tunnel::H3(tunnel))
-    })
-    .await
-    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    });
+    let tunnel = tokio::select! {biased;
+        () = cancel.cancelled() => return Err(closed()),
+        result = setup_fut => result.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??,
+    };
     if Instant::now() >= context.deadline() {
         return Err(io::ErrorKind::TimedOut.into());
     }
@@ -371,32 +421,133 @@ async fn run(
         // The independent full-IP receive allocation bound stays unchanged.
         // Ready cannot expose a connector until its first SYN will use the
         // actual budget rather than continually requiring software splitting.
-        tcp.set_initial_mtu(
-            configured.min(tunnel.datagrams.packet_budget()),
-            context.deadline(),
-        )
-        .await?;
+        tokio::select! {biased;
+            () = cancel.cancelled() => return Err(closed()),
+            result = tcp.set_initial_mtu(
+                configured.min(tunnel.datagrams.packet_budget()),
+                context.deadline(),
+            ) => result?,
+        }
     }
     ready.send_replace(Ready::Open);
     match tunnel {
+        #[cfg(windows)]
+        Tunnel::H2Split(read, write) => {
+            run_full_duplex(
+                cancel,
+                move || pump_h2_output_pipelined(packets, output, write),
+                pump_capsules(read, &sink, &registry, &client, true),
+            )
+            .await?;
+        }
+        #[cfg(not(windows))]
         Tunnel::H2(io) => {
             let (read, write) = tokio::io::split(io);
-            tokio::try_join!(
-                pump_h2_output(packets, output, write),
-                pump_capsules(read, &sink, &registry, &client, true)
-            )?;
+            tokio::select! {biased;
+                () = cancel.cancelled() => return Err(closed()),
+                result = async {
+                    tokio::try_join!(
+                        pump_h2_output(packets, output, write),
+                        pump_capsules(read, &sink, &registry, &client, true)
+                    )
+                } => { result?; }
+            }
         }
         Tunnel::H3(tunnel) => {
-            tokio::try_join!(
-                pump_output(packets, output, &tunnel.datagrams, &sink),
-                pump_input(&tunnel.datagrams, &sink, &registry, &client),
-                pump_capsules(tunnel.capsules, &sink, &registry, &client, false),
-            )?;
+            #[cfg(windows)]
+            {
+                let datagrams = Arc::new(tunnel.datagrams);
+                let tx_datagrams = Arc::clone(&datagrams);
+                let tx_sink = sink.clone();
+                run_full_duplex(
+                    cancel,
+                    move || async move {
+                        pump_output(packets, output, tx_datagrams.as_ref(), &tx_sink).await
+                    },
+                    async {
+                        tokio::try_join!(
+                            pump_input(datagrams.as_ref(), &sink, &registry, &client),
+                            pump_capsules(tunnel.capsules, &sink, &registry, &client, false),
+                        )
+                        .map(|((), ())| ())
+                    },
+                )
+                .await?;
+            }
+            #[cfg(not(windows))]
+            {
+                tokio::select! {biased;
+                    () = cancel.cancelled() => return Err(closed()),
+                    result = async {
+                        tokio::try_join!(
+                            pump_output(packets, output, &tunnel.datagrams, &sink),
+                            pump_input(&tunnel.datagrams, &sink, &registry, &client),
+                            pump_capsules(tunnel.capsules, &sink, &registry, &client, false),
+                        )
+                    } => { result?; }
+                }
+            }
         }
     }
     Err(closed())
 }
-async fn next_h2_output(
+
+#[cfg(windows)]
+async fn run_full_duplex<Tx, TxFut, RxFut>(
+    cancel: &CancellationToken,
+    tx: Tx,
+    rx: RxFut,
+) -> io::Result<()>
+where
+    Tx: FnOnce() -> TxFut + Send + 'static,
+    TxFut: std::future::Future<Output = io::Result<()>> + Send + 'static,
+    RxFut: std::future::Future<Output = io::Result<()>>,
+{
+    let io_cancel = cancel.child_token();
+    let tx_cancel = io_cancel.clone();
+    let mut tx_task = observation::spawn(async move {
+        tokio::select! {biased;
+            () = tx_cancel.cancelled() => Err(closed()),
+            result = tx() => result,
+        }
+    });
+    let mut tx_done = false;
+    let result = tokio::select! {biased;
+        () = io_cancel.cancelled() => Err(closed()),
+        rx = rx => rx,
+        tx = &mut tx_task => {
+            tx_done = true;
+            match tx {
+                Ok(result) => result,
+                Err(_) => Err(closed()),
+            }
+        },
+    };
+    io_cancel.cancel();
+    if !tx_done {
+        let _ = tx_task.await;
+    }
+    result
+}
+async fn next_ip_output(
+    packets: &mut PacketStream,
+    udp: &mut mpsc::Receiver<Packet>,
+) -> Option<Packet> {
+    if cfg!(windows) {
+        tokio::select! {
+            biased;
+            packet = udp.recv() => packet,
+            packet = packets.recv() => packet,
+        }
+    } else {
+        tokio::select! {
+            packet = packets.recv() => packet,
+            packet = udp.recv() => packet,
+        }
+    }
+}
+
+async fn next_h2_fair_output(
     packets: &mut PacketStream,
     udp: &mut mpsc::Receiver<Packet>,
 ) -> Option<Packet> {
@@ -406,17 +557,42 @@ async fn next_h2_output(
     }
 }
 
+#[cfg(windows)]
+async fn pump_h2_output_pipelined<W: tokio::io::AsyncWrite + Unpin>(
+    packets: PacketStream,
+    udp: mpsc::Receiver<Packet>,
+    writer: W,
+) -> io::Result<()> {
+    // Coalesced H2 writers submit DATA directly into h2's send buffer,
+    // where the connection driver flushes continuously to TLS+TCP.
+    pump_h2_output_with::<64, { 64 * 1024 }, false, true, _>(packets, udp, writer).await
+}
+
+#[cfg(any(test, not(windows)))]
 async fn pump_h2_output<W: tokio::io::AsyncWrite + Unpin>(
+    packets: PacketStream,
+    udp: mpsc::Receiver<Packet>,
+    writer: W,
+) -> io::Result<()> {
+    pump_h2_output_with::<16, { crate::transport::STREAM_CHUNK_BYTES }, true, false, _>(
+        packets, udp, writer,
+    )
+    .await
+}
+
+async fn pump_h2_output_with<
+    const PACKETS: usize,
+    const BYTES: usize,
+    const FLUSH_EACH: bool,
+    const FAIR: bool,
+    W: tokio::io::AsyncWrite + Unpin,
+>(
     mut packets: PacketStream,
     mut udp: mpsc::Receiver<Packet>,
     mut writer: W,
 ) -> io::Result<()> {
     use futures_util::FutureExt;
 
-    const PACKETS: usize = 16;
-    const BYTES: usize = crate::transport::STREAM_CHUNK_BYTES;
-    // One aggregate backing and at most one encoded spill per H2 IP tunnel.
-    // The Plain writer and its supplied-IO flush confirmation stay unchanged.
     let mut batch = Vec::with_capacity(BYTES);
     let mut spill: Option<Bytes> = None;
     loop {
@@ -425,28 +601,37 @@ async fn pump_h2_output<W: tokio::io::AsyncWrite + Unpin>(
         let mut terminal = None;
         if let Some(capsule) = spill.take() {
             if capsule.len() > BYTES {
-                // Legal large capsules retain the original independent path.
                 writer.write_all(&capsule).await?;
-                writer.flush().await?;
+                if FLUSH_EACH {
+                    writer.flush().await?;
+                }
                 continue;
             }
             batch.extend_from_slice(&capsule);
             taken = 1;
         }
         while taken < PACKETS {
-            let next = if taken == 0 {
-                Some(next_h2_output(&mut packets, &mut udp).await)
+            let next = if FAIR {
+                let fut = next_h2_fair_output(&mut packets, &mut udp);
+                if taken == 0 {
+                    Some(fut.await)
+                } else {
+                    fut.now_or_never()
+                }
             } else {
-                // A single poll can be Pending due to readiness or coop budget.
-                // Never wait for another packet just to fill this batch.
-                next_h2_output(&mut packets, &mut udp).now_or_never()
+                let fut = next_ip_output(&mut packets, &mut udp);
+                if taken == 0 {
+                    Some(fut.await)
+                } else {
+                    fut.now_or_never()
+                }
             };
             let Some(next) = next else { break };
             let Some(packet) = next else {
                 terminal = Some(closed());
                 break;
             };
-            taken += 1; // Invalid packets also consume this batch's bounded scan.
+            taken += 1;
             let Some(bytes) = packet::outgoing(packet.into_bytes()) else {
                 continue;
             };
@@ -459,7 +644,6 @@ async fn pump_h2_output<W: tokio::io::AsyncWrite + Unpin>(
             ) {
                 Ok(true) => {}
                 Ok(false) => {
-                    // Outgoing/TTL adjustment has already happened exactly once.
                     spill = Some(codec::encode_capsule(
                         codec::DATAGRAM,
                         &bytes,
@@ -475,7 +659,9 @@ async fn pump_h2_output<W: tokio::io::AsyncWrite + Unpin>(
         }
         if !batch.is_empty() {
             writer.write_all(&batch).await?;
-            writer.flush().await?;
+            if FLUSH_EACH || terminal.is_some() {
+                writer.flush().await?;
+            }
         }
         if let Some(error) = terminal {
             return Err(error);
@@ -490,6 +676,22 @@ trait IpPacketSender: Sync {
         &'a self,
         packet: &'a [u8],
     ) -> impl std::future::Future<Output = Result<(), h3_connect::IpDatagramSendError>> + Send + 'a;
+    fn send_packets<'a>(
+        &'a self,
+        packets: &'a [Bytes],
+        _frames: &'a mut Vec<Bytes>,
+    ) -> impl std::future::Future<Output = Result<(), (usize, h3_connect::IpDatagramSendError)>>
+    + Send
+    + 'a {
+        async move {
+            for (index, packet) in packets.iter().enumerate() {
+                self.send_packet(packet)
+                    .await
+                    .map_err(|error| (index, error))?;
+            }
+            Ok(())
+        }
+    }
 }
 impl IpPacketSender for h3_connect::IpDatagrams {
     fn packet_budget(&self) -> usize {
@@ -502,6 +704,15 @@ impl IpPacketSender for h3_connect::IpDatagrams {
     {
         self.send(packet)
     }
+    fn send_packets<'a>(
+        &'a self,
+        packets: &'a [Bytes],
+        frames: &'a mut Vec<Bytes>,
+    ) -> impl std::future::Future<Output = Result<(), (usize, h3_connect::IpDatagramSendError)>>
+    + Send
+    + 'a {
+        self.send_batch(packets, frames)
+    }
 }
 async fn pump_output<D: IpPacketSender>(
     mut packets: PacketStream,
@@ -509,34 +720,65 @@ async fn pump_output<D: IpPacketSender>(
     datagrams: &D,
     sink: &PacketSink,
 ) -> io::Result<()> {
+    use futures_util::FutureExt;
+
+    const BATCH: usize = if cfg!(windows) { 16 } else { 1 };
+    if cfg!(windows) {
+        packets.defer_receive_notifications();
+    }
+    let mut batch = Vec::with_capacity(BATCH);
+    let mut frames = Vec::with_capacity(BATCH);
     loop {
-        let packet = tokio::select! {
-            packet=packets.recv()=>packet.ok_or_else(closed)?,
-            packet=udp.recv()=>packet.ok_or_else(closed)?,
-        };
-        let bytes = packet.into_bytes();
+        batch.clear();
+        let mut taken = 0;
+        let mut terminal = None;
         let maximum = datagrams.packet_budget();
-        if bytes.len() > maximum {
-            if let Some(feedback) = vole_netstack::build_packet_too_big(&bytes, maximum) {
-                sink.send(feedback).await.map_err(|_| closed())?;
+        while taken < BATCH {
+            let next = if taken == 0 {
+                Some(next_ip_output(&mut packets, &mut udp).await)
+            } else {
+                // Never wait for another packet just to fill a batch.
+                next_ip_output(&mut packets, &mut udp).now_or_never()
+            };
+            let Some(next) = next else { break };
+            let Some(packet) = next else {
+                terminal = Some(closed());
+                break;
+            };
+            taken += 1;
+            let bytes = packet.into_bytes();
+            if bytes.len() > maximum {
+                if let Some(feedback) = vole_netstack::build_packet_too_big(&bytes, maximum) {
+                    sink.send(feedback).await.map_err(|_| closed())?;
+                }
+                continue;
             }
-            continue;
+            if let Some(bytes) = packet::outgoing(bytes) {
+                batch.push(bytes);
+            }
         }
-        if let Some(bytes) = packet::outgoing(bytes) {
-            match datagrams.send_packet(&bytes).await {
-                Ok(()) => {}
-                Err(h3_connect::IpDatagramSendError::TooLarge { packet_budget }) => {
+        packets.flush_receive_notification();
+        let mut offset = 0;
+        while offset < batch.len() {
+            match datagrams.send_packets(&batch[offset..], &mut frames).await {
+                Ok(()) => break,
+                Err((index, h3_connect::IpDatagramSendError::TooLarge { packet_budget })) => {
                     // A post-ready path change affects this packet. Do not
                     // turn IPv6 rediscovery timeout into failure of every
                     // stream (including independent IPv4 siblings).
+                    let failed = offset + index;
                     if let Some(feedback) =
-                        vole_netstack::build_packet_too_big(&bytes, packet_budget)
+                        vole_netstack::build_packet_too_big(&batch[failed], packet_budget)
                     {
                         sink.send(feedback).await.map_err(|_| closed())?;
                     }
+                    offset = failed + 1;
                 }
-                Err(h3_connect::IpDatagramSendError::Closed) => return Err(closed()),
+                Err((_, h3_connect::IpDatagramSendError::Closed)) => return Err(closed()),
             }
+        }
+        if let Some(error) = terminal {
+            return Err(error);
         }
     }
 }
@@ -564,14 +806,31 @@ async fn pump_input(
 ) -> io::Result<()> {
     // Take only frames already available on this CONNECT-IP flow. Release the
     // connection lock before any delivery to a possibly backpressured sink.
-    let mut frames = [const { Bytes::new() }; 8];
+    let batch = if cfg!(windows) { 64 } else { 8 };
+    let mut frames = vec![Bytes::new(); batch];
+    let mut tcp_packets = Vec::with_capacity(if cfg!(windows) { batch } else { 0 });
     loop {
         let count = datagrams.receive(&mut frames).await?;
         for frame in &mut frames[..count] {
             if datagrams.is_cancelled() {
                 return Err(closed());
             }
-            deliver(std::mem::take(frame), sink, registry, client).await?;
+            let bytes = std::mem::take(frame);
+            if cfg!(windows) {
+                if !packet::incoming(&bytes, client) {
+                    continue;
+                }
+                if let Some(udp) = vole_netstack::parse_udp_packet_view(&bytes) {
+                    registry.deliver(udp.source, udp.destination, udp.payload);
+                } else {
+                    tcp_packets.push(Packet::new(bytes));
+                }
+            } else {
+                deliver(bytes, sink, registry, client).await?;
+            }
+        }
+        for packet in tcp_packets.drain(..) {
+            sink.send(packet).await.map_err(|_| closed())?;
         }
     }
 }
@@ -583,6 +842,31 @@ async fn pump_capsules<R: tokio::io::AsyncRead + Unpin>(
     h2: bool,
 ) -> io::Result<()> {
     let mut decoder = codec::CapsuleDecoder::new(MAX_RECEIVE_PACKET_SIZE);
+    #[cfg(windows)]
+    if h2 {
+        const CHUNK_SIZE: usize = 64 * 1024;
+        let mut buf = bytes::BytesMut::with_capacity(CHUNK_SIZE);
+        loop {
+            buf.clear();
+            if buf.capacity() < CHUNK_SIZE {
+                buf.reserve(CHUNK_SIZE);
+            }
+            let len = stream.read_buf(&mut buf).await?;
+            if len == 0 {
+                decoder.finish()?;
+                return Err(closed());
+            }
+            let chunk = buf.split().freeze();
+            let mut offset = 0;
+            while offset < chunk.len() {
+                if let Some(capsule) = decoder.feed_bytes(&chunk, &mut offset)?
+                    && capsule.kind == codec::DATAGRAM
+                {
+                    deliver(capsule.value, sink, registry, client).await?;
+                }
+            }
+        }
+    }
     let mut chunk = [0u8; crate::transport::STREAM_CHUNK_BYTES];
     loop {
         let len = stream.read(&mut chunk).await?;
@@ -696,7 +980,7 @@ pub(super) mod tests {
         });
         let engine = Engine {
             config: test_config(),
-            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            #[cfg(all(feature = "inbound-http", feature = "tun"))]
             bound_http: None,
             security: SecurityContext::default(),
             resolution: ResolutionContext::default(),
@@ -775,11 +1059,7 @@ pub(super) mod tests {
                 let (_, ready) = watch::channel(Ready::Open);
                 let engine = Arc::new(Engine {
                     config: test_config(),
-                    #[cfg(all(
-                        target_vendor = "apple",
-                        feature = "inbound-http",
-                        feature = "tun"
-                    ))]
+                    #[cfg(all(feature = "inbound-http", feature = "tun"))]
                     bound_http: None,
                     security: SecurityContext::default(),
                     resolution: ResolutionContext::default(),

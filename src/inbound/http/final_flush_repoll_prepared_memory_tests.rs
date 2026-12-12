@@ -51,7 +51,7 @@ impl AsyncWrite for LimitLast {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let data = if self.block && self.io.head_flushed && !data.is_empty() {
+        let data = if self.block && self.io.head_written && !data.is_empty() {
             let remaining = self
                 .bytes
                 .saturating_sub(1)
@@ -134,6 +134,7 @@ async fn shared(native: Native, case: Case) -> (bool, bool, usize) {
     );
     let rejected = matches!(&transaction, Err(body::Bypass::Budget));
     let (mut source, source_reader) = tokio::io::duplex(128 * 1024);
+    const NEXT_REQUEST: &[u8] = b"GET /next HTTP/1.1\r\nHost: origin.test\r\n\r\n";
     let (release, source_released) = oneshot::channel();
     let supplied = if case == Case::MissingSource {
         BODY_BYTES - 1
@@ -143,6 +144,9 @@ async fn shared(native: Native, case: Case) -> (bool, bool, usize) {
     let source_owner = tokio::spawn(tokio::task::unconstrained(async move {
         let result = source.write_all(&vec![b'a'; supplied]).await;
         let _ = source_released.await;
+        if matches!(case, Case::Pending | Case::ReadyAtCheckout | Case::ErrorAtCheckout) && result.is_ok() {
+            source.write_all(NEXT_REQUEST).await?;
+        }
         result
     }));
     let control = Arc::new(Control::default());
@@ -226,13 +230,19 @@ async fn shared(native: Native, case: Case) -> (bool, bool, usize) {
             peer_control.source_read_polls.load(Ordering::Acquire),
             peer_control.body_write_polls.load(Ordering::Acquire),
         );
-        peer_control
-            .mode
-            .store(if case == Case::Ready { 1 } else { 0 }, Ordering::Release);
+        let mode = match case {
+            Case::Ready => 1,
+            Case::Error => 2,
+            _ => 0,
+        };
+        peer_control.mode.store(mode, Ordering::Release);
         peer_control.wake.wake();
-        peer.get_mut()
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\nack")
-            .await?;
+        let reply: &[u8] = match case {
+            Case::ClosingReply => b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nack",
+            Case::RejectedReply => b"HTTP/1.1 403 Forbidden\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\nack",
+            _ => b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\nack",
+        };
+        peer.get_mut().write_all(reply).await?;
         let mut trailing = Vec::new();
         peer.read_to_end(&mut trailing).await?;
         Ok::<_, io::Error>((head, body, trailing, polls))
@@ -252,7 +262,7 @@ async fn shared(native: Native, case: Case) -> (bool, bool, usize) {
         io: TailIo {
             io: upstream_io,
             control: control.clone(),
-            head_flushed: false,
+            head_written: false,
             block_last: false,
             first_tail: Some(first_tail),
         },
@@ -283,10 +293,31 @@ async fn shared(native: Native, case: Case) -> (bool, bool, usize) {
     let source_after_forward = source_bytes.load(Ordering::Acquire);
     let written = control.body_written.load(Ordering::Acquire);
     let tail_polls = control.tail_polls.load(Ordering::Acquire);
+    // A following request is ready to use this same private origin. Drive the
+    // previous upload acknowledgement only after its reply has been delivered.
+    match case {
+        Case::ReadyAtCheckout => control.mode.store(1, Ordering::Release),
+        Case::ErrorAtCheckout => control.mode.store(2, Ordering::Release),
+        _ => {}
+    }
+    let reusable = if let Ok(Ok(ForwardOutcome { origin_upload: Some(upload), .. })) = &outcome {
+        upstream.idle_healthy(*upload).await
+    } else {
+        false
+    };
+    if reusable && case == Case::ReadyAtCheckout {
+        upstream.write.write_all(NEXT_REQUEST).await.unwrap();
+        upstream.write.flush().await.unwrap();
+    }
     drop(upstream);
     drop(message);
-    drop(input);
     let _ = release.send(());
+    if matches!(case, Case::Pending | Case::ReadyAtCheckout | Case::ErrorAtCheckout) {
+        let mut next = vec![0; NEXT_REQUEST.len()];
+        input.read_exact(&mut next).await.unwrap();
+        assert_eq!(next, NEXT_REQUEST);
+    }
+    drop(input);
     let source_result = source_owner.await;
     let peer_result = peer_owner.await;
     let retained_charge = budget.used();
@@ -296,6 +327,11 @@ async fn shared(native: Native, case: Case) -> (bool, bool, usize) {
     // All IO/task/body owners have been released before any behavior assertion.
     source_result.unwrap().unwrap();
     let (head, body, trailing, before) = peer_result.unwrap().unwrap();
+    assert_eq!(
+        control.head_only_flushes.load(Ordering::Acquire),
+        usize::from(native == Native::Rejected),
+        "only a request still waiting on source bytes needs a headers-only flush"
+    );
     assert_eq!(
         elapsed,
         Duration::ZERO,
@@ -318,8 +354,13 @@ async fn shared(native: Native, case: Case) -> (bool, bool, usize) {
         vec![Some(output_bytes)],
         "real output header/framing disagree"
     );
-    assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n") && response.ends_with(b"\r\n\r\nack"));
-    assert!(trailing.is_empty());
+    let status: &[u8] = if case == Case::RejectedReply { b"HTTP/1.1 403 " } else { b"HTTP/1.1 200 " };
+    assert!(response.starts_with(status) && response.ends_with(b"\r\n\r\nack"));
+    if case == Case::ReadyAtCheckout && reusable {
+        assert_eq!(trailing, NEXT_REQUEST);
+    } else {
+        assert!(trailing.is_empty());
+    }
     assert_eq!(written, body.len());
     assert_eq!(refunded, 0, "real paid allocation outlived its last owner");
     assert!(
@@ -348,9 +389,13 @@ async fn shared(native: Native, case: Case) -> (bool, bool, usize) {
         );
     }
     let outcome = outcome.expect("forward fixture fail-safe expired").unwrap();
+    assert_eq!(
+        response.windows(b"Connection: keep-alive".len()).any(|v| v == b"Connection: keep-alive"),
+        outcome.downstream_keep_alive
+    );
     (
         outcome.downstream_keep_alive,
-        outcome.upstream_reusable,
+        reusable,
         tail_polls,
     )
 }
@@ -364,6 +409,32 @@ async fn shared_native_64k_real_message_repolls_and_refunds_the_last_owner() {
         "real precollected Message lost already-ready upload completion"
     );
 }
+#[tokio::test(start_paused = true)]
+async fn buffered_upload_keeps_the_client_while_its_origin_flush_is_pending() {
+    for native in [Native::Replace, Native::Shorten] {
+        let (downstream, upstream, polls) = shared(native, Case::Pending).await;
+        assert!(polls >= 1);
+        assert!(downstream, "a consumed client request with a framed final reply can persist");
+        assert!(!upstream, "the origin still has an unconfirmed write");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_acknowledgement_qualifies_only_the_same_healthy_origin() {
+    let (client, origin, _) = shared(Native::Shorten, Case::ReadyAtCheckout).await;
+    assert!(client && origin, "confirmed prior upload must permit the next request on this origin");
+    let (client, origin, _) = shared(Native::Replace, Case::ErrorAtCheckout).await;
+    assert!(client && !origin, "a late write error must retire the origin before sending");
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_flush_or_ineligible_origin_reply_retires_both_connections() {
+    for case in [Case::Error, Case::ClosingReply, Case::RejectedReply] {
+        let (downstream, upstream, polls) = shared(Native::Replace, case).await;
+        assert!(polls >= 1 && !downstream && !upstream, "{case:?}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn shorter_output_keeps_the_complete_original_source_identity() {
     let (downstream, upstream, polls) = shared(Native::Shorten, Case::Ready).await;

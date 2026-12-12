@@ -85,28 +85,33 @@ impl OutboundConnector for MieruOutbound {
         self.client.permits_http_tcp_reuse()
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn supports_bound_http_tcp(&self) -> bool {
+        self.client.supports_bound_http()
+    }
+
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     fn prepare_bound_http_tcp(
         self: std::sync::Arc<Self>,
         session: StreamSession,
         context: EstablishContext,
     ) -> Option<Box<dyn crate::dispatch::HttpTcpPlan>> {
-        use crate::{dispatch::HttpTcpReuseKey, outbound::connector::BoundHttpTcpPlan};
+        use crate::outbound::connector::BoundHttpTcpPlan;
 
-        let path = self.client.prepare_bound_http(&session)?;
-        let binding = path.binding()?;
-        let key = HttpTcpReuseKey::new(*binding.as_ref()).with_generation(binding.clone());
+        let (path, route, key) = self.client.prepare_bound_http(&session)?;
         Some(Box::new(BoundHttpTcpPlan::new(key, move || async move {
             let target = session.destination.clone();
             let business = tcp::Business::TcpConnect;
-            context
-                .run_io("Mieru bound HTTP business connection", async {
-                    let raw = self
-                        .client
-                        .open_on(session, business, None, &context, path)
-                        .await?;
-                    self.start_business(raw, &target, business, &context).await
-                })
+            route
+                .connect_http(
+                    context.run_io("Mieru bound HTTP business connection", async {
+                        let raw = self
+                            .client
+                            .open_on(session, business, None, &context, path)
+                            .await?;
+                        self.start_business(raw, &target, business, &context).await
+                    }),
+                )
                 .await
         })))
     }

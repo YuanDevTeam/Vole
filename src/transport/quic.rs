@@ -31,7 +31,7 @@ use crate::{
     session::{Datagram, Destination},
 };
 use bytes::Bytes;
-use futures_util::task::AtomicWaker;
+use futures_util::{FutureExt, task::AtomicWaker};
 use quinn::{AsyncUdpSocket, UdpPoller};
 use tokio::{sync::Notify, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -39,7 +39,7 @@ use tokio_util::sync::CancellationToken;
 pub const QUEUE_LIMIT: usize = 32;
 pub const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
-#[cfg(all(test, target_vendor = "apple"))]
+#[cfg(all(test, any(target_vendor = "apple", windows)))]
 #[path = "quic/send_batch_memory_tests.rs"]
 mod send_batch_memory_tests;
 
@@ -58,20 +58,40 @@ pub struct Stats {
 struct State {
     incoming: VecDeque<Bytes>,
     outgoing: VecDeque<Bytes>,
+    // A rejected Quinn transmit must be able to reserve all its packet slots on retry.
+    writable_slots: usize,
     closed: bool,
     error: Option<io::ErrorKind>,
     stats: Stats,
 }
 
-#[derive(Default)]
 struct Shared {
     state: Mutex<State>,
     changed: Notify,
     reader: AtomicWaker,
     writer: AtomicWaker,
+    incoming_limit: usize,
+    outgoing_limit: usize,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self::with_queue_limits(QUEUE_LIMIT, QUEUE_LIMIT)
+    }
 }
 
 impl Shared {
+    fn with_queue_limits(incoming_limit: usize, outgoing_limit: usize) -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            changed: Notify::new(),
+            reader: AtomicWaker::new(),
+            writer: AtomicWaker::new(),
+            incoming_limit: incoming_limit.max(1),
+            outgoing_limit: outgoing_limit.max(1),
+        }
+    }
+
     fn finish(&self, error: Option<io::ErrorKind>) {
         let mut state = self.state.lock().unwrap();
         state.closed = true;
@@ -89,6 +109,8 @@ impl Shared {
 pub struct DatagramSocket {
     peer: SocketAddr,
     budget: DatagramBudget,
+    #[cfg(windows)]
+    windows_transmit_segments: usize,
     shared: Arc<Shared>,
     #[cfg(all(
         target_os = "linux",
@@ -108,20 +130,7 @@ impl std::fmt::Debug for DatagramSocket {
 impl DatagramSocket {
     #[cfg(any(feature = "outbound-tuic", feature = "quinn-h3-transport"))]
     pub(crate) fn configure_transport(&self, limits: &mut quinn::TransportConfig) {
-        #[cfg(all(
-            target_os = "linux",
-            any(feature = "outbound-tuic", feature = "quinn-h3-transport")
-        ))]
-        let enabled = self
-            .physical
-            .as_ref()
-            .is_some_and(|socket| socket.transmit_segments() > 1);
-        #[cfg(not(all(
-            target_os = "linux",
-            any(feature = "outbound-tuic", feature = "quinn-h3-transport")
-        )))]
-        let enabled = false;
-        limits.enable_segmentation_offload(enabled);
+        limits.enable_segmentation_offload(self.max_transmit_segments() > 1);
     }
 
     /// The endpoint must configure its QUIC MTU no larger than this budget.
@@ -141,7 +150,7 @@ impl DatagramSocket {
         if state.closed {
             return Poll::Ready(Err(state.error.unwrap_or(io::ErrorKind::BrokenPipe).into()));
         }
-        let was_full = state.incoming.len() == QUEUE_LIMIT;
+        let was_full = state.incoming.len() == self.shared.incoming_limit;
         let Some(payload) = state.incoming.pop_front() else {
             self.shared.reader.register(cx.waker());
             return Poll::Pending;
@@ -151,6 +160,53 @@ impl DatagramSocket {
             self.shared.changed.notify_one();
         }
         Poll::Ready(Ok(payload))
+    }
+
+    /// Enqueues a bounded prefix of ready QUIC packets under one lock so the
+    /// datagram driver wakes to a full ready batch rather than one packet.
+    #[cfg(feature = "quiche-h3-transport")]
+    pub(crate) fn try_send_owned_batch(&self, packets: &mut VecDeque<Bytes>) -> io::Result<usize> {
+        let mut state = self.shared.state.lock().unwrap();
+        if state.closed {
+            return Err(state.error.unwrap_or(io::ErrorKind::BrokenPipe).into());
+        }
+        let available = self
+            .shared
+            .outgoing_limit
+            .saturating_sub(state.outgoing.len());
+        if available == 0 {
+            state.writable_slots = state.writable_slots.max(1);
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let was_empty = state.outgoing.is_empty();
+        let mut accepted = 0;
+        while accepted < available {
+            let Some(payload) = packets.front() else {
+                break;
+            };
+            if payload.len() > usize::from(self.budget.transmit()) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let payload = packets.pop_front().unwrap();
+            state.outgoing.push_back(payload);
+            accepted += 1;
+        }
+        if !packets.is_empty() {
+            state.writable_slots = state.writable_slots.max(1);
+        }
+        if accepted != 0 {
+            state.stats.peak_outgoing = state.stats.peak_outgoing.max(state.outgoing.len());
+            crate::resources::observation::observe_queue(
+                crate::resources::observation::QueueKind::QuicOutgoing,
+                state.outgoing.len(),
+                self.shared.outgoing_limit,
+            );
+        }
+        drop(state);
+        if was_empty && accepted != 0 {
+            self.shared.changed.notify_one();
+        }
+        Ok(accepted)
     }
 
     /// Waits for previously enqueued packets to pass the controlled transport.
@@ -324,12 +380,112 @@ pub fn attach_mapped(
     attach_mapped_on_network(transport, logical_peer, physical_peer, budget, None)
 }
 
+struct AttachOptions {
+    incoming_limit: usize,
+    outgoing_limit: usize,
+    #[cfg(any(target_vendor = "apple", windows))]
+    send_batch_limit: usize,
+    network_revoked: Option<tokio_util::sync::WaitForCancellationFutureOwned>,
+}
+
+impl Default for AttachOptions {
+    fn default() -> Self {
+        Self {
+            incoming_limit: QUEUE_LIMIT,
+            outgoing_limit: QUEUE_LIMIT,
+            #[cfg(target_vendor = "apple")]
+            send_batch_limit: crate::dispatch::DATAGRAM_SEND_BATCH_LIMIT,
+            #[cfg(windows)]
+            send_batch_limit: 0,
+            network_revoked: None,
+        }
+    }
+}
+
 pub(crate) fn attach_mapped_on_network(
-    mut transport: Box<dyn DatagramTransport>,
+    transport: Box<dyn DatagramTransport>,
     logical_peer: SocketAddr,
     physical_peer: SocketAddr,
     budget: DatagramBudget,
     network_revoked: Option<tokio_util::sync::WaitForCancellationFutureOwned>,
+) -> io::Result<(Arc<DatagramSocket>, DatagramDriver)> {
+    attach_mapped_inner(
+        transport,
+        logical_peer,
+        physical_peer,
+        budget,
+        AttachOptions {
+            network_revoked,
+            ..AttachOptions::default()
+        },
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn attach_windows_udp_batch(
+    transport: Box<dyn DatagramTransport>,
+    peer: SocketAddr,
+    budget: DatagramBudget,
+) -> io::Result<(Arc<DatagramSocket>, DatagramDriver)> {
+    attach_mapped_inner(
+        transport,
+        peer,
+        peer,
+        budget,
+        AttachOptions {
+            send_batch_limit: crate::dispatch::DATAGRAM_SEND_BATCH_LIMIT,
+            ..AttachOptions::default()
+        },
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn attach_windows_h3_datagrams(
+    transport: Box<dyn DatagramTransport>,
+    peer: SocketAddr,
+    budget: DatagramBudget,
+) -> io::Result<(Arc<DatagramSocket>, DatagramDriver)> {
+    // Keep RX deep (128) to absorb downlink bursts while smoothing TX into
+    // 8-packet USO bursts with a 16-slot TX queue matching the peer's budget.
+    attach_mapped_inner(
+        transport,
+        peer,
+        peer,
+        budget,
+        AttachOptions {
+            incoming_limit: 128,
+            outgoing_limit: 16,
+            send_batch_limit: 8.min(crate::dispatch::DATAGRAM_SEND_BATCH_LIMIT),
+            network_revoked: None,
+        },
+    )
+}
+
+#[cfg(all(windows, feature = "outbound-hysteria2"))]
+pub(crate) fn attach_mapped_windows_udp_batch(
+    transport: Box<dyn DatagramTransport>,
+    logical_peer: SocketAddr,
+    physical_peer: SocketAddr,
+    budget: DatagramBudget,
+) -> io::Result<(Arc<DatagramSocket>, DatagramDriver)> {
+    attach_mapped_inner(
+        transport,
+        logical_peer,
+        physical_peer,
+        budget,
+        AttachOptions {
+            send_batch_limit: crate::dispatch::DATAGRAM_SEND_BATCH_LIMIT,
+            ..AttachOptions::default()
+        },
+    )
+}
+
+fn attach_mapped_inner(
+    mut transport: Box<dyn DatagramTransport>,
+    logical_peer: SocketAddr,
+    physical_peer: SocketAddr,
+    budget: DatagramBudget,
+    options: AttachOptions,
 ) -> io::Result<(Arc<DatagramSocket>, DatagramDriver)> {
     if [logical_peer, physical_peer]
         .iter()
@@ -339,10 +495,20 @@ pub(crate) fn attach_mapped_on_network(
     }
     let budget = budget.intersect(transport.payload_budget(&Destination::Ip(physical_peer)));
     budget.quic_payload_limit()?;
-    let shared = Arc::new(Shared::default());
+    let shared = Arc::new(Shared::with_queue_limits(
+        options.incoming_limit,
+        options.outgoing_limit,
+    ));
     let socket = Arc::new(DatagramSocket {
         peer: logical_peer,
         budget,
+        #[cfg(windows)]
+        windows_transmit_segments: if options.send_batch_limit > 0 {
+            (crate::dispatch::DATAGRAM_SEND_BATCH_BYTES / usize::from(budget.transmit()))
+                .clamp(1, options.send_batch_limit)
+        } else {
+            1
+        },
         shared: shared.clone(),
         #[cfg(all(
             target_os = "linux",
@@ -353,6 +519,9 @@ pub(crate) fn attach_mapped_on_network(
     let cancel = CancellationToken::new();
     let task_shared = shared.clone();
     let task_cancel = cancel.clone();
+    #[cfg(any(target_vendor = "apple", windows))]
+    let send_batch_limit = options.send_batch_limit;
+    let network_revoked = options.network_revoked;
     let task = crate::resources::observation::spawn(async move {
         let result = {
             let io = drive(
@@ -361,6 +530,8 @@ pub(crate) fn attach_mapped_on_network(
                 budget,
                 &task_shared,
                 &task_cancel,
+                #[cfg(any(target_vendor = "apple", windows))]
+                send_batch_limit,
             );
             match network_revoked {
                 // Graph Stop revokes the registration before joining the outbound.
@@ -399,7 +570,7 @@ pub(crate) fn attach_mapped_on_network(
 
 enum PendingSend {
     Single(crate::dispatch::OwnedDatagramSend),
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", windows))]
     Batch {
         operation: crate::dispatch::OwnedDatagramBatchSend,
         submitted: usize,
@@ -407,8 +578,10 @@ enum PendingSend {
 }
 enum SendCompletion {
     Single,
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", windows))]
     Batch(usize),
+    #[cfg(windows)]
+    SegmentationUnavailable,
 }
 impl PendingSend {
     async fn complete(&mut self) -> io::Result<SendCompletion> {
@@ -417,45 +590,67 @@ impl PendingSend {
                 operation.as_mut().await.map_err(dispatch_error)?;
                 Ok(SendCompletion::Single)
             }
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(target_vendor = "apple", windows))]
             Self::Batch {
                 operation,
                 submitted,
-            } => {
-                let accepted = operation.as_mut().await?;
-                if accepted == 0 || accepted > *submitted {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid physical datagram batch completion",
-                    ));
+            } => match crate::dispatch::classify_batch_send_result(
+                operation.as_mut().await,
+                *submitted,
+            )? {
+                crate::dispatch::BatchSendResult::Accepted(accepted) => {
+                    Ok(SendCompletion::Batch(accepted))
                 }
-                Ok(SendCompletion::Batch(accepted))
-            }
+                #[cfg(windows)]
+                crate::dispatch::BatchSendResult::Unavailable => {
+                    Ok(SendCompletion::SegmentationUnavailable)
+                }
+            },
         }
     }
 }
 
-#[cfg(target_vendor = "apple")]
-fn ready_send_batch(shared: &Shared, peer: SocketAddr) -> Vec<Datagram> {
+#[cfg(any(target_vendor = "apple", windows))]
+fn ready_send_batch(shared: &Shared, peer: SocketAddr, limit: usize) -> Vec<Datagram> {
     let state = shared.state.lock().unwrap();
     if state.closed || state.outgoing.len() < 2 {
         return Vec::new();
     }
-    let mut bytes = 0usize;
-    state
-        .outgoing
-        .iter()
-        .take(crate::dispatch::DATAGRAM_SEND_BATCH_LIMIT)
-        .take_while(|payload| {
-            bytes += payload.len();
-            bytes <= crate::dispatch::DATAGRAM_SEND_BATCH_BYTES
-        })
-        .map(|payload| Datagram {
-            remote: peer.into(),
-            payload: payload.clone(),
-            sniffed_domain: None,
-        })
-        .collect()
+    #[cfg(windows)]
+    {
+        let count = crate::dispatch::windows_segmented_prefix_len(
+            state.outgoing.iter().map(Bytes::len),
+            limit,
+        );
+        state
+            .outgoing
+            .iter()
+            .take(count)
+            .map(|payload| Datagram {
+                remote: peer.into(),
+                payload: payload.clone(),
+                sniffed_domain: None,
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let mut bytes = 0usize;
+        state
+            .outgoing
+            .iter()
+            .take(limit)
+            .take_while(|payload| {
+                bytes += payload.len();
+                bytes <= crate::dispatch::DATAGRAM_SEND_BATCH_BYTES
+            })
+            .map(|payload| Datagram {
+                remote: peer.into(),
+                payload: payload.clone(),
+                sniffed_domain: None,
+            })
+            .collect()
+    }
 }
 
 async fn drive(
@@ -464,20 +659,23 @@ async fn drive(
     budget: DatagramBudget,
     shared: &Shared,
     cancel: &CancellationToken,
+    #[cfg(any(target_vendor = "apple", windows))] send_batch_limit: usize,
 ) -> io::Result<()> {
     let mut has_sent = false;
     let mut receive_scratch = Vec::new();
     let mut pending_send: Option<PendingSend> = None;
-    #[cfg(target_vendor = "apple")]
-    let mut batch_available = true;
+    #[cfg(any(target_vendor = "apple", windows))]
+    let mut batch_available = send_batch_limit > 0;
+    let mut received_batch = Vec::new();
     loop {
-        let (can_receive, can_send) = {
+        let (rx_space, can_send) = {
             let state = shared.state.lock().unwrap();
             (
-                state.incoming.len() < QUEUE_LIMIT,
+                shared.incoming_limit.saturating_sub(state.incoming.len()),
                 pending_send.is_none() && !state.outgoing.is_empty(),
             )
         };
+        let can_receive = rx_space > 0;
         tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
             _ = shared.changed.notified() => {},
@@ -488,7 +686,13 @@ async fn drive(
                 let mut state = shared.state.lock().unwrap();
                 match sent {
                     SendCompletion::Single => state.stats.sent += 1,
-                    #[cfg(target_vendor = "apple")]
+                    #[cfg(windows)]
+                    SendCompletion::SegmentationUnavailable => {
+                        // No packet left the socket. Keep the FIFO and use the same socket's ordinary path.
+                        batch_available = false;
+                        continue;
+                    }
+                    #[cfg(any(target_vendor = "apple", windows))]
                     SendCompletion::Batch(accepted) => {
                         // Driver Drop may have cleared the queue while IO completed.
                         if state.closed { return Ok(()); }
@@ -506,38 +710,60 @@ async fn drive(
             // packets before this owner runs, so queued TX is itself ready.
             _ = std::future::ready(()), if can_send => {},
             received = receive_packet(transport, &mut receive_scratch), if has_sent && can_receive => {
-                let datagram = received.map_err(dispatch_error)?;
+                received_batch.clear();
+                received_batch.push(received.map_err(dispatch_error)?);
+                if transport.supports_poll_receive() {
+                    let max_extra = if shared.incoming_limit > QUEUE_LIMIT {
+                        31
+                    } else {
+                        15
+                    };
+                    let extra = rx_space.saturating_sub(1).min(max_extra);
+                    for _ in 0..extra {
+                        let Some(next) = std::future::poll_fn(|context| {
+                            transport.poll_receive(context, &mut receive_scratch)
+                        })
+                        .now_or_never() else {
+                            break;
+                        };
+                        received_batch.push(next.map_err(dispatch_error)?);
+                    }
+                }
                 let mut state = shared.state.lock().unwrap();
-                if datagram.remote != Destination::Ip(peer) {
-                    state.stats.rejected_source += 1;
-                } else if datagram.payload.len() > usize::from(budget.receive()) {
-                    state.stats.rejected_oversize += 1;
-                } else if state.incoming.len() == QUEUE_LIMIT {
-                    state.stats.dropped_full += 1;
-                } else {
-                    state.incoming.push_back(datagram.payload);
-                    state.stats.received += 1;
-                    state.stats.peak_incoming = state.stats.peak_incoming.max(state.incoming.len());
-                    crate::resources::observation::observe_queue(
-                        crate::resources::observation::QueueKind::QuicIncoming,
-                        state.incoming.len(),
-                        QUEUE_LIMIT,
-                    );
-                    drop(state);
+                let mut woke = false;
+                for datagram in received_batch.drain(..) {
+                    if datagram.remote != Destination::Ip(peer) {
+                        state.stats.rejected_source += 1;
+                    } else if datagram.payload.len() > usize::from(budget.receive()) {
+                        state.stats.rejected_oversize += 1;
+                    } else if state.incoming.len() == shared.incoming_limit {
+                        state.stats.dropped_full += 1;
+                    } else {
+                        state.incoming.push_back(datagram.payload);
+                        state.stats.received += 1;
+                        state.stats.peak_incoming = state.stats.peak_incoming.max(state.incoming.len());
+                        crate::resources::observation::observe_queue(
+                            crate::resources::observation::QueueKind::QuicIncoming,
+                            state.incoming.len(),
+                            shared.incoming_limit,
+                        );
+                        woke = true;
+                    }
+                }
+                drop(state);
+                if woke {
                     shared.reader.wake();
                 }
             }
         }
         if pending_send.is_none() {
-            #[cfg(target_vendor = "apple")]
-            {
+            // Windows DIRECT's ordinary first send establishes the physical
+            // socket. The prefix operation never initializes a socket.
+            #[cfg(any(target_vendor = "apple", windows))]
+            if batch_available && (!cfg!(windows) || has_sent) {
                 // Clone handles only. The original FIFO remains the capacity
                 // ledger until a positive physical completion consumes a prefix.
-                let packets = if batch_available {
-                    ready_send_batch(shared, peer)
-                } else {
-                    Vec::new()
-                };
+                let packets = ready_send_batch(shared, peer, send_batch_limit);
                 if packets.len() >= 2 {
                     let submitted = packets.len();
                     match transport.send_batch_owned(packets) {
@@ -613,11 +839,12 @@ impl std::fmt::Debug for PacketPoller {
 
 impl UdpPoller for PacketPoller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let state = self.0.state.lock().unwrap();
+        let mut state = self.0.state.lock().unwrap();
         if state.closed {
             return Poll::Ready(Err(state.error.unwrap_or(io::ErrorKind::BrokenPipe).into()));
         }
-        if state.outgoing.len() < QUEUE_LIMIT {
+        if self.0.outgoing_limit - state.outgoing.len() >= state.writable_slots.max(1) {
+            state.writable_slots = 0;
             Poll::Ready(Ok(()))
         } else {
             self.0.writer.register(cx.waker());
@@ -646,29 +873,41 @@ impl AsyncUdpSocket for DatagramSocket {
         if let Some(socket) = &self.physical {
             return socket.try_send(transmit);
         }
+        let limit = self.max_transmit_segments();
+        let len = transmit.contents.len();
+        let stride = transmit.segment_size.unwrap_or(len);
         if transmit.destination != self.peer
-            || transmit.contents.len() > usize::from(self.budget.transmit())
-            || transmit.segment_size.is_some()
             || transmit.src_ip.is_some()
+            || stride > usize::from(self.budget.transmit())
+            || (transmit.segment_size.is_some() && (limit == 1 || stride == 0 || len == 0))
         {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let count = transmit.segment_size.map_or(1, |size| len.div_ceil(size));
+        if count > limit {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let mut state = self.shared.state.lock().unwrap();
         if state.closed {
             return Err(state.error.unwrap_or(io::ErrorKind::BrokenPipe).into());
         }
-        if state.outgoing.len() == QUEUE_LIMIT {
+        if count > self.shared.outgoing_limit - state.outgoing.len() {
+            state.writable_slots = state.writable_slots.max(count);
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let was_empty = state.outgoing.is_empty();
-        state
-            .outgoing
-            .push_back(Bytes::copy_from_slice(transmit.contents));
+        // Each slice owns its place in the FIFO. The physical driver can send
+        // the confirmed prefix or fall back to individual UDP datagrams.
+        let mut payload = Bytes::copy_from_slice(transmit.contents);
+        for _ in 1..count {
+            state.outgoing.push_back(payload.split_to(stride));
+        }
+        state.outgoing.push_back(payload);
         state.stats.peak_outgoing = state.stats.peak_outgoing.max(state.outgoing.len());
         crate::resources::observation::observe_queue(
             crate::resources::observation::QueueKind::QuicOutgoing,
             state.outgoing.len(),
-            QUEUE_LIMIT,
+            self.shared.outgoing_limit,
         );
         drop(state);
         if was_empty {
@@ -701,7 +940,7 @@ impl AsyncUdpSocket for DatagramSocket {
         if buffers.is_empty() || meta.is_empty() || buffers[0].len() < payload.len() {
             return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
         }
-        let was_full = state.incoming.len() == QUEUE_LIMIT;
+        let was_full = state.incoming.len() == self.shared.incoming_limit;
         let mut received = 0;
         for (buffer, metadata) in buffers.iter_mut().zip(meta.iter_mut()) {
             let Some(payload) = state.incoming.front() else {
@@ -769,7 +1008,14 @@ impl AsyncUdpSocket for DatagramSocket {
         if let Some(socket) = &self.physical {
             return socket.transmit_segments();
         }
-        1
+        #[cfg(windows)]
+        {
+            self.windows_transmit_segments
+        }
+        #[cfg(not(windows))]
+        {
+            1
+        }
     }
     // GRO is explicitly disabled on the native owned socket. Keep the same
     // per-datagram receive allocation and packet boundaries on every path.

@@ -377,6 +377,23 @@ impl StandardTlsClient {
         self.http_reuse_identity_static && self.dynamic_ech.is_none()
     }
 
+    #[cfg(all(
+        windows,
+        feature = "windows-uwp",
+        feature = "outbound-vless",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    pub(crate) fn winrt_h3_file_identity(&self) -> Option<IdentityEpoch> {
+        if self.dynamic_ech.is_some() {
+            return None;
+        }
+        // Only the reloadable rustls client can witness the credential used
+        // by this QUIC handshake. The snapshot reads the published generation.
+        let epoch = self.rustls_identity.as_ref()?.identity.snapshot().epoch;
+        epoch.is_current().then_some(epoch)
+    }
+
     #[cfg(feature = "quiche-h3-transport")]
     pub(crate) fn prepare_quiche_identity(&self) -> io::Result<()> {
         if let Some(source) = &self.quiche_source {

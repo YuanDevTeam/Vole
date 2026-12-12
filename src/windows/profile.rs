@@ -115,6 +115,7 @@ impl WindowsProfileConfiguration {
                 .policy
                 .validate_for(
                     configuration.ipv6,
+                    configuration.network_settings.ipv4_address,
                     configuration.network_settings.dns_ipv4_address,
                     configuration.network_settings.dns_ipv6_address,
                 )

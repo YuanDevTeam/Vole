@@ -175,13 +175,7 @@ async fn borrowed_input_mutation_then_invalid_result_keeps_the_original_entity()
     assert_eq!(original_owner.as_ref(), input);
 }
 
-#[cfg(any(
-    target_vendor = "apple",
-    all(
-        any(target_os = "linux", target_os = "android"),
-        feature = "http-js-quickjs"
-    ),
-))]
+#[cfg(any(target_vendor = "apple", feature = "http-js-quickjs"))]
 #[tokio::test(flavor = "current_thread")]
 async fn static_plan_admission_pays_real_output_without_an_engine_bridge() {
     const LENGTH: usize = 65536;

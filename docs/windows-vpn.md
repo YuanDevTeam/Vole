@@ -53,7 +53,7 @@ Provider 实现：
 - 回调内把 `IBuffer` 内容复制到 Vole 持有的内存；
 - 不在回调之后保存裸 slice、`VpnPacketBuffer` 或系统列表；
 - 每个系统缓冲区只归还一次；成功取得缓冲区后，任何后续本地错误都必须先归还缓冲区再传播；归还 API 自身失败时传播平台错误并失败关闭；
-- 队列满时只丢当前包并计数，不能阻塞 Windows 回调。
+- Windows 交付的入站队列满时丢当前包并计数，回调不等待容量；容量用尽时先归还系统缓冲区，省去复制。
 
 ## 原始 IP 数据面
 
@@ -61,31 +61,29 @@ Provider 实现：
 Windows route
   -> VpnChannel callback
   -> Provider 有界入站队列
-  -> 命名管道数据通道
+  -> 共享包队列
   -> Session Host WindowsTunIo
   -> vole-netstack
   -> DNS / 规则 / 出站图
-  -> 命名管道数据通道
+  -> 共享包队列
   -> Provider 有界出站队列
   -> Decapsulate
 ```
 
-数据帧：
+每个共享队列槽包含 `u16` 包长和 1 至 1,500 字节的原始 IP 包。
 
-```text
-u16 大端序包长
-1..=1500 字节原始 IP 包
-```
+- 两个方向各有 64 个槽，并各有一个写端和一个读端。写端等消费游标释放容量，读端等写入游标发布数据；
+- 数据管道在启动时传递映射句柄值，运行时传递单字节的进度通知和 Provider 出站就绪通知；
+- EOF、非法进度标记、异常游标和非法包长会停止当前会话；
+- Session Host 继续按原始包规则验证入站内容。Provider 按顺序交付已通过校验的出站包，遇到无效包时停止会话；
+- 写端等待首包后，最多合并另外 31 个已经就绪的包。不等待计时器或未来数据；
+- 读端每次最多交付 32 个已发布且通过长度校验的包。包字节从共享槽复制到读端持有的缓冲，下游接受后才归还这些槽；
+- Provider 入站容量为 1024，出站容量为 512；Session Host 每侧容量为 256，TUN 读写每批最多处理 32 个就绪包；
+- 异步数据通道和 Session Host 的 TUN 写入在队列满时等待容量，停止可以取消等待；Windows 回调继续在队列外处理系统缓冲区，空闲出站队列收到数据后唤醒 `Decapsulate`；
+- `Decapsulate` 批量取出已就绪的包，在每次回调内返还 WinRT 缓冲区。回调错误会停止会话。
+- Session Host 为每轮 TCP 套接字发送扫描预留可用出站槽位，上限为原始队列容量，减少反压下固定扫描顺序对早建连接的偏向；入站 ACK 和会话维护继续处理。
 
-- 每个方向只有一个写端；
-- EOF、零长度、超限、截断和帧格式错误会停止当前会话；
-- 合法帧中的非法 IP 包由原始包解析器局部丢弃，不破坏帧同步；
-- 写端等待首包后，最多合并另外 7 个已经就绪的包，不等待计时器或未来数据；
-- 读端使用 64 KiB 缓冲区，但仍逐帧校验；
-- Provider 两侧包队列容量均为 256；从空变为非空时只发一次唤醒；
-- `Decapsulate` 每次排空当前已就绪队列，队列满按包计数。
-
-`tun.mtu` 同时用于 Provider 的 `StartWithMainTransport`、Session Host netstack 和包校验，最大 frame 为 MTU 加 12。WinRT 接口 MTU 上限为 1400；配置必须显式填写受支持值，例如 `mtu: 1400`。内核通用默认 9000 在此路径会报错，不会被静默截断。TUN/XUDP 与 DNS UDP 响应负载保守限制为 MTU 减 48；MTU 1400 时为 1352 字节。packet channel 的 1500 上限仍是帧解析的结构边界，不是 Windows L3 接口宣告值。
+`tun.mtu` 同时用于 Provider 的 `StartWithMainTransport`、Session Host netstack 和包校验，最大 frame 为 MTU 加 12。WinRT 接口 MTU 上限为 1400；配置必须显式填写受支持值，例如 `mtu: 1400`。内核通用默认 9000 在此路径会报错，不会被静默截断。TUN/XUDP 与 DNS UDP 响应负载保守限制为 MTU 减 48；MTU 1400 时为 1352 字节。共享槽的 1500 字节上限是结构边界。
 
 `tun.file-descriptor` 必须省略或为 0。`startVpn` 在发布 Session Snapshot 前拒绝非零值；
 Provider 和 Session Host 读取配置时执行相同的平台校验。通用配置校验仍允许 Unix fd。
@@ -94,14 +92,15 @@ Provider 和 Session Host 读取配置时执行相同的平台校验。通用配
 
 ## 回包唤醒
 
-`VpnChannel` 要求 Provider 关联受管理传输。Provider 在同一 AppContainer 内建立一对绑定当前物理地址的本地 `DatagramSocket`，并把主 socket 交给 `AssociateTransport` 和 `StartWithMainTransport`：
+`VpnChannel` 要求 Provider 关联受管理传输。Provider 把绑定物理地址的 `DatagramSocket` 交给 `AssociateTransport` 和 `StartWithMainTransport`。Session Host 用相同物理源地址和接口索引绑定配对 UDP socket，经既有控制握手交换端口。
 
-1. 出站队列从空变为非空时，配对 socket 向主 socket 发送一个哑数据报；
-2. Windows 触发 `Decapsulate`；
-3. 回调消费哑数据报并排空已就绪的原始包；
-4. 队列持续非空时不重复唤醒。
+- Provider 的空闲出站队列收到首批包后，在归还共享槽之前发布共享就绪状态。DATA 发送合并通知，让 Session Host 及时检查此状态并通过主 socket 唤醒 `Decapsulate`。
+- Session Host 同时观察共享队列的写入、消费游标和 Provider 的出站就绪状态。回包在其中任一队列等待且 40 毫秒内没有推进时才补发唤醒。两处都读空时取消等待。
+- `Decapsulate` 继续取出就绪原始包直到观察到空队列。已安排唤醒或正在排空时，新入队的包共用这次唤醒。
 
 哑数据报只用于调度，不承载业务包。主 socket 不能绑定回环地址；Windows 必须从它识别物理接口，才能把 local/CIDR exclusion route 落到物理出口。
+
+业务 IP 包在共享包队列和 Session Host 的出站 socket 之间流转。Provider 在 `Encapsulate` 接收业务包或 `Decapsulate` 成功注入业务包后，可通过 Windows 管理的主 socket 提交一个本机活动数据报。两个方向共享每会话 30 秒的速率限制，Session Host 消费活动标记。Provider 断开日志分别记录提交和接收的活动数据报数量。
 
 ## 路由与 DNS
 
@@ -151,6 +150,16 @@ Session Host 的每个非回环出站 socket 必须同时应用：
 
 只绑定其中一项不满足契约。只有配置中显式使用 `127.0.0.0/8` 范围内的 IPv4 字面量或 `::1` 的本地出站可以跳过；物理代理服务器的域名在准备阶段解析到任何回环地址都会失败关闭。局域网和私有地址不属于例外。缺少地址族、源地址绑定或接口设置失败时，当前连接失败关闭。
 
+符合 [VLESS XHTTP/H3 条件](xhttp.md#http-transport-复用) 的发送前缀沿用首包已经绑定的 UDP socket 和原会话所有权。该操作只处理当前队列中已就绪的包。
+
+启用 `interop-test` 的 UWP 构建可通过 `policy.testIpv4Egress` 为 TCP 和 UDP 验证指定 `adapterId` 和最多三个私网 IPv4 `destinations`。Provider 在安装路由前校验备用网卡和可用的同链路源地址，为这些目标添加精确 IPv4 inclusion，并把固定的源地址与接口索引交给 Session Host。DNS 和 QUIC 的物理 UDP socket 沿用该绑定，DIRECT 按实际出口分开复用 UDP socket。该策略要求 `allowLocalNetwork: false`，目标须避开显式排除和 VPN DNS 地址。发布构建拒绝此字段。
+
+在该对象中设置 `captureOnlyDestinations: true` 时，测试 VPN 只安装这些目的地址及显式 `dnsIpv4Address` 的 IPv4 /32 路由。测试进程用该 DNS 地址显式发起查询，Provider 的域名分配为空。此模式要求 `ipv6: false`、`alwaysOn: false`、空 `excludedCidrs` 和位于 `198.18.0.0/15` 的 `dnsIpv4Address`。默认继续安装普通 VPN 路由和 DNS 分配。
+
+范围限定模式可显式设置 `tunCaptureAliases: ["198.19.254.4", "198.19.254.5"]`。Provider 保留已校验的目的地址和原测试 DNS 地址的 IPv4 /32 路由，再追加这两个固定别名的 /32 路由。每个捕获地址只出现一次，地址冲突时拒绝启动。两个别名也须与物理源 IPv4 和 VPN 本地 IPv4 不同。Session Host 收到原物理绑定，备用物理出口仍只允许 `destinations` 指定的地址。
+
+同时启用 `interop-test` 和 `interop-test-hy2-hop` 的 Windows 测试包可在 `startVpn` 中传入 `hy2HopWitness`，字段为 `runID`、`windowID`、`acceptanceWindowID`、`profileID` 和 `processingMode`。会话必须使用限定 IPv4 捕获，省略 `tunCaptureAliases`，并配置单一使用私网 IPv4 目的地址且带 2–64 个跳端口的 HY2 节点（目的地址须包含在已校验的 `destinations` 内）。Session Host 使用 QPC 记录有界的连接代次、认证、端口路径和 UDP 注册事件。正常 Stop 后将带范围、目标对端、候选端口、事件数和 SHA-256 的完整收据追加到现有 Session Host 日志。仅当日志的已打开文件身份、所有者和容量校验通过时才追加。发生器 ACK、对端计数及实际通过资格由外部测试工具核对。
+
 全局/节点 `interface-name` 和普通 DNS `#接口` 只允许选择同一个 Provider 物理适配器。
 友好名、系统接口名和 GUID 由 Windows SDK 转换为实际接口身份；不匹配时当前连接失败，
 不改变绑定源地址、接口索引或会话快照。非零 `routing-mark` 在 Windows 上不可用。
@@ -166,12 +175,16 @@ Provider 是物理网络状态的唯一权威，并订阅 `NetworkStatusChanged`
 
 当前实现不迁移现有 socket、不重选接口，也不回退到未绑定 socket。Session Host 不自行更新物理绑定。
 
+Session Host 为 VLESS REALITY/H2 stream-one 的活动连接池订阅 IPv4 路由、接口和源地址变化。通知只撤销相关接口上的复用资格并取消载体，不安装路由或改写物理绑定。Provider 继续决定整个 VPN 会话是否停止。
+
 ## AppContainer 与 Session Host
 
 - Provider 创建 AppContainer 本地控制管道和数据管道；
 - `GetAppContainerNamedObjectPath` 提供限定对象路径；
 - Provider 通过无参数 `FullTrustProcessLauncher` 激活同一 Application 的 Session Host；
 - Session Host 使用当前 Windows session ID 构造限定路径并连接；
+- 两端校验同一对端进程同时拥有 CONTROL 和 DATA。Provider 在控制管道验证 profile token 后，通过 DATA 提交匿名、非继承映射的句柄值；
+- Session Host 校验已安装 Provider 镜像及 Windows session，只复制此映射的读写句柄。共享队列沿用当前进程访问控制，不新增对象名、ACL 或进程权限授予；
 - 前台宿主退出不停止 Provider 或 Session Host，重新启动后从系统 profile 恢复状态。
 
 会合记录只包含协议版本、Session token、相对对象路径和固定管道名称，不包含 YAML、backend 描述、参数、secret、PID、物理绑定或任意文件路径。Provider 是唯一发布者和清理者。
@@ -237,7 +250,7 @@ vole-windows-session-host.exe
   ├─ 统一出站图
   └─ 运行时 Controller（TUN 流量 / 代理组选择）
               ▲
-              └─ 同包控制管道 + 数据管道
+              └─ 同包控制与进度管道 + 共享包队列
 ```
 
 | 参与者 | 拥有 | 不拥有 |
@@ -261,12 +274,12 @@ Session Host 每次连接新建一个进程，不常驻、不复用运行时，�
 6. Provider 清理陈旧会合记录，通过无参数 `FullTrustProcessLauncher` 激活 Session Host。
 7. Session Host 不读取动态命令行参数，等待 Provider 会合记录。
 8. Provider 创建控制/数据管道服务端并原子发布会合记录。
-9. Session Host 严格解析会合记录，把其中的 token 作为候选值，构造限定对象路径并连接两条管道。
-10. Session Host 发送 `SessionHello`；Provider 把候选 token 与 profile token 精确比较后返回 `ProviderHello` 和不可变物理绑定。
-11. Session Host 验证 `ProviderHello` 回传同一 token，之后才读取 Snapshot；若存在 backend，则用一个 kill-on-close Job Object 按顺序启动全部进程。
+9. Session Host 严格解析会合记录，把其中的 token 作为候选值，构造限定对象路径并连接两条管道。两端各自核对两条管道的对端 PID 一致。
+10. Provider 准备匿名共享映射。Session Host 发送 `SessionHello`，Provider 把候选 token 与 profile token 精确比较后，通过数据管道传递映射句柄值，并通过控制管道返回 `ProviderHello`、不可变物理绑定和主 socket 端口。
+11. Session Host 验证 `ProviderHello` 的 token、Provider 的 Windows 会话和已安装包内的可执行文件路径，复制句柄并映射共享队列，绑定配对 UDP socket 后读取 Snapshot。若存在 backend，则用一个 kill-on-close Job Object 按顺序启动全部进程。
 12. Session Host 准备并启动完整 Vole 运行时、静态代理组状态和 Controller。
-13. Session Host 确认受管进程尚未退出后返回 `RuntimeReady`。
-14. Provider 调用 `StartWithMainTransport` 并启动失败关闭监视器。
+13. Session Host 确认受管进程尚未退出后通过 `RuntimeReady` 返回配对端口。
+14. Provider 连接配对端口并调用 `StartWithMainTransport`，再经 `ProviderOnline` 启用 Session Host 唤醒任务并启动失败关闭监视器。
 15. 连接成功后，桥接向前台宿主返回当前系统 VPN 状态。
 
 任一步失败都必须关闭包通道并收敛为 Disconnected，只返回有界脱敏错误；未完成握手的 Session Host 最多等待 15 秒后退出。
@@ -280,11 +293,11 @@ Session Host 的路径读取和启动失败日志必须在同一次 WinRT 初始
 
 ```json
 {
-  "protocolVersion": 1,
+  "protocolVersion": 4,
   "snapshotToken": "vole-session-v2:...",
   "objectPath": "AppContainerNamedObjects\\S-1-15-2-...",
-  "controlLeaf": "Vole.Vpn.Control.v1",
-  "dataLeaf": "Vole.Vpn.Data.v1"
+  "controlLeaf": "Vole.Vpn.Control.v4",
+  "dataLeaf": "Vole.Vpn.Data.v4"
 }
 ```
 
@@ -307,15 +320,16 @@ u32 大端序 JSON 长度
 - 错误码最大 128 字节，脱敏信息最大 4 KiB；
 - 不传 YAML、Controller secret、SOCKS 凭据、日志或 Invoke 请求。
 
-版本 1 消息：
+版本 4 消息：
 
 ```text
 SessionHello { version, snapshotToken }
-ProviderHello { version, snapshotToken, physicalBinding }
-RuntimeReady { version }
+ProviderHello { version, snapshotToken, physicalBinding, frontPort }
+RuntimeReady { version, backPort }
+ProviderOnline { version }
 RuntimeFailed { version, code, redactedMessage }
 Stop { version, packetCounters }
-Stopped { version, packetCounters }
+Stopped { version, packetCounters, transportCounters }
 ```
 
 启动超时 15 秒，有序停止确认超时 10 秒。活动包流没有空闲超时或 heartbeat。

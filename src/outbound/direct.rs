@@ -17,12 +17,9 @@ use crate::{
 
 use super::{ConnectedStream, DatagramRequest, EstablishContext, OutboundConnector};
 
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-use crate::dispatch::{HttpTcpPlan, HttpTcpReuseKey};
-
-#[cfg(target_vendor = "apple")]
-#[path = "direct_apple_batch.rs"]
-mod apple_batch;
+#[cfg(any(target_vendor = "apple", windows))]
+#[path = "direct_send_batch.rs"]
+mod send_batch;
 
 #[cfg(all(
     target_vendor = "apple",
@@ -92,53 +89,49 @@ impl DirectOutbound {
     }
 }
 
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-struct BoundDirectHttpPlan {
-    outbound: DirectOutbound,
-    session: StreamSession,
-    key: HttpTcpReuseKey,
-}
-
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-#[async_trait]
-impl HttpTcpPlan for BoundDirectHttpPlan {
-    fn reuse_key(&self) -> Option<&HttpTcpReuseKey> {
-        Some(&self.key)
-    }
-
-    async fn connect(self: Box<Self>) -> Result<BoxStream, DispatchError> {
-        let Self {
-            outbound, session, ..
-        } = *self;
-        outbound.connect_tcp(session).await
-    }
-}
-
 #[async_trait]
 impl Dispatcher for DirectOutbound {
     #[cfg(feature = "inbound-http")]
     fn permits_http_tcp_reuse(&self) -> bool {
         self.dialer.permits_static_direct_http_reuse() && !self.dialer.http_reuse_cancelled()
     }
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn may_prepare_bound_http_leaf(&self) -> bool {
+        super::bound_route::BoundRouteLease::is_bound_http_platform()
+    }
+
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     async fn prepare_http_tcp(
         &self,
         session: StreamSession,
-    ) -> Result<Option<Box<dyn HttpTcpPlan>>, DispatchError> {
+    ) -> Result<Option<Box<dyn crate::dispatch::HttpTcpPlan>>, DispatchError> {
         if session.inbound != crate::session::InboundKind::Tun {
             return Ok(None);
         }
-        let Destination::Ip(address) = session.destination else {
+        let Destination::Ip(peer) = session.destination else {
             return Ok(None);
         };
-        let Some((dialer, index)) = self.dialer.prepare_bound_http_direct(address) else {
+        let Some((dialer, route)) = self.dialer.acquire_bound_http_direct(peer) else {
             return Ok(None);
         };
-        Ok(Some(Box::new(BoundDirectHttpPlan {
-            outbound: Self::new(dialer),
-            session,
-            key: HttpTcpReuseKey::new(index),
-        })))
+        let outbound = Self::new(dialer);
+        Ok(Some(Box::new(super::connector::BoundHttpTcpPlan::new(
+            route.direct_reuse_key(),
+            move || async move {
+                route
+                    .connect_http(async {
+                        let stream = outbound
+                            .connect_stream(session, &EstablishContext::default())
+                            .await?;
+                        if stream.effective_peer != Destination::Ip(peer) {
+                            return Err(DispatchError::NotAllowed);
+                        }
+                        Ok(stream.io)
+                    })
+                    .await
+            },
+        ))))
     }
 
     async fn connect_tcp(&self, session: StreamSession) -> Result<BoxStream, DispatchError> {
@@ -228,6 +221,8 @@ struct DirectDatagramTransport {
 struct UdpSocketClass {
     ipv6: bool,
     loopback: bool,
+    #[cfg(all(windows, feature = "windows-uwp", feature = "interop-test"))]
+    test_ipv4_egress: bool,
 }
 
 impl DirectDatagramTransport {
@@ -255,11 +250,17 @@ impl DirectDatagramTransport {
         }
     }
 
-    async fn socket_for(&mut self, address: SocketAddr) -> Result<&UdpSocket, DispatchError> {
-        let class = UdpSocketClass {
+    fn socket_class(&self, address: SocketAddr) -> UdpSocketClass {
+        UdpSocketClass {
             ipv6: address.is_ipv6(),
             loopback: address.ip().is_loopback(),
-        };
+            #[cfg(all(windows, feature = "windows-uwp", feature = "interop-test"))]
+            test_ipv4_egress: self.dialer.uses_test_ipv4_egress(address),
+        }
+    }
+
+    async fn socket_for(&mut self, address: SocketAddr) -> Result<&UdpSocket, DispatchError> {
+        let class = self.socket_class(address);
         if let Some(index) = self.sockets.iter().position(|(key, _)| *key == class) {
             return Ok(&self.sockets[index].1);
         }
@@ -435,10 +436,7 @@ impl DatagramTransport for DirectDatagramTransport {
                 Self::send_connected(&socket, &datagram.payload).await
             }));
         }
-        let class = UdpSocketClass {
-            ipv6: address.is_ipv6(),
-            loopback: address.ip().is_loopback(),
-        };
+        let class = self.socket_class(address);
         let Some((_, socket)) = self.sockets.iter().find(|(key, _)| *key == class) else {
             // The first ordinary send owns protected initialization.
             return Err(datagram);
@@ -449,7 +447,7 @@ impl DatagramTransport for DirectDatagramTransport {
         }))
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", windows))]
     fn send_batch_owned(
         &mut self,
         datagrams: Vec<Datagram>,
@@ -457,26 +455,30 @@ impl DatagramTransport for DirectDatagramTransport {
         let Some(peer) = crate::dispatch::datagram_batch_peer(&datagrams) else {
             return Err(datagrams);
         };
-        #[cfg(any(
-            feature = "outbound-masque",
-            feature = "outbound-wireguard",
-            feature = "outbound-tuic"
+        #[cfg(windows)]
+        if !self.dialer.permits_windows_udp_send_batch(peer) {
+            return Err(datagrams);
+        }
+        #[cfg(all(
+            target_vendor = "apple",
+            any(
+                feature = "outbound-masque",
+                feature = "outbound-wireguard",
+                feature = "outbound-tuic"
+            )
         ))]
         if let Some(path) = &self.fixed_peer {
             let Ok(Some(socket)) = path.ready(peer) else {
                 return Err(datagrams);
             };
-            return apple_batch::send_connected_owned(socket, peer, datagrams);
+            return send_batch::send_connected_owned(socket, peer, datagrams);
         }
-        let class = UdpSocketClass {
-            ipv6: peer.is_ipv6(),
-            loopback: peer.ip().is_loopback(),
-        };
+        let class = self.socket_class(peer);
         let Some((_, socket)) = self.sockets.iter().find(|(key, _)| *key == class) else {
             // Only the existing ordinary first send may initialize protected IO.
             return Err(datagrams);
         };
-        apple_batch::send_owned(socket.clone(), datagrams)
+        send_batch::send_owned(socket.clone(), datagrams)
     }
 
     async fn send(&mut self, datagram: Datagram) -> Result<(), DispatchError> {
@@ -514,13 +516,8 @@ impl DatagramTransport for DirectDatagramTransport {
             if self.sockets.is_empty() {
                 // Retain the original recv_from path and its source/oversize
                 // checks on this exact connected, protected socket.
-                self.sockets.push((
-                    UdpSocketClass {
-                        ipv6: address.is_ipv6(),
-                        loopback: address.ip().is_loopback(),
-                    },
-                    socket.clone(),
-                ));
+                self.sockets
+                    .push((self.socket_class(address), socket.clone()));
             }
             return Self::send_connected(&socket, &datagram.payload).await;
         }
@@ -600,6 +597,29 @@ mod tests {
             self.0.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
+    }
+
+    #[cfg(all(windows, feature = "windows-uwp", feature = "interop-test"))]
+    #[test]
+    fn direct_udp_reuses_only_sockets_with_the_same_windows_egress() {
+        use std::{net::Ipv4Addr, num::NonZeroU32};
+
+        let first = Ipv4Addr::new(172, 20, 0, 7);
+        let second = Ipv4Addr::new(172, 20, 0, 8);
+        let dialer = Dialer::default().with_test_ipv4_egress(
+            vec![first, second],
+            (Ipv4Addr::new(172, 20, 0, 1), NonZeroU32::new(20).unwrap()),
+        );
+        let direct = DirectDatagramTransport::new(dialer, 1200, UdpSocketOptions::default());
+        let selected = direct.socket_class(SocketAddr::from((first, 53)));
+        assert_eq!(
+            selected,
+            direct.socket_class(SocketAddr::from((second, 443)))
+        );
+        assert_ne!(
+            selected,
+            direct.socket_class("172.20.0.9:53".parse().unwrap())
+        );
     }
 
     #[tokio::test]

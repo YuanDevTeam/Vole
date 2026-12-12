@@ -1,4 +1,4 @@
-//! Serial Body uploads with two bounded, in-order response acknowledgements.
+//! Serial Body uploads with bounded, in-order response acknowledgements.
 use super::{RequestTemplate, SendRequest, Shared, connection_closed, wait_interval};
 use bytes::Bytes;
 use std::{
@@ -48,13 +48,12 @@ struct Slot {
     complete: bool,
     response: Option<Response>,
 }
-#[derive(Default)]
-struct Responses {
-    slots: [Option<Slot>; 2],
+struct Responses<'a> {
+    slots: &'a mut [Option<Slot>],
 }
-impl Responses {
+impl Responses<'_> {
     fn full(&self) -> bool {
-        self.slots[1].is_some()
+        self.slots.iter().all(Option::is_some)
     }
 
     fn push(&mut self, sequence: u64, end: u64, response: super::super::ResponseFuture) {
@@ -77,9 +76,12 @@ impl Responses {
             }
             Ok(())
         });
-        let index = usize::from(self.slots[0].is_some());
-        debug_assert!(self.slots[index].is_none());
-        self.slots[index] = Some(Slot {
+        let available = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .expect("POST admission requires an available response slot");
+        *available = Some(Slot {
             sequence,
             end,
             finished: false,
@@ -95,7 +97,7 @@ impl Responses {
             .is_some_and(|slot| slot.finished && slot.complete)
         {
             committed = self.slots[0].take().map(|slot| slot.end);
-            self.slots[0] = self.slots[1].take();
+            self.slots.rotate_left(1);
         }
         if let Some(committed) = committed {
             shared.state.lock().unwrap().committed = committed;
@@ -119,7 +121,7 @@ impl Responses {
         state.ready_out_of_order = self.slots[0]
             .as_ref()
             .is_some_and(|slot| !slot.finished || !slot.complete)
-            && self.slots[1].as_ref().is_some_and(|slot| slot.complete);
+            && self.slots[1..].iter().flatten().any(|slot| slot.complete);
     }
 
     fn poll(&mut self, shared: &Shared, cx: &mut Context<'_>) -> io::Result<()> {
@@ -200,9 +202,16 @@ pub(super) async fn transmit(
     request: RequestTemplate,
     session: Arc<str>,
     eager_capacity: Option<usize>,
-    default_delay: Duration,
+    policy: super::Overlap,
 ) -> io::Result<()> {
-    let mut responses = Responses::default();
+    let prefill = policy
+        .prefill_response_slots
+        .filter(|_| !request.options.post_interval_explicit);
+    // A completed later response occupies its slot until the prefix commits.
+    let mut storage = [None, None, None];
+    let mut responses = Responses {
+        slots: &mut storage[..usize::from(prefill.unwrap_or(2))],
+    };
     let mut sequence = 0_u64;
     let mut last_post_started = None;
     loop {
@@ -218,7 +227,7 @@ pub(super) async fn transmit(
             })
             .await?;
         let delay = if eager_capacity.is_some() {
-            default_delay
+            policy.default_delay
         } else {
             Duration::from_millis(request.options.post_interval_ms.sample() as u64)
         };
@@ -266,11 +275,16 @@ pub(super) async fn transmit(
                 }
             })
             .await?;
-        // A ready response behind a hole still occupies one of these two slots.
-        // Do not admit even a prefill until both the sole Vec and a slot are free.
-        responses.wait_room(shared).await?;
+        // The bound writer can fill the returned Vec while responses are held.
+        // Every new POST still needs a slot, including after an out-of-order 200.
+        if prefill.is_none() {
+            responses.wait_room(shared).await?;
+        }
         shared.state.lock().unwrap().in_flight = false;
         shared.writer.wake();
+        if prefill.is_some() {
+            responses.wait_room(shared).await?;
+        }
     }
 }
 
@@ -289,6 +303,7 @@ mod lease_memory_tests {
     fn shared(closed: bool) -> Arc<Shared> {
         Arc::new(Shared {
             state: Mutex::new(State {
+                after_backpressure: None,
                 buffer: Vec::new(),
                 accepted: 0,
                 committed: 0,

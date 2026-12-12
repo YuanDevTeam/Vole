@@ -208,23 +208,25 @@ fn static_socks5_plain_and_tls_share_the_connector_proof() {
 }
 
 #[cfg(all(
-    target_vendor = "apple",
+    any(target_vendor = "apple", all(windows, feature = "windows-uwp")),
     feature = "tun",
     feature = "outbound-http",
     feature = "outbound-socks5"
 ))]
 #[tokio::test]
-async fn apple_bound_connect_reuse_preserves_leaf_and_ingress() {
-    let dialer = Dialer::default().with_egress(&EgressOptions {
-        interface: Some("lo0".into()),
-        ..Default::default()
-    });
+async fn bound_connect_reuse_preserves_leaf_and_ingress() {
+    let dialer = test_bound_http_dialer();
     let path = UpstreamPath::direct(endpoint(), dialer.clone());
     let Destination::Ip(peer) = server() else {
         unreachable!()
     };
-    let (_, index) = dialer.prepare_bound_http_direct(peer).unwrap();
-    let expected = crate::dispatch::HttpTcpReuseKey::new((peer, index));
+    #[cfg(target_vendor = "apple")]
+    let expected = crate::dispatch::HttpTcpReuseKey::new((
+        peer,
+        dialer.prepare_bound_http_direct(peer).unwrap().1,
+    ));
+    #[cfg(windows)]
+    let expected = dialer.windows_route_lease(peer).unwrap().http_reuse_key();
     let mut session = StreamSession {
         inbound: crate::session::InboundKind::Tun,
         source: "198.18.0.2:31000".parse().unwrap(),
@@ -263,6 +265,41 @@ async fn apple_bound_connect_reuse_preserves_leaf_and_ingress() {
                     .is_none()
             );
         }
+    }
+    #[cfg(windows)]
+    {
+        let direct = DirectOutbound::new(dialer.clone());
+        assert!(
+            direct
+                .prepare_http_tcp(session.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        session.destination = server();
+        let plan = direct
+            .prepare_http_tcp(session.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(plan.reuse_key().unwrap().same(&expected));
+        session.destination = Destination::Ip("198.51.100.1:443".parse().unwrap());
+        assert!(
+            direct
+                .prepare_http_tcp(session.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let opaque = ConnectorDispatcher::new(http(UpstreamPath::proxy(Arc::new(Opaque)), false))
+            .with_windows_tun_upload_buffer(Some(16384));
+        assert!(
+            opaque
+                .prepare_http_tcp(session.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
     session.destination = server();
     dialer.begin_shutdown();
@@ -945,22 +982,28 @@ fn static_vmess_http_cover_keeps_tls_choice_and_complete_path_exclusions() {
     assert!(!vmess_http_cover_memory_dispatch(&node));
 }
 
-#[cfg(all(target_vendor = "apple", feature = "tun", feature = "outbound-vmess"))]
+#[cfg(all(
+    any(target_vendor = "apple", all(windows, feature = "windows-uwp")),
+    feature = "tun",
+    feature = "outbound-vmess"
+))]
 #[test]
-fn apple_bound_vmess_requires_an_exclusive_fixed_tcp_transport() {
+fn bound_vmess_requires_an_exclusive_fixed_tcp_transport() {
     use crate::{
         config::{Config, ProxyProtocol},
-        dispatch::HttpTcpReuseKey,
         session::{InboundKind, InboundMetadata},
     };
     use serde_json::json;
 
-    let dialer = Dialer::default().with_egress(&EgressOptions {
-        interface: Some("lo0".into()),
-        ..Default::default()
-    });
+    let dialer = test_bound_http_dialer();
     let peer = endpoint().addresses[0];
-    let index = dialer.prepare_bound_http_direct(peer).unwrap().1;
+    #[cfg(windows)]
+    let expected_key = dialer.windows_route_lease(peer).unwrap().http_reuse_key();
+    #[cfg(target_vendor = "apple")]
+    let expected_key = crate::dispatch::HttpTcpReuseKey::new((
+        peer,
+        dialer.prepare_bound_http_direct(peer).unwrap().1,
+    ));
     let path = UpstreamPath::direct(endpoint(), dialer);
     let session = StreamSession {
         inbound: InboundKind::Tun,
@@ -970,7 +1013,6 @@ fn apple_bound_vmess_requires_an_exclusive_fixed_tcp_transport() {
         sniffed_domain: None,
     };
     let context = EstablishContext::with_timeout(DEFAULT_ESTABLISH_TIMEOUT);
-    let expected_key = HttpTcpReuseKey::new((peer, index));
     for (transport, qualifies) in [
         (json!({"network":"tcp"}), true),
         (json!({"network":"tcp", "tls":true}), true),

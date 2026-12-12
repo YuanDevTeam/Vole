@@ -1,10 +1,12 @@
 //! Strong receipts at the supplied IO's flush boundary. Private autonomous
 //! h2mux writers coalesce confirmation state without per-DATA oneshots.
+#![cfg_attr(
+    not(any(feature = "sing-mux", all(windows, feature = "outbound-masque"))),
+    allow(dead_code)
+)]
 use crate::dispatch::BoxStream;
 use bytes::{Buf, Bytes};
-#[cfg(feature = "sing-mux")]
 use futures_util::task::AtomicWaker;
-#[cfg(feature = "sing-mux")]
 use std::sync::{
     Weak,
     atomic::{AtomicBool, Ordering},
@@ -35,24 +37,20 @@ pub(super) struct Writes(Arc<Mutex<State>>);
 #[derive(Debug)]
 enum Done {
     Strong(Completion),
-    #[cfg(feature = "sing-mux")]
     Coalesced(Arc<CoalescedAck>, u64),
 }
 
 #[derive(Debug)]
 enum Encoded {
     Strong(Completion),
-    #[cfg(feature = "sing-mux")]
     Coalesced(Weak<CoalescedAck>),
 }
 
 // A cohort is detached only at a codec-drained physical flush boundary.
 // Later Payload::advance calls must not change its confirmation watermark.
 // Fair-drain caps additional raw admission, not retained payload memory.
-#[cfg(feature = "sing-mux")]
 const PRIVATE_PENDING_FLUSH_WRITE_BYTES: usize = crate::limits::XHTTP_H3_PACKET_BATCH_BYTES;
 
-#[cfg(feature = "sing-mux")]
 #[derive(Debug)]
 enum Frozen {
     Strong(Completion),
@@ -63,11 +61,9 @@ enum Frozen {
 struct State {
     closed: bool,
     encoded: Vec<Encoded>,
-    #[cfg(feature = "sing-mux")]
     prune_remaining: usize,
 }
 
-#[cfg(feature = "sing-mux")]
 #[derive(Default, Debug)]
 pub(super) struct CoalescedAck {
     state: Mutex<AckState>,
@@ -75,7 +71,6 @@ pub(super) struct CoalescedAck {
     barrier_requested: AtomicBool,
 }
 
-#[cfg(feature = "sing-mux")]
 #[derive(Default, Debug)]
 struct AckState {
     submitted: u64,
@@ -85,7 +80,6 @@ struct AckState {
     error: Option<io::ErrorKind>,
 }
 
-#[cfg(feature = "sing-mux")]
 impl CoalescedAck {
     pub(super) fn check(&self, cx: &mut Context<'_>) -> io::Result<()> {
         self.wake.register(cx.waker());
@@ -136,7 +130,6 @@ impl State {
                     None
                 }
             }
-            #[cfg(feature = "sing-mux")]
             Done::Coalesced(ack, ticket) => {
                 let mut progress = ack.state.lock().unwrap();
                 if self.closed || progress.error.is_some() {
@@ -164,7 +157,6 @@ impl State {
         }
     }
 
-    #[cfg(feature = "sing-mux")]
     fn freeze_private(&mut self) -> Option<Vec<Frozen>> {
         if !self
             .encoded
@@ -198,11 +190,9 @@ impl State {
     // and deregistration stay in one Writes critical section; wake outside it.
     fn finish(&mut self, _error: Option<io::ErrorKind>) -> Vec<Encoded> {
         let encoded = std::mem::take(&mut self.encoded);
-        #[cfg(feature = "sing-mux")]
         {
             self.prune_remaining = 0;
         }
-        #[cfg(feature = "sing-mux")]
         for entry in &encoded {
             if let Encoded::Coalesced(weak) = entry
                 && let Some(ack) = weak.upgrade()
@@ -229,7 +219,6 @@ fn notify_finished(encoded: Vec<Encoded>, error: Option<io::ErrorKind>, strong: 
                 }
                 // Driver Drop still cancels the legacy oneshot as before.
             }
-            #[cfg(feature = "sing-mux")]
             Encoded::Coalesced(weak) => {
                 if let Some(ack) = weak.upgrade() {
                     ack.wake.wake();
@@ -239,7 +228,6 @@ fn notify_finished(encoded: Vec<Encoded>, error: Option<io::ErrorKind>, strong: 
     }
 }
 
-#[cfg(feature = "sing-mux")]
 fn notify_frozen(encoded: Vec<Frozen>, error: Option<io::ErrorKind>, strong: bool) {
     for entry in encoded {
         match entry {
@@ -272,11 +260,8 @@ impl Writes {
             FlushIo {
                 raw,
                 writes: writes.clone(),
-                #[cfg(feature = "sing-mux")]
                 wrote_since_flush: false,
-                #[cfg(feature = "sing-mux")]
                 pending_flush: None,
-                #[cfg(feature = "sing-mux")]
                 pending_write_bytes: 0,
             },
             writes,
@@ -296,7 +281,6 @@ impl Writes {
         )
     }
 
-    #[cfg(feature = "sing-mux")]
     pub(super) fn coalesced_payload(
         &self,
         bytes: Bytes,
@@ -342,7 +326,6 @@ impl Payload {
 
 impl Drop for Payload {
     fn drop(&mut self) {
-        #[cfg(feature = "sing-mux")]
         if let Some(Done::Coalesced(ack, _)) = &self.done {
             ack.fail(io::ErrorKind::BrokenPipe);
         }
@@ -373,7 +356,6 @@ impl Buf for Payload {
             && let Some(done) = self.done.take()
         {
             let notification = self.writes.0.lock().unwrap().record(done);
-            #[cfg(feature = "sing-mux")]
             if let Some(Done::Coalesced(ack, _)) = &notification {
                 ack.wake.wake();
             }
@@ -385,15 +367,11 @@ impl Buf for Payload {
 struct FlushIo {
     raw: BoxStream,
     writes: Writes,
-    #[cfg(feature = "sing-mux")]
     wrote_since_flush: bool,
-    #[cfg(feature = "sing-mux")]
     pending_flush: Option<Vec<Frozen>>,
-    #[cfg(feature = "sing-mux")]
     pending_write_bytes: usize,
 }
 impl FlushIo {
-    #[cfg(feature = "sing-mux")]
     fn has_requested_barrier(&self) -> bool {
         if self.pending_flush.as_ref().is_some_and(|cohort| {
             cohort.iter().any(|entry| match entry {
@@ -419,7 +397,6 @@ impl FlushIo {
             })
     }
 
-    #[cfg(feature = "sing-mux")]
     fn finish_pending(&mut self, error: Option<io::ErrorKind>, strong: bool) {
         if let Some(encoded) = self.pending_flush.take() {
             self.pending_write_bytes = 0;
@@ -435,7 +412,6 @@ impl FlushIo {
 impl Drop for FlushIo {
     fn drop(&mut self) {
         self.writes.0.lock().unwrap().closed = true;
-        #[cfg(feature = "sing-mux")]
         self.finish_pending(Some(io::ErrorKind::BrokenPipe), false);
         self.finish_current(Some(io::ErrorKind::BrokenPipe), false);
     }
@@ -455,7 +431,6 @@ impl AsyncWrite for FlushIo {
         cx: &mut Context<'_>,
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
-        #[cfg(feature = "sing-mux")]
         if !input.is_empty() && self.pending_flush.is_some() {
             // The codec may already have advanced a new Payload into current
             // state, even though none of that frame has reached rawWrite yet.
@@ -472,7 +447,6 @@ impl AsyncWrite for FlushIo {
             // Pending permits bounded productive writes. Once that allowance
             // is exhausted, the raw flush waker/timer must create a quiet gap.
         }
-        #[cfg(feature = "sing-mux")]
         let input = if !input.is_empty() && self.pending_flush.is_some() {
             let remaining =
                 PRIVATE_PENDING_FLUSH_WRITE_BYTES.saturating_sub(self.pending_write_bytes);
@@ -491,7 +465,6 @@ impl AsyncWrite for FlushIo {
             input
         };
         let result = Pin::new(&mut self.raw).poll_write(cx, input);
-        #[cfg(feature = "sing-mux")]
         if matches!(&result, Poll::Ready(Ok(count)) if *count > 0) {
             self.wrote_since_flush = true;
             if self.pending_flush.is_some()
@@ -509,7 +482,6 @@ impl AsyncWrite for FlushIo {
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let result = Pin::new(&mut self.raw).poll_flush(cx);
-        #[cfg(feature = "sing-mux")]
         {
             if result.is_pending() && self.pending_flush.is_none() {
                 // Only this entry point is codec-drained. Do not snapshot
@@ -538,12 +510,10 @@ impl AsyncWrite for FlushIo {
             }
         }
         let result = std::task::ready!(result);
-        #[cfg(feature = "sing-mux")]
         {
             self.wrote_since_flush = false;
         }
         let error = result.as_ref().err().map(io::Error::kind);
-        #[cfg(feature = "sing-mux")]
         self.finish_pending(error, true);
         // Normal poll_flush follows a fully drained codec, so current markers
         // are now written too. Preserve pending -> current confirmation order.
@@ -640,7 +610,6 @@ mod tests {
         assert!(receipt.await.is_err());
     }
 
-    #[cfg(feature = "sing-mux")]
     #[tokio::test]
     async fn coalesced_writer_bounds_markers_and_never_flushes_unencoded_or_failed_payloads() {
         use std::{

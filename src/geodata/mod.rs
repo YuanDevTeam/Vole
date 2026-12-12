@@ -901,13 +901,22 @@ fn open_asset_path(path: &Path) -> Result<(File, u64), GeoDataError> {
     Ok((file, metadata.len()))
 }
 
-const DAT_READ_BUFFER_BYTES: usize = 64 * 1024;
+const DAT_READ_BUFFER_BYTES: usize = if cfg!(windows) { 16 * 1024 } else { 64 * 1024 };
 
 /// A logical cursor keeps protobuf bounds checks independent of the OS file
 /// offset. Both passes skip fields and revisit values within the same buffer.
 struct DatReader {
     reader: BufReader<File>,
     position: u64,
+}
+
+impl Read for DatReader {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.reader.read(bytes)?;
+        // Keep the logical offset in sync even when read_exact ends at EOF.
+        self.position += count as u64;
+        Ok(count)
+    }
 }
 
 impl DatReader {
@@ -920,13 +929,6 @@ impl DatReader {
             },
             len,
         ))
-    }
-
-    fn read_exact(&mut self, bytes: &mut [u8]) -> std::io::Result<()> {
-        self.reader.read_exact(bytes)?;
-        // The caller has already checked the enclosing protobuf boundary.
-        self.position += bytes.len() as u64;
-        Ok(())
     }
 
     fn seek_to(&mut self, target: u64, kind: GeoDataKind) -> Result<(), GeoDataError> {

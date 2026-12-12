@@ -142,10 +142,7 @@ pub(crate) enum Counter {
     #[cfg_attr(not(feature = "tun"), allow(dead_code))]
     TunNetstackDriverWaitTimer,
     #[cfg_attr(
-        not(all(
-            feature = "http-js-quickjs",
-            any(target_os = "android", target_os = "linux", windows)
-        )),
+        not(all(feature = "http-js-quickjs", not(target_vendor = "apple"))),
         allow(dead_code)
     )]
     QuickjsEngineEntered,

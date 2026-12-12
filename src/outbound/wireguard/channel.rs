@@ -18,8 +18,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use vole_netstack::{Packet, PacketSink};
 
-#[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-pub(super) type BoundHttpPeer = Arc<(std::net::SocketAddr, u32)>;
+#[cfg(all(feature = "inbound-http", feature = "tun"))]
+pub(super) type BoundHttpRoute = Arc<crate::outbound::bound_route::BoundRouteLease>;
 
 #[derive(Clone, Copy)]
 pub(super) enum Ready {
@@ -34,8 +34,8 @@ pub(super) struct Refresh {
 pub(super) struct Channel {
     pub tx: mpsc::Sender<Packet>,
     pub cancel: CancellationToken,
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-    pub bound_http: Option<BoundHttpPeer>,
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    pub bound_http: Option<BoundHttpRoute>,
     ready: watch::Receiver<Ready>,
     commands: mpsc::Sender<Refresh>,
     initial: EstablishContext,
@@ -53,7 +53,7 @@ impl Channel {
         let channel = Arc::new(Self {
             tx,
             cancel,
-            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            #[cfg(all(feature = "inbound-http", feature = "tun"))]
             bound_http: None,
             ready,
             commands,
@@ -76,19 +76,18 @@ impl Channel {
         sink: PacketSink,
         registry: Arc<Registry>,
         routes: Arc<Routes>,
-        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-        bound_http: Option<BoundHttpPeer>,
+        #[cfg(all(feature = "inbound-http", feature = "tun"))] bound_http: Option<BoundHttpRoute>,
     ) -> Arc<Self> {
-        let (tx, rx) = mpsc::channel(32);
+        let (tx, rx) = mpsc::channel(if cfg!(windows) { 256 } else { 32 });
         let (ready, state) = watch::channel(Ready::Waiting);
         let (commands, requests) = mpsc::channel(1);
         let updated = Arc::new(Mutex::new(Instant::now()));
-        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-        let bound_peer = bound_http.as_deref().map(|binding| binding.0);
+        #[cfg(all(feature = "inbound-http", feature = "tun"))]
+        let bound_route = bound_http.clone();
         let channel = Arc::new(Self {
             tx,
             cancel: cancel.clone(),
-            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            #[cfg(all(feature = "inbound-http", feature = "tun"))]
             bound_http,
             ready: state,
             commands,
@@ -112,8 +111,8 @@ impl Channel {
             registry,
             routes,
             updated,
-            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
-            bound_peer,
+            #[cfg(all(feature = "inbound-http", feature = "tun"))]
+            bound_route,
         ));
         *channel.task.lock().unwrap() = Some(task);
         channel

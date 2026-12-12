@@ -45,6 +45,8 @@ mod h2_empty;
 mod h2_write;
 #[cfg(feature = "stream-transport")]
 pub use grpc::{Driver as StreamDriver, grpc, grpc_duplex, legacy_h2};
+#[cfg(all(windows, feature = "outbound-masque"))]
+pub(crate) use grpc::{H2ConnectRead, H2ConnectWrite};
 #[cfg(feature = "stream-transport")]
 pub use grpc_pool::GrpcPool;
 

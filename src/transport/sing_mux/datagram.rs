@@ -6,7 +6,7 @@ use crate::{
     session::{DEFAULT_TUN_MTU, Datagram, Destination},
 };
 use async_trait::async_trait;
-use bytes::BytesMut;
+use bytes::{BufMut, BytesMut};
 use std::io;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -14,12 +14,19 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum WriteMode {
+    #[default]
     Default,
     ReuseTunFrame,
     #[cfg(all(feature = "outbound-vless", any(target_os = "android", test)))]
     Batched,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DatagramBuffers {
+    pub(super) write_mode: WriteMode,
+    pub(super) read_h2_frame: bool,
 }
 
 pub(crate) struct DatagramIo {
@@ -30,7 +37,7 @@ pub(crate) struct DatagramIo {
     deadline: Instant,
     first: bool,
     flush_each_frame: bool,
-    write_mode: WriteMode,
+    buffers: DatagramBuffers,
     pending_write: Option<PendingWrite>,
     cancel: CancellationToken,
 }
@@ -54,7 +61,7 @@ impl DatagramIo {
             deadline,
             first: true,
             flush_each_frame: true,
-            write_mode: WriteMode::Default,
+            buffers: DatagramBuffers::default(),
             pending_write: None,
             cancel,
         }
@@ -64,8 +71,25 @@ impl DatagramIo {
         self
     }
 
+    pub(crate) fn with_buffers(mut self, buffers: DatagramBuffers, tun: bool) -> Self {
+        self.buffers = if tun {
+            buffers
+        } else {
+            DatagramBuffers {
+                write_mode: if buffers.write_mode == WriteMode::ReuseTunFrame {
+                    WriteMode::Default
+                } else {
+                    buffers.write_mode
+                },
+                read_h2_frame: false,
+            }
+        };
+        self
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_write_mode(mut self, mode: WriteMode, tun: bool) -> Self {
-        self.write_mode = if mode == WriteMode::ReuseTunFrame && !tun {
+        self.buffers.write_mode = if mode == WriteMode::ReuseTunFrame && !tun {
             WriteMode::Default
         } else {
             mode
@@ -130,7 +154,8 @@ impl DatagramIo {
             .pending_write
             .as_mut()
             .expect("completed sing-mux frame");
-        if self.write_mode == WriteMode::ReuseTunFrame && pending.wire.capacity() <= DEFAULT_TUN_MTU
+        if self.buffers.write_mode == WriteMode::ReuseTunFrame
+            && pending.wire.capacity() <= DEFAULT_TUN_MTU
         {
             pending.wire.clear();
             pending.offset = 0;
@@ -140,8 +165,30 @@ impl DatagramIo {
         Ok(())
     }
     async fn fill(&mut self, length: usize) -> io::Result<()> {
-        if length > u16::MAX as usize + 261 {
+        const MAX_RECORD: usize = u16::MAX as usize + 261;
+        const H2_FRAME: usize = 16 * 1024;
+        if length > MAX_RECORD {
             return Err(io::ErrorKind::InvalidData.into());
+        }
+        if self.buffers.read_h2_frame {
+            while self.input.len() < length {
+                let limit = H2_FRAME.min(MAX_RECORD - self.input.len());
+                if self.input.capacity() == self.input.len() {
+                    self.input.reserve(limit);
+                }
+                // Consume available H2 DATA directly into the partial record.
+                // A short read completes immediately, including a single byte.
+                let n = self
+                    .io
+                    .as_mut()
+                    .ok_or(io::ErrorKind::BrokenPipe)?
+                    .read_buf(&mut (&mut self.input).limit(limit))
+                    .await?;
+                if n == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+            }
+            return Ok(());
         }
         let mut scratch = [0; 1024];
         // Bounded read-ahead amortizes short address and length reads.
@@ -265,7 +312,7 @@ impl DatagramTransport for DatagramIo {
     async fn close(&mut self) -> Result<(), DispatchError> {
         let stream = self.take_stream();
         #[cfg(all(feature = "outbound-vless", any(target_os = "android", test)))]
-        if self.write_mode == WriteMode::Batched
+        if self.buffers.write_mode == WriteMode::Batched
             && let Some(mut io) = stream
         {
             tokio::select! { biased;
@@ -586,6 +633,48 @@ mod tests {
             peer.read_to_end(&mut actual).await.unwrap();
             assert_eq!(actual, wire(&first)[..3]);
             assert!(transport.send(first).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn winrt_h2_read_ahead_keeps_cancelled_prefix_and_buffered_siblings() {
+        let packets = [
+            packet("192.0.2.1:53", &[0xa1; 1200]),
+            packet("[2001:db8::1]:54", &[0xb2; 1200]),
+            packet("198.51.100.2:55", &[0xc3; 1200]),
+        ];
+        let bytes: Vec<u8> = packets.iter().flat_map(wire).collect();
+        for prefix in [0, 1, 1025] {
+            let (transport, mut peer, gates) = fixture(false);
+            let mut transport = transport.with_buffers(
+                DatagramBuffers {
+                    read_h2_frame: true,
+                    ..Default::default()
+                },
+                true,
+            );
+            if prefix > 0 {
+                peer.write_all(&bytes[..prefix]).await.unwrap();
+                assert!(futures_util::poll!(transport.receive()).is_pending());
+                assert_eq!(transport.input.as_ref(), &bytes[..prefix]);
+            }
+            peer.write_all(&bytes[prefix..]).await.unwrap();
+            let before = gates.read_calls.load(Ordering::SeqCst);
+            let mut received = Vec::new();
+            for expected in &packets {
+                let record = transport.receive().await.unwrap();
+                assert_eq!(record.remote, expected.remote);
+                received.push(record);
+            }
+            for (actual, expected) in received.iter().zip(&packets) {
+                assert_eq!(actual.payload, expected.payload);
+            }
+            assert_eq!(gates.read_calls.load(Ordering::SeqCst) - before, 1);
+            assert!(transport.input.is_empty());
+            peer.write_all(&bytes[..3]).await.unwrap();
+            peer.shutdown().await.unwrap();
+            assert!(transport.receive().await.is_err());
+            transport.close().await.unwrap();
         }
     }
 

@@ -7,10 +7,19 @@ use std::{
     task::{Context, Poll},
 };
 
+#[cfg(windows)]
+#[path = "direct_send_batch_windows.rs"]
+mod windows_batch;
+
 pub(super) fn send_owned(
     socket: Arc<crate::dialer::PhysicalDatagram>,
     packets: Vec<Datagram>,
 ) -> Result<crate::dispatch::OwnedDatagramBatchSend, Vec<Datagram>> {
+    #[cfg(windows)]
+    let packets = match windows_batch::send_owned(&socket, packets) {
+        Ok(operation) => return Ok(operation),
+        Err(packets) => packets,
+    };
     send_with(packets, move |cx, payload, peer| {
         // Tokio owns nonblocking readiness and cooperative-budget handling.
         // This capture retains the original protected socket until operation Drop.
@@ -18,10 +27,13 @@ pub(super) fn send_owned(
     })
 }
 
-#[cfg(any(
-    feature = "outbound-masque",
-    feature = "outbound-wireguard",
-    feature = "outbound-tuic"
+#[cfg(all(
+    target_vendor = "apple",
+    any(
+        feature = "outbound-masque",
+        feature = "outbound-wireguard",
+        feature = "outbound-tuic"
+    )
 ))]
 pub(super) fn send_connected_owned(
     socket: Arc<crate::dialer::PhysicalDatagram>,
@@ -33,10 +45,13 @@ pub(super) fn send_connected_owned(
     })
 }
 
-#[cfg(any(
-    feature = "outbound-masque",
-    feature = "outbound-wireguard",
-    feature = "outbound-tuic"
+#[cfg(all(
+    target_vendor = "apple",
+    any(
+        feature = "outbound-masque",
+        feature = "outbound-wireguard",
+        feature = "outbound-tuic"
+    )
 ))]
 fn send_connected_with(
     packets: Vec<Datagram>,
@@ -76,5 +91,5 @@ fn send_with(
 }
 
 #[cfg(test)]
-#[path = "direct_apple_batch_memory_tests.rs"]
+#[path = "direct_send_batch_memory_tests.rs"]
 mod tests;

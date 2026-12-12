@@ -19,6 +19,27 @@ impl<T> AsyncStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 
 pub type BoxStream = Box<dyn AsyncStream>;
 
+#[cfg(all(windows, feature = "outbound-vless"))]
+pub(crate) mod windows_tun_upload {
+    use std::{cell::Cell, future::Future};
+
+    tokio::task_local! { static BUFFER: Cell<Option<usize>>; }
+
+    /// The selected route can report a hint only during this connection.
+    pub(crate) async fn capture<T>(connect: impl Future<Output = T>) -> (T, Option<usize>) {
+        BUFFER
+            .scope(Cell::new(None), async {
+                let connected = connect.await;
+                (connected, BUFFER.with(Cell::get))
+            })
+            .await
+    }
+
+    pub(crate) fn report(buffer: usize) {
+        let _ = BUFFER.try_with(|slot| slot.set(Some(buffer)));
+    }
+}
+
 /// Opaque, owned equality evidence from a completed routing decision.
 /// No public configuration/API field and no transport or cache owner.
 #[cfg(feature = "inbound-http")]
@@ -28,6 +49,8 @@ pub struct HttpTcpReuseKey {
     value: Arc<dyn std::any::Any + Send + Sync>,
     equal: fn(&dyn std::any::Any, &dyn std::any::Any) -> bool,
     generation: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    #[cfg(all(windows, feature = "windows-uwp"))]
+    revocation: Option<tokio_util::sync::CancellationToken>,
 }
 
 #[cfg(feature = "inbound-http")]
@@ -42,13 +65,83 @@ impl HttpTcpReuseKey {
             value: Arc::new(value),
             equal: equal::<T>,
             generation: None,
+            #[cfg(all(windows, feature = "windows-uwp"))]
+            revocation: None,
         }
     }
     pub(crate) fn with_generation<T: Send + Sync + 'static>(mut self, generation: Arc<T>) -> Self {
         self.generation = Some(generation);
         self
     }
+
+    #[cfg(all(
+        windows,
+        feature = "windows-uwp",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    fn chain<T: Send + Sync + 'static>(self, extra: T, equal_extra: fn(&T, &T) -> bool) -> Self {
+        type Pair<T> = (HttpTcpReuseKey, T, fn(&T, &T) -> bool);
+        Self {
+            value: Arc::new((self, extra, equal_extra)),
+            equal: |left, right| {
+                left.downcast_ref::<Pair<T>>()
+                    .zip(right.downcast_ref::<Pair<T>>())
+                    .is_some_and(|((a, old, eq), (b, new, _))| a.same(b) && eq(old, new))
+            },
+            generation: None,
+            revocation: None,
+        }
+    }
+
+    #[cfg(all(
+        windows,
+        feature = "windows-uwp",
+        feature = "outbound-vless",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    pub(crate) fn with_winrt_h3_file_identity(
+        self,
+        identity: crate::security::IdentityEpoch,
+    ) -> Self {
+        // A plan prepared just before a credential rotation can reach the
+        // idle connection after publication. Check liveness at comparison too.
+        self.chain(identity, crate::security::IdentityEpoch::same_live_file)
+    }
+
+    #[cfg(all(
+        windows,
+        feature = "windows-uwp",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    pub(crate) fn with_winrt_carrier<T: Send + Sync + 'static>(
+        self,
+        generation: Arc<T>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Self {
+        self.chain(generation, Arc::ptr_eq)
+            .with_winrt_revocation(cancel)
+    }
+
+    #[cfg(all(windows, feature = "windows-uwp"))]
+    pub(crate) fn with_winrt_revocation(
+        mut self,
+        token: &tokio_util::sync::CancellationToken,
+    ) -> Self {
+        self.revocation = Some(token.clone());
+        self
+    }
     pub(crate) fn same(&self, other: &Self) -> bool {
+        #[cfg(all(windows, feature = "windows-uwp"))]
+        if [&self.revocation, &other.revocation]
+            .into_iter()
+            .flatten()
+            .any(|token| token.is_cancelled())
+        {
+            return false;
+        }
         let generation = match (&self.generation, &other.generation) {
             (None, None) => true,
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -122,8 +215,52 @@ impl TunSendOutcome {
     }
 }
 
+/// Winsock rejected the segmentation control message before accepting a datagram.
+#[cfg(windows)]
+#[derive(Debug, thiserror::Error)]
+#[error("Winsock does not support UDP segmentation on this path")]
+pub(crate) struct UdpSegmentationUnavailable;
+
+#[cfg(any(target_vendor = "apple", windows))]
+pub(crate) enum BatchSendResult {
+    Accepted(usize),
+    #[cfg(windows)]
+    Unavailable,
+}
+
+#[cfg(any(target_vendor = "apple", windows))]
+#[cfg_attr(
+    not(any(
+        feature = "outbound-mieru",
+        feature = "outbound-wireguard",
+        feature = "quic-transport"
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn classify_batch_send_result(
+    result: io::Result<usize>,
+    submitted: usize,
+) -> io::Result<BatchSendResult> {
+    #[cfg(windows)]
+    if result.as_ref().is_err_and(|error| {
+        error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<UdpSegmentationUnavailable>())
+    }) {
+        return Ok(BatchSendResult::Unavailable);
+    }
+    let accepted = result?;
+    if accepted == 0 || accepted > submitted {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid physical datagram batch completion",
+        ));
+    }
+    Ok(BatchSendResult::Accepted(accepted))
+}
+
 /// An already-open physical path's confirmed FIFO datagram prefix.
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", windows))]
 pub type OwnedDatagramBatchSend =
     Pin<Box<dyn std::future::Future<Output = io::Result<usize>> + Send + 'static>>;
 
@@ -132,8 +269,57 @@ pub(crate) const DATAGRAM_SEND_BATCH_LIMIT: usize = 4;
 #[cfg(target_vendor = "apple")]
 pub(crate) const DATAGRAM_SEND_BATCH_BYTES: usize = 8 * 1024;
 
+#[cfg(windows)]
+pub(crate) const DATAGRAM_SEND_BATCH_LIMIT: usize = 8;
+#[cfg(windows)]
+pub(crate) const DATAGRAM_SEND_BATCH_BYTES: usize = 16 * 1024;
+
+/// Longest Windows UDP segmentation prefix (equal-length segments plus at most
+/// one strictly shorter non-zero tail) within `limit` and `DATAGRAM_SEND_BATCH_BYTES`.
+/// Returns 0 when fewer than two datagrams qualify.
+#[cfg(windows)]
+pub(crate) fn windows_segmented_prefix_len(
+    lengths: impl IntoIterator<Item = usize>,
+    limit: usize,
+) -> usize {
+    let cap = limit.min(DATAGRAM_SEND_BATCH_LIMIT);
+    if cap < 2 {
+        return 0;
+    }
+    let mut lengths = lengths.into_iter().take(cap);
+    let Some(segment_len) = lengths.next().filter(|&len| len > 0) else {
+        return 0;
+    };
+    let mut bytes = segment_len;
+    if bytes > DATAGRAM_SEND_BATCH_BYTES {
+        return 0;
+    }
+    let mut count = 1usize;
+    for len in lengths {
+        if len == 0 {
+            break;
+        }
+        let Some(next_bytes) = bytes.checked_add(len) else {
+            break;
+        };
+        if next_bytes > DATAGRAM_SEND_BATCH_BYTES {
+            break;
+        }
+        if len == segment_len {
+            bytes = next_bytes;
+            count += 1;
+        } else if len < segment_len {
+            count += 1;
+            break;
+        } else {
+            break;
+        }
+    }
+    if count >= 2 { count } else { 0 }
+}
+
 /// Admission only: no resolution, socket acquisition, or IO.
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", windows))]
 pub(crate) fn datagram_batch_peer(packets: &[Datagram]) -> Option<std::net::SocketAddr> {
     if !(2..=DATAGRAM_SEND_BATCH_LIMIT).contains(&packets.len()) {
         return None;
@@ -273,12 +459,13 @@ pub trait DatagramTransport: Send {
         outcome.into_result()
     }
 
-    /// Optional physical send of at most four ready datagrams, totaling 8 KiB,
-    /// to one IP peer.
+    /// Optional physical send of a bounded ready datagram prefix to one IP peer
+    /// (up to 4 packets / 8 KiB on Apple, or 8 packets / 16 KiB on Windows UWP).
     /// Unsupported paths return the untouched batch before any IO. A positive
-    /// completion confirms only that FIFO prefix; errors must never be replayed.
+    /// completion confirms only that FIFO prefix. Only a typed Windows segmentation
+    /// rejection certifies zero submission. All other errors terminate the send.
     /// Drop this operation before closing the transport, as with `send_owned`.
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", windows))]
     #[doc(hidden)]
     fn send_batch_owned(
         &mut self,
@@ -354,6 +541,13 @@ pub trait Dispatcher: Send + Sync {
     fn permits_http_tcp_reuse(&self) -> bool {
         false
     }
+    /// Whether this leaf can prepare an interface-bound HTTP origin. A positive
+    /// answer only warrants preparing the route; it supplies no reuse key.
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    #[doc(hidden)]
+    fn may_prepare_bound_http_leaf(&self) -> bool {
+        cfg!(any(target_vendor = "apple", target_os = "android"))
+    }
     /// None means this dispatcher does not implement owned planning. Errors
     /// are real decision failures, never permission to select a second route.
     #[cfg(feature = "inbound-http")]
@@ -421,6 +615,10 @@ impl Dispatcher for SessionObservedDispatcher {
     #[cfg(feature = "inbound-http")]
     fn permits_http_tcp_reuse(&self) -> bool {
         self.inner.permits_http_tcp_reuse()
+    }
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn may_prepare_bound_http_leaf(&self) -> bool {
+        self.inner.may_prepare_bound_http_leaf()
     }
     #[cfg(feature = "inbound-http")]
     async fn prepare_http_tcp(
@@ -494,6 +692,10 @@ impl Dispatcher for HandshakeObservedDispatcher {
     #[cfg(feature = "inbound-http")]
     fn permits_http_tcp_reuse(&self) -> bool {
         self.inner.permits_http_tcp_reuse()
+    }
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn may_prepare_bound_http_leaf(&self) -> bool {
+        self.inner.may_prepare_bound_http_leaf()
     }
     #[cfg(feature = "inbound-http")]
     async fn prepare_http_tcp(
@@ -681,7 +883,7 @@ impl DatagramTransport for ObservedDatagramTransport {
         self.inner.finish_tun_send(completion, outcome).await
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", windows))]
     fn send_batch_owned(
         &mut self,
         datagrams: Vec<Datagram>,

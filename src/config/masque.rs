@@ -206,6 +206,7 @@ impl RawMasque {
                     local_prefixes[index] = Some((address, bits));
                 }
             }
+            #[cfg_attr(not(feature = "outbound-masque"), allow(unused_variables))]
             let mtu = usize::try_from(mtu)
                 .map_err(|_| crate::VoleError::InvalidConfig("invalid MASQUE MTU".into()))?;
             #[cfg(feature = "outbound-masque")]

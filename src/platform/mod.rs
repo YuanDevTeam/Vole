@@ -34,13 +34,11 @@ mod windows_wintun_io;
 
 /// Ready packets processed per turn; never wait to fill this batch.
 #[cfg(feature = "tun")]
-pub(crate) const TUN_PACKET_BATCH_SIZE: usize = if cfg!(target_os = "android") { 32 } else { 8 };
-
-#[cfg(all(feature = "tun", target_os = "android"))]
-pub(crate) const TUN_INGRESS_PACKET_BATCH_SIZE: usize = 32;
-
-#[cfg(all(feature = "tun", not(target_os = "android")))]
-pub(crate) const TUN_INGRESS_PACKET_BATCH_SIZE: usize = TUN_PACKET_BATCH_SIZE;
+pub(crate) const TUN_PACKET_BATCH_SIZE: usize = if cfg!(any(target_os = "android", windows)) {
+    32
+} else {
+    8
+};
 
 #[cfg(all(unix, feature = "tun"))]
 pub use tun_fd::TunFd;

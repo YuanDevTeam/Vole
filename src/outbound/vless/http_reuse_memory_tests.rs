@@ -51,7 +51,10 @@ fn xhttp(reality_security: bool, version: &str, mode: &str) -> Value {
     node
 }
 
-#[cfg(all(target_vendor = "apple", feature = "tun"))]
+#[cfg(all(
+    any(target_vendor = "apple", all(windows, feature = "windows-uwp")),
+    feature = "tun"
+))]
 fn plain_xhttp(version: &str, mode: &str) -> Value {
     let mut node = xhttp(false, version, mode);
     let fields = node.as_object_mut().unwrap();
@@ -140,7 +143,7 @@ fn apple_bound_dialer() -> Dialer {
     })
 }
 
-#[cfg(all(target_vendor = "apple", feature = "tun"))]
+#[cfg(all(feature = "tun", any(target_vendor = "apple", windows)))]
 fn tun_http_target() -> StreamSession {
     use crate::session::InboundKind;
     StreamSession {
@@ -149,6 +152,161 @@ fn tun_http_target() -> StreamSession {
         destination: Destination::Ip("192.0.2.20:443".parse().unwrap()),
         metadata: crate::session::InboundMetadata::new(443),
         sniffed_domain: None,
+    }
+}
+
+#[cfg(all(windows, feature = "windows-uwp", feature = "tun"))]
+#[test]
+fn windows_bound_origin_shares_h2c_only_on_the_current_route() {
+    for split in [false, true] {
+        let (dialer, revoked) = crate::windows::route_epoch::memory_dialer();
+        let mut raw = plain_xhttp("h2", "packet-up");
+        if split {
+            raw["xhttp-opts"]["download-settings"] = json!({"server":"192.0.2.11"});
+        }
+        let leaf = node(raw, UpstreamPath::LazyDirect { dialer });
+        let context = EstablishContext::default();
+        let select = || leaf.windows_h2_for(&leaf.upload, leaf.download.as_ref(), &context);
+        let carrier = select().unwrap().expect("bound h2c route");
+        assert!(Arc::ptr_eq(&carrier, &select().unwrap().unwrap()));
+        assert_eq!(carrier.download.is_some(), split);
+        revoked.cancel();
+        assert!(carrier.prove(&leaf.upload, leaf.download.as_ref()).is_err());
+        assert!(select().is_err());
+    }
+
+    let mut explicit = plain_xhttp("h2", "packet-up");
+    explicit["xhttp-opts"]["reuse-settings"] = json!({});
+    assert!(node(explicit, path(Dialer::default())).windows_h2.is_none());
+}
+
+#[cfg(all(windows, feature = "windows-uwp", feature = "tun"))]
+#[tokio::test]
+async fn windows_bound_origin_requires_a_live_proved_reality_carrier() {
+    use crate::outbound::connector::ConnectorDispatcher;
+    for config in [
+        xhttp(true, "h2", "stream-one"),
+        xhttp(false, "h2", "stream-one"),
+    ] {
+        let leaf = Arc::new(node(config, path(Dialer::default())));
+        let route = ConnectorDispatcher::new(leaf.clone());
+        assert!(
+            route
+                .prepare_http_tcp(tun_http_target())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        OutboundConnector::begin_shutdown(leaf.as_ref());
+        assert!(
+            route
+                .prepare_http_tcp(tun_http_target())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[cfg(all(windows, feature = "tun"))]
+#[test]
+fn winrt_h3_setup_fits_a_worker_with_an_active_caller() {
+    // The failing release reserved a shared 1.66 MiB poll frame even on H3.
+    // Leave room for the caller on a standard 2 MiB runtime worker.
+    std::thread::Builder::new()
+        .stack_size(1536 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let leaf = node(xhttp(false, "h3", "stream-one"), path(Dialer::default()));
+                    let client = leaf.xhttp.as_ref().unwrap();
+                    client.begin_stop();
+                    let context = EstablishContext::default();
+                    let result = leaf
+                        .connect_transport(
+                            &leaf.upload,
+                            None,
+                            Some(client),
+                            tun_http_target(),
+                            &context,
+                            None,
+                        )
+                        .await;
+                    assert!(result.is_err());
+                });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[cfg(all(windows, feature = "windows-uwp", feature = "tun"))]
+#[tokio::test]
+async fn windows_bound_origin_defaults_to_leaf_evidence_without_tuning() {
+    use crate::outbound::connector::{ConnectorDispatcher, IpVersionConnector};
+    let (dialer, revoked) = crate::windows::route_epoch::memory_dialer();
+    let target = tun_http_target();
+    let mut explicit = xhttp(false, "h2", "packet-up");
+    explicit["xhttp-opts"]["reuse-settings"] = json!({});
+    let mut separate = xhttp(false, "h3", "stream-up");
+    separate["xhttp-opts"]["download-settings"] = json!({"server":"192.0.2.11","port":443});
+    let mut wrong_leg = separate.clone();
+    wrong_leg["xhttp-opts"]["download-settings"]["server"] = json!("198.51.100.2");
+    let mut cover = base();
+    cover["network"] = json!("http");
+    cover["http-opts"] = json!({"path":["/one","/two"]});
+    let mut plans = Vec::new();
+    for (config, eligible) in [
+        (base(), true),
+        (vision(), true),
+        (xhttp(false, "http/1.1", "packet-up"), true),
+        (xhttp(false, "h2", "stream-one"), true),
+        (xhttp(true, "h2", "stream-one"), false),
+        (xhttp(false, "h3", "packet-up"), true),
+        (xhttp(false, "h3", "stream-up"), true),
+        (xhttp(false, "h3", "stream-one"), true),
+        (separate, true),
+        (wrong_leg, false),
+        (explicit, false),
+        (cover, false),
+    ] {
+        let node = Arc::new(node(
+            config,
+            UpstreamPath::LazyDirect {
+                dialer: dialer.clone(),
+            },
+        ));
+        let route = ConnectorDispatcher::new(node.clone());
+        let plan = route.prepare_http_tcp(target.clone()).await.unwrap();
+        assert_eq!(plan.is_some(), eligible);
+        if let Some(plan) = plan {
+            let again = route
+                .prepare_http_tcp(target.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(plan.reuse_key().unwrap().same(again.reuse_key().unwrap()));
+            assert!(
+                ConnectorDispatcher::new(Arc::new(IpVersionConnector {
+                    inner: node,
+                    version: IpVersion::Ipv4
+                }))
+                .prepare_http_tcp(target.clone())
+                .await
+                .unwrap()
+                .is_none()
+            );
+            plans.push(plan);
+        }
+    }
+    revoked.cancel();
+    for plan in plans {
+        let key = plan.reuse_key().unwrap();
+        assert!(!key.same(key));
+        assert!(plan.connect().await.is_err());
     }
 }
 
@@ -548,7 +706,7 @@ async fn apple_bound_xhttp_tcp_reuse_accepts_exclusive_modes_and_static_security
         } else {
             outbound.xhttp.as_mut().unwrap()
         };
-        carrier.enable_active_h2_reuse();
+        carrier.enable_active_h2_reuse(crate::limits::XHTTP_ACTIVE_H2_LEASES);
         assert!(carrier.uses_active_h2_reuse());
         assert!(plan(outbound).await.is_none());
     }

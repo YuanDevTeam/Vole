@@ -6,8 +6,8 @@ use crate::{
 };
 use async_trait::async_trait;
 use blake2::{Blake2b256, Digest};
-use bytes::Bytes;
-use std::{io, sync::Arc};
+use bytes::{Buf, Bytes, BytesMut};
+use std::io;
 
 pub(super) const OVERHEAD: u16 = 8;
 
@@ -15,39 +15,82 @@ pub(super) fn wrap(
     inner: Box<dyn DatagramTransport>,
     password: &str,
 ) -> Box<dyn DatagramTransport> {
-    Box::new(Salamander {
-        inner,
-        password: Arc::from(password.as_bytes()),
-    })
+    let mut base_hash = Blake2b256::new();
+    base_hash.update(password.as_bytes());
+    Box::new(Salamander { inner, base_hash })
 }
 struct Salamander {
     inner: Box<dyn DatagramTransport>,
-    password: Arc<[u8]>,
+    base_hash: Blake2b256,
 }
 
-fn mask(password: &[u8], salt: &[u8], payload: &mut [u8]) {
-    let mut hash = Blake2b256::new();
-    hash.update(password);
-    hash.update(salt);
-    let key = hash.finalize();
-    for (index, byte) in payload.iter_mut().enumerate() {
-        *byte ^= key[index % 32];
+fn xor_key(key: &[u8; 32], payload: &mut [u8]) {
+    let words = [
+        u64::from_ne_bytes(key[0..8].try_into().unwrap()),
+        u64::from_ne_bytes(key[8..16].try_into().unwrap()),
+        u64::from_ne_bytes(key[16..24].try_into().unwrap()),
+        u64::from_ne_bytes(key[24..32].try_into().unwrap()),
+    ];
+    let (chunks, remainder) = payload.as_chunks_mut::<32>();
+    for chunk in chunks {
+        let (slots, _) = chunk.as_chunks_mut::<8>();
+        for (slot, word) in slots.iter_mut().zip(words) {
+            let value = u64::from_ne_bytes(*slot) ^ word;
+            *slot = value.to_ne_bytes();
+        }
+    }
+    for (byte, key_byte) in remainder.iter_mut().zip(key.iter()) {
+        *byte ^= *key_byte;
     }
 }
-fn encode(password: &[u8], salt: [u8; 8], payload: &[u8]) -> Bytes {
-    let mut wire = Vec::with_capacity(payload.len() + usize::from(OVERHEAD));
+
+fn mask_with_base(base_hash: &Blake2b256, salt: &[u8], payload: &mut [u8]) {
+    let mut hash = base_hash.clone();
+    hash.update(salt);
+    let key: [u8; 32] = hash.finalize().into();
+    xor_key(&key, payload);
+}
+
+fn encode_with_base(base_hash: &Blake2b256, salt: [u8; 8], payload: &[u8]) -> Bytes {
+    let mut wire = BytesMut::with_capacity(payload.len() + usize::from(OVERHEAD));
     wire.extend_from_slice(&salt);
     wire.extend_from_slice(payload);
-    mask(password, &salt, &mut wire[8..]);
-    wire.into()
+    mask_with_base(base_hash, &salt, &mut wire[8..]);
+    wire.freeze()
 }
-fn decode(password: &[u8], wire: Bytes) -> Option<Bytes> {
+
+fn decode_with_base(base_hash: &Blake2b256, wire: Bytes) -> Option<Bytes> {
     if wire.len() <= usize::from(OVERHEAD) {
         return None;
     }
-    let mut payload = wire[8..].to_vec();
-    mask(password, &wire[..8], &mut payload);
-    Some(payload.into())
+    match wire.try_into_mut() {
+        Ok(mut buffer) => {
+            let mut salt = [0u8; 8];
+            salt.copy_from_slice(&buffer[..8]);
+            buffer.advance(usize::from(OVERHEAD));
+            mask_with_base(base_hash, &salt, &mut buffer);
+            Some(buffer.freeze())
+        }
+        Err(wire) => {
+            let mut payload = wire[8..].to_vec();
+            mask_with_base(base_hash, &wire[..8], &mut payload);
+            Some(payload.into())
+        }
+    }
+}
+
+#[cfg(test)]
+fn encode(password: &[u8], salt: [u8; 8], payload: &[u8]) -> Bytes {
+    let mut base_hash = Blake2b256::new();
+    base_hash.update(password);
+    encode_with_base(&base_hash, salt, payload)
+}
+
+#[cfg(test)]
+fn decode(password: &[u8], wire: Bytes) -> Option<Bytes> {
+    let mut base_hash = Blake2b256::new();
+    base_hash.update(password);
+    decode_with_base(&base_hash, wire)
 }
 
 #[async_trait]
@@ -70,7 +113,7 @@ impl DatagramTransport for Salamander {
             if packet.payload.len() > usize::from(maximum) {
                 continue;
             }
-            if let Some(payload) = decode(&self.password, packet.payload) {
+            if let Some(payload) = decode_with_base(&self.base_hash, packet.payload) {
                 packet.payload = payload;
                 return std::task::Poll::Ready(Ok(packet));
             }
@@ -92,11 +135,40 @@ impl DatagramTransport for Salamander {
         }
         let mut encoded = packet;
         let plain = std::mem::take(&mut encoded.payload);
-        encoded.payload = encode(&self.password, rand::random(), &plain);
+        encoded.payload = encode_with_base(&self.base_hash, rand::random(), &plain);
         self.inner.send_owned(encoded).map_err(|mut packet| {
             packet.payload = plain;
             packet
         })
+    }
+    #[cfg(windows)]
+    fn send_batch_owned(
+        &mut self,
+        mut datagrams: Vec<Datagram>,
+    ) -> Result<crate::dispatch::OwnedDatagramBatchSend, Vec<Datagram>> {
+        if datagrams.is_empty()
+            || datagrams.iter().any(|packet| {
+                packet.payload.is_empty()
+                    || packet.payload.len()
+                        > usize::from(self.payload_budget(&packet.remote).transmit())
+            })
+        {
+            return Err(datagrams);
+        }
+        let mut plains = Vec::with_capacity(datagrams.len());
+        for packet in &mut datagrams {
+            let plain = std::mem::take(&mut packet.payload);
+            packet.payload = encode_with_base(&self.base_hash, rand::random(), &plain);
+            plains.push(plain);
+        }
+        self.inner
+            .send_batch_owned(datagrams)
+            .map_err(|mut failed| {
+                for (packet, plain) in failed.iter_mut().zip(plains) {
+                    packet.payload = plain;
+                }
+                failed
+            })
     }
     async fn send(&mut self, mut packet: Datagram) -> Result<(), DispatchError> {
         if packet.payload.is_empty()
@@ -104,7 +176,7 @@ impl DatagramTransport for Salamander {
         {
             return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
         }
-        packet.payload = encode(&self.password, rand::random(), &packet.payload);
+        packet.payload = encode_with_base(&self.base_hash, rand::random(), &packet.payload);
         self.inner.send(packet).await
     }
     async fn receive(&mut self) -> Result<Datagram, DispatchError> {
@@ -115,7 +187,7 @@ impl DatagramTransport for Salamander {
                 if packet.payload.len() > usize::from(maximum) {
                     continue;
                 }
-                if let Some(payload) = decode(&self.password, packet.payload) {
+                if let Some(payload) = decode_with_base(&self.base_hash, packet.payload) {
                     packet.payload = payload;
                     return Ok(packet);
                 }
@@ -132,7 +204,10 @@ impl DatagramTransport for Salamander {
 mod tests {
     use super::*;
     use std::{
-        sync::atomic::{AtomicBool, Ordering},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
         task::{Context, Poll},
     };
     use tokio::sync::mpsc;
@@ -302,10 +377,174 @@ mod tests {
             encode(b"fixture-obfs", [0, 1, 2, 3, 4, 5, 6, 7], &plain),
             wire
         );
-        assert_eq!(decode(b"fixture-obfs", wire.clone().into()).unwrap(), plain);
+        // Verify both shared-Bytes fallback and uniquely-owned in-place decode.
+        let shared = Bytes::from(wire.clone());
+        let _keep_shared = shared.clone();
+        assert_eq!(decode(b"fixture-obfs", shared).unwrap(), plain);
+        let unique = Bytes::copy_from_slice(&wire);
+        assert_eq!(decode(b"fixture-obfs", unique).unwrap(), plain);
         assert_ne!(decode(b"wrong", wire.into()).unwrap(), plain);
         for size in 0..=8 {
             assert!(decode(b"fixture-obfs", vec![0; size].into()).is_none());
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn salamander_and_pacer_send_batch_owned_encodes_and_restores_on_error() {
+        struct BatchSink {
+            fail: bool,
+            sent: Arc<std::sync::Mutex<Vec<Vec<Datagram>>>>,
+        }
+        #[async_trait]
+        impl DatagramTransport for BatchSink {
+            fn supports_shared_destinations(&self) -> bool {
+                true
+            }
+            fn payload_budget(&self, _: &Destination) -> DatagramBudget {
+                DatagramBudget::new(2048, 2048)
+            }
+            fn send_batch_owned(
+                &mut self,
+                datagrams: Vec<Datagram>,
+            ) -> Result<crate::dispatch::OwnedDatagramBatchSend, Vec<Datagram>> {
+                if self.fail {
+                    return Err(datagrams);
+                }
+                let count = datagrams.len();
+                self.sent.lock().unwrap().push(datagrams);
+                Ok(Box::pin(async move { Ok(count) }))
+            }
+            async fn send(&mut self, _: Datagram) -> Result<(), DispatchError> {
+                Ok(())
+            }
+            async fn receive(&mut self) -> Result<Datagram, DispatchError> {
+                Err(DispatchError::NotAllowed)
+            }
+            async fn close(&mut self) -> Result<(), DispatchError> {
+                Ok(())
+            }
+        }
+
+        let peer = Destination::Ip("192.0.2.1:443".parse().unwrap());
+        let plain = vec![
+            Datagram {
+                remote: peer.clone(),
+                payload: Bytes::from_static(b"packet-one-12345"),
+                sniffed_domain: None,
+            },
+            Datagram {
+                remote: peer.clone(),
+                payload: Bytes::from_static(b"packet-two-67890"),
+                sniffed_domain: None,
+            },
+        ];
+
+        // Failure must restore untouched plain payloads.
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let bw = Arc::new(super::super::bandwidth::Bandwidth::default());
+        let mut failing = wrap(
+            bw.wrap(
+                Box::new(BatchSink {
+                    fail: true,
+                    sent: sent.clone(),
+                }),
+                1400,
+            ),
+            "batch-obfs",
+        );
+        let returned = failing
+            .send_batch_owned(plain.clone())
+            .err()
+            .expect("batch send rejected");
+        assert_eq!(returned[0].payload, plain[0].payload);
+        assert_eq!(returned[1].payload, plain[1].payload);
+
+        // Success encodes each packet with 8-byte Salamander overhead and decodes back.
+        let mut ok_transport = wrap(
+            bw.wrap(
+                Box::new(BatchSink {
+                    fail: false,
+                    sent: sent.clone(),
+                }),
+                1400,
+            ),
+            "batch-obfs",
+        );
+        let accepted = ok_transport
+            .send_batch_owned(plain.clone())
+            .expect("batch send accepted")
+            .await
+            .unwrap();
+        assert_eq!(accepted, 2);
+        let batch = sent.lock().unwrap().pop().unwrap();
+        assert_eq!(batch.len(), 2);
+        for (wire, orig) in batch.iter().zip(plain.iter()) {
+            assert_eq!(
+                wire.payload.len(),
+                orig.payload.len() + usize::from(OVERHEAD)
+            );
+            assert_eq!(
+                decode(b"batch-obfs", wire.payload.clone()).unwrap(),
+                orig.payload
+            );
+        }
+
+        // Paced batch send accepts equal-length prefix plus one shorter tail and
+        // rejects an ascending-length prefix without mutating plain payloads.
+        bw.rate.store(1_000_000_000, Ordering::Relaxed);
+        let mut paced = wrap(
+            bw.wrap(
+                Box::new(BatchSink {
+                    fail: false,
+                    sent: sent.clone(),
+                }),
+                1400,
+            ),
+            "batch-obfs",
+        );
+        let with_shorter_tail = vec![
+            Datagram {
+                remote: peer.clone(),
+                payload: Bytes::from_static(b"packet-one-12345"),
+                sniffed_domain: None,
+            },
+            Datagram {
+                remote: peer.clone(),
+                payload: Bytes::from_static(b"packet-two-67890"),
+                sniffed_domain: None,
+            },
+            Datagram {
+                remote: peer.clone(),
+                payload: Bytes::from_static(b"short-8!"),
+                sniffed_domain: None,
+            },
+            Datagram {
+                remote: peer.clone(),
+                payload: Bytes::from_static(b"packet-four-abcd"),
+                sniffed_domain: None,
+            },
+        ];
+        let accepted = paced
+            .send_batch_owned(with_shorter_tail.clone())
+            .expect("paced shorter-tail batch accepted")
+            .await
+            .unwrap();
+        assert_eq!(accepted, 3);
+        let batch = sent.lock().unwrap().pop().unwrap();
+        assert_eq!(batch.len(), 3);
+        for (wire, orig) in batch.iter().zip(with_shorter_tail[..3].iter()) {
+            assert_eq!(
+                decode(b"batch-obfs", wire.payload.clone()).unwrap(),
+                orig.payload
+            );
+        }
+        let ascending = vec![with_shorter_tail[2].clone(), with_shorter_tail[0].clone()];
+        let restored = paced
+            .send_batch_owned(ascending.clone())
+            .err()
+            .expect("ascending prefix rejected");
+        assert_eq!(restored[0].payload, ascending[0].payload);
+        assert_eq!(restored[1].payload, ascending[1].payload);
     }
 }

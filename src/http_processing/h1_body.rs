@@ -359,6 +359,18 @@ impl PreparedBody {
             origin_replaced: false,
         }
     }
+
+    /// The fixed-length source is exhausted and the final representation is ready to write.
+    pub(crate) fn has_buffered_fixed_upload(&self) -> bool {
+        matches!(self.framing, Body::Length(1..))
+            && !self.origin_replaced
+            && self
+                .cursor
+                .as_ref()
+                .is_some_and(|cursor| cursor.body == Body::Length(0))
+            && (self.buffered.is_some() || self.prefix.is_some())
+    }
+
     pub(crate) async fn transfer_observing_final_flush<
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin,

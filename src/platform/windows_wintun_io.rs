@@ -11,8 +11,9 @@ use std::{
 
 use crate::{IpVersion, Result};
 
-use super::windows_tun_io::{
-    WindowsPacketAdapter, WindowsTunIo, packet_version, validate_batch_size,
+use super::{
+    TUN_PACKET_BATCH_SIZE,
+    windows_tun_io::{WindowsPacketAdapter, WindowsTunIo, packet_version, validate_batch_size},
 };
 
 const INGRESS_CAPACITY: usize = 256;
@@ -142,7 +143,7 @@ impl WindowsWintunIo {
         outcomes: &mut Vec<Result<IpVersion>>,
     ) -> Result<()> {
         outcomes.clear();
-        validate_batch_size(packets.len())?;
+        validate_batch_size(packets.len(), TUN_PACKET_BATCH_SIZE)?;
         for packet in packets {
             let version = match packet_version(packet, self.mtu) {
                 Ok(version) => version,
@@ -277,7 +278,7 @@ mod tests {
         task::Poll,
     };
 
-    use crate::{VoleError, platform::TUN_PACKET_BATCH_SIZE};
+    use crate::VoleError;
 
     use super::*;
 
@@ -580,5 +581,27 @@ mod tests {
         assert_eq!(error.to_string(), "Wintun send packet failed");
         assert!(outcomes.is_empty());
         assert_eq!(device.state.lock().unwrap().attempts, [IPV4]);
+    }
+
+    #[tokio::test]
+    async fn egress_accepts_full_platform_batch_and_rejects_oversized_batch() {
+        let device = Arc::new(FakeDevice::default());
+        let io = WindowsWintunIo::from_device(device.clone(), TEST_MTU as u16).unwrap();
+        let mut outcomes = Vec::new();
+        io.write_packets(&[IPV4; TUN_PACKET_BATCH_SIZE], &mut outcomes)
+            .await
+            .unwrap();
+        assert_eq!(outcomes.len(), TUN_PACKET_BATCH_SIZE);
+        assert!(outcomes.iter().all(|result| result.is_ok()));
+        assert_eq!(
+            device.state.lock().unwrap().accepted.len(),
+            TUN_PACKET_BATCH_SIZE
+        );
+        assert!(matches!(
+            io.write_packets(&[IPV4; TUN_PACKET_BATCH_SIZE + 1], &mut outcomes)
+                .await,
+            Err(VoleError::Platform(_))
+        ));
+        assert!(outcomes.is_empty());
     }
 }

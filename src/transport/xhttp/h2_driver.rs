@@ -12,6 +12,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     time::Instant,
 };
+use tokio_util::sync::CancellationToken;
 
 pub(super) async fn connect(
     raw: BoxStream,
@@ -19,6 +20,7 @@ pub(super) async fn connect(
     period: i32,
     owner: &DriverOwner,
     private_active_h2: bool,
+    route_child: Option<CancellationToken>,
     data_frame_budget: Option<usize>,
 ) -> io::Result<(SendRequest, Arc<ConnectionGuard>)> {
     let last_read = Arc::new(Mutex::new(Instant::now()));
@@ -37,8 +39,7 @@ pub(super) async fn connect(
             .initial_window_size(window);
     }
     if private_active_h2 {
-        // Until the first peer SETTINGS is processed, do not borrow four
-        // logical streams against an unknown remote concurrency limit.
+        // Reserve only one logical stream until the peer advertises its limit.
         builder.initial_max_send_streams(1);
     }
     let (sender, mut connection) = builder
@@ -49,9 +50,12 @@ pub(super) async fn connect(
         .await
         .map_err(io_other)?;
     let mut ping = connection.ping_pong().expect("single XHTTP PING owner");
-    let driver = owner.spawn(async move {
-        if period < 0 {let _ = connection.await; return;}
-        let interval = Duration::from_secs(if period == 0 {45} else {period as u64});
+    let drive = async move {
+        if period < 0 {
+            let _ = connection.await;
+            return;
+        }
+        let interval = Duration::from_secs(if period == 0 { 45 } else { period as u64 });
         loop {
             let idle_at = *last_read.lock().unwrap() + interval;
             tokio::select! {
@@ -67,7 +71,25 @@ pub(super) async fn connect(
                 }
             }
         }
-    })?;
+    };
+    let driver = if let Some(route_child) = route_child {
+        // Closing one carrier cancels only its child, while the route and node
+        // owners can independently stop all their live carriers.
+        let cancel = route_child.clone();
+        let node_stop = owner.cancellation.clone();
+        owner.spawn_managed(
+            async move {
+                tokio::select! { biased;
+                    () = cancel.cancelled() => {},
+                    () = node_stop.cancelled() => {},
+                    () = drive => {},
+                }
+            },
+            route_child,
+        )?
+    } else {
+        owner.spawn(drive)?
+    };
     Ok((
         SendRequest::H2(Sender {
             request: sender,

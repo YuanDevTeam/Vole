@@ -62,8 +62,8 @@ impl Registry {
         mtu: u16,
         budget: DatagramBudget,
         #[cfg(all(
-            any(target_os = "android", target_os = "linux", target_vendor = "apple"),
-            feature = "interop-test-hy2-hop"
+            feature = "interop-test-hy2-hop",
+            any(unix, all(windows, feature = "windows-uwp", feature = "interop-test"))
         ))]
         observed: Option<(super::hop_observer::Generation, std::net::SocketAddr)>,
     ) -> Result<Box<dyn DatagramTransport>, DispatchError> {
@@ -87,8 +87,8 @@ impl Registry {
             },
         );
         #[cfg(all(
-            any(target_os = "android", target_os = "linux", target_vendor = "apple"),
-            feature = "interop-test-hy2-hop"
+            feature = "interop-test-hy2-hop",
+            any(unix, all(windows, feature = "windows-uwp", feature = "interop-test"))
         ))]
         if let Some((observer, source)) = observed {
             // Registry shutdown takes the same lock before ending the generation.

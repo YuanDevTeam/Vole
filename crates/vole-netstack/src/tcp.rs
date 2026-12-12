@@ -404,6 +404,7 @@ enum QueueStorage {
 struct QueueState {
     storage: QueueStorage,
     mapping_disabled: bool,
+    backpressured: bool,
 }
 
 impl QueueState {
@@ -440,9 +441,19 @@ impl QueueState {
     fn read(&mut self, target: &mut [u8]) -> usize {
         match &mut self.storage {
             QueueStorage::Mapped(ring) => ring.read(target),
-            QueueStorage::Vector(bytes) => bytes
-                .read(target)
-                .expect("reading an in-memory queue cannot fail"),
+            QueueStorage::Vector(bytes) => {
+                let first = bytes
+                    .read(target)
+                    .expect("reading an in-memory queue cannot fail");
+                if first < target.len() && !bytes.is_empty() {
+                    first
+                        + bytes
+                            .read(&mut target[first..])
+                            .expect("reading an in-memory queue cannot fail")
+                } else {
+                    first
+                }
+            }
         }
     }
 }
@@ -464,6 +475,7 @@ impl ByteQueue {
             bytes: Mutex::new(QueueState {
                 storage: QueueStorage::Vector(VecDeque::new()),
                 mapping_disabled: false,
+                backpressured: false,
             }),
             capacity,
             map_cache: None,
@@ -495,11 +507,16 @@ impl ByteQueue {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+    #[cfg(test)]
     pub(crate) fn write(&self, source: &[u8]) -> usize {
+        self.write_with_was_empty(source).0
+    }
+    pub(crate) fn write_with_was_empty(&self, source: &[u8]) -> (usize, bool) {
         let cache = self.map_cache.as_ref().and_then(Weak::upgrade);
         let mut bytes = self.lock();
+        let was_empty = bytes.is_empty();
         if !source.is_empty()
-            && bytes.is_empty()
+            && was_empty
             && bytes.capacity() == 0
             && !bytes.mapping_disabled
             && self.map_cache.is_some()
@@ -514,16 +531,37 @@ impl ByteQueue {
             } // Original bounded Vec path remains live.
         }
         let count = bytes.write(source, self.capacity);
+        if count < source.len() {
+            bytes.backpressured = true;
+        }
         self.publish_nonempty(&bytes);
         drop(bytes);
         drop(cache);
-        count
+        (count, was_empty)
     }
+    #[cfg(test)]
     pub(crate) fn read(&self, target: &mut [u8]) -> usize {
+        self.read_with_backpressure(target).0
+    }
+    pub(crate) fn read_with_backpressure(&self, target: &mut [u8]) -> (usize, bool) {
+        let (count, was_backpressured, _) = self.read_inner(target);
+        (count, was_backpressured)
+    }
+    pub(crate) fn read_with_wake_hint(&self, target: &mut [u8]) -> (usize, bool) {
+        let (count, was_backpressured, now_empty) = self.read_inner(target);
+        (count, was_backpressured || now_empty)
+    }
+    fn read_inner(&self, target: &mut [u8]) -> (usize, bool, bool) {
         let cache = self.map_cache.as_ref().and_then(Weak::upgrade);
         let mut bytes = self.lock();
         let count = bytes.read(target);
-        let retired = if bytes.is_empty() && matches!(&bytes.storage, QueueStorage::Mapped(_)) {
+        let was_backpressured = if count > 0 {
+            std::mem::take(&mut bytes.backpressured)
+        } else {
+            false
+        };
+        let now_empty = bytes.is_empty();
+        let retired = if now_empty && matches!(&bytes.storage, QueueStorage::Mapped(_)) {
             let QueueStorage::Mapped(ring) =
                 std::mem::replace(&mut bytes.storage, QueueStorage::Vector(VecDeque::new()))
             else {
@@ -539,7 +577,7 @@ impl ByteQueue {
         self.publish_nonempty(&bytes);
         drop(bytes);
         drop(retired); // Rejected mapping unmaps outside both locks.
-        count
+        (count, was_backpressured, now_empty)
     }
     pub(crate) fn is_empty(&self) -> bool {
         self.lock().is_empty()
@@ -572,6 +610,7 @@ pub(crate) struct TcpStreamHandle {
 }
 
 impl TcpStreamHandle {
+    #[cfg_attr(not(unix), allow(clippy::needless_pass_by_value))]
     pub(crate) fn with_rx_cache(self, cache: Weak<MapCache>) -> Self {
         #[cfg(unix)]
         {
@@ -588,6 +627,7 @@ impl TcpStreamHandle {
         }
     }
 
+    #[cfg_attr(not(unix), allow(clippy::needless_pass_by_value))]
     pub(crate) fn with_tx_cache(self, cache: Weak<MapCache>) -> Self {
         #[cfg(unix)]
         {
@@ -735,10 +775,12 @@ impl AsyncRead for TcpStream {
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
         let target = buffer.initialize_unfilled();
-        let count = this.handle.app_recv.read(target);
+        let (count, wake_driver) = this.handle.app_recv.read_with_backpressure(target);
         if count > 0 {
             buffer.advance(count);
-            this.notify_driver();
+            if wake_driver {
+                this.notify_driver();
+            }
             return Poll::Ready(Ok(()));
         }
 
@@ -749,14 +791,19 @@ impl AsyncRead for TcpStream {
         }
 
         this.handle.recv_waker.register(context.waker());
-        let count = this.handle.app_recv.read(buffer.initialize_unfilled());
+        let (count, wake_driver) = this
+            .handle
+            .app_recv
+            .read_with_backpressure(buffer.initialize_unfilled());
         #[cfg(test)]
         if count == 0 {
             this.after_empty_read();
         }
         if count > 0 {
             buffer.advance(count);
-            this.notify_driver();
+            if wake_driver {
+                this.notify_driver();
+            }
             Poll::Ready(Ok(()))
         } else if this.read_ended_and_drained() {
             Poll::Ready(Ok(()))
@@ -779,16 +826,20 @@ impl AsyncWrite for TcpStream {
             )));
         }
 
-        let count = self.handle.app_send.write(buffer);
+        let (count, was_empty) = self.handle.app_send.write_with_was_empty(buffer);
         if count > 0 {
-            self.notify_driver();
+            if was_empty {
+                self.notify_driver();
+            }
             return Poll::Ready(Ok(count));
         }
 
         self.handle.send_waker.register(context.waker());
-        let count = self.handle.app_send.write(buffer);
+        let (count, was_empty) = self.handle.app_send.write_with_was_empty(buffer);
         if count > 0 {
-            self.notify_driver();
+            if was_empty {
+                self.notify_driver();
+            }
             Poll::Ready(Ok(count))
         } else if self.write_unavailable() {
             Poll::Ready(Err(Error::new(
@@ -797,9 +848,7 @@ impl AsyncWrite for TcpStream {
             )))
         } else {
             // The successful publication already notified the driver. Keep
-            // the registered waker and double-check, without a new Mac wake.
-            #[cfg(not(target_vendor = "apple"))]
-            self.notify_driver();
+            // the registered waker and double-check, without redundant wakes.
             Poll::Pending
         }
     }
@@ -823,8 +872,6 @@ impl AsyncWrite for TcpStream {
                 "netstack TCP write side closed before buffered data was flushed",
             )))
         } else {
-            #[cfg(not(target_vendor = "apple"))]
-            self.notify_driver();
             Poll::Pending
         }
     }

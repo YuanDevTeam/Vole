@@ -18,7 +18,7 @@ use tokio::{sync::mpsc, time::Instant};
 use vole_netstack::{Packet, UdpDatagram, encode_udp_packet_into};
 
 const FIRST_PORT: u16 = 1024;
-const RESPONSE_QUEUE: usize = 64;
+const RESPONSE_QUEUE: usize = if cfg!(windows) { 256 } else { 64 };
 
 struct Entry {
     id: u64,
@@ -294,12 +294,14 @@ mod tests {
         registry.deliver(remote, destination, b"oversized");
         assert!(receiver.try_recv().is_err());
         for value in 0..=RESPONSE_QUEUE {
-            registry.deliver(remote, destination, &[u8::try_from(value).unwrap()]);
+            let marker = u16::try_from(value).unwrap().to_le_bytes();
+            registry.deliver(remote, destination, &marker);
         }
         for value in 0..RESPONSE_QUEUE {
             let datagram = receiver.try_recv().unwrap();
             assert_eq!(datagram.remote, Destination::Ip(remote));
-            assert_eq!(&datagram.payload[..], &[u8::try_from(value).unwrap()]);
+            let marker = u16::try_from(value).unwrap().to_le_bytes();
+            assert_eq!(&datagram.payload[..], &marker);
         }
         assert!(receiver.try_recv().is_err());
         assert!(other.try_recv().is_err());

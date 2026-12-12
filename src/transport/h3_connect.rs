@@ -110,6 +110,63 @@ impl IpDatagrams {
             },
         }
     }
+    pub async fn send_batch(
+        &self,
+        packets: &[Bytes],
+        frames: &mut Vec<Bytes>,
+    ) -> Result<(), (usize, IpDatagramSendError)> {
+        if packets.is_empty() {
+            return Ok(());
+        }
+        if self.physical.cancel.is_cancelled() {
+            return Err((0, IpDatagramSendError::Closed));
+        }
+        let maximum = self
+            .connection
+            .max_datagram_size()
+            .ok_or((0, IpDatagramSendError::Closed))?;
+        let packet_budget = self.packet_budget_from(maximum);
+        frames.clear();
+        let mut encode_stop = None;
+        for (index, packet) in packets.iter().enumerate() {
+            if packet.len() > packet_budget {
+                encode_stop = Some((index, IpDatagramSendError::TooLarge { packet_budget }));
+                break;
+            }
+            match crate::transport::masque_codec::encode_h3_datagram(
+                self.request_id,
+                packet,
+                maximum,
+            ) {
+                Ok(frame) => frames.push(frame),
+                Err(_) => {
+                    encode_stop = Some((index, IpDatagramSendError::Closed));
+                    break;
+                }
+            }
+        }
+        if !frames.is_empty() {
+            tokio::select! { biased;
+                () = self.physical.cancel.cancelled() => return Err((0, IpDatagramSendError::Closed)),
+                result = self.connection.send_datagrams_wait(frames) => match result {
+                    Ok(()) => {}
+                    Err((index, error)) if error.kind() == io::ErrorKind::InvalidInput => {
+                        return Err((
+                            index,
+                            IpDatagramSendError::TooLarge {
+                                packet_budget: self.packet_budget(),
+                            },
+                        ));
+                    }
+                    Err((index, _)) => return Err((index, IpDatagramSendError::Closed)),
+                },
+            }
+        }
+        if let Some(stop) = encode_stop {
+            return Err(stop);
+        }
+        Ok(())
+    }
     pub async fn receive(&self, frames: &mut [Bytes]) -> io::Result<usize> {
         loop {
             let count = tokio::select! { biased;
@@ -154,7 +211,7 @@ async fn wait_for_packet_budget(
             // Poll the actual native path budget without assuming a probe succeeded.
             tokio::select! { biased;
                 ()=cancel.cancelled()=>return Err(closed()),
-                ()=tokio::time::sleep(Duration::from_millis(20))=>{},
+                ()=tokio::time::sleep(Duration::from_millis(5))=>{},
             }
         }
     };
@@ -269,6 +326,16 @@ impl Flavor {
         #[cfg(feature = "outbound-masque")]
         {
             self == Self::MasqueIp
+        }
+        #[cfg(not(feature = "outbound-masque"))]
+        {
+            false
+        }
+    }
+    fn is_masque(self) -> bool {
+        #[cfg(feature = "outbound-masque")]
+        {
+            matches!(self, Self::MasqueL4 | Self::MasqueIp)
         }
         #[cfg(not(feature = "outbound-masque"))]
         {
@@ -589,7 +656,7 @@ async fn drive<F, Fut>(
     };
     let mut pool_observation = None;
     if let Ok(raw) = raw {
-        let options = quiche_h3::Options {
+        let mut options = quiche_h3::Options {
             idle: if flavor.deferred() {
                 QUIC_IDLE
             } else {
@@ -605,6 +672,10 @@ async fn drive<F, Fut>(
             },
             ..Default::default()
         };
+        if cfg!(windows) && flavor.is_masque() {
+            options.connection_window = 2 * 1024 * 1024;
+            options.stream_window = 256 * 1024;
+        }
         match quiche_h3::Driver::new(raw, options).await {
             Ok((sender, driver)) => {
                 let driver_cancel = CancellationToken::new();

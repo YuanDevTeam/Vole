@@ -186,7 +186,7 @@ impl DatagramTransport for Bounded {
         self.inner.finish_tun_send(completion, outcome).await
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", windows))]
     fn send_batch_owned(
         &mut self,
         datagrams: Vec<Datagram>,

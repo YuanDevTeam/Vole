@@ -158,13 +158,7 @@ mod tests {
         assert_eq!(count(), requested + 1);
     }
 
-    #[cfg(not(any(
-        target_vendor = "apple",
-        all(
-            feature = "http-js-quickjs",
-            any(target_os = "android", target_os = "linux", windows)
-        )
-    )))]
+    #[cfg(not(any(target_vendor = "apple", feature = "http-js-quickjs")))]
     #[test]
     fn total_source_does_not_expand_platform_availability() {
         use crate::http_processing::config::HttpSettings;
