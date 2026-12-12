@@ -1,6 +1,6 @@
 //! Internal ownership evidence complementing the public mihomo process tests.
 use super::*;
-use crate::dialer::{SocketProtector, SystemResolver};
+use crate::dialer::SocketProtector;
 use std::sync::atomic::Ordering;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -53,13 +53,9 @@ rules: ['MATCH,path']
             );
             let protected = Arc::new(CountProtect::default());
             if cycle % 10 == 0 {
-                let prepared = PreparedCore::prepare(
-                    yaml.as_bytes(),
-                    &SystemResolver,
-                    ResourceLimits::default(),
-                )
-                .await
-                .unwrap();
+                let prepared = PreparedCore::prepare(yaml.as_bytes(), ResourceLimits::default())
+                    .await
+                    .unwrap();
                 assert!(
                     prepared
                         .start_local(Dialer::default().with_protector(protected.clone()))
@@ -70,10 +66,9 @@ rules: ['MATCH,path']
                 assert_eq!(protected.0.load(Ordering::SeqCst), 0);
             }
             drop((reserved, reserved_udp));
-            let prepared =
-                PreparedCore::prepare(yaml.as_bytes(), &SystemResolver, ResourceLimits::default())
-                    .await
-                    .unwrap();
+            let prepared = PreparedCore::prepare(yaml.as_bytes(), ResourceLimits::default())
+                .await
+                .unwrap();
             let BuiltRuntimeParts {
                 dispatcher,
                 geodata_updater,

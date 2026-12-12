@@ -50,7 +50,7 @@ use super::{
 use crate::{
     ResourceLimits,
     config::Config,
-    dialer::{Dialer, PhysicalDatagram, SystemResolver},
+    dialer::{Dialer, PhysicalDatagram},
     geodata::GeoDataManager,
     http_processing::{Policy, config::Document},
     platform::{TunIo, WindowsPacketAdapter, validate_packet_channel_config},
@@ -618,7 +618,7 @@ async fn start_vole(
         tun_max_datagram_size: usize::from(mtu),
         ..ResourceLimits::default()
     };
-    let prepared = PreparedCore::prepare_config(config, geodata, &SystemResolver, limits).await?;
+    let prepared = PreparedCore::prepare_config(config, geodata, limits).await?;
 
     let wake = Arc::new(Notify::new());
     let observed = Arc::clone(&wake);

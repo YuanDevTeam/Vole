@@ -403,12 +403,10 @@ impl ProviderRuntime {
                 let requirements =
                     GeoRequirements::for_config(&config).map_err(io::Error::other)?;
                 let rules = RuleSet::compile_config(&mut config).map_err(io::Error::other)?;
-                let endpoints = vec![PreparedProxyEndpoints::default(); config.proxies.len()];
                 let parts = GraphBuilder {
                     security,
                     connections,
                     config: config.clone(),
-                    endpoints,
                     limits,
                     rules,
                     geo_matcher: geo,
@@ -999,7 +997,7 @@ impl DatagramTransport for GenerationDatagram {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dialer::SystemResolver;
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     #[tokio::test]
     async fn file_refresh_publishes_valid_members_and_preserves_old_sessions() {
@@ -1042,14 +1040,9 @@ rules: ['MATCH,choice']
             .unwrap();
         let manager =
             GeoDataManager::open(&root.path().join("geodata"), Duration::from_secs(86400)).unwrap();
-        let prepared = PreparedCore::prepare_config(
-            config,
-            manager,
-            &SystemResolver,
-            ResourceLimits::default(),
-        )
-        .await
-        .unwrap();
+        let prepared = PreparedCore::prepare_config(config, manager, ResourceLimits::default())
+            .await
+            .unwrap();
         let parts = prepared.build_dispatcher(Dialer::default()).unwrap();
         let live = parts.resources.clone().unwrap();
         let generation = live.current.load_full();

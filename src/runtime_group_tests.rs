@@ -1,35 +1,6 @@
 //! Local, deterministic fixtures for the shared route/upstream group boundary.
 use super::*;
-use crate::{config::ProxyId, dialer::SystemResolver};
-use async_trait::async_trait;
-use std::sync::{Mutex, atomic::Ordering};
-
-#[derive(Default)]
-struct RecordingResolver {
-    hosts: Mutex<Vec<(String, u16)>>,
-    fail_host: Option<&'static str>,
-}
-
-#[async_trait]
-impl Resolver for RecordingResolver {
-    async fn resolve(&self, host: &str, port: u16) -> io::Result<ResolvedEndpoint> {
-        self.hosts.lock().unwrap().push((host.to_owned(), port));
-        if self.fail_host == Some(host) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "fixture DNS failure",
-            ));
-        }
-        Ok(ResolvedEndpoint {
-            logical_host: host.to_owned(),
-            port,
-            addresses: vec![
-                SocketAddr::new("192.0.2.1".parse().unwrap(), port),
-                SocketAddr::new("2001:db8::1".parse().unwrap(), port),
-            ],
-        })
-    }
-}
+use std::sync::atomic::Ordering;
 
 fn grouped_config(members: &str) -> String {
     format!(
@@ -51,27 +22,15 @@ rules: ['MATCH,child']
 async fn group_preparation_is_lazy_and_releases_registration_on_drop() {
     let directory = tempfile::tempdir().unwrap();
     let manager = GeoDataManager::open(directory.path(), Duration::from_secs(86400)).unwrap();
-    let resolver = RecordingResolver {
-        fail_host: Some("child.invalid"),
-        ..Default::default()
-    };
     for members in ["root, DIRECT", "root, REJECT"] {
         let config = Config::parse_yaml(grouped_config(members).as_bytes()).unwrap();
-        let prepared = PreparedCore::prepare_config(
-            config,
-            manager.clone(),
-            &resolver,
-            ResourceLimits::default(),
-        )
-        .await
-        .unwrap();
-        assert!(resolver.hosts.lock().unwrap().is_empty());
-        assert!(
-            prepared
-                .endpoints
-                .iter()
-                .all(|entry| entry.upload.is_none())
-        );
+        let prepared =
+            PreparedCore::prepare_config(config, manager.clone(), ResourceLimits::default())
+                .await
+                .unwrap();
+        let graph = prepared.build_proxy_graph(Dialer::default()).unwrap();
+        graph.begin_shutdown();
+        graph.shutdown().await;
         drop(prepared);
     }
 }
@@ -100,14 +59,9 @@ async fn possible_direct_vless_defers_both_independent_legs() {
         } else {
             yaml.replace("root, DIRECT", "root, REJECT")
         };
-        let resolver = RecordingResolver::default();
-        let prepared = PreparedCore::prepare(yaml.as_bytes(), &resolver, ResourceLimits::default())
+        let prepared = PreparedCore::prepare(yaml.as_bytes(), ResourceLimits::default())
             .await
             .unwrap();
-        let child = ProxyId::new(0).unwrap();
-        assert!(prepared.endpoint(child).is_none());
-        assert!(prepared.download_endpoint(child).is_none());
-        assert!(resolver.hosts.lock().unwrap().is_empty());
         let graph = prepared.build_proxy_graph(Dialer::default()).unwrap();
         assert_eq!(graph.len(), 2);
     }
@@ -132,13 +86,9 @@ async fn config_sized_group_graph_builds_and_drops_without_cycles_or_recursion()
     }
     yaml = yaml.replace("rules:", &format!("{groups}rules:"));
     assert!(yaml.len() < 256 * 1024);
-    let prepared = PreparedCore::prepare(
-        yaml.as_bytes(),
-        &RecordingResolver::default(),
-        ResourceLimits::default(),
-    )
-    .await
-    .unwrap();
+    let prepared = PreparedCore::prepare(yaml.as_bytes(), ResourceLimits::default())
+        .await
+        .unwrap();
     let parts = prepared.build_dispatcher(Dialer::default()).unwrap();
     let nodes = parts
         .proxy_graph
@@ -189,26 +139,18 @@ async fn group_start_failure_and_repeated_stop_release_ports_and_graph_owners() 
             1
         )
     );
-    let prepared = PreparedCore::prepare(
-        yaml.as_bytes(),
-        &RecordingResolver::default(),
-        ResourceLimits::default(),
-    )
-    .await
-    .unwrap();
+    let prepared = PreparedCore::prepare(yaml.as_bytes(), ResourceLimits::default())
+        .await
+        .unwrap();
     let error = prepared.start_local(Dialer::default()).await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
     // Controller was already bound before the HTTP failure and must be released.
     drop(std::net::TcpListener::bind(controller).unwrap());
     drop(occupied);
     for _ in 0..10 {
-        let prepared = PreparedCore::prepare(
-            yaml.as_bytes(),
-            &RecordingResolver::default(),
-            ResourceLimits::default(),
-        )
-        .await
-        .unwrap();
+        let prepared = PreparedCore::prepare(yaml.as_bytes(), ResourceLimits::default())
+            .await
+            .unwrap();
         let running = prepared.start_local(Dialer::default()).await.unwrap();
         let selections = running
             .proxy_graph
@@ -257,13 +199,9 @@ async fn http_dual_stack_and_controller_conflicts_roll_back_all_listeners() {
             .replace("ipv6: false", "ipv6: true")
     );
     // Controller conflict fails before any business listener can begin serving.
-    let prepared = PreparedCore::prepare(
-        yaml.as_bytes(),
-        &RecordingResolver::default(),
-        ResourceLimits::default(),
-    )
-    .await
-    .unwrap();
+    let prepared = PreparedCore::prepare(yaml.as_bytes(), ResourceLimits::default())
+        .await
+        .unwrap();
     assert_eq!(
         prepared
             .start_local(Dialer::default())
@@ -276,13 +214,9 @@ async fn http_dual_stack_and_controller_conflicts_roll_back_all_listeners() {
     drop(reserved);
     // With the Controller free, the second address-family bind fails and must
     // release both the already-bound Controller and IPv4 business listener.
-    let prepared = PreparedCore::prepare(
-        yaml.as_bytes(),
-        &RecordingResolver::default(),
-        ResourceLimits::default(),
-    )
-    .await
-    .unwrap();
+    let prepared = PreparedCore::prepare(yaml.as_bytes(), ResourceLimits::default())
+        .await
+        .unwrap();
     assert_eq!(
         prepared
             .start_local(Dialer::default())
@@ -295,13 +229,9 @@ async fn http_dual_stack_and_controller_conflicts_roll_back_all_listeners() {
     drop(bind_tcp(SocketAddr::from(([127, 0, 0, 1], port))).unwrap());
     drop(occupied_v6);
     for _ in 0..3 {
-        let prepared = PreparedCore::prepare(
-            yaml.as_bytes(),
-            &RecordingResolver::default(),
-            ResourceLimits::default(),
-        )
-        .await
-        .unwrap();
+        let prepared = PreparedCore::prepare(yaml.as_bytes(), ResourceLimits::default())
+            .await
+            .unwrap();
         let running = prepared.start_local(Dialer::default()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), running.stop())
             .await
@@ -454,10 +384,9 @@ rules:
             first.address.port(),
             second.address.port()
         );
-        let prepared =
-            PreparedCore::prepare(yaml.as_bytes(), &SystemResolver, ResourceLimits::default())
-                .await
-                .unwrap();
+        let prepared = PreparedCore::prepare(yaml.as_bytes(), ResourceLimits::default())
+            .await
+            .unwrap();
         let parts = prepared.build_dispatcher(Dialer::default()).unwrap();
         let mut old = connect(&parts, "business.invalid").await;
         assert_eq!(old.read_u8().await.unwrap(), b'C');

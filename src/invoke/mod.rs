@@ -26,7 +26,7 @@ use crate::{
     BUILD_IDENTITY, ENGINE, Lifecycle, LifecycleState, ResourceLimits, VoleError,
     config::Config,
     data_dir::DataDirectory,
-    dialer::{Dialer, SocketProtector, SystemResolver},
+    dialer::{Dialer, SocketProtector},
     geodata::{GeoDataManager, GeoDataStatus},
     resource::config_apply::{ConfigApplyHandle, ConfigUpdate},
     runtime::PreparedCore,
@@ -1484,7 +1484,6 @@ impl CoreController {
                             config,
                             resources,
                             geodata_manager,
-                            &SystemResolver,
                             limits,
                             security,
                         )
@@ -1494,7 +1493,6 @@ impl CoreController {
                         PreparedCore::prepare_config_with_security(
                             config,
                             geodata_manager,
-                            &SystemResolver,
                             limits,
                             security,
                         )

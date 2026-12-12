@@ -263,7 +263,6 @@ impl ProviderRuntime {
                 security,
                 connections: previous.connections.clone(),
                 config: config.clone(),
-                endpoints: vec![PreparedProxyEndpoints::default(); config.proxies.len()],
                 limits,
                 rules,
                 geo_matcher: geo,
@@ -402,7 +401,7 @@ impl ProviderRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{dialer::SystemResolver, resource::config_apply::ConfigPatch};
+    use crate::resource::config_apply::ConfigPatch;
 
     #[tokio::test]
     async fn recovery_isolates_rule_switches_and_manual_choices_from_retiring_session() {
@@ -423,14 +422,10 @@ sub-rules: {child: ['DOMAIN,via.test,chosen', 'MATCH,REJECT']}
         .unwrap();
         let manager =
             GeoDataManager::open(&root.path().join("geodata"), Duration::from_secs(86400)).unwrap();
-        let prepared = PreparedCore::prepare_config(
-            config,
-            manager.clone(),
-            &SystemResolver,
-            ResourceLimits::default(),
-        )
-        .await
-        .unwrap();
+        let prepared =
+            PreparedCore::prepare_config(config, manager.clone(), ResourceLimits::default())
+                .await
+                .unwrap();
         let parts = prepared.build_dispatcher(Dialer::default()).unwrap();
         let live = parts.resources.as_ref().unwrap();
         let action = |rules: &RuleSet, host: &str| {
@@ -473,7 +468,6 @@ sub-rules: {child: ['DOMAIN,via.test,chosen', 'MATCH,REJECT']}
             snapshot.config,
             snapshot.resources,
             manager,
-            &SystemResolver,
             ResourceLimits::default(),
             security,
         )
@@ -508,7 +502,6 @@ sub-rules: {child: ['DOMAIN,via.test,chosen', 'MATCH,REJECT']}
         let prepared = PreparedCore::prepare_config(
             Config::parse_yaml(yaml("").as_bytes()).unwrap(),
             manager,
-            &SystemResolver,
             ResourceLimits::default(),
         )
         .await
@@ -580,7 +573,7 @@ sub-rules: {child: ['DOMAIN,via.test,chosen', 'MATCH,REJECT']}
 #[cfg(all(test, feature = "inbound-http"))]
 mod http_tests {
     use super::*;
-    use crate::dialer::SystemResolver;
+
     #[tokio::test]
     async fn routing_updates_keep_active_http_and_changed_http_requires_reconnect() {
         let root = tempfile::tempdir().unwrap();
@@ -597,14 +590,9 @@ mod http_tests {
         let policy = config.http_policy().unwrap();
         let manager =
             GeoDataManager::open(&root.path().join("geodata"), Duration::from_secs(86400)).unwrap();
-        let prepared = PreparedCore::prepare_config(
-            config,
-            manager,
-            &SystemResolver,
-            ResourceLimits::default(),
-        )
-        .await
-        .unwrap();
+        let prepared = PreparedCore::prepare_config(config, manager, ResourceLimits::default())
+            .await
+            .unwrap();
         let parts = prepared.build_dispatcher(Dialer::default()).unwrap();
         let live = parts.resources.clone().unwrap();
         let pinned = live.http_context().unwrap();
@@ -753,14 +741,9 @@ mod http_tests {
             Some(&overrides),
         )
         .unwrap();
-        let prepared = PreparedCore::prepare_config(
-            config,
-            manager,
-            &SystemResolver,
-            ResourceLimits::default(),
-        )
-        .await
-        .unwrap();
+        let prepared = PreparedCore::prepare_config(config, manager, ResourceLimits::default())
+            .await
+            .unwrap();
         let parts = prepared.build_dispatcher(Dialer::default()).unwrap();
         let live = parts.resources.clone().unwrap();
         assert_eq!(
