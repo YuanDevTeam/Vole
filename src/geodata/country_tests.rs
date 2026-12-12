@@ -564,7 +564,16 @@ fn country_meta_projection_preserves_multicode_aliases_and_random_lookup_parity(
 
 #[test]
 fn country_meta_projection_preserves_ipv4_only_and_early_ipv6_leaf() {
-    let bytes = meta_projection_fixture(false, &[("1.2.3.0", 24, 0)], &[b"\x42cn"], &[]);
+    // A miss, a hit 256 bytes later, then the same miss. Offsets collide
+    // in the projection table, but their country decisions must not.
+    let mut other = b"\x5d\xe1".to_vec();
+    other.extend([b'x'; 254]);
+    let bytes = meta_projection_fixture(
+        false,
+        &[("0.0.0.0", 24, 0), ("1.2.3.0", 24, 1), ("8.8.8.0", 24, 0)],
+        &[&other, b"\x42cn"],
+        &[],
+    );
     for bytes in [bytes.as_slice(), META] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("geoip.metadb");
