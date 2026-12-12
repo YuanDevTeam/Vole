@@ -316,7 +316,7 @@ pub(crate) fn relieve_allocator_pressure() {}
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, thread};
+    use std::{sync::Barrier, thread};
 
     use super::*;
 
@@ -382,17 +382,22 @@ mod tests {
 
     #[test]
     fn concurrent_samples_claim_each_threshold_once() {
-        let policy = Arc::new(MemoryTelemetryPolicy::new());
-        let newly_crossed: u8 = (0..8)
-            .map(|_| {
-                let policy = policy.clone();
-                thread::spawn(move || sampled(&policy, 46 * 1024 * 1024, 50 * 1024 * 1024).1)
-            })
-            .map(|thread| thread.join().unwrap())
-            .fold(0, |mask, crossed| {
+        const WORKERS: usize = 8;
+        let policy = MemoryTelemetryPolicy::new();
+        let start = Barrier::new(WORKERS);
+        let newly_crossed = thread::scope(|scope| {
+            let workers = std::array::from_fn::<_, WORKERS, _>(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    sampled(&policy, 46 * 1024 * 1024, 50 * 1024 * 1024).1
+                })
+            });
+            workers.into_iter().fold(0, |mask, worker| {
+                let crossed = worker.join().unwrap();
                 assert_eq!(mask & crossed, 0);
                 mask | crossed
-            });
+            })
+        });
         assert_eq!(newly_crossed, (1 << 0) | (1 << 1));
     }
 
