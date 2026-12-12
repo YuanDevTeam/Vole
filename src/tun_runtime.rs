@@ -649,10 +649,11 @@ async fn offer_netstack_packet(
     if cancellation.is_cancelled() {
         return Err(NetStackError::Stopped);
     }
-    match sink.try_send(packet.clone()) {
-        Err(NetStackError::Backpressure) => {}
-        result => return result,
-    }
+    let packet = match sink.try_send_recover(packet) {
+        Ok(()) => return Ok(()),
+        Err((NetStackError::Backpressure, packet)) => packet,
+        Err((error, _)) => return Err(error),
+    };
     // Reserve the next available slot without waiting indefinitely. Holding
     // this one packet across a yield does not create another ingress queue.
     let send = sink.send(packet);
