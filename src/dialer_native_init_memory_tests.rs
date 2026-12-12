@@ -13,12 +13,12 @@ fn typed_admission_bounds_cancelled_waiters_and_waits_for_stop() {
         let initialization = SocketInitialization::default();
         let mut admitted = Vec::new();
         for _ in 0..MAX_SOCKET_INITIALIZATIONS {
-            admitted.push(initialization.admit_native_socket().await.unwrap());
+            admitted.push(initialization.admit().await.unwrap());
         }
         assert_eq!(initialization.tasks.len(), MAX_SOCKET_INITIALIZATIONS);
         assert_eq!(initialization.submissions.available_permits(), 0);
 
-        let mut caller = Box::pin(initialization.admit_native_socket());
+        let mut caller = Box::pin(initialization.admit());
         assert!(
             std::future::poll_fn(|cx| Poll::Ready(caller.as_mut().poll(cx)))
                 .await
@@ -34,7 +34,7 @@ fn typed_admission_bounds_cancelled_waiters_and_waits_for_stop() {
             admitted[0].check().unwrap_err().kind(),
             io::ErrorKind::Interrupted
         );
-        assert!(initialization.admit_native_socket().await.is_err());
+        assert!(initialization.admit().await.is_err());
         let mut stop = Box::pin(initialization.shutdown());
         assert!(
             std::future::poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx)))
@@ -55,7 +55,7 @@ fn typed_admission_bounds_cancelled_waiters_and_waits_for_stop() {
         drop(admitted);
         stop.await;
         assert_eq!(initialization.tasks.len(), 0);
-        assert!(initialization.admit_native_socket().await.is_err());
+        assert!(initialization.admit().await.is_err());
         assert!(probe.snapshot().is_idle(), "{:?}", probe.snapshot());
     }));
 }
