@@ -81,7 +81,7 @@ impl std::fmt::Debug for ProviderSpec {
     }
 }
 impl ProviderSpec {
-    fn validate(&mut self, is_rule: bool) -> Result<()> {
+    fn validate(&mut self, is_rule: bool, patterns: &mut NamePatterns) -> Result<()> {
         self.overrides.retain(|key, _| {
             matches!(
                 key.as_str(),
@@ -146,8 +146,10 @@ impl ProviderSpec {
             _ => {}
         }
         self.health_check.validate()?;
-        Filter::new(&self.filter, &self.exclude_filter, &self.exclude_type)?;
-        validate_overrides(&self.overrides)?;
+        for pattern in filter_patterns(&self.filter).chain(filter_patterns(&self.exclude_filter)) {
+            patterns.prepare(pattern)?;
+        }
+        validate_overrides(&self.overrides, patterns)?;
         // Validate request metadata even when the initial content comes from cache.
         crate::resource::http::validate_options(&crate::resource::http::HttpOptions {
             headers: self.headers(),
@@ -170,6 +172,7 @@ impl ProviderSpec {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProviderTemplate {
+    name_patterns: Arc<NamePatterns>,
     pub(crate) resource_paths: Arc<crate::resource::paths::ProviderPaths>,
     pub(crate) http_policy: Option<Arc<crate::http_processing::Policy>>,
     pub(crate) config_digest: Option<String>,
@@ -279,6 +282,7 @@ impl ProviderTemplate {
             .as_mapping_mut()
             .ok_or_else(|| VoleError::InvalidConfig("configuration must be a mapping".into()))?;
         let mut expression_compilation = super::override_expr::CompileBudget::default();
+        let mut name_patterns = NamePatterns::default();
         let mut take = |key: &str, is_rule| -> Result<Vec<(String, ProviderSpec)>> {
             let Some(value) = map.remove(key) else {
                 return Ok(Vec::new());
@@ -326,7 +330,7 @@ impl ProviderTemplate {
                     let mut spec: ProviderSpec = serde_yaml_ng::from_value(spec)
                         .map_err(|error| VoleError::InvalidConfig(error.to_string()))?;
                     spec.age_identities = identities;
-                    spec.validate(is_rule)?;
+                    spec.validate(is_rule, &mut name_patterns)?;
                     if let Some(expressions) = spec
                         .overrides
                         .get("override-expr")
@@ -350,6 +354,7 @@ impl ProviderTemplate {
         let proxies = take("proxy-providers", false)?;
         let rules = take("rule-providers", true)?;
         Ok(Self {
+            name_patterns: Arc::new(name_patterns),
             resource_paths: Arc::new(crate::resource::paths::ProviderPaths::default()),
             http_policy: None,
             config_digest: None,
@@ -475,7 +480,13 @@ impl ProviderTemplate {
             else {
                 return invalid("provider content kind mismatch");
             };
-            let filter = Filter::new(&spec.filter, &spec.exclude_filter, &spec.exclude_type)?;
+            let filter = Filter::new(
+                &spec.filter,
+                &spec.exclude_filter,
+                &spec.exclude_type,
+                &self.name_patterns,
+            )?;
+            let names = NameOverrides::new(&spec.overrides, &self.name_patterns)?;
             let mut omissions = Vec::new();
             let mut candidates = Vec::with_capacity(nodes.len());
             for node in nodes {
@@ -490,9 +501,8 @@ impl ProviderTemplate {
                     // References and group filters use the name after provider overrides.
                     let name = name
                         .map(|name| {
-                            override_node_name(
+                            names.apply(
                                 name.to_owned(),
-                                &spec.overrides,
                                 &mut budget,
                                 Some(&mut omitted_name_budget),
                             )
@@ -522,7 +532,8 @@ impl ProviderTemplate {
                         })?
                         .insert("dialer-proxy".into(), spec.dialer_proxy.clone().into());
                 }
-                apply_overrides(&mut node, &spec.overrides, &mut budget)?;
+                let name = names.apply(node_name(&node)?, &mut budget, None)?;
+                apply_overrides(&mut node, &spec.overrides, name)?;
                 for expression in spec.compiled_override_exprs.iter() {
                     expression.apply(&mut node, &mut expression_budget)?;
                 }
@@ -608,6 +619,7 @@ impl ProviderTemplate {
                     &take_or(map, "filter", String::new())?,
                     &take_or(map, "exclude-filter", String::new())?,
                     &take_or(map, "exclude-type", String::new())?,
+                    &self.name_patterns,
                 )?;
                 if all_providers {
                     used = self.proxies.iter().map(|(name, _)| name.clone()).collect();
@@ -958,18 +970,50 @@ fn omit_dialer_dependents(
     Ok(omitted_indexes)
 }
 
+// Keep a bounded set of distinct programs per immutable template. Additional
+// expressions still validate and execute with the same per-candidate budget.
+const MAX_RETAINED_NAME_PATTERNS: usize = 16;
+#[derive(Default)]
+struct NamePatterns(BTreeMap<String, Arc<NameRegex>>);
+impl PartialEq for NamePatterns {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.keys().eq(other.0.keys())
+    }
+}
+impl Eq for NamePatterns {}
+impl NamePatterns {
+    fn prepare(&mut self, pattern: &str) -> Result<()> {
+        if !self.0.contains_key(pattern) {
+            let regex = NameRegex::new(pattern)?;
+            if self.0.len() < MAX_RETAINED_NAME_PATTERNS {
+                self.0.insert(pattern.to_owned(), Arc::new(regex));
+            }
+        }
+        Ok(())
+    }
+    fn get(&self, pattern: &str) -> Result<Arc<NameRegex>> {
+        self.0
+            .get(pattern)
+            .cloned()
+            .map_or_else(|| NameRegex::new(pattern).map(Arc::new), Ok)
+    }
+}
+
+fn filter_patterns(text: &str) -> impl Iterator<Item = &str> {
+    text.split('`').filter(|_| !text.is_empty())
+}
+
 struct Filter {
-    include: Vec<NameRegex>,
-    exclude: Vec<NameRegex>,
+    include: Vec<Arc<NameRegex>>,
+    exclude: Vec<Arc<NameRegex>>,
     types: Vec<String>,
 }
 impl Filter {
-    fn new(include: &str, exclude: &str, types: &str) -> Result<Self> {
-        let compile = |s: &str| -> Result<Vec<NameRegex>> {
-            if s.is_empty() {
-                return Ok(Vec::new());
-            }
-            s.split('`').map(NameRegex::new).collect()
+    fn new(include: &str, exclude: &str, types: &str, patterns: &NamePatterns) -> Result<Self> {
+        let compile = |s: &str| -> Result<Vec<_>> {
+            filter_patterns(s)
+                .map(|pattern| patterns.get(pattern))
+                .collect()
         };
         Ok(Self {
             include: compile(include)?,
@@ -1064,11 +1108,18 @@ fn protocol_type(kind: &str) -> &str {
     }
 }
 #[derive(Deserialize)]
-struct Replacement {
-    pattern: String,
-    target: String,
+struct Replacement<'a> {
+    pattern: &'a str,
+    target: &'a str,
 }
-fn validate_overrides(overrides: &BTreeMap<String, Value>) -> Result<()> {
+fn parse_replacements(value: &Value) -> Result<Vec<Replacement<'_>>> {
+    Vec::deserialize(value)
+        .map_err(|_| VoleError::InvalidConfig("invalid provider name replacements".into()))
+}
+fn validate_overrides(
+    overrides: &BTreeMap<String, Value>,
+    patterns: &mut NamePatterns,
+) -> Result<()> {
     for (key, value) in overrides {
         let valid = match key.as_str() {
             "routing-mark" => value
@@ -1079,12 +1130,8 @@ fn validate_overrides(overrides: &BTreeMap<String, Value>) -> Result<()> {
                 .as_sequence()
                 .is_some_and(|values| values.iter().all(Value::is_string)),
             "proxy-name" => {
-                let replacements: Vec<Replacement> = serde_yaml_ng::from_value(value.clone())
-                    .map_err(|_| {
-                        VoleError::InvalidConfig("invalid provider name replacements".into())
-                    })?;
-                for replacement in replacements {
-                    NameRegex::new(&replacement.pattern)?;
+                for replacement in parse_replacements(value)? {
+                    patterns.prepare(replacement.pattern)?;
                 }
                 true
             }
@@ -1099,9 +1146,8 @@ fn validate_overrides(overrides: &BTreeMap<String, Value>) -> Result<()> {
 fn apply_overrides(
     node: &mut Value,
     overrides: &BTreeMap<String, Value>,
-    budget: &mut Budget<'_>,
+    name: String,
 ) -> Result<()> {
-    let name = override_node_name(node_name(node)?, overrides, budget, None)?;
     let map = node
         .as_mapping_mut()
         .ok_or_else(|| VoleError::InvalidConfig("provider node must be a mapping".into()))?;
@@ -1144,47 +1190,63 @@ fn apply_overrides(
     Ok(())
 }
 
-fn override_node_name(
-    mut name: String,
-    overrides: &BTreeMap<String, Value>,
-    budget: &mut Budget<'_>,
-    output_budget: Option<&mut usize>,
-) -> Result<String> {
-    if let Some(replacements) = overrides.get("proxy-name") {
-        let replacements: Vec<Replacement> = serde_yaml_ng::from_value(replacements.clone())
-            .map_err(|error| VoleError::InvalidConfig(error.to_string()))?;
-        for replacement in replacements {
-            let regex = NameRegex::new(&replacement.pattern)?;
-            name = regex.replace(&name, &replacement.target, budget)?;
-        }
-    }
-    let text = |key| -> Result<&str> {
-        overrides
-            .get(key)
-            .map(|v| {
-                v.as_str().ok_or_else(|| {
-                    VoleError::InvalidConfig("provider name affix must be a string".into())
+struct NameOverrides<'a> {
+    prefix: &'a str,
+    suffix: &'a str,
+    replacements: Option<Vec<Replacement<'a>>>,
+    patterns: &'a NamePatterns,
+}
+
+impl<'a> NameOverrides<'a> {
+    fn new(overrides: &'a BTreeMap<String, Value>, patterns: &'a NamePatterns) -> Result<Self> {
+        let text = |key| -> Result<&str> {
+            overrides
+                .get(key)
+                .map(|v| {
+                    v.as_str().ok_or_else(|| {
+                        VoleError::InvalidConfig("provider name affix must be a string".into())
+                    })
                 })
-            })
-            .unwrap_or(Ok(""))
-    };
-    let prefix = text("additional-prefix")?;
-    let suffix = text("additional-suffix")?;
-    if let Some(remaining) = output_budget
-        && (!prefix.is_empty() || !suffix.is_empty() || overrides.contains_key("proxy-name"))
-    {
-        *remaining = remaining
-            .checked_sub(prefix.len() + name.len() + suffix.len())
-            .ok_or_else(|| {
-                VoleError::InvalidConfig(
-                    "omitted provider names exceed the configuration memory limit".into(),
-                )
-            })?;
+                .unwrap_or(Ok(""))
+        };
+        Ok(Self {
+            prefix: text("additional-prefix")?,
+            suffix: text("additional-suffix")?,
+            replacements: overrides
+                .get("proxy-name")
+                .map(parse_replacements)
+                .transpose()?,
+            patterns,
+        })
     }
-    if prefix.is_empty() && suffix.is_empty() {
-        return Ok(name);
+
+    fn apply(
+        &self,
+        mut name: String,
+        budget: &mut Budget<'_>,
+        output_budget: Option<&mut usize>,
+    ) -> Result<String> {
+        for replacement in self.replacements.as_deref().unwrap_or_default() {
+            let regex = self.patterns.get(replacement.pattern)?;
+            name = regex.replace(&name, replacement.target, budget)?;
+        }
+        let (prefix, suffix) = (self.prefix, self.suffix);
+        if let Some(remaining) = output_budget
+            && (!prefix.is_empty() || !suffix.is_empty() || self.replacements.is_some())
+        {
+            *remaining = remaining
+                .checked_sub(prefix.len() + name.len() + suffix.len())
+                .ok_or_else(|| {
+                    VoleError::InvalidConfig(
+                        "omitted provider names exceed the configuration memory limit".into(),
+                    )
+                })?;
+        }
+        if prefix.is_empty() && suffix.is_empty() {
+            return Ok(name);
+        }
+        Ok(format!("{prefix}{name}{suffix}"))
     }
-    Ok(format!("{prefix}{name}{suffix}"))
 }
 
 #[cfg(test)]
@@ -1600,6 +1662,61 @@ proxy-groups:
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn provider_names_keep_order_across_refreshes_and_reject_collisions() {
+        let config = Config::parse_yaml(
+            br#"
+proxy-providers:
+  live:
+    type: file
+    path: live.yaml
+    filter: '^live-'
+    override:
+      proxy-name:
+        - {pattern: '^live-', target: 'live-stage-'}
+        - {pattern: '^live-', target: ''}
+        - {pattern: '-[0-9]+$', target: ''}
+      additional-prefix: 'from-'
+proxy-groups: [{name: choice, type: select, use: [live]}]
+"#,
+        )
+        .unwrap();
+        let template = config.providers.unwrap();
+        let refresh = |source: &str| {
+            template.materialize(&ProviderContents::from([(
+                ProviderTemplate::key(false, "live"),
+                ProviderContent::Proxies(serde_yaml_ng::from_str(source).unwrap()),
+            )]))
+        };
+        let first = refresh("[{name: live-a-1, type: direct}]").unwrap();
+        assert!(
+            refresh("[{name: live-a-1, type: direct}, {name: live-a-2, type: direct}]").is_err()
+        );
+        let next = refresh("[{name: live-b-1, type: direct}, {name: skip, type: direct}]").unwrap();
+        assert_eq!(first.provider_members["live"], ["from-stage-a"]);
+        assert_eq!(next.provider_members["live"], ["from-stage-b"]);
+    }
+
+    #[test]
+    fn provider_pattern_retention_does_not_limit_execution_or_validation() {
+        let mut replacements = (0..MAX_RETAINED_NAME_PATTERNS)
+            .map(|i| format!("{{pattern: '^unused-{i}$', target: ignored}}"))
+            .collect::<Vec<_>>();
+        let parse = |rules: &[String], payload: &str| {
+            let yaml = format!(
+                "proxy-providers:\n  nodes:\n    type: inline\n    override:\n      proxy-name: [{}]\n    payload: [{payload}]\n",
+                rules.join(", ")
+            );
+            Config::parse_yaml(yaml.as_bytes())
+        };
+        replacements.push("{pattern: '^original$', target: renamed}".into());
+        let config = parse(&replacements, "{name: original, type: direct}").unwrap();
+        assert_eq!(config.provider_members["nodes"], ["renamed"]);
+        replacements.push("{pattern: 'private-pattern(', target: ignored}".into());
+        let error = parse(&replacements, "").unwrap_err();
+        assert!(!error.to_string().contains("private-pattern"));
     }
 
     #[test]
