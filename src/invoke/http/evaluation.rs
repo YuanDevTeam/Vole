@@ -684,13 +684,7 @@ mod tests {
         .0
     }
 
-    #[cfg(any(
-        target_vendor = "apple",
-        all(
-            feature = "http-js-quickjs",
-            any(target_os = "android", target_os = "linux", windows)
-        )
-    ))]
+    #[cfg(any(target_vendor = "apple", feature = "http-js-quickjs"))]
     #[test]
     fn platform_fixture_rewrites_each_origin_through_test_http() {
         let yaml = include_str!("../../../tests/fixtures/http-js-platform.yaml");

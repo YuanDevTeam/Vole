@@ -524,27 +524,39 @@ impl UpstreamIo {
             write,
         }
     }
-    // One nonblocking buffered poll, before sending any new request bytes.
-    // EOF/error/unsolicited bytes retire the owner, never trigger HTTP replay.
-    pub(crate) async fn idle_healthy(&mut self) -> bool {
+    // The previous request must be fully flushed and the read side idle before
+    // another request can use the stream. Neither probe waits or replays bytes.
+    pub(crate) async fn idle_healthy(&mut self, upload: OriginUpload) -> bool {
         std::future::poll_fn(|cx| {
             use std::{pin::Pin, task::Poll};
-            match tokio::io::AsyncBufRead::poll_fill_buf(Pin::new(&mut self.read), cx) {
-                Poll::Pending => Poll::Ready(true),
-                Poll::Ready(_) => Poll::Ready(false),
+            if matches!(upload, OriginUpload::NeedsFinalFlush)
+                && !matches!(
+                    Pin::new(&mut self.write).poll_flush(cx),
+                    Poll::Ready(Ok(()))
+                )
+            {
+                return Poll::Ready(false);
             }
+            Poll::Ready(Pin::new(&mut self.read).poll_fill_buf(cx).is_pending())
         })
         .await
     }
 }
+#[derive(Clone, Copy)]
+pub(crate) enum OriginUpload {
+    Flushed,
+    NeedsFinalFlush,
+}
+
 pub(crate) struct UpstreamSlot {
     pub(crate) authority: String,
     pub(crate) key: crate::dispatch::HttpTcpReuseKey,
     pub(crate) io: UpstreamIo,
+    pub(crate) upload: OriginUpload,
 }
 pub(crate) struct ForwardOutcome {
     pub(crate) downstream_keep_alive: bool,
-    pub(crate) upstream_reusable: bool,
+    pub(crate) origin_upload: Option<OriginUpload>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -629,9 +641,13 @@ async fn forward_on_stream<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     let mut remote_read = &mut upstream.read;
     let mut remote_write = &mut upstream.write;
     write_timed(&mut remote_write, &plan.head, config.connect_timeout).await?;
-    // Some protocol transports accept the head into an internal frame. Empty
-    // requests never poll the body sender, so publish the head before reading.
-    timeout_io(config.connect_timeout, remote_write.flush()).await?;
+    // A fully collected fixed upload can follow the head into a buffered
+    // transport. The body transfer still flushes and owns completion.
+    let buffered_origin_upload = origin_requested && upload.has_buffered_fixed_upload();
+    if !buffered_origin_upload {
+        // Empty requests and clients that can wait for a reply need the head now.
+        timeout_io(config.connect_timeout, remote_write.flush()).await?;
+    }
     let final_flush_only = std::sync::atomic::AtomicBool::new(false);
     let mut uploading = Box::pin(upload.transfer_observing_final_flush(
         reader,
@@ -727,6 +743,8 @@ async fn forward_on_stream<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
         }
         break response;
     };
+    let origin_reusable = origin_requested && response.origin_reusable(&request.method);
+    let mut keep_consumed_client = false;
     if !uploaded
         && origin_requested
         && response.status >= 200
@@ -739,12 +757,18 @@ async fn forward_on_stream<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
             std::task::Poll::Ready(std::future::Future::poll(uploading.as_mut(), cx))
         })
         .await;
-        if matches!(result, std::task::Poll::Ready(Ok(()))) {
-            uploaded = true;
+        match result {
+            std::task::Poll::Ready(Ok(())) => uploaded = true,
+            std::task::Poll::Pending => {
+                // The complete fixed client request was already consumed. A framed
+                // success can delimit its reply before the transport acknowledges it.
+                keep_consumed_client = buffered_origin_upload
+                    && origin_reusable
+                    && (200..300).contains(&response.status);
+            }
+            std::task::Poll::Ready(Err(_)) => {}
         }
     }
-    // Genuine early/Pending/error final responses keep the original close path.
-    // Unread request bytes can never become a second request.
     drop(uploading);
     if response.status == 101 {
         if !uploaded || !response.valid_upgrade(&plan.upgrade).unwrap_or(false) {
@@ -767,10 +791,9 @@ async fn forward_on_stream<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
         relay(reader, writer, &mut remote_read, &mut remote_write).await?;
         return Ok(ForwardOutcome {
             downstream_keep_alive: false,
-            upstream_reusable: false,
+            origin_upload: None,
         });
     }
-    let origin_reusable = origin_requested && response.origin_reusable(&request.method);
     let body = response.body(&request.method);
     let download = match processing {
         Some(processing) => {
@@ -782,7 +805,8 @@ async fn forward_on_stream<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     };
     let legacy = request.version == "HTTP/1.0";
     let dechunk = legacy && body == Body::Chunked;
-    let keep_alive = plan.keep_alive && uploaded && body != Body::UntilEof && !dechunk;
+    let keep_alive =
+        plan.keep_alive && (uploaded || keep_consumed_client) && body != Body::UntilEof && !dechunk;
     write_timed(
         writer,
         &response.encode(keep_alive, false, legacy),
@@ -800,10 +824,15 @@ async fn forward_on_stream<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
         .await?;
     Ok(ForwardOutcome {
         downstream_keep_alive: keep_alive,
-        upstream_reusable: keep_alive
+        origin_upload: (keep_alive
             && origin_reusable
             && consumed
-            && remote_read.buffer().is_empty(),
+            && remote_read.buffer().is_empty())
+        .then_some(if uploaded {
+            OriginUpload::Flushed
+        } else {
+            OriginUpload::NeedsFinalFlush
+        }),
     })
 }
 

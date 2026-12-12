@@ -49,7 +49,7 @@ The raw-IP exchange point between Windows VPN callbacks and a Vole tunnel runtim
 _Avoid_: UWP TUN, fake fd, channel transport
 
 **Windows packet channel**:
-The Provider-owned AppContainer named-pipe connection carrying raw-IP packets and lifecycle control to the Windows session host.
+The Provider-owned AppContainer connection carrying raw-IP packets through shared queues and lifecycle control through a named pipe to the Windows session host.
 _Avoid_: Controller, VPN transport, socket exemption
 
 **Windows rendezvous record**:

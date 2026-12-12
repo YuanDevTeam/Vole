@@ -9,10 +9,7 @@ mod frontend;
 pub(crate) use frontend::compile_config;
 #[cfg(all(feature = "inbound-http", any(target_vendor = "apple", test)))]
 mod platform_init;
-#[cfg(all(
-    feature = "http-js-quickjs",
-    any(target_os = "android", target_os = "linux", windows)
-))]
+#[cfg(all(feature = "http-js-quickjs", not(target_vendor = "apple")))]
 mod quickjs_engine;
 #[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
 mod scoped_qos;
@@ -27,13 +24,7 @@ mod tests;
 pub(crate) mod plan_validation;
 #[cfg(all(
     feature = "inbound-http",
-    any(
-        target_vendor = "apple",
-        all(
-            any(target_os = "linux", target_os = "android"),
-            feature = "http-js-quickjs"
-        ),
-    )
+    any(target_vendor = "apple", feature = "http-js-quickjs")
 ))]
 mod static_literal_plan;
 
@@ -53,12 +44,9 @@ pub(crate) enum OutputBound {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CompiledSource {
     #[cfg_attr(
-        not(any(
-            all(feature = "inbound-http", target_vendor = "apple"),
-            all(
-                feature = "http-js-quickjs",
-                any(target_os = "android", target_os = "linux", windows)
-            )
+        not(all(
+            feature = "inbound-http",
+            any(target_vendor = "apple", feature = "http-js-quickjs")
         )),
         allow(dead_code)
     )]
@@ -67,13 +55,7 @@ pub(crate) struct CompiledSource {
     pub(crate) output_bound: OutputBound,
     #[cfg(all(
         feature = "inbound-http",
-        any(
-            target_vendor = "apple",
-            all(
-                any(target_os = "linux", target_os = "android"),
-                feature = "http-js-quickjs"
-            ),
-        )
+        any(target_vendor = "apple", feature = "http-js-quickjs")
     ))]
     plan: Option<Arc<static_literal_plan::Plan>>,
 }
@@ -126,13 +108,7 @@ pub(crate) fn validate_source(source: &str) -> io::Result<CompiledSource> {
         Ok(CompiledSource {
             code: prepared.code.into(),
             output_bound: prepared.output_bound,
-            #[cfg(any(
-                target_vendor = "apple",
-                all(
-                    any(target_os = "linux", target_os = "android"),
-                    feature = "http-js-quickjs"
-                ),
-            ))]
+            #[cfg(any(target_vendor = "apple", feature = "http-js-quickjs"))]
             plan: prepared.plan.map(Arc::new),
         })
     }
@@ -147,13 +123,7 @@ pub(crate) fn validate_source(source: &str) -> io::Result<CompiledSource> {
 #[derive(Clone, Copy)]
 pub(crate) enum Backend<'a> {
     Engine(&'a CompiledSource),
-    #[cfg(any(
-        target_vendor = "apple",
-        all(
-            any(target_os = "linux", target_os = "android"),
-            feature = "http-js-quickjs"
-        ),
-    ))]
+    #[cfg(any(target_vendor = "apple", feature = "http-js-quickjs"))]
     Plan(&'a static_literal_plan::Plan),
 }
 #[cfg(feature = "inbound-http")]
@@ -163,13 +133,7 @@ impl CompiledSource {
         metadata: &serde_json::Value,
         input: Option<super::body::BorrowedBody<'_>>,
     ) -> Backend<'_> {
-        #[cfg(any(
-            target_vendor = "apple",
-            all(
-                any(target_os = "linux", target_os = "android"),
-                feature = "http-js-quickjs"
-            ),
-        ))]
+        #[cfg(any(target_vendor = "apple", feature = "http-js-quickjs"))]
         if let Some(plan) = &self.plan {
             if plan.accepts_input(metadata, input) {
                 super::diagnostics::increment(super::diagnostics::Counter::PlanSelected);
@@ -179,13 +143,7 @@ impl CompiledSource {
         } else {
             super::diagnostics::increment(super::diagnostics::Counter::PlanAstFallback);
         }
-        #[cfg(not(any(
-            target_vendor = "apple",
-            all(
-                any(target_os = "linux", target_os = "android"),
-                feature = "http-js-quickjs"
-            ),
-        )))]
+        #[cfg(not(any(target_vendor = "apple", feature = "http-js-quickjs")))]
         let _ = (metadata, input);
         #[cfg(target_vendor = "apple")]
         super::diagnostics::increment(super::diagnostics::Counter::JscSelected);
@@ -197,26 +155,14 @@ impl Backend<'_> {
     pub(crate) fn is_plan(self) -> bool {
         match self {
             Self::Engine(_) => false,
-            #[cfg(any(
-                target_vendor = "apple",
-                all(
-                    any(target_os = "linux", target_os = "android"),
-                    feature = "http-js-quickjs"
-                ),
-            ))]
+            #[cfg(any(target_vendor = "apple", feature = "http-js-quickjs"))]
             Self::Plan(_) => true,
         }
     }
     pub(crate) fn output_bound(self, input: usize) -> usize {
         match self {
             Self::Engine(program) => program.maximum_output_bytes(input),
-            #[cfg(any(
-                target_vendor = "apple",
-                all(
-                    any(target_os = "linux", target_os = "android"),
-                    feature = "http-js-quickjs"
-                ),
-            ))]
+            #[cfg(any(target_vendor = "apple", feature = "http-js-quickjs"))]
             Self::Plan(plan) => plan
                 .maximum_output_bytes(input)
                 .unwrap_or(super::body_budget::MAX_BODY),
@@ -239,13 +185,7 @@ impl<'a> InvocationInput<'a> {
             Self::Borrowed(body) => body.map(|body| body.as_bytes()),
         }
     }
-    #[cfg(any(
-        target_vendor = "apple",
-        all(
-            any(target_os = "linux", target_os = "android"),
-            feature = "http-js-quickjs"
-        ),
-    ))]
+    #[cfg(any(target_vendor = "apple", feature = "http-js-quickjs"))]
     fn witness(self) -> Option<super::body::BorrowedBody<'a>> {
         match self {
             #[cfg(all(test, target_vendor = "apple"))]
@@ -264,12 +204,9 @@ fn unsupported() -> io::Error {
 }
 
 pub(crate) fn ensure_available() -> io::Result<()> {
-    if cfg!(any(
-        all(feature = "inbound-http", target_vendor = "apple"),
-        all(
-            feature = "http-js-quickjs",
-            any(target_os = "android", target_os = "linux", windows)
-        )
+    if cfg!(all(
+        feature = "inbound-http",
+        any(target_vendor = "apple", feature = "http-js-quickjs")
     )) {
         Ok(())
     } else {
@@ -496,13 +433,7 @@ impl InvocationLane {
 
 #[cfg(all(
     feature = "inbound-http",
-    any(
-        target_vendor = "apple",
-        all(
-            any(target_os = "linux", target_os = "android"),
-            feature = "http-js-quickjs"
-        ),
-    )
+    any(target_vendor = "apple", feature = "http-js-quickjs")
 ))]
 fn evaluate_selected_plan(
     plan: &static_literal_plan::Plan,
@@ -647,15 +578,9 @@ fn evaluate_acquired(
     let deadline = lane.deadline;
     let mut operation = || match backend {
         Backend::Engine(program) => {
-            #[cfg(all(
-                feature = "http-js-quickjs",
-                any(target_os = "android", target_os = "linux", windows)
-            ))]
+            #[cfg(feature = "http-js-quickjs")]
             let (name, evaluate) = ("quickjs-ng", quickjs_engine::evaluate);
-            #[cfg(not(all(
-                feature = "http-js-quickjs",
-                any(target_os = "android", target_os = "linux", windows)
-            )))]
+            #[cfg(not(feature = "http-js-quickjs"))]
             let (name, evaluate) = ("unavailable", no_engine);
             use super::diagnostics::{Counter, increment};
             increment(Counter::EvaluationEntered);
@@ -678,10 +603,7 @@ fn evaluate_acquired(
             tracing::trace!(target: "vole::http_processing::script", backend = name, result = ?status, "HTTP script backend completed");
             result
         }
-        #[cfg(all(
-            feature = "http-js-quickjs",
-            any(target_os = "android", target_os = "linux")
-        ))]
+        #[cfg(feature = "http-js-quickjs")]
         Backend::Plan(plan) => evaluate_selected_plan(
             plan,
             metadata,
@@ -693,7 +615,7 @@ fn evaluate_acquired(
     };
     // The bounded static plan can finish on this worker while other workers
     // poll I/O. Avoid handing off the worker on each short execution.
-    #[cfg(all(target_os = "android", feature = "http-js-quickjs"))]
+    #[cfg(feature = "http-js-quickjs")]
     if backend.is_plan() && plan_can_run_direct() {
         return operation();
     }
@@ -710,13 +632,7 @@ fn evaluate_acquired(
 
 #[cfg(all(
     feature = "inbound-http",
-    not(any(
-        target_vendor = "apple",
-        all(
-            feature = "http-js-quickjs",
-            any(target_os = "android", target_os = "linux", windows)
-        )
-    ))
+    not(any(target_vendor = "apple", feature = "http-js-quickjs"))
 ))]
 fn no_engine(
     _: &CompiledSource,
@@ -849,10 +765,7 @@ mod borrowed_input_owner_tests;
 /// A query only: no worker/CPU/affinity override or availability guarantee.
 #[cfg(all(
     feature = "inbound-http",
-    any(
-        target_vendor = "apple",
-        all(target_os = "android", feature = "http-js-quickjs")
-    )
+    any(target_vendor = "apple", feature = "http-js-quickjs")
 ))]
 pub(crate) fn plan_can_run_direct() -> bool {
     tokio::runtime::Handle::try_current().is_ok_and(|handle| {
@@ -924,6 +837,9 @@ fn run_plan_inline<T>(operation: impl FnOnce() -> io::Result<T>) -> io::Result<T
 
 #[cfg(all(test, feature = "inbound-http", target_vendor = "apple"))]
 mod multi_worker_plan_tests;
+
+#[cfg(all(test, feature = "http-js-quickjs", not(target_vendor = "apple")))]
+mod plan_dispatch_tests;
 
 #[cfg(all(feature = "invoke", target_vendor = "apple"))]
 pub(crate) use apple::evaluate_config;

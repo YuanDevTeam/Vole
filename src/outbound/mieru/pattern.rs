@@ -304,7 +304,7 @@ impl EffectivePattern {
         self.low_mode != 0
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     pub(super) fn delays_tcp_control_frames(&self) -> bool {
         self.fragment && self.max_sleep_ms != 0
     }

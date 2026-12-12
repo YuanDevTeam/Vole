@@ -201,10 +201,13 @@ fn apple_public_send_memory_invalid_admission_returns_untouched_packets_without_
     mixed[1].remote = "192.0.2.2:443".parse::<SocketAddr>().unwrap().into();
     cases.push(mixed);
     let mut oversized = packets(peer);
-    oversized[0].payload = Bytes::from(vec![0; 8193]);
+    oversized[0].payload = Bytes::from(vec![0; crate::dispatch::DATAGRAM_SEND_BATCH_BYTES + 1]);
     cases.push(oversized);
-    let mut too_many = packets(peer);
-    too_many.push(packets(peer).remove(0));
+    let too_many: Vec<_> = packets(peer)
+        .into_iter()
+        .cycle()
+        .take(crate::dispatch::DATAGRAM_SEND_BATCH_LIMIT + 1)
+        .collect();
     cases.push(too_many);
     let mut empty = packets(peer);
     empty[0].payload = Bytes::new();
@@ -249,10 +252,13 @@ fn apple_public_send_memory_invalid_admission_returns_untouched_packets_without_
     assert_eq!(calls.load(Ordering::Relaxed), 0);
 }
 
-#[cfg(any(
-    feature = "outbound-masque",
-    feature = "outbound-wireguard",
-    feature = "outbound-tuic"
+#[cfg(all(
+    target_vendor = "apple",
+    any(
+        feature = "outbound-masque",
+        feature = "outbound-wireguard",
+        feature = "outbound-tuic"
+    )
 ))]
 fn connected_operation(
     packets: Vec<Datagram>,
@@ -280,10 +286,13 @@ fn connected_operation(
     .unwrap_or_else(|_| panic!("valid connected production batch refused"))
 }
 
-#[cfg(any(
-    feature = "outbound-masque",
-    feature = "outbound-wireguard",
-    feature = "outbound-tuic"
+#[cfg(all(
+    target_vendor = "apple",
+    any(
+        feature = "outbound-masque",
+        feature = "outbound-wireguard",
+        feature = "outbound-tuic"
+    )
 ))]
 #[test]
 fn apple_public_send_memory_connected_prefix_whole_payload_and_terminal_errors() {
@@ -366,10 +375,13 @@ fn apple_public_send_memory_connected_prefix_whole_payload_and_terminal_errors()
     }
 }
 
-#[cfg(any(
-    feature = "outbound-masque",
-    feature = "outbound-wireguard",
-    feature = "outbound-tuic"
+#[cfg(all(
+    target_vendor = "apple",
+    any(
+        feature = "outbound-masque",
+        feature = "outbound-wireguard",
+        feature = "outbound-tuic"
+    )
 ))]
 #[test]
 fn apple_public_send_memory_connected_peer_rejection_and_pending_capture_drop() {

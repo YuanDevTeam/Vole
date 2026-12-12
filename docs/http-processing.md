@@ -128,8 +128,8 @@ AST 解析前限制词法扫描工作、局部运算链与嵌套深度。平铺�
 
 各平台使用同一份插件 YAML、脚本语义和事务校验。调用内对输入对象的修改需经结果校验才能应用。
 
-- Apple，以及启用 `http-js-quickjs` 的 Android 和 Linux，对可证明等价的文本脚本使用静态执行计划。计划在同一正文账本内计费，取得执行许可后分配输出。Apple 多 worker 运行时在等待许可前让出一次调度机会，耗时计入本次调用期限。Android 多 worker 运行时直接执行已受限的静态计划，继续持有执行许可、正文预算和截止时间。
-- Apple 的其他受支持脚本使用独立 JavaScriptCore 上下文。Android、Linux 的其他受支持脚本以及 Windows CLI、Wintun 和 UWP 通过 `http-js-quickjs` 在 Core 进程内使用 QuickJS-NG。每次调用创建独立运行时和上下文，返回前同步回收。Android 宿主继续通过 JNI 提供 TUN socket protect。Windows UWP 构建使用动态 CRT。 [编译与发布](../scripts/README.md) · [JNI](invoke-api.md#android-protect)
+- Apple，以及启用 `http-js-quickjs` 的 Android、Linux 和 Windows（CLI、Wintun、UWP）构建，对可证明等价的文本脚本使用静态执行计划。计划在同一正文账本内计费，取得执行许可后分配输出。Apple 多 worker 运行时在等待许可前让出一次调度机会，耗时计入本次调用期限。非 Apple 多线程运行时配置两个或更多 worker 时，直接在当前 worker 执行已选中的静态计划，沿用本次调用的执行许可、正文预算和截止时间。
+- Apple 的其他受支持脚本使用独立 JavaScriptCore 上下文。Android、Linux 以及 Windows（CLI、Wintun、UWP）的其他受支持脚本通过 `http-js-quickjs` 在 Core 进程内使用 QuickJS-NG。每次调用创建独立运行时和上下文，返回前同步回收。Android 宿主继续通过 JNI 提供 TUN socket protect。Windows UWP 构建使用动态 CRT。 [编译与发布](../scripts/README.md) · [JNI](invoke-api.md#android-protect)
 
 单次调用的期限为 100 ms（包含排队），最多 100,000 次受控 tick。请求和响应 JS 阶段各有 1 秒总期限，正文收集与传输使用各自的期限。取消及超时后的回收等待同步操作和实际执行 owner 结束；2 MiB 的累计分配工作预算约束执行工作量。正文许可随实际输入、输出、桥接副本和发送引用持有至最后一次释放。
 
@@ -214,11 +214,15 @@ H1 上游协商 HTTP/1.1，H2 下游对接实际协商的 H2 或 H1。普通 H2 
 
 同一下游连接可保留一个可接收新请求的 H1 上游或 H2 会话。每个请求仍需独立授权、改写并按最终目标选路。复用要求最终 origin、资源代际、入口上下文及完整静态连接器身份一致。HTTPS 还要保持整个改写链的原 origin，并通过最终目标的证书、SNI 和 ALPN 校验。跨 origin 或 scheme 的请求建立独立上游，即使后续再次改回。
 
-- **H1** 要求持久的 HTTP/1.1、空正文或固定长度请求，以及原始响应的完整 Content-Length 消费。HEAD、CONNECT、`OPTIONS *`、Expect、Upgrade、分块与 trailer 使用独立交换。早响应、未完整上传、关闭、截断或传输错误会退役上游；已发送请求的失败按原错误返回。
+- **H1** 要求持久的 HTTP/1.1、空正文或固定长度请求，以及原始响应的完整 Content-Length 消费。HEAD、CONNECT、`OPTIONS *`、Expect、Upgrade、分块与 trailer 使用独立交换。早响应、未完整上传、关闭、截断或传输错误会退役上游；已发送请求的失败按原错误返回。请求处理已读完整个固定长度正文且待发送的非空正文已在内存中时，持久 H1 的请求头和正文由正文传输一起刷新。需要后续客户端输入或握手时，先刷新请求头。对于已收全且已写完的定长正文，若仅末次刷新仍待确认，而原站已返回可复用格式的定长 2xx 响应，下游可以继续接收下一请求。同一下游的下一请求通过 origin、路由和代际检查后，即时复核上次刷新。确认成功且读端仍空闲时可继续使用该上游。刷新仍待确认、写入错误、EOF 或多余响应字节都会使其退役，再按当前请求建连。
 - **H2** 要求实际协商 HTTP/2。空正文可随 HEADERS 发送 END_STREAM，其余上传在实际正文、trailer 和 END_STREAM 完成后才算完整。早响应、上传失败及停止可使上游退役。复用时如果在提交请求前观察到远端 GOAWAY，旧连接停止准入，当前请求沿已选路由和原连接期限拨号一次。已在途请求继续持有原 driver 至结束。已提交请求按原错误路径处理。单次路径有独立的上游所有权。
-- **H2 局部上限**为每个下游连接 8 个活动请求，流及连接接收信用各 64 KiB，头 32 KiB／100 字段，帧 16 KiB，动态 HPACK 表关闭。下游每流响应发送容量为 64 KiB，每次最多提交 16 KiB；上游发送容量为 16 KiB，流接收信用 64 KiB，Android 复用上游的连接接收信用 128 KiB，其余上游为 64 KiB。上传以 30 秒无进展为限，完成后另等待响应头至多 30 秒。共享正文预算延续至最后发送引用释放。
+- **H2 局部上限**为每个下游连接 8 个活动请求，流及连接接收信用各 64 KiB，头 32 KiB／100 字段，帧 16 KiB，动态 HPACK 表关闭。下游每流响应发送容量为 64 KiB，每次最多提交 16 KiB；Windows 复用上游发送容量为 64 KiB、流接收信用 128 KiB／连接接收信用 256 KiB，其余上游发送容量为 16 KiB，Android 复用上游流接收信用 64 KiB／连接接收信用 128 KiB，其余上游流与连接接收信用均为 64 KiB。上传以 30 秒无进展为限，完成后另等待响应头至多 30 秒。共享正文预算延续至最后发送引用释放。
 
 固定连接器资格由实际出站图提供。动态策略组、未知上游路径、会改变安全身份的外部资源以及已停止的节点走单次路径。VLESS 的上传、下载腿分别校验其真实 TCP 或 UDP 载体；在 Apple 平台上，`mptcp: true` 沿用普通 TCP 路径。各协议的静态端点、安全身份和封装限制见 [出站契约](outbounds.md)、[VLESS](vless.md) 和 [XHTTP](xhttp.md)。保留的业务连接继续拥有其协议逻辑流和租约，直到退役、下游结束或 Stop。
+
+Windows UWP TUN 在每次业务选路后向实际出站请求复用证明。DIRECT 要求已选定单一 IP，代理要求固定的物理对端与安全身份。Session Host 核对 Provider 指定的源 IPv4、接口和到该对端的同链路路由。符合条件的 HTTP CONNECT、SOCKS5、VLESS、Trojan、VMess 和 Shadowsocks TCP 路径默认参与同源复用，各自的封装和身份条件仍由实际出站校验。新建独占流前后核验路由，接口代际撤销会唤醒该流的读写两侧。缺少证明的请求仍按已选路由正常建链。
+
+共用物理载体时，还需有该载体自己的证明。REALITY/H2 stream-one 使用原节点的活动路由代际。sing-mux 使用实际选中的连接代际、协议流准入以及已核验的 H3 或绑定内层路由证明。直连字面 IPv4 且无动态安全身份的 Hysteria2（含 hopping、Realm 与 Salamander/Gecko）与 TUIC（含 Native/QUIC/UoT）使用已建立 QUIC 会话代际与活动 WinRT 路由租约，路由撤销或会话关闭时收回资格。固定单端口 LOW/STANDARD 的 Mieru（UDP 载体及带延时控制分片的 TCP traffic-pattern 载体）使用节点工厂代际与活动 WinRT 路由租约，载体按同一租约隔离，路由撤销或节点停止时收回资格。直连字面 IPv4 的 MASQUE（H3 L4Proxy 按活动 WinRT 路由租约隔离独立 H3 连接池，H3/H2 CONNECT-IP 在预热并核验载体的内层引擎代际与活动 WinRT 路由租约上复用）在路由撤销、引擎关闭或节点停止时收回资格。直连单对端、固定 IPv4 且未配置私有 `dns` 或 `refresh-server-ip-interval` 的 WireGuard 在内层引擎代际与活动 WinRT 路由租约上复用，路由撤销、引擎关闭或节点停止时收回资格。单腿标准 TLS H3 Packet-up Body 支持已发布的文件客户端证书代际。独立下载配置要求上下行分别证明各自的对端和安全身份，且属于同一物理接口代际。H2 上传缓冲和 h2mux 的流控、批次参数独立选择。[XHTTP 载体条件](xhttp.md#http-transport-复用)
 
 Apple TUN 对显式绑接口的 DIRECT IPv4 和满足资格的固定出站，将当前物理接口索引纳入复用身份。每个请求重新选路并解析接口索引，新建上游复核索引，设置并读回 `IP_BOUND_IF` 后才连接。接口消失或索引变化时，原连接停止接收新请求。独立下载腿的对端及接口索引按上传、下载顺序纳入身份。
 

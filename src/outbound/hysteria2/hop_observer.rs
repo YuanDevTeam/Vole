@@ -1,4 +1,6 @@
 //! Bounded, owner-only hop receipts for an isolated interoperability window.
+#[cfg(windows)]
+use crate::windows::hy2_hop_witness::{HopTarget, HopWitness};
 use crate::{
     config::Hysteria2OutboundConfig,
     outbound::UpstreamPath,
@@ -6,26 +8,30 @@ use crate::{
     transport::quic::{DatagramDriver, DatagramSocket},
 };
 use serde::Serialize;
+#[cfg(not(windows))]
 use std::{
     ffi::CStr,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
-    net::{IpAddr, SocketAddr},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::Path,
+};
+use std::{
+    io::{self, Write},
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex, OnceLock},
 };
 
 const MAX_EVENTS: usize = 4096;
 const MAX_EVENT_BYTES: usize = 256;
+#[cfg(not(windows))]
 const RECEIPT_NAME: &CStr = c"hy2-hop-paths.jsonl";
 
 static OUTPUT: OnceLock<Option<Mutex<Output>>> = OnceLock::new();
 
-// Lets the isolated benchmark attest the feature in its actual input archive.
+// Lets the isolated test harness attest the feature in its actual input archive.
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 #[used]
 #[unsafe(no_mangle)]
@@ -53,7 +59,14 @@ enum Event {
 }
 
 struct Output {
+    #[cfg(not(windows))]
     file: File,
+    #[cfg(windows)]
+    scope: HopWitness,
+    #[cfg(windows)]
+    target: HopTarget,
+    #[cfg(windows)]
+    rows: Vec<Row>,
     peer: Option<SocketAddr>,
     generation: u64,
     path: u64,
@@ -62,6 +75,7 @@ struct Output {
 }
 
 impl Output {
+    #[cfg(not(windows))]
     fn open() -> Option<Mutex<Self>> {
         let path = std::env::var_os("VOLE_HY2_HOP_OBSERVER")?;
         let file = open_owned_receipt(Path::new(&path)).ok()?;
@@ -81,12 +95,10 @@ impl Output {
             time_ns: monotonic_ns()?,
             event,
         };
-        let mut bytes = serde_json::to_vec(&row)?;
-        bytes.push(b'\n');
-        if bytes.len() > MAX_EVENT_BYTES {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        self.file.write_all(&bytes)?;
+        #[cfg(not(windows))]
+        write_row(&mut self.file, &row)?;
+        #[cfg(windows)]
+        self.rows.push(row);
         self.events += 1;
         Ok(())
     }
@@ -102,7 +114,7 @@ impl Output {
         if self.append(generation, event).is_err() {
             self.valid = false;
             // A partial file could otherwise describe an earlier closed window.
-            let _ = self.file.set_len(0);
+            self.discard();
             return false;
         }
         true
@@ -115,12 +127,60 @@ impl Output {
                 .append(generation, Event::ObserverError { reason })
                 .is_err()
             {
-                let _ = self.file.set_len(0);
+                self.discard();
             }
         }
     }
+
+    fn discard(&mut self) {
+        #[cfg(not(windows))]
+        let _ = self.file.set_len(0);
+        #[cfg(windows)]
+        self.rows.clear();
+    }
 }
 
+fn write_row(output: &mut impl Write, row: &Row) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(row)?;
+    bytes.push(b'\n');
+    if bytes.len() > MAX_EVENT_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    output.write_all(&bytes)
+}
+
+#[cfg(windows)]
+pub(crate) fn arm_windows(scope: HopWitness, target: HopTarget) -> io::Result<()> {
+    OUTPUT
+        .set(Some(Mutex::new(Output {
+            scope,
+            target,
+            rows: Vec::new(),
+            peer: None,
+            generation: 0,
+            path: 0,
+            events: 0,
+            valid: true,
+        })))
+        .map_err(|_| io::Error::other("Windows HY2 observer already armed"))
+}
+
+#[cfg(windows)]
+pub(crate) fn seal_windows() -> Option<(HopWitness, HopTarget, usize, Vec<u8>)> {
+    let mut state = OUTPUT.get()?.as_ref()?.lock().ok()?;
+    if !state.valid || state.rows.is_empty() {
+        return None;
+    }
+    state.valid = false;
+    let rows = std::mem::take(&mut state.rows);
+    let mut bytes = Vec::new();
+    for row in &rows {
+        write_row(&mut bytes, row).ok()?;
+    }
+    Some((state.scope.clone(), state.target.clone(), rows.len(), bytes))
+}
+
+#[cfg(not(windows))]
 fn open_owned_receipt(path: &Path) -> io::Result<File> {
     let parent = path
         .parent()
@@ -169,6 +229,7 @@ fn open_owned_receipt(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(not(windows))]
 fn monotonic_ns() -> io::Result<u64> {
     let mut now = libc::timespec {
         tv_sec: 0,
@@ -184,6 +245,11 @@ fn monotonic_ns() -> io::Result<u64> {
         .zip(u64::try_from(now.tv_nsec).ok())
         .and_then(|(seconds, nanoseconds)| seconds.checked_add(nanoseconds))
         .ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+#[cfg(windows)]
+fn monotonic_ns() -> io::Result<u64> {
+    crate::windows::hy2_hop_witness::monotonic_ns()
 }
 
 #[derive(Clone, Copy)]
@@ -216,9 +282,18 @@ impl Generation {
                     && endpoint.addresses.as_slice() == std::slice::from_ref(peer) => {}
             _ => return None,
         }
+        #[cfg(not(windows))]
         let output = OUTPUT.get_or_init(Output::open).as_ref()?;
+        #[cfg(windows)]
+        let output = OUTPUT.get()?.as_ref()?;
         let mut state = output.lock().unwrap();
         if !state.valid {
+            return None;
+        }
+        #[cfg(windows)]
+        if !state.target.matches_node(config) {
+            let generation = state.generation;
+            state.invalidate(generation, "unexpected_hy2_node");
             return None;
         }
         if state.peer.is_some_and(|known| known != *peer) {
@@ -274,6 +349,11 @@ impl Generation {
         }
         let mut output = self.output.lock().unwrap();
         if !output.valid {
+            return None;
+        }
+        #[cfg(windows)]
+        if !output.target.candidate_ports.contains(&destination.port()) {
+            output.invalidate(self.id, "unexpected_hy2_port");
             return None;
         }
         output.path += 1;

@@ -32,6 +32,36 @@ pub struct SingMuxBrutalConfig {
     pub down: u64,
 }
 
+#[cfg(all(windows, feature = "outbound-vless"))]
+impl super::ProxyConfig {
+    pub(crate) fn permits_winrt_h2mux_tuning(&self) -> bool {
+        let Some(mux) = &self.smux else { return false };
+        let super::ProxyProtocol::Vless(vless) = &self.protocol else {
+            return false;
+        };
+        mux.enabled
+            && mux.protocol == SingMuxProtocol::H2Mux
+            && mux.max_connections == 1
+            && !mux.only_tcp
+            && !mux.padding
+            && mux.brutal.is_none()
+            && !self.mptcp
+            && self.dialer_proxy.is_none()
+            && vless.encryption == super::VlessEncryption::None
+            && vless.flow.is_empty()
+            && (vless.xhttp().is_some_and(|xhttp| {
+                xhttp.http_version == super::XHttpVersion::Http3
+                    && xhttp.mode == super::XHttpMode::PacketUp
+                    && xhttp.download.is_none()
+                    && xhttp.reuse.is_none()
+                    && matches!(&xhttp.request.data, super::xhttp::DataPlacement::Body)
+            }) || matches!(
+                vless.transport,
+                super::VlessTransport::Stream(super::StreamTransport::Tcp)
+            ))
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct RawBrutal {

@@ -35,7 +35,7 @@ struct Fixture<const STREAMS: usize, const TCP: usize> {
     peer_done: bool,
 }
 impl<const STREAMS: usize, const TCP: usize> Fixture<STREAMS, TCP> {
-    async fn open(h3_packet_up: bool) -> Self {
+    async fn open(credit: ReceiveCredit) -> Self {
         assert_eq!(STREAMS, TCP + 1);
         let (client, peer) = tokio::io::duplex(65536);
         let wire = Arc::new(Mutex::new(initial_window_contract::Wire::default()));
@@ -45,7 +45,7 @@ impl<const STREAMS: usize, const TCP: usize> Fixture<STREAMS, TCP> {
                     inner: client,
                     wire: wire.clone(),
                 }),
-                h3_packet_up,
+                credit,
             ),
             h2::server::Builder::new().handshake::<_, Bytes>(peer),
         );
@@ -243,7 +243,7 @@ impl<const STREAMS: usize, const TCP: usize> Fixture<STREAMS, TCP> {
 #[tokio::test]
 async fn held_tcp_windows_leave_receive_credit_for_a_sibling() {
     tokio::task::unconstrained(async {
-        let mut fixture = OrdinaryFixture::open(false).await;
+        let mut fixture = OrdinaryFixture::open(ReceiveCredit::Ordinary).await;
         for index in 0..TCP {
             fixture.outputs[index]
                 .as_mut()

@@ -120,7 +120,7 @@ async fn initial_receive_credit_matches_settings_and_admits_bounded_entities() {
         // The +1024 case is opaque carrier data at a TLS-sized boundary, not
         // a claim that this harness executes TLS or an HTTP rewrite engine.
         for length in [32768, 65536, 65536 + 1024, 131072] {
-            let mut fixture = OrdinaryFixture::open(false).await;
+            let mut fixture = OrdinaryFixture::open(ReceiveCredit::Ordinary).await;
             let initial = fixture.wire.lock().unwrap().initial_credit();
             fixture.outputs[0].as_mut().unwrap()
                 .send_data(Bytes::from(vec![1; length]), false).unwrap();
@@ -154,20 +154,21 @@ async fn initial_receive_credit_matches_settings_and_admits_bounded_entities() {
 }
 
 async fn hold_and_release_receive_credit<const STREAMS: usize, const TCP: usize>(
-    h3_packet_up: bool,
+    credit: ReceiveCredit,
+    stream_bytes: usize,
     sibling_before_release: bool,
 ) {
     tokio::task::unconstrained(async {
-        let mut fixture = Fixture::<STREAMS, TCP>::open(h3_packet_up).await;
+        let mut fixture = Fixture::<STREAMS, TCP>::open(credit).await;
         let initial = fixture.wire.lock().unwrap().initial_credit();
         for index in 0..TCP {
             fixture.outputs[index].as_mut().unwrap()
-                .send_data(Bytes::from(vec![(index + 1) as u8; 131072]), false).unwrap();
+                .send_data(Bytes::from(vec![(index + 1) as u8; stream_bytes]), false).unwrap();
         }
         for _ in 0..1024 {
             fixture.drive();
             fixture.collect();
-            if fixture.tcp == [131072; TCP] {
+            if fixture.tcp == [stream_bytes; TCP] {
                 break;
             }
         }
@@ -187,11 +188,16 @@ async fn hold_and_release_receive_credit<const STREAMS: usize, const TCP: usize>
         let (joined, final_tcp, contents_ok, final_sibling) = fixture.finish();
         assert!(joined, "real H2 protocol owners did not naturally finish");
         let (settings, connection) = initial.expect("accepted initial H2 wire");
-        assert_eq!(settings, [131072]);
-        let expected_window = if h3_packet_up { 1572864 } else { 1048576 };
+        assert_eq!(settings, [stream_bytes as u32]);
+        let expected_window = match credit {
+            ReceiveCredit::Ordinary => 1048576,
+            ReceiveCredit::SharedH3 => 1572864,
+            #[cfg(all(windows, feature = "outbound-vless"))]
+            ReceiveCredit::BoundWinrtH3 => 3145728,
+        };
         assert_eq!(connection, [expected_window - 65535]);
         assert!(active && contents_ok);
-        assert_eq!(held_tcp, [131072; TCP]);
+        assert_eq!(held_tcp, [stream_bytes; TCP]);
         if sibling_before_release {
             assert_eq!(before_release, b"u", "sibling did not use remaining connection credit");
         } else {
@@ -205,15 +211,27 @@ async fn hold_and_release_receive_credit<const STREAMS: usize, const TCP: usize>
 
 #[tokio::test]
 async fn held_receive_data_stays_bounded_by_the_connection_window() {
-    hold_and_release_receive_credit::<9, 8>(false, false).await;
+    hold_and_release_receive_credit::<9, 8>(ReceiveCredit::Ordinary, 128 * 1024, false).await;
 }
 
 #[tokio::test]
 async fn h3_packet_up_connection_credit_leaves_room_for_a_ninth_stream() {
-    hold_and_release_receive_credit::<9, 8>(true, true).await;
+    hold_and_release_receive_credit::<9, 8>(ReceiveCredit::SharedH3, 128 * 1024, true).await;
 }
 
 #[tokio::test]
 async fn h3_packet_up_connection_credit_blocks_after_twelve_full_streams() {
-    hold_and_release_receive_credit::<13, 12>(true, false).await;
+    hold_and_release_receive_credit::<13, 12>(ReceiveCredit::SharedH3, 128 * 1024, false).await;
+}
+
+#[cfg(all(windows, feature = "outbound-vless"))]
+#[tokio::test]
+async fn bound_winrt_h3_retains_receive_credit_for_a_sibling_after_twelve_full_streams() {
+    hold_and_release_receive_credit::<13, 12>(ReceiveCredit::BoundWinrtH3, 192 * 1024, true).await;
+}
+
+#[cfg(all(windows, feature = "outbound-vless"))]
+#[tokio::test]
+async fn bound_winrt_h3_blocks_a_sibling_after_sixteen_full_receive_windows() {
+    hold_and_release_receive_credit::<17, 16>(ReceiveCredit::BoundWinrtH3, 192 * 1024, false).await;
 }

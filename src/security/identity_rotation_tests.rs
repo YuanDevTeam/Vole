@@ -165,6 +165,62 @@ fn assert_identity(identity: &TlsClientIdentity, expected: &Chain, generation: u
     assert!(snapshot.epoch.is_current());
 }
 
+#[cfg(all(
+    windows,
+    feature = "windows-uwp",
+    feature = "outbound-vless",
+    feature = "inbound-http",
+    feature = "tun"
+))]
+#[tokio::test]
+async fn winrt_h3_file_identity_binds_origin_to_the_live_credential_and_route() {
+    use crate::dispatch::HttpTcpReuseKey;
+
+    let peer = chain(false);
+    let a = chain_with_usage(false, ExtendedKeyUsagePurpose::ClientAuth);
+    let b = chain_with_usage(false, ExtendedKeyUsagePurpose::ClientAuth);
+    let context = trusted(&peer);
+    let files = Files::new(&a);
+    let client = rotating_client(&context, files.identity(&context), None);
+    let other_files = Files::new(&a);
+    let other = rotating_client(&context, other_files.identity(&context), None);
+    let key = |route: u8, client: &StandardTlsClient| {
+        HttpTcpReuseKey::new(route)
+            .with_winrt_h3_file_identity(client.winrt_h3_file_identity().unwrap())
+    };
+    let old = key(1, &client);
+    let prepared = key(1, &client);
+    assert!(old.same(&prepared));
+    assert!(!old.same(&key(2, &client)));
+    assert!(!old.same(&key(1, &other)));
+    assert!(!old.same(&HttpTcpReuseKey::new(1_u8)));
+
+    let endpoint = endpoint(&peer, &[&a, &b]);
+    let (mut first, mut first_peer, _) = open(&client, endpoint.clone(), &a).await;
+    let next = b.identity_pem();
+    files.replace_member("client.pem", &next.certificate);
+    context.identities.refresh(&CancellationToken::new());
+    assert!(
+        old.same(&key(1, &client)),
+        "an incomplete pair cannot be published"
+    );
+    files.replace_member("client.key", &next.private_key);
+    context.identities.refresh(&CancellationToken::new());
+    assert!(
+        !old.same(&prepared),
+        "an already prepared key must recheck the published generation"
+    );
+    let fresh = key(1, &client);
+    assert!(!old.same(&fresh));
+    assert!(fresh.same(&key(1, &client)));
+    let (mut second, mut second_peer, _) = open(&client, endpoint, &b).await;
+    exchange(&mut first, &mut first_peer, b"in-flight A").await;
+    exchange(&mut second, &mut second_peer, b"new B").await;
+    context.identities.begin_shutdown();
+    assert!(client.winrt_h3_file_identity().is_none());
+    assert!(!fresh.same(&fresh));
+}
+
 #[tokio::test]
 async fn consecutive_rotations_preserve_old_transports_and_reject_late_old_tickets() {
     let peer = chain(false);

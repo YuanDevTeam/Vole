@@ -39,12 +39,15 @@ enum RequestKind<'a> {
     #[cfg(feature = "outbound-trusttunnel")]
     Connect(http::Request<()>, Option<Arc<dyn Fn() + Send + Sync>>),
     #[cfg(feature = "outbound-masque")]
+    #[cfg_attr(windows, allow(dead_code))]
     ConnectAdmitted(http::Request<()>),
 }
 
 pub struct GrpcPool {
     options: GrpcOptions,
     stream_receive_window: u32,
+    send_buffer_size: usize,
+    max_frame_size: u32,
     response_policy: ResponsePolicy,
     half_close: bool,
     empty_data: bool,
@@ -60,6 +63,8 @@ impl GrpcPool {
         Self {
             options,
             stream_receive_window: super::STREAM_BUFFER_BYTES as u32,
+            send_buffer_size: super::STREAM_CHUNK_BYTES,
+            max_frame_size: super::STREAM_CHUNK_BYTES as u32,
             response_policy: ResponsePolicy::SetupDeadline,
             half_close: false,
             empty_data: false,
@@ -100,7 +105,15 @@ impl GrpcPool {
         });
         // One CONNECT-IP response carries the node's inner IP traffic.
         // Match its stream and connection receive credit at establishment.
-        pool.stream_receive_window = 512 * 1024;
+        pool.stream_receive_window = if cfg!(windows) {
+            8 * 1024 * 1024
+        } else {
+            512 * 1024
+        };
+        if cfg!(windows) {
+            pool.send_buffer_size = 512 * 1024;
+            pool.max_frame_size = 64 * 1024;
+        }
         pool
     }
     /// Trojan keeps its response and lease after upload END_STREAM.
@@ -169,6 +182,7 @@ impl GrpcPool {
         .await
     }
     #[cfg(feature = "outbound-masque")]
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) async fn open_connect_admitted<F, Fut>(
         &self,
         request: http::Request<()>,
@@ -181,6 +195,33 @@ impl GrpcPool {
     {
         self.open_request(RequestKind::ConnectAdmitted(request), deadline, connect)
             .await
+    }
+    #[cfg(all(windows, feature = "outbound-masque"))]
+    pub(crate) async fn open_connect_admitted_split<F, Fut>(
+        &self,
+        request: http::Request<()>,
+        deadline: Instant,
+        connect: F,
+    ) -> io::Result<(super::grpc::H2ConnectRead, super::grpc::H2ConnectWrite)>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = io::Result<BoxStream>>,
+    {
+        let operation = async {
+            let (sender, lease) = self.acquire(connect).await?;
+            super::grpc::pooled_connect_admitted_split(
+                sender,
+                request,
+                deadline,
+                lease,
+                self.max_frame_size as usize,
+            )
+            .await
+        };
+        tokio::select! {biased;
+            ()=self.cancellation.cancelled()=>Err(io::ErrorKind::ConnectionAborted.into()),
+            result=timeout_at(deadline,operation)=>result.map_err(|_|io::Error::from(io::ErrorKind::TimedOut))?,
+        }
     }
     #[cfg(feature = "outbound-trusttunnel")]
     pub(crate) async fn probe<F, Fut>(
@@ -311,10 +352,10 @@ impl GrpcPool {
                 self.stream_receive_window
                     .max((2 * super::STREAM_BUFFER_BYTES) as u32),
             )
-            .max_frame_size(super::STREAM_CHUNK_BYTES as u32)
+            .max_frame_size(self.max_frame_size)
             .max_header_list_size(super::STREAM_CHUNK_BYTES as u32)
             .max_concurrent_streams(0)
-            .max_send_buffer_size(super::STREAM_CHUNK_BYTES);
+            .max_send_buffer_size(self.send_buffer_size);
         let retain_recent_resets = match self.response_policy {
             ResponsePolicy::SetupDeadline => empty.is_some(),
             #[cfg(any(
@@ -322,7 +363,9 @@ impl GrpcPool {
                 feature = "outbound-vless",
                 feature = "outbound-trojan"
             ))]
-            ResponsePolicy::ClientFirst => cfg!(target_vendor = "apple") || empty.is_some(),
+            ResponsePolicy::ClientFirst => {
+                cfg!(any(target_vendor = "apple", windows)) || empty.is_some()
+            }
         };
         // A burst of completed Gun exchanges can leave valid peer frames in
         // flight after local cancellation. Retain bounded reset history so
@@ -464,7 +507,15 @@ mod tests {
             .scope(async {
                 let mut owners = vec![
                     ("generic", GrpcPool::new(GrpcOptions::default()), 64 * 1024),
-                    ("masque-ip", GrpcPool::masque_ip(), 512 * 1024),
+                    (
+                        "masque-ip",
+                        GrpcPool::masque_ip(),
+                        if cfg!(windows) {
+                            8 * 1024 * 1024
+                        } else {
+                            512 * 1024
+                        },
+                    ),
                 ];
                 #[cfg(feature = "outbound-trusttunnel")]
                 owners.push(("trusttunnel", GrpcPool::connect_client(), 64 * 1024));

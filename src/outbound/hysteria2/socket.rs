@@ -73,6 +73,9 @@ impl AsyncUdpSocket for WindowSocket {
     fn may_fragment(&self) -> bool {
         self.current.may_fragment()
     }
+    fn max_transmit_segments(&self) -> usize {
+        self.current.max_transmit_segments()
+    }
 }
 
 #[cfg(test)]

@@ -35,13 +35,7 @@ pub(super) fn compile_with_output_bound(source: &str) -> io::Result<(String, sup
 pub(super) struct PreparedSource {
     pub(super) code: String,
     pub(super) output_bound: super::OutputBound,
-    #[cfg(any(
-        target_vendor = "apple",
-        all(
-            any(target_os = "linux", target_os = "android"),
-            feature = "http-js-quickjs"
-        ),
-    ))]
+    #[cfg(any(target_vendor = "apple", feature = "http-js-quickjs"))]
     pub(super) plan: Option<super::static_literal_plan::Plan>,
 }
 
@@ -86,13 +80,7 @@ pub(super) fn compile_prepared(source: &str) -> io::Result<PreparedSource> {
     Ok(PreparedSource {
         code,
         output_bound: output_bound::analyze(function),
-        #[cfg(any(
-            target_vendor = "apple",
-            all(
-                any(target_os = "linux", target_os = "android"),
-                feature = "http-js-quickjs"
-            )
-        ))]
+        #[cfg(any(target_vendor = "apple", feature = "http-js-quickjs"))]
         plan: super::static_literal_plan::analyze(function),
     })
 }

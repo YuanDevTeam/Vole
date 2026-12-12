@@ -596,13 +596,7 @@ fn inline_scripts_are_validated_and_change_candidate_identity() {
 
 #[cfg(all(
     feature = "inbound-http",
-    not(any(
-        target_vendor = "apple",
-        all(
-            feature = "http-js-quickjs",
-            any(target_os = "android", target_os = "linux", windows)
-        )
-    ))
+    not(any(target_vendor = "apple", feature = "http-js-quickjs"))
 ))]
 #[test]
 fn unsupported_script_backend_is_reported_during_preparation() {

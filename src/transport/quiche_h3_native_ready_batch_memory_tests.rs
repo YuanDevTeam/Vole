@@ -129,6 +129,7 @@ impl Wire {
             goaway: false,
             ready: true,
             datagram_budget: None,
+            datagram_limit: DATAGRAM_QUEUE,
             settings: None,
         };
         // SETTINGS must be actually received before extended CONNECT admission.

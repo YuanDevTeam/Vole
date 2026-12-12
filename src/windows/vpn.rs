@@ -4,7 +4,7 @@ use std::{
     io,
     mem::size_of,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    num::NonZeroU32,
+    num::{NonZeroU16, NonZeroU32},
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     slice,
@@ -27,15 +27,12 @@ use windows::{
         HostName,
         Sockets::DatagramSocket,
         Vpn::{
-            IVpnPlugIn, IVpnPlugIn_Impl, VpnChannel, VpnDomainNameAssignment, VpnDomainNameInfo,
-            VpnDomainNameType, VpnInterfaceId, VpnPacketBuffer, VpnPacketBufferList,
-            VpnPacketBufferStatus, VpnRoute, VpnRouteAssignment,
+            IVpnPlugIn, IVpnPlugIn_Impl, VpnChannel, VpnDataPathType, VpnDomainNameAssignment,
+            VpnDomainNameInfo, VpnDomainNameType, VpnInterfaceId, VpnPacketBuffer,
+            VpnPacketBufferList, VpnPacketBufferStatus, VpnRoute, VpnRouteAssignment,
         },
     },
-    Storage::{
-        ApplicationData,
-        Streams::{Buffer, IOutputStream},
-    },
+    Storage::{ApplicationData, Streams::Buffer},
     Win32::{
         Foundation::{
             CLASS_E_CLASSNOTAVAILABLE, E_BOUNDS, E_FAIL, ERROR_BUFFER_OVERFLOW, NO_ERROR,
@@ -64,19 +61,25 @@ use super::{
     log,
     packet_channel::{
         AddressBindingV4, AddressBindingV6, PacketCounters, PhysicalBinding, ProviderPacketSession,
-        remove_rendezvous,
+        TRANSPORT_ACTIVITY_MARKER, TransportCounters, remove_rendezvous,
     },
     policy::{WindowsVpnCidr, WindowsVpnPolicy},
     profile::{WindowsNetworkSettings, WindowsProfileConfiguration},
+    shared_packet_queue::ProviderWake,
     snapshot::SessionReference,
 };
+#[cfg(feature = "interop-test")]
+use super::{packet_channel::TestIpv4EgressBinding, policy::TestIpv4EgressPolicy};
 use crate::{
     config::Config,
     platform::{TunIo, WindowsPacketAdapter, WindowsPacketStats, validate_packet_channel_config},
 };
 
 const CLASS_NAME: &str = "Vole.VpnBackgroundTask";
-const PACKET_QUEUE_CAPACITY: usize = 256;
+const INGRESS_QUEUE_CAPACITY: usize = 1024;
+const EGRESS_QUEUE_CAPACITY: usize = 512;
+const CALLBACK_DRAIN_BATCH: usize = 32;
+const TRANSPORT_ACTIVITY_INTERVAL_MS: u64 = 30_000;
 const FAIL_CLOSED_IDLE: u8 = 0;
 const FAIL_CLOSED_STOPPING: u8 = 1;
 const FAIL_CLOSED_CANCELLED: u8 = 2;
@@ -296,6 +299,8 @@ struct InterfaceIndices {
 struct AdapterProperties {
     indices: InterfaceIndices,
     addresses: AdapterAddresses,
+    #[cfg(feature = "interop-test")]
+    is_up: bool,
 }
 
 fn adapter_name_matches(name: &str, adapter_id: GUID) -> bool {
@@ -396,6 +401,9 @@ fn adapter_properties(adapter_id: GUID) -> Result<AdapterProperties> {
                             ipv6: NonZeroU32::new(adapter.Ipv6IfIndex),
                         },
                         addresses,
+                        #[cfg(feature = "interop-test")]
+                        is_up: adapter.OperStatus
+                            == windows::Win32::NetworkManagement::Ndis::IfOperStatusUp,
                     });
                 }
             }
@@ -494,6 +502,88 @@ struct PhysicalNetwork {
     ipv6_subnets: Vec<WindowsVpnCidr>,
     ipv4_index: Option<NonZeroU32>,
     ipv6_index: Option<NonZeroU32>,
+    #[cfg(feature = "interop-test")]
+    test_ipv4_egress: Option<TestIpv4Network>,
+}
+
+#[cfg(feature = "interop-test")]
+#[derive(Debug, Clone)]
+struct TestIpv4Network {
+    adapter_id: GUID,
+    prefix: u8,
+    binding: TestIpv4EgressBinding,
+    scoped_dns_address: Option<Ipv4Addr>,
+}
+
+#[cfg(feature = "interop-test")]
+impl TestIpv4Network {
+    fn source_binding(
+        properties: &AdapterProperties,
+        destinations: &[Ipv4Addr],
+    ) -> Result<(AddressBindingV4, u8)> {
+        let index = properties
+            .indices
+            .ipv4
+            .filter(|_| properties.is_up)
+            .ok_or_else(|| Error::new(E_FAIL, "Windows test IPv4 egress adapter is unavailable"))?;
+        if properties
+            .addresses
+            .ipv4
+            .iter()
+            .any(|(address, _)| destinations.contains(address))
+        {
+            return Err(Error::new(E_FAIL, "Windows test IPv4 destination is local"));
+        }
+        let mut candidates =
+            properties
+                .addresses
+                .ipv4
+                .iter()
+                .copied()
+                .filter(|&(source, prefix)| {
+                    source.is_private()
+                        && destinations
+                            .iter()
+                            .all(|&address| test_ipv4_on_link(source, prefix, address))
+                });
+        let (Some((source, prefix)), None) = (candidates.next(), candidates.next()) else {
+            return Err(Error::new(
+                E_FAIL,
+                "Windows test IPv4 egress requires one on-link source",
+            ));
+        };
+        Ok((
+            AddressBindingV4 {
+                source,
+                interface_index: index.get(),
+            },
+            prefix,
+        ))
+    }
+
+    fn is_available(&self) -> Result<bool> {
+        let properties = adapter_properties(self.adapter_id)?;
+        let (binding, prefix) = Self::source_binding(&properties, &self.binding.destinations)?;
+        Ok(binding == self.binding.binding && prefix == self.prefix)
+    }
+}
+
+#[cfg(feature = "interop-test")]
+fn test_ipv4_on_link(source: Ipv4Addr, prefix: u8, destination: Ipv4Addr) -> bool {
+    if !(1..31).contains(&prefix) {
+        return false;
+    }
+    let mask = u32::MAX << (32 - u32::from(prefix));
+    let source = u32::from(source);
+    let destination = u32::from(destination);
+    let network = source & mask;
+    let broadcast = network | !mask;
+    source != network
+        && source != broadcast
+        && destination & mask == network
+        && destination != source
+        && destination != network
+        && destination != broadcast
 }
 
 impl PhysicalNetwork {
@@ -539,7 +629,58 @@ impl PhysicalNetwork {
             ipv6_subnets: addresses.ipv6_subnets,
             ipv4_index,
             ipv6_index,
+            #[cfg(feature = "interop-test")]
+            test_ipv4_egress: None,
         })
+    }
+
+    #[cfg(feature = "interop-test")]
+    fn with_test_ipv4_egress(
+        mut self,
+        policy: Option<&TestIpv4EgressPolicy>,
+        settings: &WindowsNetworkSettings,
+    ) -> Result<Self> {
+        let Some(policy) = policy else {
+            return Ok(self);
+        };
+        let adapter_id = GUID::try_from(policy.adapter_id.as_str())
+            .map_err(|_| Error::new(E_FAIL, "invalid Windows test IPv4 egress adapter ID"))?;
+        let scoped_dns_address = policy
+            .capture_only_destinations
+            .then(|| settings.dns_ipv4_address());
+        if adapter_id == self.adapter_id
+            || policy.destinations.contains(&settings.ipv4_address())
+            || self.ipv4.is_some_and(|source| {
+                policy.destinations.contains(&source)
+                    || Some(source) == scoped_dns_address
+                    || policy
+                        .tun_capture_aliases()
+                        .is_some_and(|aliases| aliases.contains(&source))
+            })
+        {
+            return Err(Error::new(
+                E_FAIL,
+                "Windows test IPv4 egress conflicts with VPN",
+            ));
+        }
+        let properties = adapter_properties(adapter_id)?;
+        let (binding, prefix) = TestIpv4Network::source_binding(&properties, &policy.destinations)?;
+        if properties.indices.ipv4 == self.ipv4_index {
+            return Err(Error::new(
+                E_FAIL,
+                "Windows test IPv4 egress uses the physical interface",
+            ));
+        }
+        self.test_ipv4_egress = Some(TestIpv4Network {
+            adapter_id,
+            prefix,
+            binding: TestIpv4EgressBinding {
+                binding,
+                destinations: policy.destinations.clone(),
+            },
+            scoped_dns_address,
+        });
+        Ok(self)
     }
 
     fn packet_binding(&self) -> PhysicalBinding {
@@ -561,6 +702,11 @@ impl PhysicalNetwork {
                     source,
                     interface_index: index.get(),
                 }),
+            #[cfg(feature = "interop-test")]
+            test_ipv4_egress: self
+                .test_ipv4_egress
+                .as_ref()
+                .map(|test| test.binding.clone()),
         }
     }
 
@@ -584,6 +730,12 @@ impl PhysicalNetwork {
         {
             return Ok(false);
         }
+        #[cfg(feature = "interop-test")]
+        if let Some(test) = &self.test_ipv4_egress
+            && !test.is_available()?
+        {
+            return Ok(false);
+        }
 
         let profiles = NetworkInformation::GetConnectionProfiles()?;
         for index in 0..profiles.Size()? {
@@ -603,27 +755,103 @@ impl PhysicalNetwork {
 
 struct ProviderState {
     transport: Option<DatagramSocket>,
-    back_transport: Option<DatagramSocket>,
-    packets: Option<WindowsPacketAdapter>,
+    packets: Option<Arc<ProviderPackets>>,
     session: Option<ProviderPacketSession>,
     fail_closed: Option<FailClosedStop>,
     network_status_token: Option<i64>,
-    encapsulated: u64,
-    decapsulated: u64,
 }
 
 impl ProviderState {
     const fn new() -> Self {
         Self {
             transport: None,
-            back_transport: None,
             packets: None,
             session: None,
             fail_closed: None,
             network_status_token: None,
-            encapsulated: 0,
-            decapsulated: 0,
         }
+    }
+}
+
+struct ProviderPackets {
+    adapter: WindowsPacketAdapter,
+    wake: Arc<ProviderWake>,
+    fail_closed: FailClosedHandle,
+    encapsulated: AtomicU64,
+    decapsulated: AtomicU64,
+    decapsulation_calls: AtomicU64,
+    decapsulation_empty_calls: AtomicU64,
+    decapsulation_elapsed_us: AtomicU64,
+    activity: TransportActivity,
+}
+
+struct TransportActivity {
+    epoch: Instant,
+    next_ms: AtomicU64,
+    sent: AtomicU64,
+}
+
+impl TransportActivity {
+    fn claim(&self, now_ms: u64) -> bool {
+        let next = self.next_ms.load(Ordering::Relaxed);
+        now_ms >= next
+            && self
+                .next_ms
+                .compare_exchange(
+                    next,
+                    now_ms.saturating_add(TRANSPORT_ACTIVITY_INTERVAL_MS),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+    }
+
+    fn report(&self, channel: &VpnChannel, output: &VpnPacketBufferList) -> Result<()> {
+        let elapsed = self.epoch.elapsed().as_millis() as u64;
+        if self.claim(elapsed) {
+            // Pipe and Session Host traffic does not use the Windows-managed
+            // transport. Return a local control datagram for real activity.
+            append_filled_packet(
+                channel.GetVpnSendPacketBuffer()?,
+                output,
+                &[TRANSPORT_ACTIVITY_MARKER],
+            )?;
+            self.sent.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct ProviderFinalStats {
+    encapsulated: u64,
+    decapsulated: u64,
+    queues: WindowsPacketStats,
+    activity_sent: u64,
+    decapsulation_calls: u64,
+    decapsulation_empty_calls: u64,
+    decapsulation_elapsed_us: u64,
+}
+
+impl ProviderPackets {
+    fn counters(&self) -> PacketCounters {
+        let stats = self.adapter.stats();
+        PacketCounters {
+            encapsulated: self.encapsulated.load(Ordering::Relaxed),
+            decapsulated: self.decapsulated.load(Ordering::Relaxed),
+            ingress_queue_dropped: stats.ingress_queue_dropped,
+            ingress_closed: stats.ingress_closed,
+            egress_queue_dropped: stats.egress_queue_dropped,
+        }
+    }
+}
+
+fn record_callback_packets(counter: &AtomicU64, count: u64, first: Option<usize>, direction: &str) {
+    if count != 0
+        && counter.fetch_add(count, Ordering::Relaxed) == 0
+        && let Some(length) = first
+    {
+        log(&format!("first Vole {direction} packet: {length} bytes"));
     }
 }
 
@@ -654,48 +882,72 @@ impl VpnProvider {
             .map_err(|_| Error::new(E_FAIL, "invalid Vole configuration"))?;
         let mtu = validate_packet_channel_config(&config.tun).map_err(windows_error)?;
         let physical = PhysicalNetwork::current()?;
+        #[cfg(feature = "interop-test")]
+        let physical = physical.with_test_ipv4_egress(
+            profile.policy().test_ipv4_egress(),
+            profile.network_settings(),
+        )?;
 
-        let transport_address = physical
-            .ipv4
-            .map(|address| address.to_string())
-            .or_else(|| physical.ipv6.map(|address| address.to_string()))
-            .ok_or_else(|| Error::new(E_FAIL, "physical network has no transport address"))?;
+        let binding = physical.packet_binding();
+        let transport_address = binding
+            .transport_address()
+            .map_err(windows_error)?
+            .to_string();
         let transport_host = HostName::CreateHostName(&transport_address.into())?;
         let transport = DatagramSocket::new()?;
-        let back_transport = DatagramSocket::new()?;
         channel.AssociateTransport(&transport, None::<&IInspectable>)?;
         transport
             .BindEndpointAsync(&transport_host, &HSTRING::new())?
             .join()?;
-        back_transport
-            .BindEndpointAsync(&transport_host, &HSTRING::new())?
-            .join()?;
-        transport
-            .ConnectAsync(&transport_host, &back_transport.Information()?.LocalPort()?)?
-            .join()?;
-        back_transport
-            .ConnectAsync(&transport_host, &transport.Information()?.LocalPort()?)?
-            .join()?;
-        let output = back_transport.OutputStream()?;
+        let front_port = transport
+            .Information()?
+            .LocalPort()?
+            .to_string()
+            .parse::<NonZeroU16>()
+            .map_err(|_| Error::new(E_FAIL, "invalid Windows VPN wake transport port"))?;
 
         let ipv6 = profile.ipv6_enabled();
         let routes = vpn_routes(ipv6, profile.policy(), &physical)?;
         let (assigned_ipv4, assigned_ipv6) =
             vpn_client_addresses(profile.network_settings(), ipv6)?;
-        let dns = vpn_dns_assignment(profile.network_settings(), ipv6)?;
+        let dns = vpn_dns_assignment(
+            profile.network_settings(),
+            ipv6,
+            profile.policy().captures_only_test_destinations(),
+        )?;
 
-        let wake_output = AgileReference::new(&output)?;
-        let (tun, packets) = TunIo::new(PACKET_QUEUE_CAPACITY, mtu, move || {
-            write_dummy(&wake_output.resolve().map_err(io::Error::other)?).map_err(io::Error::other)
-        })
+        let wake = Arc::new(ProviderWake::default());
+        let wake_signal = Arc::clone(&wake.notification);
+        let (tun, packets) = TunIo::new(
+            INGRESS_QUEUE_CAPACITY,
+            EGRESS_QUEUE_CAPACITY,
+            mtu,
+            move || {
+                wake_signal.notify_one();
+                Ok(())
+            },
+        )
         .map_err(windows_error)?;
         let (fail_closed, fail_closed_handle) = FailClosedStop::start(channel, physical.clone())?;
 
         {
             let mut state = self.lock_state()?;
             state.transport = Some(transport.clone());
-            state.back_transport = Some(back_transport);
-            state.packets = Some(packets);
+            state.packets = Some(Arc::new(ProviderPackets {
+                adapter: packets,
+                wake: Arc::clone(&wake),
+                fail_closed: fail_closed_handle.clone(),
+                encapsulated: AtomicU64::new(0),
+                decapsulated: AtomicU64::new(0),
+                decapsulation_calls: AtomicU64::new(0),
+                decapsulation_empty_calls: AtomicU64::new(0),
+                decapsulation_elapsed_us: AtomicU64::new(0),
+                activity: TransportActivity {
+                    epoch: Instant::now(),
+                    next_ms: AtomicU64::new(0),
+                    sent: AtomicU64::new(0),
+                },
+            }));
             state.fail_closed = Some(fail_closed);
         }
 
@@ -717,17 +969,22 @@ impl VpnProvider {
         launch_session_host()?;
 
         let unexpected_stop = fail_closed_handle.clone();
-        let session = ProviderPacketSession::start(
+        let (session, back_port) = ProviderPacketSession::start(
             local_folder,
             token,
-            physical.packet_binding(),
+            binding,
+            front_port,
             tun,
+            wake,
             move || unexpected_stop.request("Session Host exited unexpectedly"),
         )
         .map_err(windows_error)?;
 
         self.lock_state()?.session = Some(session);
 
+        transport
+            .ConnectAsync(&transport_host, &back_port.to_string().into())?
+            .join()?;
         channel.StartWithMainTransport(
             &assigned_ipv4,
             assigned_ipv6.as_ref(),
@@ -739,6 +996,22 @@ impl VpnProvider {
             false,
             &transport,
         )?;
+        let online = self.lock_state().and_then(|mut state| {
+            state
+                .session
+                .as_mut()
+                .ok_or_else(|| Error::new(E_FAIL, "Windows packet session is missing"))?
+                .mark_online()
+                .map_err(windows_error)
+        });
+        if let Err(error) = online {
+            if let Err(stop_error) = channel.Stop() {
+                log(&format!(
+                    "could not roll back Windows VPN startup: {stop_error}"
+                ));
+            }
+            return Err(error);
+        }
 
         fail_closed_handle.arm();
 
@@ -762,24 +1035,18 @@ impl VpnProvider {
             .map_err(|_| Error::new(E_FAIL, "Windows VPN provider state lock poisoned"))
     }
 
-    fn stop_session(&self) -> Result<()> {
+    fn stop_session(&self) -> Result<TransportCounters> {
         let (token, mut fail_closed, session, counters) = {
             let mut state = self.lock_state()?;
-            let packet_stats = state
+            let counters = state
                 .packets
-                .as_ref()
-                .map_or_else(WindowsPacketStats::default, WindowsPacketAdapter::stats);
+                .as_deref()
+                .map_or_else(PacketCounters::default, ProviderPackets::counters);
             (
                 state.network_status_token.take(),
                 state.fail_closed.take(),
                 state.session.take(),
-                PacketCounters {
-                    encapsulated: state.encapsulated,
-                    decapsulated: state.decapsulated,
-                    ingress_queue_dropped: packet_stats.ingress_queue_dropped,
-                    ingress_closed: packet_stats.ingress_closed,
-                    egress_queue_dropped: packet_stats.egress_queue_dropped,
-                },
+                counters,
             )
         };
         let mut first_error = None;
@@ -793,39 +1060,51 @@ impl VpnProvider {
         {
             first_error.get_or_insert_with(|| windows_error(error));
         }
-        if let Some(session) = session {
-            if let Err(error) = session.stop(counters) {
-                first_error.get_or_insert_with(|| windows_error(error));
-            } else {
-                log("Session Host stopped");
+        let transport_counters = if let Some(session) = session {
+            match session.stop(counters) {
+                Ok(counters) => {
+                    log("Session Host stopped");
+                    counters
+                }
+                Err(error) => {
+                    first_error.get_or_insert_with(|| windows_error(error));
+                    TransportCounters::default()
+                }
             }
-        }
-        first_error.map_or(Ok(()), Err)
+        } else {
+            TransportCounters::default()
+        };
+        first_error.map_or(Ok(transport_counters), Err)
     }
 
-    fn reset_state(&self) -> Result<(u64, u64, WindowsPacketStats)> {
-        let (counters, transport, back_transport) = {
+    fn reset_state(&self) -> Result<ProviderFinalStats> {
+        let (counters, transport) = {
             let mut state = self.lock_state()?;
-            let counters = (
-                state.encapsulated,
-                state.decapsulated,
+            let counters =
                 state
                     .packets
-                    .as_ref()
-                    .map_or_else(WindowsPacketStats::default, WindowsPacketAdapter::stats),
-            );
+                    .take()
+                    .map_or_else(ProviderFinalStats::default, |packets| ProviderFinalStats {
+                        encapsulated: packets.encapsulated.load(Ordering::Relaxed),
+                        decapsulated: packets.decapsulated.load(Ordering::Relaxed),
+                        queues: packets.adapter.stats(),
+                        activity_sent: packets.activity.sent.load(Ordering::Relaxed),
+                        decapsulation_calls: packets.decapsulation_calls.load(Ordering::Relaxed),
+                        decapsulation_empty_calls: packets
+                            .decapsulation_empty_calls
+                            .load(Ordering::Relaxed),
+                        decapsulation_elapsed_us: packets
+                            .decapsulation_elapsed_us
+                            .load(Ordering::Relaxed),
+                    });
             let transport = state.transport.take();
-            let back_transport = state.back_transport.take();
             *state = ProviderState::new();
-            (counters, transport, back_transport)
+            (counters, transport)
         };
-        let mut first_error = None;
-        for socket in [transport, back_transport].into_iter().flatten() {
-            if let Err(error) = socket.Close() {
-                first_error.get_or_insert(error);
-            }
+        if let Some(transport) = transport {
+            transport.Close()?;
         }
-        first_error.map_or(Ok(counters), Err)
+        Ok(counters)
     }
 }
 
@@ -860,19 +1139,32 @@ impl IVpnPlugIn_Impl for VpnProvider_Impl {
             let channel = channel.ok()?;
             let _operation = self.lock_operation()?;
             let session_result = self.stop_session();
+            let transport = session_result.as_ref().copied().unwrap_or_default();
             let channel_result = channel.Stop();
-            let (encapsulated, decapsulated, packet_stats) = self.reset_state()?;
+            let stats = self.reset_state()?;
             log(&format!(
-                "disconnect: encapsulated={encapsulated} decapsulated={decapsulated} \
-                 ingress_queue_dropped={} ingress_closed={} egress_queue_dropped={}",
-                packet_stats.ingress_queue_dropped,
-                packet_stats.ingress_closed,
-                packet_stats.egress_queue_dropped
+                "disconnect: encapsulated={} decapsulated={} ingress_queue_dropped={} ingress_closed={} \
+                 egress_queue_dropped={} egress_queue_waits={} activity_sent={} activity_received={} \
+                 wake_sent={} wake_elapsed_us={} decapsulation_calls={} \
+                 decapsulation_empty_calls={} decapsulation_elapsed_us={}",
+                stats.encapsulated,
+                stats.decapsulated,
+                stats.queues.ingress_queue_dropped,
+                stats.queues.ingress_closed,
+                stats.queues.egress_queue_dropped,
+                stats.queues.egress_queue_waits,
+                stats.activity_sent,
+                transport.activity_received,
+                transport.wake_sent,
+                transport.wake_elapsed_us,
+                stats.decapsulation_calls,
+                stats.decapsulation_empty_calls,
+                stats.decapsulation_elapsed_us,
             ));
             VPN_RUNNING.store(false, Ordering::Release);
             EXIT_AFTER_RUN.store(true, Ordering::Release);
             channel_result?;
-            session_result
+            session_result.map(|_| ())
         });
         if result.is_err() {
             VPN_RUNNING.store(false, Ordering::Release);
@@ -891,29 +1183,44 @@ impl IVpnPlugIn_Impl for VpnProvider_Impl {
 
     fn Encapsulate(
         &self,
-        _channel: Ref<VpnChannel>,
+        channel: Ref<VpnChannel>,
         packets: Ref<VpnPacketBufferList>,
-        _encapsulated: Ref<VpnPacketBufferList>,
+        encapsulated: Ref<VpnPacketBufferList>,
     ) -> Result<()> {
         com_boundary(|| {
             let packets = packets.ok()?;
-            let count = packets.Size()?;
-            for _ in 0..count {
-                let packet = packets.RemoveAtBegin()?;
-                let copied = packet.Buffer().and_then(|buffer| read_buffer(&buffer));
-                packets.Append(&packet)?;
-                let bytes = copied?;
-                let (adapter, first) = {
-                    let mut state = self.lock_state()?;
-                    state.encapsulated = state.encapsulated.saturating_add(1);
-                    (state.packets.clone(), state.encapsulated == 1)
-                };
-                if first {
-                    log(&format!("first Vole ingress packet: {} bytes", bytes.len()));
+            let channel = channel.ok()?;
+            let encapsulated = encapsulated.ok()?;
+            let Some(active) = self.lock_state()?.packets.clone() else {
+                return Ok(());
+            };
+            let mut processed = 0;
+            let mut first_length = None;
+            let result: Result<()> = (|| {
+                for _ in 0..packets.Size()? {
+                    let packet = packets.RemoveAtBegin()?;
+                    let permit = active.adapter.try_reserve_ingress();
+                    let copied = permit
+                        .as_ref()
+                        .map(|_| packet.Buffer().and_then(|buffer| read_buffer(&buffer)));
+                    packets.Append(&packet)?;
+                    processed += 1;
+                    if let (Some(permit), Some(copied)) = (permit, copied) {
+                        let bytes = copied?;
+                        first_length.get_or_insert(bytes.len());
+                        permit.send(bytes);
+                    }
                 }
-                _ = adapter.is_some_and(|adapter| adapter.try_send(bytes));
+                if first_length.is_some_and(|length| length != 0) {
+                    active.activity.report(channel, encapsulated)?;
+                }
+                Ok(())
+            })();
+            record_callback_packets(&active.encapsulated, processed, first_length, "ingress");
+            if result.is_err() {
+                active.fail_closed.request("Windows VPN Encapsulate failed");
             }
-            Ok(())
+            result
         })
     }
 
@@ -928,36 +1235,74 @@ impl IVpnPlugIn_Impl for VpnProvider_Impl {
             let channel = channel.ok()?;
             _ = buffer.ok()?;
             let packets = packets.ok()?;
-            _ = control.ok()?;
-            let adapter = self.lock_state()?.packets.clone();
-            let Some(adapter) = adapter else {
+            let control = control.ok()?;
+            let Some(active) = self.lock_state()?.packets.clone() else {
                 return Ok(());
             };
-            while let Some(bytes) = adapter.pop_egress() {
-                let packet = channel.GetVpnReceivePacketBuffer()?;
-                let filled = packet
-                    .Buffer()
-                    .and_then(|buffer| write_buffer(&buffer, &bytes));
-                let status = if filled.is_err() {
-                    packet.SetStatus(VpnPacketBufferStatus::InvalidBufferSize)
-                } else {
-                    Ok(())
-                };
-                packets.Append(&packet)?;
-                status?;
-                filled?;
-                let first = {
-                    let mut state = self.lock_state()?;
-                    state.decapsulated = state.decapsulated.saturating_add(1);
-                    state.decapsulated == 1
-                };
-                if first {
-                    log(&format!("first Vole egress packet: {} bytes", bytes.len()));
+            let started = Instant::now();
+            let mut batch = Vec::with_capacity(CALLBACK_DRAIN_BATCH);
+            let mut processed = 0;
+            let mut first_length = None;
+            let result: Result<()> = (|| {
+                loop {
+                    active
+                        .adapter
+                        .drain_egress_with(&mut batch, CALLBACK_DRAIN_BATCH, || {
+                            active.wake.transition()
+                        })
+                        .map_err(windows_error)?;
+                    if batch.is_empty() {
+                        if processed != 0 {
+                            active.activity.report(channel, control)?;
+                        }
+                        return Ok(());
+                    }
+                    for bytes in batch.drain(..) {
+                        let mut packet = None;
+                        channel.RequestVpnPacketBuffer(VpnDataPathType::Receive, &mut packet)?;
+                        let packet = packet.ok_or_else(|| {
+                            Error::new(E_FAIL, "Windows VPN receive pool returned no packet buffer")
+                        })?;
+                        append_filled_packet(packet, packets, &bytes)?;
+                        processed += 1;
+                        first_length.get_or_insert(bytes.len());
+                    }
                 }
+            })();
+            active.decapsulation_calls.fetch_add(1, Ordering::Relaxed);
+            if processed == 0 {
+                active
+                    .decapsulation_empty_calls
+                    .fetch_add(1, Ordering::Relaxed);
             }
-            Ok(())
+            active
+                .decapsulation_elapsed_us
+                .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            record_callback_packets(&active.decapsulated, processed, first_length, "egress");
+            if result.is_err() {
+                active.fail_closed.request("Windows VPN Decapsulate failed");
+            }
+            result
         })
     }
+}
+
+fn append_filled_packet(
+    packet: VpnPacketBuffer,
+    output: &VpnPacketBufferList,
+    bytes: &[u8],
+) -> Result<()> {
+    let filled = packet
+        .Buffer()
+        .and_then(|buffer| write_buffer(&buffer, bytes));
+    let status = if filled.is_err() {
+        packet.SetStatus(VpnPacketBufferStatus::InvalidBufferSize)
+    } else {
+        Ok(())
+    };
+    output.Append(&packet)?;
+    status?;
+    filled
 }
 
 #[implement(IBackgroundTask)]
@@ -1071,6 +1416,56 @@ fn vpn_routes(
 ) -> Result<VpnRouteAssignment> {
     let routes = VpnRouteAssignment::new()?;
     routes.SetExcludeLocalSubnets(policy.allow_local_network())?;
+    #[cfg(feature = "interop-test")]
+    if let Some(scoped) = policy
+        .test_ipv4_egress()
+        .filter(|test| test.capture_only_destinations)
+    {
+        let test = physical
+            .test_ipv4_egress
+            .as_ref()
+            .filter(|_| !ipv6)
+            .ok_or_else(|| {
+                Error::new(E_FAIL, "scoped Windows test VPN requires an IPv4 binding")
+            })?;
+        let dns = test
+            .scoped_dns_address
+            .ok_or_else(|| Error::new(E_FAIL, "scoped Windows test VPN requires a DNS route"))?;
+        let aliases = scoped
+            .tun_capture_aliases()
+            .map_or(&[][..], |aliases| aliases.as_slice());
+        if !aliases.is_empty() {
+            if scoped.destinations != test.binding.destinations {
+                return Err(Error::new(
+                    E_FAIL,
+                    "scoped Windows test capture aliases require the verified egress destinations",
+                ));
+            }
+            if aliases.contains(&dns)
+                || test
+                    .binding
+                    .destinations
+                    .iter()
+                    .any(|address| *address == dns || aliases.contains(address))
+            {
+                return Err(Error::new(
+                    E_FAIL,
+                    "scoped Windows test capture routes must be distinct",
+                ));
+            }
+        }
+        for address in test
+            .binding
+            .destinations
+            .iter()
+            .copied()
+            .chain([dns])
+            .chain(aliases.iter().copied())
+        {
+            append_ipv4_host_route(&routes, address)?;
+        }
+        return Ok(routes);
+    }
     for network in ["0.0.0.0", "128.0.0.0"] {
         routes
             .Ipv4InclusionRoutes()?
@@ -1101,6 +1496,12 @@ fn vpn_routes(
             }
         }
     }
+    #[cfg(feature = "interop-test")]
+    if let Some(test) = &physical.test_ipv4_egress {
+        for &address in &test.binding.destinations {
+            append_ipv4_host_route(&routes, address)?;
+        }
+    }
     for cidr in policy.excluded_cidrs() {
         let route = VpnRoute::CreateVpnRoute(
             &HostName::CreateHostName(&cidr.network().to_string().into())?,
@@ -1112,6 +1513,16 @@ fn vpn_routes(
         }
     }
     Ok(routes)
+}
+
+#[cfg(feature = "interop-test")]
+fn append_ipv4_host_route(routes: &VpnRouteAssignment, address: Ipv4Addr) -> Result<()> {
+    routes
+        .Ipv4InclusionRoutes()?
+        .Append(&VpnRoute::CreateVpnRoute(
+            &HostName::CreateHostName(&address.to_string().into())?,
+            32,
+        )?)
 }
 
 fn vpn_client_addresses(
@@ -1134,7 +1545,12 @@ fn vpn_client_addresses(
 fn vpn_dns_assignment(
     settings: &WindowsNetworkSettings,
     ipv6: bool,
+    capture_only_test_destinations: bool,
 ) -> Result<VpnDomainNameAssignment> {
+    let assignment = VpnDomainNameAssignment::new()?;
+    if capture_only_test_destinations {
+        return Ok(assignment);
+    }
     let mut dns_servers = vec![Some(HostName::CreateHostName(
         &settings.dns_ipv4_address().to_string().into(),
     )?)];
@@ -1151,7 +1567,6 @@ fn vpn_dns_assignment(
         &dns_servers,
         &proxy_servers,
     )?;
-    let assignment = VpnDomainNameAssignment::new()?;
     assignment.DomainNameList()?.Append(&info)?;
     Ok(assignment)
 }
@@ -1165,21 +1580,27 @@ fn com_boundary<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
 
 fn read_buffer(buffer: &Buffer) -> Result<Vec<u8>> {
     let length = buffer.Length()? as usize;
+    if length == 0 {
+        return Ok(Vec::new());
+    }
     let access: IBufferByteAccess = buffer.cast()?;
     let pointer = unsafe { access.Buffer()? };
-    if pointer.is_null() && length != 0 {
+    if pointer.is_null() {
         return Err(Error::new(E_FAIL, "buffer returned a null pointer"));
     }
     Ok(unsafe { slice::from_raw_parts(pointer, length) }.to_vec())
 }
 
 fn write_buffer(buffer: &Buffer, bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() {
+        return buffer.SetLength(0);
+    }
     if bytes.len() > buffer.Capacity()? as usize {
         return Err(Error::from_hresult(E_BOUNDS));
     }
     let access: IBufferByteAccess = buffer.cast()?;
     let pointer = unsafe { access.Buffer()? };
-    if pointer.is_null() && !bytes.is_empty() {
+    if pointer.is_null() {
         return Err(Error::new(E_FAIL, "buffer returned a null pointer"));
     }
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len()) };
@@ -1188,13 +1609,6 @@ fn write_buffer(buffer: &Buffer, bytes: &[u8]) -> Result<()> {
 
 fn launch_session_host() -> Result<()> {
     FullTrustProcessLauncher::LaunchFullTrustProcessForCurrentAppAsync()?.join()
-}
-
-fn write_dummy(output: &IOutputStream) -> Result<()> {
-    let dummy = Buffer::Create(1)?;
-    write_buffer(&dummy, &[0])?;
-    _ = output.WriteAsync(&dummy)?.join()?;
-    Ok(())
 }
 
 fn local_folder() -> Result<PathBuf> {
@@ -1219,6 +1633,20 @@ fn log(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transport_activity_is_rate_limited_per_session() {
+        let activity = TransportActivity {
+            epoch: Instant::now(),
+            next_ms: AtomicU64::new(0),
+            sent: AtomicU64::new(0),
+        };
+        assert!(activity.claim(0));
+        assert!(!activity.claim(0));
+        assert!(!activity.claim(TRANSPORT_ACTIVITY_INTERVAL_MS - 1));
+        assert!(activity.claim(TRANSPORT_ACTIVITY_INTERVAL_MS));
+        assert!(!activity.claim(TRANSPORT_ACTIVITY_INTERVAL_MS));
+    }
 
     struct WinRtGuard;
 
@@ -1273,6 +1701,8 @@ mod tests {
             ipv6_subnets: addresses.ipv6_subnets,
             ipv4_index: None,
             ipv6_index: None,
+            #[cfg(feature = "interop-test")]
+            test_ipv4_egress: None,
         }
     }
 
@@ -1404,6 +1834,190 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "interop-test")]
+    #[test]
+    fn test_ipv4_egress_requires_unique_live_on_link_source() {
+        let source = Ipv4Addr::new(172, 30, 192, 1);
+        let mut properties = AdapterProperties {
+            indices: InterfaceIndices {
+                ipv4: NonZeroU32::new(33),
+                ipv6: None,
+            },
+            addresses: AdapterAddresses {
+                ipv4: vec![(source, 20)],
+                ..Default::default()
+            },
+            is_up: true,
+        };
+        let destinations = [
+            Ipv4Addr::new(172, 30, 194, 2),
+            Ipv4Addr::new(172, 30, 194, 3),
+        ];
+        let (binding, prefix) =
+            TestIpv4Network::source_binding(&properties, &destinations).unwrap();
+        assert_eq!(
+            (binding.source, binding.interface_index, prefix),
+            (source, 33, 20)
+        );
+        for address in [
+            source,
+            Ipv4Addr::new(172, 30, 192, 0),
+            Ipv4Addr::new(172, 30, 207, 255),
+            Ipv4Addr::new(172, 30, 208, 1),
+        ] {
+            assert!(TestIpv4Network::source_binding(&properties, &[address]).is_err());
+        }
+        properties
+            .addresses
+            .ipv4
+            .push((Ipv4Addr::new(172, 30, 192, 9), 20));
+        assert!(TestIpv4Network::source_binding(&properties, &destinations).is_err());
+        properties.addresses.ipv4.pop();
+        properties.is_up = false;
+        assert!(TestIpv4Network::source_binding(&properties, &destinations).is_err());
+    }
+
+    #[cfg(feature = "interop-test")]
+    #[test]
+    fn provider_routes_include_only_exact_test_ipv4_destinations() {
+        let _winrt = WinRtGuard::enter();
+        let policy: WindowsVpnPolicy = serde_json::from_str(
+            r#"{"alwaysOn":false,"allowLocalNetwork":false,"excludedCidrs":[]}"#,
+        )
+        .unwrap();
+        let mut physical = physical_network(None, None);
+        let destinations = vec![
+            Ipv4Addr::new(172, 30, 194, 2),
+            Ipv4Addr::new(172, 30, 194, 3),
+        ];
+        physical.test_ipv4_egress = Some(TestIpv4Network {
+            adapter_id: GUID::from_u128(1),
+            prefix: 20,
+            binding: TestIpv4EgressBinding {
+                binding: AddressBindingV4 {
+                    source: Ipv4Addr::new(172, 30, 192, 1),
+                    interface_index: 33,
+                },
+                destinations: destinations.clone(),
+            },
+            scoped_dns_address: None,
+        });
+        let routes = vpn_routes(false, &policy, &physical).unwrap();
+        let ipv4 = routes.Ipv4InclusionRoutes().unwrap();
+        assert_eq!(ipv4.Size().unwrap(), 4);
+        for (index, address) in destinations.iter().enumerate() {
+            let route = ipv4.GetAt(index as u32 + 2).unwrap();
+            assert_eq!(
+                route.Address().unwrap().DisplayName().unwrap().to_string(),
+                address.to_string()
+            );
+            assert_eq!(route.PrefixSize().unwrap(), 32);
+        }
+        assert_eq!(routes.Ipv4ExclusionRoutes().unwrap().Size().unwrap(), 0);
+    }
+
+    #[cfg(feature = "interop-test")]
+    #[test]
+    fn provider_scoped_test_routes_omit_split_default_and_system_dns() {
+        let _winrt = WinRtGuard::enter();
+        let digest = "0123456789abcdef".repeat(4);
+        let profile = WindowsProfileConfiguration::parse(&format!(
+            r#"{{"version":4,"snapshotToken":"vole-session-v2:{digest}","ipv6":false,"networkSettings":{{"ipv4Address":"198.19.42.1","ipv6Address":"fd00:8::2","dnsIpv4Address":"198.19.42.53","dnsIpv6Address":"fd00:8::53"}},"policy":{{"alwaysOn":false,"allowLocalNetwork":false,"excludedCidrs":[],"testIpv4Egress":{{"adapterId":"c2afe445-9ed9-423d-8c29-6b2cd49691d2","destinations":["10.200.0.10","10.200.0.11","10.200.0.12"],"captureOnlyDestinations":true}}}}}}"#
+        ))
+        .unwrap();
+        let dns = profile.network_settings().dns_ipv4_address();
+        let destinations = profile
+            .policy()
+            .test_ipv4_egress()
+            .unwrap()
+            .destinations
+            .clone();
+        let mut physical = physical_network(Some((Ipv4Addr::new(192, 168, 1, 2), 24)), None);
+        assert!(vpn_routes(false, profile.policy(), &physical).is_err());
+        physical.test_ipv4_egress = Some(TestIpv4Network {
+            adapter_id: GUID::from_u128(1),
+            prefix: 20,
+            binding: TestIpv4EgressBinding {
+                binding: AddressBindingV4 {
+                    source: Ipv4Addr::new(10, 200, 0, 1),
+                    interface_index: 33,
+                },
+                destinations: destinations.clone(),
+            },
+            scoped_dns_address: Some(dns),
+        });
+
+        let routes = vpn_routes(false, profile.policy(), &physical).unwrap();
+        let ipv4 = routes.Ipv4InclusionRoutes().unwrap();
+        assert_eq!(ipv4.Size().unwrap(), 4);
+        for (index, address) in destinations.iter().copied().chain([dns]).enumerate() {
+            let route = ipv4.GetAt(index as u32).unwrap();
+            assert_eq!(route.PrefixSize().unwrap(), 32);
+            assert_eq!(
+                route.Address().unwrap().DisplayName().unwrap().to_string(),
+                address.to_string()
+            );
+        }
+        assert_eq!(routes.Ipv6InclusionRoutes().unwrap().Size().unwrap(), 0);
+        assert_eq!(routes.Ipv4ExclusionRoutes().unwrap().Size().unwrap(), 0);
+        let dns_assignment = vpn_dns_assignment(
+            profile.network_settings(),
+            false,
+            profile.policy().captures_only_test_destinations(),
+        )
+        .unwrap();
+        assert_eq!(dns_assignment.DomainNameList().unwrap().Size().unwrap(), 0);
+
+        let mut policy = serde_json::to_value(profile.policy()).unwrap();
+        policy["testIpv4Egress"]["tunCaptureAliases"] =
+            serde_json::json!(["198.19.254.4", "198.19.254.5"]);
+        let capture_policy: WindowsVpnPolicy = serde_json::from_value(policy).unwrap();
+        assert!(capture_policy.captures_only_test_destinations());
+        let routes = vpn_routes(false, &capture_policy, &physical).unwrap();
+        let ipv4 = routes.Ipv4InclusionRoutes().unwrap();
+        let aliases = [
+            Ipv4Addr::new(198, 19, 254, 4),
+            Ipv4Addr::new(198, 19, 254, 5),
+        ];
+        assert_eq!(ipv4.Size().unwrap(), 6);
+        assert_eq!(routes.Ipv6InclusionRoutes().unwrap().Size().unwrap(), 0);
+        assert_eq!(routes.Ipv4ExclusionRoutes().unwrap().Size().unwrap(), 0);
+        for (index, expected) in destinations
+            .iter()
+            .copied()
+            .chain([dns])
+            .chain(aliases)
+            .enumerate()
+        {
+            let route = ipv4.GetAt(index as u32).unwrap();
+            assert_eq!(route.PrefixSize().unwrap(), 32);
+            assert_eq!(
+                route.Address().unwrap().DisplayName().unwrap().to_string(),
+                expected.to_string()
+            );
+        }
+        assert_eq!(
+            physical
+                .packet_binding()
+                .test_ipv4_egress
+                .unwrap()
+                .destinations,
+            destinations
+        );
+        for duplicate in [destinations[0], aliases[0]] {
+            physical
+                .test_ipv4_egress
+                .as_mut()
+                .unwrap()
+                .scoped_dns_address = Some(duplicate);
+            assert!(vpn_routes(false, &capture_policy, &physical).is_err());
+        }
+        let test = physical.test_ipv4_egress.as_mut().unwrap();
+        test.scoped_dns_address = Some(dns);
+        test.binding.destinations.truncate(1);
+        assert!(vpn_routes(false, &capture_policy, &physical).is_err());
+    }
+
     #[test]
     fn provider_assignments_use_profile_addresses() {
         let _winrt = WinRtGuard::enter();
@@ -1430,7 +2044,8 @@ mod tests {
             "fd00:8::2"
         );
 
-        let dns = vpn_dns_assignment(profile.network_settings(), profile.ipv6_enabled()).unwrap();
+        let dns =
+            vpn_dns_assignment(profile.network_settings(), profile.ipv6_enabled(), false).unwrap();
         let info = dns.DomainNameList().unwrap().GetAt(0).unwrap();
         let servers = info.DnsServers().unwrap();
         assert_eq!(
@@ -1658,7 +2273,8 @@ mod tests {
         assert_eq!(ipv4.Size().unwrap(), 1);
         assert!(ipv6.is_none());
 
-        let dns = vpn_dns_assignment(profile.network_settings(), profile.ipv6_enabled()).unwrap();
+        let dns =
+            vpn_dns_assignment(profile.network_settings(), profile.ipv6_enabled(), false).unwrap();
         let servers = dns
             .DomainNameList()
             .unwrap()

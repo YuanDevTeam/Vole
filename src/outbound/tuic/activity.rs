@@ -26,6 +26,11 @@ impl Activity {
         state.active += 1;
         Some(Lease(self.clone()))
     }
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    pub fn has_capacity(&self, limit: usize) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.retired && state.active < limit
+    }
     pub fn retire(&self) {
         self.state.lock().unwrap().retired = true;
         self.changed.notify_one();

@@ -2,15 +2,18 @@
 
 #include <windows.h>
 
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
 namespace {
+
+constexpr std::size_t max_request_bytes = 1024 * 1024;
+constexpr std::string_view utf8_bom = "\xEF\xBB\xBF";
 
 class BridgeLock {
 public:
@@ -42,16 +45,30 @@ private:
   HANDLE handle_;
 };
 
-std::string read_config(const wchar_t *path) {
+std::string read_file(const wchar_t *path) {
   std::ifstream input(std::filesystem::path(path), std::ios::binary);
   if (!input) {
-    throw std::runtime_error("cannot open config file");
+    throw std::runtime_error("cannot open input file");
   }
-  std::string config(std::istreambuf_iterator<char>(input), {});
-  if (config.starts_with("\xEF\xBB\xBF")) {
-    config.erase(0, 3);
+  std::string contents;
+  std::array<char, 8192> buffer;
+  while (input.read(buffer.data(), buffer.size()) || input.gcount() > 0) {
+    const auto count = static_cast<std::size_t>(input.gcount());
+    if (contents.size() + count > max_request_bytes + utf8_bom.size()) {
+      throw std::runtime_error("input file exceeds 1 MiB");
+    }
+    contents.append(buffer.data(), count);
   }
-  return config;
+  if (!input.eof() || input.bad()) {
+    throw std::runtime_error("cannot read input file");
+  }
+  if (contents.starts_with(utf8_bom)) {
+    contents.erase(0, utf8_bom.size());
+  }
+  if (contents.size() > max_request_bytes) {
+    throw std::runtime_error("input file exceeds 1 MiB");
+  }
+  return contents;
 }
 
 std::string json_string(std::string_view value) {
@@ -109,11 +126,18 @@ std::string request(int argc, wchar_t **argv) {
   if (argc == 3 && std::wstring_view(argv[1]) == L"start") {
     return std::string(
                R"({"bridgeVersion":3,"method":"startVpn","payload":{"configYaml":)") +
-           json_string(read_config(argv[2])) +
+           json_string(read_file(argv[2])) +
            R"(,"networkSettings":{"ipv4Address":"192.168.3.1","ipv6Address":"fd00::2","dnsIpv4Address":"223.5.5.5","dnsIpv6Address":"2400:3200::1"},"policy":{"alwaysOn":false,"allowLocalNetwork":true,"excludedCidrs":[]}}})";
   }
+  if (argc == 3 && std::wstring_view(argv[1]) == L"invoke") {
+    auto input = read_file(argv[2]);
+    if (input.find('\0') != std::string::npos) {
+      throw std::runtime_error("JSON request contains a NUL byte");
+    }
+    return input;
+  }
   throw std::runtime_error(
-      "usage: vole-uwp-demo.exe environment|status|stop|start <config.yaml>");
+      "usage: vole-uwp-demo.exe environment|status|stop|start <config.yaml>|invoke <request.json>");
 }
 
 } // namespace

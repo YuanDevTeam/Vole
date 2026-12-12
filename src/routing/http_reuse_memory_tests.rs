@@ -159,6 +159,117 @@ mod http_reuse_memory_tests {
             .clone()
     }
 
+    #[cfg(all(
+        windows,
+        feature = "windows-uwp",
+        feature = "outbound-vless",
+        feature = "tun"
+    ))]
+    #[tokio::test]
+    async fn windows_bound_origin_tracks_the_selected_leaf_generation() {
+        use std::sync::Mutex;
+        use tokio_util::sync::CancellationToken;
+
+        struct Chosen {
+            key: HttpTcpReuseKey,
+            route: Arc<CancellationToken>,
+        }
+        #[async_trait]
+        impl HttpTcpPlan for Chosen {
+            fn reuse_key(&self) -> Option<&HttpTcpReuseKey> {
+                Some(&self.key)
+            }
+
+            async fn connect(self: Box<Self>) -> Result<BoxStream, DispatchError> {
+                if self.route.is_cancelled() {
+                    return Err(DispatchError::NotAllowed);
+                }
+                Ok(Box::new(tokio::io::duplex(1).0))
+            }
+        }
+
+        struct Leaf(Mutex<Option<Arc<CancellationToken>>>);
+        #[async_trait]
+        impl Dispatcher for Leaf {
+            fn may_prepare_bound_http_leaf(&self) -> bool {
+                true
+            }
+
+            async fn prepare_http_tcp(
+                &self,
+                _: StreamSession,
+            ) -> Result<Option<Box<dyn HttpTcpPlan>>, DispatchError> {
+                let Some(route) = self.0.lock().unwrap().clone() else {
+                    return Ok(None);
+                };
+                let key = HttpTcpReuseKey::new(()).with_generation(route.clone());
+                Ok(Some(Box::new(Chosen { key, route })))
+            }
+
+            async fn connect_tcp(&self, _: StreamSession) -> Result<BoxStream, DispatchError> {
+                panic!("a prepared connection must use its original route")
+            }
+
+            async fn open_datagram(
+                &self,
+                _: DatagramSession,
+            ) -> Result<Box<dyn DatagramTransport>, DispatchError> {
+                Err(DispatchError::NotAllowed)
+            }
+        }
+
+        let first = Arc::new(CancellationToken::new());
+        let leaf = Arc::new(Leaf(Mutex::new(Some(first.clone()))));
+        let router = proxy_router(leaf.clone());
+        let mut tun = business_session();
+        tun.inbound = InboundKind::Tun;
+        let retained = plan(&router, tun.clone()).await;
+        let repeat = plan(&router, tun.clone()).await;
+        assert!(key(retained.as_ref()).same(&key(repeat.as_ref())));
+        drop(repeat.connect().await.unwrap());
+
+        first.cancel();
+        *leaf.0.lock().unwrap() = Some(Arc::new(CancellationToken::new()));
+        let replacement = plan(&router, tun.clone()).await;
+        assert!(!key(retained.as_ref()).same(&key(replacement.as_ref())));
+        assert!(matches!(
+            retained.connect().await,
+            Err(DispatchError::NotAllowed)
+        ));
+        *leaf.0.lock().unwrap() = None;
+        assert!(plan(&router, tun).await.reuse_key().is_none());
+    }
+
+    #[cfg(all(windows, feature = "windows-uwp", feature = "tun"))]
+    #[tokio::test]
+    async fn windows_bound_origin_skips_ineligible_leaf_preparation() {
+        struct Ineligible;
+        #[async_trait]
+        impl Dispatcher for Ineligible {
+            async fn prepare_http_tcp(
+                &self,
+                _: StreamSession,
+            ) -> Result<Option<Box<dyn HttpTcpPlan>>, DispatchError> {
+                panic!("an ineligible leaf must not allocate an asynchronous plan")
+            }
+
+            async fn connect_tcp(&self, _: StreamSession) -> Result<BoxStream, DispatchError> {
+                Err(DispatchError::NotAllowed)
+            }
+
+            async fn open_datagram(
+                &self,
+                _: DatagramSession,
+            ) -> Result<Box<dyn DatagramTransport>, DispatchError> {
+                Err(DispatchError::NotAllowed)
+            }
+        }
+        let mut session = business_session();
+        session.inbound = InboundKind::Tun;
+        let router = proxy_router(Arc::new(Ineligible));
+        assert!(plan(&router, session).await.reuse_key().is_none());
+    }
+
     #[tokio::test]
     async fn immutable_proxy_preparation_repeats_without_resolving_business_domain() {
         for upstream in [
@@ -310,7 +421,12 @@ mod http_reuse_memory_tests {
     #[tokio::test]
     async fn opaque_and_nonstatic_proxy_paths_never_produce_reuse_keys() {
         let opaque = proxy_router(Arc::new(OpaqueNoIo));
-        assert!(plan(&opaque, business_session()).await.reuse_key().is_none());
+        assert!(
+            plan(&opaque, business_session())
+                .await
+                .reuse_key()
+                .is_none()
+        );
 
         let bound = http_node(UpstreamPath::direct(
             proxy_endpoint(),
@@ -418,6 +534,11 @@ mod http_reuse_memory_tests {
                 .reuse_key()
                 .is_none()
         );
-        assert!(plan(&router, business_session()).await.reuse_key().is_some());
+        assert!(
+            plan(&router, business_session())
+                .await
+                .reuse_key()
+                .is_some()
+        );
     }
 }

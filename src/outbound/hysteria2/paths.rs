@@ -1,13 +1,13 @@
 //! Bounded physical paths for one authenticated QUIC connection.
 #[cfg(all(
-    any(target_os = "android", target_os = "linux", target_vendor = "apple"),
-    feature = "interop-test-hy2-hop"
+    feature = "interop-test-hy2-hop",
+    any(unix, all(windows, feature = "windows-uwp", feature = "interop-test"))
 ))]
 use super::hop_observer::{Generation, PathDriver};
 use super::{bandwidth::Bandwidth, salamander, socket::WindowSocket};
 #[cfg(not(all(
-    any(target_os = "android", target_os = "linux", target_vendor = "apple"),
-    feature = "interop-test-hy2-hop"
+    feature = "interop-test-hy2-hop",
+    any(unix, all(windows, feature = "windows-uwp", feature = "interop-test"))
 )))]
 use crate::transport::quic::DatagramDriver as PathDriver;
 use crate::{
@@ -42,8 +42,8 @@ pub(super) struct Paths {
     retiring: Option<PathDriver>,
     current_socket: Option<Arc<DatagramSocket>>,
     #[cfg(all(
-        any(target_os = "android", target_os = "linux", target_vendor = "apple"),
-        feature = "interop-test-hy2-hop"
+        feature = "interop-test-hy2-hop",
+        any(unix, all(windows, feature = "windows-uwp", feature = "interop-test"))
     ))]
     observer: Option<Generation>,
 }
@@ -58,8 +58,8 @@ impl Paths {
         bandwidth: Arc<Bandwidth>,
         realm: RealmSetup<'_>,
         #[cfg(all(
-            any(target_os = "android", target_os = "linux", target_vendor = "apple"),
-            feature = "interop-test-hy2-hop"
+            feature = "interop-test-hy2-hop",
+            any(unix, all(windows, feature = "windows-uwp", feature = "interop-test"))
         ))]
         observer: Option<Generation>,
     ) -> Result<(Self, Arc<WindowSocket>), DispatchError> {
@@ -81,8 +81,8 @@ impl Paths {
             retiring: None,
             current_socket: None,
             #[cfg(all(
-                any(target_os = "android", target_os = "linux", target_vendor = "apple"),
-                feature = "interop-test-hy2-hop"
+                feature = "interop-test-hy2-hop",
+                any(unix, all(windows, feature = "windows-uwp", feature = "interop-test"))
             ))]
             observer,
         };
@@ -197,12 +197,34 @@ impl Paths {
             raw
         };
         #[cfg(all(
-            any(target_os = "android", target_os = "linux", target_vendor = "apple"),
-            feature = "interop-test-hy2-hop"
+            feature = "interop-test-hy2-hop",
+            any(unix, all(windows, feature = "windows-uwp", feature = "interop-test"))
         ))]
         let path = self
             .observer
             .and_then(|observer| observer.path_start(self.peer, physical_peer));
+        #[cfg(windows)]
+        let attached = if self.datagram.inbound == crate::session::InboundKind::Tun
+            && self.config.gecko.is_none()
+            && self.upstream.permits_windows_udp_send_batch(physical_peer)
+        {
+            let _ = network;
+            quic::attach_mapped_windows_udp_batch(
+                raw,
+                self.peer,
+                physical_peer,
+                DatagramBudget::new(QUIC_PAYLOAD, QUIC_PAYLOAD),
+            )
+        } else {
+            quic::attach_mapped_on_network(
+                raw,
+                self.peer,
+                physical_peer,
+                DatagramBudget::new(QUIC_PAYLOAD, QUIC_PAYLOAD),
+                network,
+            )
+        };
+        #[cfg(not(windows))]
         let attached = quic::attach_mapped_on_network(
             raw,
             self.peer,
@@ -211,8 +233,8 @@ impl Paths {
             network,
         );
         #[cfg(all(
-            any(target_os = "android", target_os = "linux", target_vendor = "apple"),
-            feature = "interop-test-hy2-hop"
+            feature = "interop-test-hy2-hop",
+            any(unix, all(windows, feature = "windows-uwp", feature = "interop-test"))
         ))]
         let attached = PathDriver::attach(attached, path);
         Ok(attached?)

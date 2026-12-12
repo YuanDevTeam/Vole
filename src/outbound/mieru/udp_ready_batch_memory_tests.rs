@@ -489,9 +489,10 @@ async fn mieru_udp_pattern_ready_batch_real_output_eight_fragments_both_business
         assert_eq!(view.remaining, 0);
         // Old 5de naturally finishes eight ordinary sends and all cleanup above;
         // it then fails this batch-use policy assertion, never a gate timeout.
+        let expected_batches: &[usize] = if cfg!(windows) { &[8] } else { &[4, 4] };
         assert_eq!(
             view.batches.iter().map(Vec::len).collect::<Vec<_>>(),
-            [4, 4]
+            expected_batches
         );
         assert!(view.singles.is_empty());
     }
@@ -743,9 +744,21 @@ async fn mieru_udp_pattern_ready_batch_fallback_scope_and_original_window_quantu
             for (single, original) in view.singles.iter().zip(&view.batches[0]) {
                 assert_eq!(single.as_ptr(), original.as_ptr());
             }
+        } else if cfg!(windows) && case == 1 {
+            assert_eq!(view.batches.len(), 1);
+            assert_eq!(view.batches[0].len(), 4);
         } else {
             assert!(view.batches.is_empty());
         }
+        let expected_singles = if cfg!(windows) && case == 1 {
+            0
+        } else {
+            match case {
+                0 | 1 => 4,
+                3 => 0,
+                _ => 1,
+            }
+        };
         let accepted = match case {
             0 | 1 => 4,
             3 => 0,
@@ -753,7 +766,90 @@ async fn mieru_udp_pattern_ready_batch_fallback_scope_and_original_window_quantu
         };
         assert_eq!(
             (view.singles.len(), view.accepted.len()),
-            (accepted, accepted)
+            (expected_singles, accepted)
         );
     }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn mieru_udp_winrt_segmentation_unavailable_falls_back_once_and_disables_batch() {
+    let mut fixture = Fixture::new(Business::UdpAssociate, false, 4, Action::Full);
+    // Custom transport returning UdpSegmentationUnavailable on batch send.
+    struct Unavailable {
+        log: Arc<Mutex<Log>>,
+        batch_calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl DatagramTransport for Unavailable {
+        fn supports_shared_destinations(&self) -> bool {
+            false
+        }
+        fn payload_budget(&self, _: &Destination) -> DatagramBudget {
+            DatagramBudget::new(MTU, MTU)
+        }
+        fn send_batch_owned(
+            &mut self,
+            packets: Vec<Datagram>,
+        ) -> Result<crate::dispatch::OwnedDatagramBatchSend, Vec<Datagram>> {
+            self.batch_calls.fetch_add(1, Ordering::AcqRel);
+            self.log.lock().unwrap().batches.push(
+                packets
+                    .iter()
+                    .map(|packet| packet.payload.clone())
+                    .collect(),
+            );
+            Ok(Box::pin(async {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    crate::dispatch::UdpSegmentationUnavailable,
+                ))
+            }))
+        }
+        async fn send(&mut self, packet: Datagram) -> Result<(), DispatchError> {
+            let mut log = self.log.lock().unwrap();
+            log.singles.push(packet.payload.clone());
+            log.accept(&packet).map_err(DispatchError::from)
+        }
+        async fn receive(&mut self) -> Result<Datagram, DispatchError> {
+            std::future::pending().await
+        }
+        async fn close(&mut self) -> Result<(), DispatchError> {
+            Ok(())
+        }
+    }
+    let batch_calls = Arc::new(AtomicUsize::new(0));
+    let mut transport = Unavailable {
+        log: fixture.memory.log.clone(),
+        batch_calls: batch_calls.clone(),
+    };
+    let mut pattern = PacketPattern {
+        pattern: &fixture.pattern,
+        nonce: NonceState::new(),
+        wire_budget: MTU.into(),
+        remaining: OUTPUT_QUANTUM,
+        truncated: false,
+    };
+    let mut batch_available = true;
+    let ok = output_with_batch(
+        &mut transport,
+        &Destination::Ip("192.0.2.1:2000".parse().unwrap()),
+        &mut fixture.encoder,
+        "vole",
+        &fixture.shared,
+        &mut pattern,
+        &mut fixture.reliable,
+        true,
+        &mut fixture.buffer,
+        &mut batch_available,
+    )
+    .await
+    .unwrap();
+    assert!(ok);
+    assert!(!batch_available);
+    assert_eq!(batch_calls.load(Ordering::Acquire), 1);
+    let view = fixture.view();
+    assert_eq!(view.batches.len(), 1);
+    assert_eq!(view.singles, view.batches[0]);
+    assert_eq!(view.accepted.len(), 4);
 }

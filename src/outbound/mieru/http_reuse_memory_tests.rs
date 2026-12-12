@@ -174,16 +174,22 @@ fn mieru_tcp_graph_proof_does_not_authorize_the_same_proxied_udp_carrier() {
     );
 }
 
-#[cfg(all(target_vendor = "apple", feature = "tun"))]
+#[cfg(all(
+    any(target_vendor = "apple", all(windows, feature = "windows-uwp")),
+    feature = "tun"
+))]
 #[tokio::test]
-async fn apple_bound_mieru_plan_keeps_one_live_binding() {
+async fn bound_mieru_plan_tracks_route_lease_and_revokes_on_change() {
     use crate::session::{InboundKind, InboundMetadata};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
+    #[cfg(target_vendor = "apple")]
     let dialer = Dialer::default().with_egress(&EgressOptions {
         interface: Some("lo0".into()),
         ..Default::default()
     });
+    #[cfg(windows)]
+    let (dialer, revoke) = crate::windows::route_epoch::memory_dialer();
     let session = StreamSession {
         inbound: InboundKind::Tun,
         source: "198.18.0.2:31000".parse().unwrap(),
@@ -197,6 +203,7 @@ async fn apple_bound_mieru_plan_keeps_one_live_binding() {
     };
     let fixed = config("UDP");
     let node = Arc::new(outbound(&fixed, direct(dialer.clone())));
+    assert!(node.supports_bound_http_tcp());
     let first = plan(&node, session.clone()).unwrap();
     let second = plan(&node, session.clone()).unwrap();
     assert!(first.reuse_key().unwrap().same(second.reuse_key().unwrap()));
@@ -208,8 +215,7 @@ async fn apple_bound_mieru_plan_keeps_one_live_binding() {
     let mut non_tun = session.clone();
     non_tun.inbound = InboundKind::Http;
     assert!(plan(&node, non_tun).is_none());
-    let mut range = fixed.clone();
-    range.port_end += 1;
+
     let pattern = |enabled: u8, delay: u8| {
         // Delayed TCP control fragmentation and rotating LE32 DATA.
         STANDARD.encode([0x1a, 4, 8, enabled, 16, delay, 0x32, 4, 8, 1, 16, 7])
@@ -217,6 +223,7 @@ async fn apple_bound_mieru_plan_keeps_one_live_binding() {
     let mut tcp_pattern = config("TCP");
     tcp_pattern.traffic_pattern = Some(pattern(1, 1));
     let patterned = Arc::new(outbound(&tcp_pattern, direct(dialer.clone())));
+    assert!(patterned.supports_bound_http_tcp());
     let patterned_first = plan(&patterned, session.clone()).unwrap();
     let patterned_second = plan(&patterned, session.clone()).unwrap();
     assert!(
@@ -235,6 +242,7 @@ async fn apple_bound_mieru_plan_keeps_one_live_binding() {
     let mut udp_pattern = fixed.clone();
     udp_pattern.traffic_pattern = Some(pattern(1, 1));
     let patterned_udp = Arc::new(outbound(&udp_pattern, direct(dialer.clone())));
+    assert!(patterned_udp.supports_bound_http_tcp());
     let udp_first = plan(&patterned_udp, session.clone()).unwrap();
     let udp_second = plan(&patterned_udp, session.clone()).unwrap();
     assert!(
@@ -250,6 +258,8 @@ async fn apple_bound_mieru_plan_keeps_one_live_binding() {
             .same(udp_first.reuse_key().unwrap())
     );
 
+    let mut range = fixed.clone();
+    range.port_end += 1;
     let mut no_wait = tcp_pattern.clone();
     no_wait.handshake_mode = MieruHandshake::NoWait;
     let mut no_delay = tcp_pattern.clone();
@@ -258,13 +268,32 @@ async fn apple_bound_mieru_plan_keeps_one_live_binding() {
     disabled.traffic_pattern = Some(pattern(0, 1));
     for ineligible in [range, config("TCP"), no_wait, no_delay, disabled] {
         let excluded = Arc::new(outbound(&ineligible, direct(dialer.clone())));
+        assert!(!excluded.supports_bound_http_tcp());
         assert!(plan(&excluded, session.clone()).is_none());
     }
+
     node.begin_shutdown();
+    assert!(!node.supports_bound_http_tcp());
     assert!(plan(&node, session.clone()).is_none());
+    #[cfg(windows)]
+    assert!(!first.reuse_key().unwrap().same(second.reuse_key().unwrap()));
     assert!(first.connect().await.is_err());
+
+    #[cfg(target_vendor = "apple")]
     dialer.begin_shutdown();
+    #[cfg(windows)]
+    revoke.cancel();
+    assert!(!sibling.supports_bound_http_tcp());
+    assert!(!patterned.supports_bound_http_tcp());
+    assert!(!patterned_udp.supports_bound_http_tcp());
     assert!(plan(&sibling, session.clone()).is_none());
     assert!(plan(&patterned, session).is_none());
+    #[cfg(windows)]
+    assert!(
+        !patterned_first
+            .reuse_key()
+            .unwrap()
+            .same(patterned_second.reuse_key().unwrap())
+    );
     assert!(patterned_first.connect().await.is_err());
 }

@@ -11,6 +11,16 @@ pub(super) struct Client {
     open: mpsc::Sender<Reply>,
 }
 impl Client {
+    #[cfg(all(
+        windows,
+        feature = "windows-uwp",
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
+    pub(super) fn can_open(&self) -> bool {
+        !self.open.is_closed()
+    }
+
     pub(super) async fn open(&self) -> io::Result<BoxStream> {
         let (tx, rx) = oneshot::channel();
         self.open
@@ -71,4 +81,33 @@ pub(super) fn new(raw: BoxStream) -> (Client, impl Future<Output = ()> + Send) {
         .await;
     };
     (Client { open }, driver)
+}
+
+#[cfg(all(
+    test,
+    windows,
+    feature = "windows-uwp",
+    feature = "outbound-vless",
+    feature = "inbound-http",
+    feature = "tun"
+))]
+#[tokio::test]
+async fn winrt_yamux_origin_survives_open_backpressure() {
+    let (open, mut commands) = mpsc::channel(1);
+    let client = Client { open };
+    let permit = client.open.clone().try_reserve_owned().unwrap();
+    let opening = client.open();
+    tokio::pin!(opening);
+    assert!(futures_util::poll!(&mut opening).is_pending());
+    assert!(client.can_open());
+    drop(permit);
+    let reply = async {
+        let reply = commands.recv().await.unwrap();
+        let (stream, _peer) = tokio::io::duplex(64);
+        assert!(reply.send(Ok(Box::new(stream))).is_ok());
+    };
+    let (io, ()) = tokio::join!(opening, reply);
+    assert!(io.is_ok());
+    drop(commands);
+    assert!(!client.can_open());
 }

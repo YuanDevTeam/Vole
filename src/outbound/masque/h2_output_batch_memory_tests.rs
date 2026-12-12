@@ -240,14 +240,14 @@ async fn single_ready_poll_does_not_consume_a_later_udp_packet() {
     let mut parts = parts();
     let (tx, mut output) = mpsc::channel(1);
     assert!(
-        next_h2_output(&mut parts.packet_stream, &mut output)
+        next_ip_output(&mut parts.packet_stream, &mut output)
             .now_or_never()
             .is_none()
     );
     let expected = packet(1, 32, false);
     tx.try_send(expected.clone()).unwrap();
     assert_eq!(
-        next_h2_output(&mut parts.packet_stream, &mut output)
+        next_ip_output(&mut parts.packet_stream, &mut output)
             .await
             .unwrap(),
         expected

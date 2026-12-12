@@ -8,6 +8,48 @@ use crate::{
     routing::normalize_domain_name,
 };
 
+#[cfg(windows)]
+#[test]
+fn windows_dat_reader_rewinds_without_moving_file_cursor() {
+    let dir = tempdir().unwrap();
+    let kind = GeoDataKind::GeoSite;
+    let mut asset = vec![0; 2 * DAT_READ_BUFFER];
+    asset[3] = 11;
+    asset[10] = 22;
+    asset[DAT_READ_BUFFER + 7] = 33;
+    fs::write(dir.path().join(kind.file_name()), asset).unwrap();
+    let (mut reader, len) = open_asset(dir.path(), kind).unwrap();
+
+    let mut byte = [0];
+    reader.read_exact(&mut byte).unwrap();
+    let physical_position = reader.reader.get_mut().stream_position().unwrap();
+    assert!(physical_position > 10);
+    assert_eq!(position(&mut reader, kind).unwrap(), 1);
+
+    seek(&mut reader, 10, kind).unwrap();
+    reader.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [22]);
+    seek(&mut reader, 3, kind).unwrap();
+    reader.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [11]);
+    assert_eq!(position(&mut reader, kind).unwrap(), 4);
+    assert_eq!(
+        reader.reader.get_mut().stream_position().unwrap(),
+        physical_position
+    );
+
+    let outside_buffer = (DAT_READ_BUFFER + 7) as u64;
+    seek(&mut reader, outside_buffer, kind).unwrap();
+    reader.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [33]);
+    assert_eq!(position(&mut reader, kind).unwrap(), outside_buffer + 1);
+
+    seek(&mut reader, len - 1, kind).unwrap();
+    let error = reader.read_exact(&mut [0; 2]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    assert_eq!(position(&mut reader, kind).unwrap(), len);
+}
+
 fn varint(mut value: u64) -> Vec<u8> {
     let mut output = Vec::new();
     loop {

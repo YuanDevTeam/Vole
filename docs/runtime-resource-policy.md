@@ -29,8 +29,8 @@ Apple 引擎在自建 owner 及 Tokio 新线程入口尽力请求 USER_INITIATED
 每关联 UDP 入站                 64
 普通 UDP 响应                   256
 DNS 响应                        128
-TUN TCP 转发复制缓冲（每方向）   4 KiB
-TUN TCP 接收总预算（每流）       Android 64 KiB，其他平台 32 KiB
+TUN TCP 转发复制缓冲（每方向）   4 KiB（Windows VLESS H2 stream-one 上传 16 KiB）
+TUN TCP 接收总预算（每流）       Android 与 Windows WinRT Session Host 64 KiB，其他平台 32 KiB
 TUN TCP 发送总预算（每流）       128 KiB
 TLS / 流式 XHTTP 缓冲区         64 KiB
 XHTTP packet-up 单批             H1/H2 64 KiB；H3 128 KiB
@@ -47,28 +47,27 @@ MTU 由 `tun.mtu` 配置，默认值和平台限制统一见 [TUN 平台层](tun
 - TUN 域名提示只在 TUN 配置实际包含域名规则时创建，并从空容量按需增长。
 - 域名提示的读写使用短同步锁，临界区内不等待 IO 或执行异步操作；新 TUN IP 流读取当前提示，活动 UDP 五元组保持既定 action。
 - ICMP 响应复用原始包出站队列，不创建独立任务或长期状态。
-- TUN reader 按配置 MTU 复用读缓冲区，Android 每批最多处理 32 个已就绪包，
-  其他平台最多处理 8 个。各平台写出批次保持最多 8 包，不等待凑批。
-  唯一 writer 公平轮转 TCP/ICMP raw、普通 UDP/DNS 响应三通道，至多暂持 8 包，
+- TUN reader 按配置 MTU 复用读缓冲区，Android 和 Windows（含 UWP 与 Wintun）每批最多处理 32 个已就绪包，
+  其他平台最多处理 8 个。写出批次在 Android 和 Windows 同样最多 32 包，其他平台保持最多 8 包，不等待凑批。
+  唯一 writer 公平轮转 TCP/ICMP raw、普通 UDP/DNS 响应三通道，至多暂持单批上限个包，
   UDP 在复用 MTU frame 中构包，不增加中转队列。非法输出也计入工作预算。批次中途取消或
   失败仍按已完成结果逐包统计；非法包局部隔离，Unix 系统调用保持单包边界。
 - 有局部预算的结构在扩容前检查额度；GeoData 保留格式、语法、整数可表示性、正则库默认局部保护和实际分配失败检查，不按记录条数截断。
 
 ## TCP 与握手
 
-- TCP 流按需创建任务；TUN 转发每方向缓冲区为 4 KiB。
-- 生产 TUN 的 TCP 接收总预算默认在 Android 为 64 KiB，其他平台为 32 KiB，
+- TCP 流按需创建任务；TUN 转发每方向缓冲区默认 4 KiB（Windows 上非加密、非复用的 VLESS H2 `stream-one` 上传可按配置上调至 16 KiB，下载保持 4 KiB）。
+- 生产 TUN 的 TCP 接收总预算在 Android 和 Windows WinRT Session Host 为 64 KiB，其他生产路径默认 32 KiB。
   smoltcp RX 和应用接收队列各占一半。发送总预算默认 128 KiB，smoltcp TX 与应用发送队列各 64 KiB。
   Rust `ResourceLimits::tun_tcp_send_buffer` 独立于共享流缓冲和 TUN 接收使用的 `tcp_buffer_per_direction`。
-  显式容量原样传递，不倍乘或钳制，不新增 YAML/Invoke 字段。
+  WinRT Session Host 在创建 TUN 运行时应用接收预算，出站节点使用共享流缓冲预算。
+  调用者显式容量原样传递，不倍乘或钳制，不新增 YAML/Invoke 字段。
 - 应用队列按需增长并保持原容量。Unix 发送队列达到 64 KiB 时可使用匿名映射 ring；显式 `NetStackConfig::map_tcp_recv_buffer` 可为接收队列启用独立映射，默认关闭。映射不可用或 owner 已停止时使用有界 VecDeque。
 - 每个 Driver 按方向最多缓存四个已排空的映射，缓存请求长度合计受方向预算约束，只复用相同长度。Stop 清空缓存，未读数据和活动切片继续由实际 owner 持有至释放。Apple 平台的 WireGuard 和 MASQUE H3/IP 私有栈启用接收映射。逻辑容量、映射末页和进程内存采用各自口径。
-- WireGuard 私有主动栈的 TCP 接收总预算为 128 KiB：smoltcp 数组与按需应用队列
-  各 64 KiB；发送总预算为 64 KiB，两部分各 32 KiB。MASQUE H2/IP 接收总预算为 96 KiB，
-  发送为 64 KiB；H3/IP 接收为 128 KiB，发送与通用 netstack 默认值同为 32 KiB。
+- WireGuard 私有主动栈默认 TCP 接收总预算为 128 KiB（smoltcp 与应用队列各 64 KiB）、发送总预算为 64 KiB（各 32 KiB），原始包队列 32 项；MASQUE H2/IP 默认接收 96 KiB、发送 64 KiB，H3/IP 默认接收 128 KiB、发送 32 KiB，原始包与输出队列各 32 项。Windows 针对共享单包路径适当放宽私有主动栈预算并启用公平 TCP 出队与 2 ms 客户端 ACK 延迟：WireGuard 为 512 KiB 接收／256 KiB 发送／256 包队列；MASQUE H2/IP 为 512 KiB 接收／16 KiB 发送／256 包队列／512 输出队列；MASQUE H3/IP 为 512 KiB 接收／32 KiB 发送／256 包队列／512 输出队列及 15 ms 最小 RTO。
   缩小接收预算同时缩小内层 TCP 通告窗口，较高 RTT 或应用消费停顿时可能限制吞吐；
   分配容量差不等于进程 physical footprint 的固定节省量。
-  节点业务与私有 DNS 的 TCP 共用该主动栈；此预算不改变内层 UDP、原始包队列或连接数量策略。
+  节点业务与私有 DNS 的 TCP 共用该主动栈；此预算不改变内层 UDP 或连接数量策略。
 - rustls/流式 XHTTP 的配置缓冲区为 64 KiB；boring 每次应用写入最多 min(节点缓冲预算, 16 KiB)，原生 TLS 记录有界，命名模板证书消息/解压输出另限 128 KiB。
 - 业务 MITM 下游 rustls 写缓冲上限使用默认 64 KiB。H2 下游每响应流的发送容量为 64 KiB，上游客户端为 16 KiB。流信用、共享正文账本、生命周期和回退见 [HTTP 处理](http-processing.md)。
 
@@ -88,7 +87,8 @@ TCP/UDP 共用 Dialer。Linux 普通 socket 的创建、原生选项和 bind 在
 
 WireGuard 物理 UDP 通过共享 Dialer 申请 512 KiB 接收缓冲。Android 上，
 内置 DIRECT 的 TUN 业务 UDP 在 dispatcher 入口为每个物理 socket 申请 2 MiB
-接收缓冲，以容纳读任务调度间隔内的突发报文。内部 DNS 和协议传输各自管理接收缓冲。
+接收缓冲，以容纳读任务调度间隔内的突发报文。Windows 上，WireGuard、Mieru UDP 与 MASQUE H3
+（CONNECT-IP 与 H3 L4Proxy）物理 UDP 申请 2 MiB 接收缓冲，直连字面 IPv4 TUN 的 TUIC 申请 1 MiB 接收缓冲。内部 DNS 和协议传输各自管理接收缓冲。
 系统可以拒绝、放大或限制该提示；继续使用同一受保护 socket，不改变逻辑包预算、
 队列、初始化或停止契约。Linux 内核 socket 缓冲通常不计入进程 RSS，增加提示并不
 等于没有内存成本，也不能替代 Apple physical footprint 或真机验证。
@@ -107,7 +107,7 @@ WireGuard 物理 UDP 通过共享 Dialer 申请 512 KiB 接收缓冲。Android �
 
 共享的无池gRPC/legacy H2适配器每个实例仅拥有一条底层连接与一个逻辑流，不是全局并发许可。Trojan/VMess/VLESS共用节点级gRPC池，物理连接按节点实例隔离，复用保留原上游与安全策略，每条逻辑流独立认证。流窗口64 KiB、连接窗口128 KiB、最大HTTP/2帧和发送缓冲各16 KiB、解码负载64 KiB。读侧按实际消费量释放窗口；每poll最多处理32个片段/控制消息。Trojan池使用内部duplex模式，仅发送END_STREAM并保留读取和lease；VMess/VLESS只结束当前逻辑流。关闭前已接受的数据须到达所提供IO的flush边界，不能仅排入h2队列后立即reset/abort；每个逻辑写端最多一个待确认数据块，Stop可取消等待。节点池最多保留4条空闲连接，PING ACK期限15秒；节点Stop取消并join全部物理驱动。无池模式的owner.stop同样等待驱动任务退出；Drop只做取消兜底，不作为同步停止通过证据。WS/HTTP适配器按底层CloseWrite语义工作，协议包装层可以根据已声明的协议关闭契约结束整个逻辑流。所有握手使用调用方同一个绝对deadline。
 
-Apple 平台的 client-first Gun 连接最多保留 256 条近期本地重置流的状态，等待对端在途帧。
+Apple 和 Windows 的 client-first Gun 连接最多保留 256 条近期本地重置流的状态，用于接收取消时已在途的对端帧。VLESS、VMess 和 Trojan 共用这个节点级策略。
 保留时限及连接级协议错误上限使用 h2 原有策略。
 
 Trojan/VMess/VLESS 的 YAML gRPC 池阈值省略或三项字面全零时采用 4/0/0，Mihomo 为 1/0/0。显式
@@ -115,15 +115,9 @@ Trojan/VMess/VLESS 的 YAML gRPC 池阈值省略或三项字面全零时采用 4
 窗口或缓冲上限；新增连接仍增加自身的驱动、协议状态及接收信用。内部无池传输与
 TrustTunnel/MASQUE 的 CONNECT 所有者不使用这项 YAML 默认值，保留原连接策略。
 
-MASQUE H2 CONNECT-IP 单独采用 128 KiB 流接收信用，连接接收信用仍为 128 KiB。
-其它共享流传输的 64 KiB 流窗口、16 KiB 发送缓冲和最大帧保持原样；信用按实际消费
-释放，不预分配全部额度，也不改变 capsule、flush、FIN 或同步 Stop 语义。
-
-H2 CONNECT-IP 只合并已就绪的 capsule，每批最多16次出队／16 KiB编码字节，
-不等待凑批；无效包也计入扫描预算。每条隧道复用一个16 KiB聚合缓冲，最多暂存
-一个已编码的溢出 capsule。合法大包仍独立发送，不因聚合阈值拒绝。
-每批仍通过原IO完成 write_all 与强flush后才处理下一批；TTL只调整一次，
-结束前提交已取得的前缀，取消与Stop仍由原所有者回收，不增加后台发送任务。
+MASQUE H2 CONNECT-IP 在非 Windows 平台采用 512 KiB 流／连接接收信用、16 KiB 发送缓冲与最大帧；仅合并已就绪的 capsule，每批最多 16 次出队／16 KiB 编码字节（复用一个 16 KiB 聚合缓冲，至多一个溢出 capsule），每批经原 IO 完成 `write_all` 与强 `flush`，不增加后台发送任务。
+Windows 的 MASQUE H2 CONNECT-IP 采用 8 MiB 流／连接接收信用、512 KiB 发送缓冲与 64 KiB 最大帧，使用无锁拆分的 `H2ConnectRead`/`H2ConnectWrite` 读写半双工并由受观测的 `tx_task` 并发推进发送（取消或退出前同步 join 回收）；每批合并最多 64 包／64 KiB 编码字节，直接提交至 h2 发送缓冲由连接驱动持续刷新，仅在终止边界显式 flush。
+其它共享流传输的 64 KiB 流窗口、16 KiB 发送缓冲和最大帧保持原样；信用按实际消费释放，不预分配全部额度，也不改变 capsule、FIN 或同步 Stop 语义。
 
 Gun 读侧只暂存最多9字节的gRPC/protobuf头；校验后直接从当前H2帧交付负载前缀，
 不累计完整消息或复制到第二份正文缓存。头部移入解析状态、负载交付给调用方后才释放
@@ -220,6 +214,7 @@ DIRECT 在源关联内共用一个延迟分配的接收暂存缓冲，保留预�
 交付包只持有实际负载。持续的就绪队列每目标最多一个通知，接收只轮询被唤醒的目标，
 不新增逐目标任务或负载队列。Mieru 通过私有单槽响应交接提供相同的就绪轮询，
 容量仍为一项，满槽使后台完整包解析器等待；取消、关闭及 reader join 保留。
+Mieru 在 Windows 上按载体收紧回传节拍并放宽单流窗口：UDP TCP-CONNECT 标准流窗口 128 KiB、低熵流窗口 224 KiB（低熵 TCP 重传 RTO 上限 500 ms 并随回包捎带 ACK），低熵 UDP Associate 载体窗口 128 KiB；其余平台与非低熵 UDP Associate 保持原窗口与重传边界。
 未提供轮询接口的协议继续使用取消安全的异步接收。
 成功接收后的本地 FIFO 重排不唤醒正在运行的接收者；外部就绪、取消和工作预算耗尽仍保留唤醒。
 目标访问时检查自身过期，整个表每 10 秒清理并回收多余容量；流量不会推迟该期限。
@@ -234,7 +229,7 @@ UoT 写入最多暂持一帧及偏移；取消单次发送后，后续收发先�
 
 `quic-transport` 只把已有 `DatagramTransport` 适配成 Quinn/quiche 共用的受控 UDP 接口，没有内部 bind、DNS 或 DIRECT 回落。每个连接双向各最多32个排队数据报，另允许一个正在发送的包；TX满返回WouldBlock，RX满暂停读取。接收等待不会持有发送队列锁；Pending发送不会重复提交。单逻辑peer/物理peer映射和来源校验独立保留，不接受未请求的目标、GSO或源地址覆盖。物理 socket 仍只能来自 Dialer。
 已打开且受保护的 UDP 路径可借出一个在途发送操作；驱动等待发送或 pacing 时继续接收，保持32包队列与一个发送中的包。首次发送仍由原路径完成初始化；上游不支持此能力时沿用原发送。停止先释放在途操作，再关闭并释放上游。
-Apple 平台的通用 QUIC owner 在 DIRECT 已打开的同一受保护 socket 上，可将当前就绪 FIFO 前缀按最多4包、合计8KiB提交；不等凑批，不改变逻辑分段或 pacing。批次只克隆既有 Bytes 句柄，原包仍留在32项队列作为唯一容量账本，确认正数的实际发送前缀后才消费、计数和释放容量，不增加32+4的负载容量。物理操作逐包使用 Tokio 的公开 poll_send_to（Apple 平台的 MASQUE H3/IP、H3/L4及WireGuard 的固定直接物理路径使用公开 poll_send）：首包 Pending 保留同一发送操作，正数前缀后的 Pending 立即返回该实际前缀，未发送后缀保留原位；不依赖私有批量 syscall ABI，也不把多包拼为单个 UDP 数据报。等待发送时接收继续推进。能力不可用或批次不足时沿原单包路径；实际错误或异常短发送不回退重放，原错误种类沿有界 close/drop/join 返回。Stop先释放批次引用与原发送租约，再关闭上游。其他平台及未提供物理批量能力的代理、codec、pacer保持原路径。
+Apple 平台的通用 QUIC owner 在 DIRECT 已打开的同一受保护 socket 上，可将当前就绪 FIFO 前缀按最多4包、合计8KiB提交；不等凑批，不改变逻辑分段或 pacing。批次只克隆既有 Bytes 句柄，原包仍留在32项队列作为唯一容量账本，确认正数的实际发送前缀后才消费、计数和释放容量，不增加32+4的负载容量。物理操作逐包使用 Tokio 的公开 poll_send_to（Apple 平台的 MASQUE H3/IP、H3/L4及WireGuard 的固定直接物理路径使用公开 poll_send）：首包 Pending 保留同一发送操作，正数前缀后的 Pending 立即返回该实际前缀，未发送后缀保留原位；不依赖私有批量 syscall ABI，也不把多包拼为单个 UDP 数据报。等待发送时接收继续推进。能力不可用或批次不足时沿原单包路径；实际错误或异常短发送不回退重放，原错误种类沿有界 close/drop/join 返回。Stop先释放批次引用与原发送租约，再关闭上游。Windows 的受控 UDP 批量前缀上限为 8 包、合计 16 KiB（通过 Dialer 的 `UDP_SEND_MSG_SIZE` 覆盖 XHTTP/H3、HY2 含 pacer/Salamander、TUIC、Mieru、`quiche_h3` 与 WireGuard），不支持分段时在同 socket 回落单包；其他平台及未提供物理批量能力的代理、codec、pacer保持原路径。
 Apple 平台的 MASQUE H3/IP、H3/L4及WireGuard 的直接声明 Direct/LazyDirect 路径可准备一个新代际、单peer的connected UDP socket；仍只有共享Dialer创建socket。首次原send在bind/protect/接口策略/取消检查后连接同一socket，成功才公布原Arc；失败或初始化future取消不允许同代际再次bind/connect，不回落到send_to。所有send入口先校验完整SocketAddr；Group/Proxy/codec不携带该意图，H2及其它平台或协议保持原路径。接收仍使用原recv_from、32次就绪重查和预算加一字节检测；kernel来源过滤和ICMP错误可观察差异不被掩盖。Stop先释放原在途发送，再关闭该socket的全部原持有者，不增加任务、队列、缓存或期限。
 立即就绪的读取、发送容量与发送完成检查不登记新的等待者；仅在同一状态锁内确认 Pending 后登记唤醒，保留后续数据、容量恢复、取消与 Stop 的通知。
 队列通知采用边沿：TX由空变非空、RX由满变为有容量时通知驱动；已排队TX由就绪条件继续推进。
@@ -247,7 +242,7 @@ XHTTP 和 DoH/H3 通过 `quinn-h3-transport` 使用官方 h3/h3-quinn，共享�
 
 未显式配置 reuse-settings 的 XHTTP H3 复用既有活动连接，每条最多 4 个逻辑租约；
 最后一个租约释放即移出候选池并按既有预算收尾，不缓存空闲连接。
-满足 [XHTTP 固定出口与安全边界](xhttp.md#http-transport-复用) 的 VLESS 私有 H2 腿采用相同 active-only 模型，每条最多 4 个逻辑租约，上传/显式下载各自隔离；其它 H2 路径、H1 与显式复用参数保持原契约。阈值溢出创建新物理连接，不拒绝逻辑流，不改变每流窗口或缓冲。
+满足 [XHTTP 固定出口与安全边界](xhttp.md#http-transport-复用) 的 VLESS 私有 H2 腿只复用活动连接。Windows REALITY/H2 stream-one 每条最多 12 个活动租约，H2 packet-up 每条腿最多 4 个，上传与显式下载各自隔离。达到本地上限或对端并发限制后为新流建立物理连接。每流窗口与缓冲沿用原配置。
 
 XHTTP packet-up 的单批 backing（含正在发送的正文）上限为 H1/H2 64 KiB、H3 128 KiB，
 并与该 writer 采样的 POST 上限取较小值；按需扩容，不积累第二份正文。普通路径等待完整
@@ -266,11 +261,11 @@ H2Mux 的 UDP 发送留存升档继续使用其独立证明；限定 Yamux 路�
 使用按接收预算延迟分配的复用暂存缓冲。Quinn 的借用接收接口和两端队列上限保持不变。
 Android 上每条 TrustTunnel 或 MASQUE H3 连接的初始接收窗口为 3 MiB，每条双向流为 128 KiB。
 当应用持续读取且信用更新间隔短于两个 RTT 时，quiche 可逐步增加窗口，连接上限为 15 MiB，单流上限为 6 MiB。
-其他平台的连接窗口为 256 KiB，双向流窗口为 128 KiB。信用随应用读取正文归还。
+Windows 上 MASQUE H3（L4Proxy 与 CONNECT-IP）采用 2 MiB 连接窗口与 256 KiB 单流窗口；仅在启用 QUIC datagrams（MASQUE H3/IP）时，quiche 另设 64 包初始拥塞窗口、5 ms 最大 ACK 延迟与 256 RX／32 TX 数据报队列，QUIC 适配器使用 128 RX／16 TX 队列与 8 包 USO 发送批次。TrustTunnel H3 及其他平台的连接窗口为 256 KiB，双向流窗口为 128 KiB，quiche 数据报队列为 64／64，QUIC 适配器队列为 32／32，已注册 flow 交付队列上限与 quiche 接收队列一致（默认 64，Windows MASQUE H3/IP 为 256）。信用随应用读取正文归还。
 Android 的 H3 CONNECT 载体通过原有 Dialer 为物理 UDP socket 申请 2 MiB 接收缓冲，
 以容纳读任务两次调度之间到达的数据报。系统决定实际缓冲大小，socket 关闭时回收。
 每个 quiche H3 stream 的已读取 body 最多保留 64 KiB，每次业务写入最多 16 KiB；
-只有本地主动请求创建业务状态，未知 DATAGRAM flow 丢弃，已注册 flow 的交付队列最多 64 项。
+只有本地主动请求创建业务状态，未知 DATAGRAM flow 丢弃。
 这些是局部缓存界限，不宣称 QUIC 库内部总内存固定，也不限制活动业务流总数。
 TrustTunnel H3 使用 quiche 的本地发送容量比例 0.5，按当前可用拥塞窗口与对端信用
 折算应用写入额度，不足时沿原异步背压等待；不改变拥塞控制算法、接收窗口或协议帧，也不是固定字节或 RSS 上限。

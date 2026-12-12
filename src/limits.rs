@@ -31,9 +31,13 @@ pub const XHTTP_REQUEST_HEADERS: usize = 128;
 pub const XHTTP_IDLE_ENTRIES: usize = 64;
 pub const XHTTP_IDLE_H1_CONNECTIONS: usize = 4;
 pub const XHTTP_ACTIVE_H2_LEASES: usize = 4;
+#[cfg(all(windows, feature = "outbound-vless"))]
+pub const WINRT_H2_LEASES: usize = 12;
 pub const XHTTP_ACTIVE_H3_LEASES: usize = 4;
 pub const XHTTP_BODY_QUEUE: usize = 2;
 pub const XHTTP_BODY_CHUNK: usize = 16 * 1024;
+/// One WinRT route-bound HTTP upload body, including application framing.
+pub const XHTTP_H3_BOUND_HTTP_BATCH_BYTES: usize = 5 * XHTTP_BODY_CHUNK;
 /// Framing metadata for short replies on an Android association-owned H2 connection.
 pub const XHTTP_H2_DATAGRAM_FRAME_OVERHEAD: usize = 256 * 1024;
 /// Aggregate DATA payload credit on an association-owned Android H2 carrier.

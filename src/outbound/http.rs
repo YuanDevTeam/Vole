@@ -172,26 +172,27 @@ impl OutboundConnector for HttpOutbound {
         self.http_reuse_security_static && self.upstream.permits_static_http_reuse(&self.server)
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn supports_bound_http_tcp(&self) -> bool {
+        self.http_reuse_security_static
+    }
+
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     fn prepare_bound_http_tcp(
         self: std::sync::Arc<Self>,
         session: StreamSession,
         context: EstablishContext,
     ) -> Option<Box<dyn crate::dispatch::HttpTcpPlan>> {
-        use crate::{dispatch::HttpTcpReuseKey, outbound::connector::BoundHttpTcpPlan};
-
-        if session.inbound != crate::session::InboundKind::Tun || !self.http_reuse_security_static {
+        if session.inbound != crate::session::InboundKind::Tun || !self.supports_bound_http_tcp() {
             return None;
         }
-        let (upstream, binding) = self.upstream.bind_for_http_reuse(&self.server)?;
-        Some(Box::new(BoundHttpTcpPlan::new(
-            HttpTcpReuseKey::new(binding),
-            move || async move {
-                self.establish_tcp(&upstream, session, &context)
+        let node = self.clone();
+        self.upstream
+            .prepare_exclusive_http(&self.server, move |upstream| async move {
+                node.establish_tcp(&upstream, session, &context)
                     .await
                     .map(|connected| connected.io)
-            },
-        )))
+            })
     }
 
     async fn connect_stream(

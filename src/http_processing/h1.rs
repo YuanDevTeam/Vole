@@ -475,7 +475,7 @@ impl HttpContext {
         if let Some(mut previous) = upstream.take()
             && key.as_ref().is_some_and(|k| previous.key.same(k))
             && previous.authority == authority
-            && previous.io.idle_healthy().await
+            && previous.io.idle_healthy(previous.upload).await
         {
             drop(prepared);
             let outcome = server::forward_processed_reusable(
@@ -488,7 +488,8 @@ impl HttpContext {
                 &message,
             )
             .await?;
-            if outcome.upstream_reusable {
+            if let Some(upload) = outcome.origin_upload {
+                previous.upload = upload;
                 *upstream = Some(previous);
             }
             return Ok(outcome.downstream_keep_alive);
@@ -541,8 +542,13 @@ impl HttpContext {
                 reader, writer, &mut io, request, plan, config, &message,
             )
             .await?;
-            if outcome.upstream_reusable {
-                *upstream = Some(server::UpstreamSlot { authority, key, io });
+            if let Some(upload) = outcome.origin_upload {
+                *upstream = Some(server::UpstreamSlot {
+                    authority,
+                    key,
+                    io,
+                    upload,
+                });
             }
             Ok(outcome.downstream_keep_alive)
         } else {

@@ -14,11 +14,7 @@ use std::{
 use async_trait::async_trait;
 use tokio::time::{Instant, timeout_at};
 
-#[cfg(all(
-    any(target_vendor = "apple", target_os = "android"),
-    feature = "inbound-http",
-    feature = "tun"
-))]
+#[cfg(all(feature = "inbound-http", feature = "tun"))]
 use crate::dispatch::{HttpTcpPlan, HttpTcpReuseKey};
 use crate::{
     dialer::{Dialer, ResolvedEndpoint},
@@ -427,7 +423,7 @@ impl EstablishContext {
             .1
     }
 
-    fn report_group_outcome(&self, success: bool) {
+    pub(crate) fn report_group_outcome(&self, success: bool) {
         for (selection, _) in self.selections.lock().unwrap().values() {
             selection.outcome(success);
         }
@@ -609,32 +605,22 @@ impl DatagramRequest {
 }
 
 /// Retains a proven route and constructs its connection future only on a miss.
-#[cfg(all(
-    any(target_vendor = "apple", target_os = "android"),
-    feature = "inbound-http",
-    feature = "tun"
-))]
+#[cfg(all(feature = "inbound-http", feature = "tun"))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) struct BoundHttpTcpPlan<F> {
     key: HttpTcpReuseKey,
     connect: F,
 }
 
-#[cfg(all(
-    any(target_vendor = "apple", target_os = "android"),
-    feature = "inbound-http",
-    feature = "tun"
-))]
+#[cfg(all(feature = "inbound-http", feature = "tun"))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 impl<F> BoundHttpTcpPlan<F> {
     pub(crate) fn new(key: HttpTcpReuseKey, connect: F) -> Self {
         Self { key, connect }
     }
 }
 
-#[cfg(all(
-    any(target_vendor = "apple", target_os = "android"),
-    feature = "inbound-http",
-    feature = "tun"
-))]
+#[cfg(all(feature = "inbound-http", feature = "tun"))]
 #[async_trait]
 impl<F, Fut> HttpTcpPlan for BoundHttpTcpPlan<F>
 where
@@ -650,6 +636,64 @@ where
     }
 }
 
+/// Write completion supplied by the physical carrier under a mux or datagram codec.
+#[cfg(any(feature = "outbound-vless", feature = "sing-mux"))]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CarrierWrites {
+    #[default]
+    Buffered,
+    Autonomous,
+    PacketUp,
+    H3PacketUpBody,
+}
+
+#[cfg(feature = "outbound-vless")]
+impl CarrierWrites {
+    pub(crate) fn for_vless(config: &crate::config::VlessOutboundConfig) -> Self {
+        let Some(xhttp) = config.xhttp() else {
+            return Self::Buffered;
+        };
+        if config.encryption != crate::config::VlessEncryption::None {
+            return Self::Buffered;
+        }
+        if xhttp.mode != crate::config::XHttpMode::PacketUp {
+            return Self::Autonomous;
+        }
+        if xhttp.http_version == crate::config::XHttpVersion::Http3
+            && xhttp.download.is_none()
+            && matches!(
+                &xhttp.request.data,
+                crate::config::xhttp::DataPlacement::Body
+            )
+        {
+            Self::H3PacketUpBody
+        } else {
+            Self::PacketUp
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    any(target_vendor = "apple", all(windows, feature = "windows-uwp")),
+    feature = "inbound-http",
+    feature = "tun"
+))]
+pub(super) fn test_bound_http_dialer() -> Dialer {
+    #[cfg(target_vendor = "apple")]
+    {
+        Dialer::default().with_egress(&crate::config::EgressOptions {
+            interface: Some("lo0".into()),
+            ..Default::default()
+        })
+    }
+    #[cfg(windows)]
+    {
+        crate::windows::route_epoch::memory_dialer().0
+    }
+}
+
 /// Internal composable outbound boundary.
 ///
 /// Unlike [`Dispatcher`], this boundary retains effective-peer metadata,
@@ -657,6 +701,25 @@ where
 /// protocols adjust their upstream response budget.
 #[async_trait]
 pub trait OutboundConnector: Send + Sync {
+    #[cfg(feature = "sing-mux")]
+    #[doc(hidden)]
+    fn carrier_writes(&self) -> CarrierWrites {
+        CarrierWrites::Buffered
+    }
+
+    #[cfg(all(
+        windows,
+        feature = "windows-uwp",
+        feature = "inbound-http",
+        feature = "tun",
+        feature = "sing-mux",
+        feature = "outbound-vless"
+    ))]
+    #[doc(hidden)]
+    fn can_capture_winrt_mux_origin(&self) -> bool {
+        false
+    }
+
     /// Structural proof that the complete configured TCP path and security
     /// identity are immutable. This query neither selects a group nor opens IO.
     /// Unknown connectors and dynamic dependencies remain one-shot HTTP paths.
@@ -674,8 +737,15 @@ pub trait OutboundConnector: Send + Sync {
         self.permits_http_tcp_reuse()
     }
 
+    /// Cheap leaf capability. Preparing a plan must still prove the actual route and owner.
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    #[doc(hidden)]
+    fn supports_bound_http_tcp(&self) -> bool {
+        false
+    }
+
     /// Prepares a route leaf's interface-bound TCP path without opening a socket.
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     #[doc(hidden)]
     fn prepare_bound_http_tcp(
         self: Arc<Self>,
@@ -898,6 +968,16 @@ impl UpstreamPath {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn permits_windows_udp_send_batch(&self, peer: SocketAddr) -> bool {
+        match self {
+            Self::LazyDirect { dialer } | Self::Direct { dialer, .. } => {
+                dialer.permits_windows_udp_send_batch(peer)
+            }
+            Self::Proxy(_) | Self::Group { .. } => false,
+        }
+    }
+
     /// Prepare a literal peer and freeze its interface for an owned socket.
     /// The path retains its existing resolution behavior and validates the
     /// interface on TCP and UDP socket creation.
@@ -917,6 +997,28 @@ impl UpstreamPath {
             Self::Proxy(_) | Self::Group { .. } => return None,
         };
         Some((path, (peer, index)))
+    }
+
+    /// Prepare one exclusive stream with the same selected physical path on every miss.
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    #[cfg_attr(
+        not(any(target_vendor = "apple", all(windows, feature = "windows-uwp"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn prepare_exclusive_http<F, Fut>(
+        &self,
+        server: &Destination,
+        connect: F,
+    ) -> Option<Box<dyn HttpTcpPlan>>
+    where
+        F: FnOnce(Self) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<BoxStream, DispatchError>> + Send + 'static,
+    {
+        let (path, route) = self.acquire_bound_http_route(server)?;
+        Some(Box::new(BoundHttpTcpPlan::new(
+            route.http_reuse_key(),
+            move || async move { route.connect_http(connect(path)).await },
+        )))
     }
 
     /// A retained HTTP stream must not hide a new physical path selection.
@@ -1048,6 +1150,28 @@ impl UpstreamPath {
         };
         let dialer = self.literal_direct_dialer(address)?;
         dialer.permits_static_h2_reuse().then_some(dialer)
+    }
+
+    #[cfg(all(windows, feature = "windows-uwp"))]
+    pub(crate) fn has_windows_route_epoch(&self) -> bool {
+        match self {
+            Self::Direct { dialer, .. } | Self::LazyDirect { dialer } => {
+                dialer.has_windows_route_epoch()
+            }
+            Self::Proxy(_) | Self::Group { .. } => false,
+        }
+    }
+
+    #[cfg(all(windows, feature = "windows-uwp"))]
+    pub(crate) fn windows_route_lease(
+        &self,
+        server: &Destination,
+    ) -> Option<crate::windows::route_epoch::WindowsRouteLease> {
+        let Destination::Ip(address @ SocketAddr::V4(_)) = server else {
+            return None;
+        };
+        self.literal_direct_dialer(address)?
+            .windows_route_lease(*address)
     }
 
     pub(crate) fn is_direct(&self, context: &EstablishContext) -> Result<bool, DispatchError> {
@@ -1285,6 +1409,23 @@ pub(crate) struct IpVersionConnector {
 }
 #[async_trait]
 impl OutboundConnector for IpVersionConnector {
+    #[cfg(feature = "sing-mux")]
+    fn carrier_writes(&self) -> CarrierWrites {
+        self.inner.carrier_writes()
+    }
+
+    #[cfg(all(
+        windows,
+        feature = "windows-uwp",
+        feature = "inbound-http",
+        feature = "tun",
+        feature = "sing-mux",
+        feature = "outbound-vless"
+    ))]
+    fn can_capture_winrt_mux_origin(&self) -> bool {
+        self.version == crate::config::IpVersion::Dual && self.inner.can_capture_winrt_mux_origin()
+    }
+
     #[cfg(feature = "inbound-http")]
     fn permits_http_tcp_reuse(&self) -> bool {
         self.version == crate::config::IpVersion::Dual && self.inner.permits_http_tcp_reuse()
@@ -1296,7 +1437,12 @@ impl OutboundConnector for IpVersionConnector {
             && self.inner.permits_http_tcp_reuse_as_route_leaf()
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn supports_bound_http_tcp(&self) -> bool {
+        self.version == crate::config::IpVersion::Dual && self.inner.supports_bound_http_tcp()
+    }
+
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     fn prepare_bound_http_tcp(
         self: Arc<Self>,
         session: StreamSession,
@@ -1379,6 +1525,8 @@ pub struct ConnectorDispatcher {
     inner: Arc<dyn OutboundConnector>,
     allow_udp: bool,
     resolution: ResolutionContext,
+    #[cfg(all(windows, feature = "outbound-vless"))]
+    windows_tun_upload_buffer: Option<usize>,
     #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
     http_network: Option<(HttpTcpReuseKey, tokio_util::sync::CancellationToken)>,
 }
@@ -1400,9 +1548,18 @@ impl ConnectorDispatcher {
             inner,
             allow_udp,
             resolution: ResolutionContext::default(),
+            #[cfg(all(windows, feature = "outbound-vless"))]
+            windows_tun_upload_buffer: None,
             #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
             http_network: None,
         }
+    }
+
+    #[cfg(all(windows, feature = "outbound-vless"))]
+    #[must_use]
+    pub(crate) fn with_windows_tun_upload_buffer(mut self, buffer: Option<usize>) -> Self {
+        self.windows_tun_upload_buffer = buffer;
+        self
     }
 
     #[must_use]
@@ -1432,6 +1589,19 @@ impl ConnectorDispatcher {
 
 #[async_trait]
 impl Dispatcher for ConnectorDispatcher {
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn may_prepare_bound_http_leaf(&self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            self.http_network.is_some()
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            super::bound_route::BoundRouteLease::is_bound_http_platform()
+                && self.inner.supports_bound_http_tcp()
+        }
+    }
+
     #[cfg(feature = "inbound-http")]
     fn permits_http_tcp_reuse(&self) -> bool {
         // A registered Android graph must carry its revocable identity through
@@ -1450,11 +1620,7 @@ impl Dispatcher for ConnectorDispatcher {
         }
     }
 
-    #[cfg(all(
-        any(target_vendor = "apple", target_os = "android"),
-        feature = "inbound-http",
-        feature = "tun"
-    ))]
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     async fn prepare_http_tcp(
         &self,
         session: StreamSession,
@@ -1488,8 +1654,24 @@ impl Dispatcher for ConnectorDispatcher {
                 },
             ))))
         }
-        #[cfg(target_vendor = "apple")]
-        Ok(self.inner.clone().prepare_bound_http_tcp(session, context))
+        #[cfg(not(target_os = "android"))]
+        {
+            let plan = self.inner.clone().prepare_bound_http_tcp(session, context);
+            #[cfg(all(windows, feature = "outbound-vless"))]
+            let plan = plan.map(|plan| -> Box<dyn HttpTcpPlan> {
+                if let (Some(buffer), Some(key)) =
+                    (self.windows_tun_upload_buffer, plan.reuse_key())
+                {
+                    return Box::new(BoundHttpTcpPlan::new(key.clone(), move || async move {
+                        let stream = plan.connect().await?;
+                        crate::dispatch::windows_tun_upload::report(buffer);
+                        Ok(stream)
+                    }));
+                }
+                plan
+            });
+            Ok(plan)
+        }
     }
 
     fn supports_udp(&self) -> bool {
@@ -1498,9 +1680,18 @@ impl Dispatcher for ConnectorDispatcher {
 
     async fn connect_tcp(&self, session: StreamSession) -> Result<BoxStream, DispatchError> {
         let context = self.context(session.source, &session.metadata);
+        #[cfg(all(windows, feature = "outbound-vless"))]
+        let from_tun = session.inbound == crate::session::InboundKind::Tun;
         let result = self.inner.connect_stream(session, &context).await;
         if !matches!(result, Err(DispatchError::NotAllowed)) {
             context.report_group_outcome(result.is_ok());
+        }
+        #[cfg(all(windows, feature = "outbound-vless"))]
+        if from_tun
+            && result.is_ok()
+            && let Some(buffer) = self.windows_tun_upload_buffer
+        {
+            crate::dispatch::windows_tun_upload::report(buffer);
         }
         result.map(|connected| connected.io)
     }
@@ -1539,11 +1730,7 @@ mod tests {
 
     use super::*;
 
-    #[cfg(all(
-        any(target_vendor = "apple", target_os = "android"),
-        feature = "inbound-http",
-        feature = "tun"
-    ))]
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     #[tokio::test]
     async fn bound_http_plan_opens_only_when_consumed() {
         let openings = Arc::new(AtomicUsize::new(0));
@@ -1698,6 +1885,43 @@ mod tests {
             destination: Destination::domain("business.invalid", 443).unwrap(),
             sniffed_domain: None,
         }
+    }
+
+    #[cfg(all(windows, feature = "outbound-vless"))]
+    #[tokio::test]
+    async fn windows_tun_upload_hint_only_follows_successful_routed_tun() {
+        use crate::{dispatch::windows_tun_upload::capture, outbound::RejectOutbound};
+
+        let capable = Arc::new(MarkedConnector::default());
+        let selected = ConnectorDispatcher::new(capable.clone())
+            .with_windows_tun_upload_buffer(Some(16 * 1024));
+        let ordinary = ConnectorDispatcher::new(capable.clone());
+        let rejected = Arc::new(RejectOutbound::default());
+        rejected.begin_shutdown();
+        let failing =
+            ConnectorDispatcher::new(rejected).with_windows_tun_upload_buffer(Some(16 * 1024));
+        let tun = StreamSession {
+            inbound: InboundKind::Tun,
+            ..test_session()
+        };
+
+        let ((tun_result, hint), (ordinary_result, ordinary_hint)) = tokio::join!(
+            capture(selected.connect_tcp(tun.clone())),
+            capture(ordinary.connect_tcp(tun.clone())),
+        );
+        assert!(tun_result.is_ok());
+        assert_eq!(hint, Some(16 * 1024));
+        assert!(ordinary_result.is_ok());
+        assert_eq!(ordinary_hint, None);
+        assert_eq!(capture(selected.connect_tcp(test_session())).await.1, None);
+        let (result, hint) = capture(failing.connect_tcp(tun.clone())).await;
+        assert!(matches!(result, Err(DispatchError::NotAllowed)));
+        assert_eq!(hint, None);
+
+        let context = EstablishContext::default();
+        let (upstream, upstream_hint) = capture(capable.connect_stream(tun, &context)).await;
+        assert!(upstream.is_ok());
+        assert_eq!(upstream_hint, None);
     }
 
     fn test_request() -> DatagramRequest {

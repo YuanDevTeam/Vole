@@ -11,6 +11,8 @@ use std::{
     task::Poll,
 };
 
+#[cfg(any(feature = "windows-uwp", test))]
+use tokio::sync::Notify;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::{IpVersion, Result, TunFraming, VoleError};
@@ -23,11 +25,25 @@ pub(super) const PACKET_CHANNEL_MAX_MTU: usize = 1_400;
 #[cfg(any(feature = "windows-uwp", test))]
 type Wake = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 
+#[cfg(any(feature = "windows-uwp", test))]
+struct EgressQueue {
+    packets: VecDeque<Vec<u8>>,
+    // A scheduled or active consumer owns the burst until it sees an empty queue.
+    wake_pending: bool,
+}
+
+#[cfg(any(feature = "windows-uwp", test))]
+impl EgressQueue {
+    fn arm_wake(&mut self) -> bool {
+        !std::mem::replace(&mut self.wake_pending, true)
+    }
+}
+
 struct Shared {
     mtu: usize,
-    // Only WinRT callbacks own queued egress; Wintun writes to its native ring.
+    // UWP drains queued egress; Wintun writes to its native ring.
     #[cfg(any(feature = "windows-uwp", test))]
-    egress: Mutex<VecDeque<Vec<u8>>>,
+    egress: Mutex<EgressQueue>,
     #[cfg(any(feature = "windows-uwp", test))]
     capacity: usize,
     #[cfg(any(feature = "windows-uwp", test))]
@@ -36,7 +52,9 @@ struct Shared {
     ingress_closed: AtomicU64,
     ingress_failure: Mutex<Option<io::Error>>,
     #[cfg(any(feature = "windows-uwp", test))]
-    egress_dropped: AtomicU64,
+    egress_space: Notify,
+    #[cfg(any(feature = "windows-uwp", test))]
+    egress_queue_waits: AtomicU64,
 }
 
 pub(crate) struct WindowsTunIo {
@@ -53,33 +71,48 @@ impl fmt::Debug for WindowsTunIo {
 }
 
 impl WindowsTunIo {
+    #[cfg(any(feature = "windows-wintun", test))]
     pub(crate) fn new(
         capacity: usize,
         mtu: u16,
         wake: impl Fn() -> io::Result<()> + Send + Sync + 'static,
     ) -> io::Result<(Self, WindowsPacketAdapter)> {
+        Self::with_queue_capacities(capacity, capacity, mtu, wake)
+    }
+
+    pub(super) fn with_queue_capacities(
+        ingress_capacity: usize,
+        egress_capacity: usize,
+        mtu: u16,
+        wake: impl Fn() -> io::Result<()> + Send + Sync + 'static,
+    ) -> io::Result<(Self, WindowsPacketAdapter)> {
         #[cfg(not(any(feature = "windows-uwp", test)))]
         let _ = wake;
-        if capacity == 0 || mtu == 0 {
+        if ingress_capacity == 0 || egress_capacity == 0 || mtu == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid Windows TUN queue capacity or MTU",
             ));
         }
-        let (ingress, receiver) = mpsc::channel(capacity);
+        let (ingress, receiver) = mpsc::channel(ingress_capacity);
         let shared = Arc::new(Shared {
             mtu: usize::from(mtu),
             #[cfg(any(feature = "windows-uwp", test))]
-            egress: Mutex::new(VecDeque::with_capacity(capacity)),
+            egress: Mutex::new(EgressQueue {
+                packets: VecDeque::with_capacity(egress_capacity),
+                wake_pending: false,
+            }),
             #[cfg(any(feature = "windows-uwp", test))]
-            capacity,
+            capacity: egress_capacity,
             #[cfg(any(feature = "windows-uwp", test))]
             wake: Arc::new(wake),
             ingress_dropped: AtomicU64::new(0),
             ingress_closed: AtomicU64::new(0),
             ingress_failure: Mutex::new(None),
             #[cfg(any(feature = "windows-uwp", test))]
-            egress_dropped: AtomicU64::new(0),
+            egress_space: Notify::new(),
+            #[cfg(any(feature = "windows-uwp", test))]
+            egress_queue_waits: AtomicU64::new(0),
         });
         Ok((
             Self {
@@ -110,7 +143,7 @@ impl WindowsTunIo {
         outcomes: &mut Vec<Result<IpVersion>>,
     ) -> Result<()> {
         outcomes.clear();
-        validate_batch_size(packets.len())?;
+        validate_batch_size(packets.len(), TUN_PACKET_BATCH_SIZE)?;
         let mut ingress = self.ingress.lock().await;
         packets[0] = ingress.recv().await.ok_or_else(|| self.closed())?;
         outcomes.push(packet_version(&packets[0], self.shared.mtu));
@@ -135,7 +168,7 @@ impl WindowsTunIo {
         max_packets: usize,
     ) -> Result<()> {
         packets.clear();
-        validate_batch_size(max_packets)?;
+        validate_packet_channel_batch_size(max_packets)?;
         let mut ingress = self.ingress.lock().await;
         let first = ingress.recv().await.ok_or_else(|| self.closed())?;
         push_valid_frame(packets, first, self.shared.mtu)?;
@@ -157,57 +190,94 @@ impl WindowsTunIo {
         outcomes: &mut Vec<Result<IpVersion>>,
     ) -> Result<()> {
         outcomes.clear();
-        validate_batch_size(packets.len())?;
-        let wake = {
-            let mut egress =
-                self.shared.egress.lock().map_err(|_| {
+        validate_batch_size(packets.len(), TUN_PACKET_BATCH_SIZE)?;
+        while outcomes.len() < packets.len() {
+            let wake = {
+                let mut egress = self.shared.egress.lock().map_err(|_| {
                     VoleError::Platform("Windows packet queue lock poisoned".into())
                 })?;
-            let mut wake = false;
-            for packet in packets {
-                let version = match packet_version(packet, self.shared.mtu) {
-                    Ok(version) => version,
-                    Err(error) => {
-                        outcomes.push(Err(error));
-                        continue;
+                let previously_queued = egress.packets.len();
+                for packet in &packets[outcomes.len()..] {
+                    let version = match packet_version(packet, self.shared.mtu) {
+                        Ok(version) => version,
+                        Err(error) => {
+                            outcomes.push(Err(error));
+                            continue;
+                        }
+                    };
+                    if egress.packets.len() == self.shared.capacity {
+                        break;
                     }
-                };
-                if egress.len() == self.shared.capacity {
-                    saturating_increment(&self.shared.egress_dropped);
-                } else {
-                    wake |= egress.is_empty();
-                    egress.push_back(packet.to_vec());
+                    egress.packets.push_back(packet.to_vec());
+                    outcomes.push(Ok(version));
                 }
-                outcomes.push(Ok(version));
+                egress.packets.len() != previously_queued && egress.arm_wake()
+            };
+            if wake {
+                (self.shared.wake)()?;
             }
-            wake
-        };
-        if wake {
-            (self.shared.wake)()?;
+            if outcomes.len() < packets.len() {
+                self.wait_for_egress_space().await;
+            }
         }
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) async fn write_ordered_packet_batch(&self, packets: &mut [Vec<u8>]) -> Result<()> {
+        self.write_ordered_packet_batch_with(packets, || {}).await
+    }
+
     #[cfg(any(feature = "windows-uwp", test))]
-    pub(crate) async fn write_packet(&self, packet: &[u8]) -> Result<IpVersion> {
-        let version = packet_version(packet, self.shared.mtu)?;
-        let wake = {
-            let mut egress =
-                self.shared.egress.lock().map_err(|_| {
+    pub(crate) async fn write_ordered_packet_batch_with(
+        &self,
+        packets: &mut [Vec<u8>],
+        on_armed: impl Fn(),
+    ) -> Result<()> {
+        validate_packet_channel_batch_size(packets.len())?;
+        let invalid = packets.iter().enumerate().find_map(|(index, bytes)| {
+            packet_version(bytes, self.shared.mtu)
+                .err()
+                .map(|error| (index, error))
+        });
+        let valid = invalid.as_ref().map_or(packets.len(), |(index, _)| *index);
+        let mut pending = &mut packets[..valid];
+        while !pending.is_empty() {
+            let wake = {
+                let mut egress = self.shared.egress.lock().map_err(|_| {
                     VoleError::Platform("Windows packet queue lock poisoned".into())
                 })?;
-            if egress.len() == self.shared.capacity {
-                saturating_increment(&self.shared.egress_dropped);
-                return Ok(version);
+                let accepted = pending
+                    .len()
+                    .min(self.shared.capacity - egress.packets.len());
+                egress
+                    .packets
+                    .extend(pending[..accepted].iter_mut().map(std::mem::take));
+                pending = &mut pending[accepted..];
+                let armed = accepted != 0 && egress.arm_wake();
+                if armed {
+                    // Publish the edge before returning ownership to the ring
+                    // writer. The consumer clears it under the same lock.
+                    on_armed();
+                }
+                armed
+            };
+            if wake {
+                (self.shared.wake)()?;
             }
-            let wake = egress.is_empty();
-            egress.push_back(packet.to_vec());
-            wake
-        };
-        if wake {
-            (self.shared.wake)()?;
+            if !pending.is_empty() {
+                self.wait_for_egress_space().await;
+            }
         }
-        Ok(version)
+        invalid.map_or(Ok(()), |(_, error)| Err(error))
+    }
+
+    #[cfg(any(feature = "windows-uwp", test))]
+    async fn wait_for_egress_space(&self) {
+        // Each queue has one async writer. Its consumer saves a permit on
+        // full-to-writable so a drain between checking and waiting is visible.
+        saturating_increment(&self.shared.egress_queue_waits);
+        self.shared.egress_space.notified().await;
     }
 
     fn closed(&self) -> VoleError {
@@ -230,6 +300,7 @@ pub(crate) struct WindowsPacketStats {
     pub(crate) ingress_queue_dropped: u64,
     pub(crate) ingress_closed: u64,
     pub(crate) egress_queue_dropped: u64,
+    pub(crate) egress_queue_waits: u64,
 }
 
 #[derive(Clone)]
@@ -239,6 +310,10 @@ pub(crate) struct WindowsPacketAdapter {
 }
 
 impl WindowsPacketAdapter {
+    /// Ready packets processed together by the Windows VPN data path.
+    #[cfg(any(feature = "windows-uwp", test))]
+    pub(crate) const PACKET_BATCH_SIZE: usize = 32;
+
     // The producer must then drop its last sender. Queued packets remain
     // readable before this terminal failure; no error occupies packet capacity.
     #[cfg(any(feature = "windows-wintun", test))]
@@ -250,6 +325,7 @@ impl WindowsPacketAdapter {
         }
     }
 
+    #[cfg(any(feature = "windows-wintun", test))]
     pub(crate) fn try_send(&self, packet: Vec<u8>) -> bool {
         match self.ingress.try_send(packet) {
             Ok(()) => true,
@@ -265,8 +341,74 @@ impl WindowsPacketAdapter {
     }
 
     #[cfg(any(feature = "windows-uwp", test))]
+    pub(crate) fn try_reserve_ingress(&self) -> Option<mpsc::Permit<'_, Vec<u8>>> {
+        match self.ingress.try_reserve() {
+            Ok(permit) => Some(permit),
+            Err(mpsc::error::TrySendError::Full(())) => {
+                saturating_increment(&self.shared.ingress_dropped);
+                None
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                saturating_increment(&self.shared.ingress_closed);
+                None
+            }
+        }
+    }
+
+    #[cfg(any(feature = "windows-uwp", test))]
+    pub(crate) async fn send_packet(&self, packet: Vec<u8>) -> io::Result<()> {
+        self.ingress.send(packet).await.map_err(|_| {
+            saturating_increment(&self.shared.ingress_closed);
+            io::Error::new(io::ErrorKind::BrokenPipe, "Windows packet ingress closed")
+        })
+    }
+
+    // Match the bulk consumer: popping the last packet keeps the drain armed
+    // until a later pop observes that the queue is empty.
+    #[cfg(test)]
     pub(crate) fn pop_egress(&self) -> Option<Vec<u8>> {
-        self.shared.egress.lock().ok()?.pop_front()
+        self.take_egress(VecDeque::pop_front, || {})?
+    }
+
+    #[cfg(any(feature = "windows-uwp", test))]
+    /// Append up to `limit` packets. Continue draining until no packets are appended.
+    pub(crate) fn drain_egress(&self, out: &mut Vec<Vec<u8>>, limit: usize) -> io::Result<()> {
+        self.drain_egress_with(out, limit, || {})
+    }
+
+    #[cfg(any(feature = "windows-uwp", test))]
+    pub(crate) fn drain_egress_with(
+        &self,
+        out: &mut Vec<Vec<u8>>,
+        limit: usize,
+        on_empty: impl FnOnce(),
+    ) -> io::Result<()> {
+        debug_assert!(limit > 0);
+        self.take_egress(
+            |queue| out.extend(queue.drain(..queue.len().min(limit))),
+            on_empty,
+        )
+        .ok_or_else(|| io::Error::other("Windows packet queue lock poisoned"))
+    }
+
+    #[cfg(any(feature = "windows-uwp", test))]
+    fn take_egress<T>(
+        &self,
+        take: impl FnOnce(&mut VecDeque<Vec<u8>>) -> T,
+        on_empty: impl FnOnce(),
+    ) -> Option<T> {
+        let mut egress = self.shared.egress.lock().ok()?;
+        if egress.packets.is_empty() && egress.wake_pending {
+            egress.wake_pending = false;
+            on_empty();
+        }
+        let was_full = egress.packets.len() == self.shared.capacity;
+        let result = take(&mut egress.packets);
+        drop(egress);
+        if was_full {
+            self.shared.egress_space.notify_one();
+        }
+        Some(result)
     }
 
     #[cfg(any(feature = "windows-uwp", test))]
@@ -274,7 +416,8 @@ impl WindowsPacketAdapter {
         WindowsPacketStats {
             ingress_queue_dropped: self.shared.ingress_dropped.load(Ordering::Relaxed),
             ingress_closed: self.shared.ingress_closed.load(Ordering::Relaxed),
-            egress_queue_dropped: self.shared.egress_dropped.load(Ordering::Relaxed),
+            egress_queue_dropped: 0,
+            egress_queue_waits: self.shared.egress_queue_waits.load(Ordering::Relaxed),
         }
     }
 }
@@ -288,10 +431,20 @@ pub(super) fn packet_version(packet: &[u8], mtu: usize) -> Result<IpVersion> {
     TunFraming::RawIp.decode(packet).map(|(version, _)| version)
 }
 
-pub(super) fn validate_batch_size(size: usize) -> Result<()> {
-    if !(1..=TUN_PACKET_BATCH_SIZE).contains(&size) {
+pub(super) fn validate_batch_size(size: usize, limit: usize) -> Result<()> {
+    if !(1..=limit).contains(&size) {
         return Err(VoleError::Platform(
             "invalid Windows TUN packet batch size".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "windows-uwp", test))]
+fn validate_packet_channel_batch_size(size: usize) -> Result<()> {
+    if !(1..=WindowsPacketAdapter::PACKET_BATCH_SIZE).contains(&size) {
+        return Err(VoleError::Platform(
+            "invalid Windows packet channel batch size".into(),
         ));
     }
     Ok(())
@@ -408,7 +561,7 @@ mod tests {
         assert!(outcomes[0].is_ok());
         assert!(matches!(outcomes[1], Err(VoleError::InvalidPacket(_))));
         assert!(matches!(
-            io.write_packet(&vec![0x45; 41]).await,
+            io.write_ordered_packet_batch(&mut [vec![0x45; 41]]).await,
             Err(VoleError::InvalidPacket(_))
         ));
         assert!(adapter.pop_egress().is_none());
@@ -421,6 +574,67 @@ mod tests {
         0x60, 0, 0, 0, 0, 0, 59, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
     ];
+
+    #[tokio::test]
+    async fn packet_channel_accepts_a_full_batch_and_preserves_the_ready_suffix() {
+        let limit = WindowsPacketAdapter::PACKET_BATCH_SIZE;
+        let (io, adapter) = memory_io(limit + 1, || Ok(()));
+        let input = (0..=limit)
+            .map(|index| if index % 2 == 0 { IPV4 } else { IPV6 })
+            .collect::<Vec<_>>();
+        for packet in &input {
+            assert!(adapter.try_send(packet.to_vec()));
+        }
+
+        let mut packets = Vec::new();
+        assert!(io.read_packet_batch(&mut packets, limit + 1).await.is_err());
+        io.read_packet_batch(&mut packets, limit).await.unwrap();
+        assert_eq!(packets, input[..limit]);
+        io.read_packet_batch(&mut packets, limit).await.unwrap();
+        assert_eq!(packets, input[limit..]);
+
+        let mut outgoing = input
+            .iter()
+            .map(|packet| packet.to_vec())
+            .collect::<Vec<_>>();
+        assert!(io.write_ordered_packet_batch(&mut outgoing).await.is_err());
+        assert!(adapter.pop_egress().is_none());
+        io.write_ordered_packet_batch(&mut outgoing[..limit])
+            .await
+            .unwrap();
+        io.write_ordered_packet_batch(&mut outgoing[limit..])
+            .await
+            .unwrap();
+        packets.clear();
+        adapter.drain_egress(&mut packets, limit).unwrap();
+        assert_eq!(packets, input[..limit]);
+        assert_eq!(adapter.pop_egress().as_deref(), Some(input[limit]));
+        assert!(adapter.pop_egress().is_none());
+    }
+
+    #[tokio::test]
+    async fn session_pipe_bulk_drain_releases_a_waiting_core_batch() {
+        let limit = WindowsPacketAdapter::PACKET_BATCH_SIZE;
+        let (io, adapter) = memory_io(limit, || Ok(()));
+        let mut outcomes = Vec::new();
+        for _ in 0..limit {
+            io.write_packets(&[IPV4], &mut outcomes).await.unwrap();
+        }
+
+        let tail = [IPV6; TUN_PACKET_BATCH_SIZE];
+        let write = io.write_packets(&tail, &mut outcomes);
+        tokio::pin!(write);
+        assert!(std::future::poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx).is_pending())).await);
+        let mut packets = Vec::new();
+        adapter.drain_egress(&mut packets, limit).unwrap();
+        assert_eq!(packets, [IPV4; WindowsPacketAdapter::PACKET_BATCH_SIZE]);
+        write.await.unwrap();
+        assert_eq!(adapter.stats().egress_queue_waits, 1);
+
+        packets.clear();
+        adapter.drain_egress(&mut packets, limit).unwrap();
+        assert_eq!(packets, tail);
+    }
 
     #[tokio::test]
     async fn ingress_batch_waits_for_one_then_drains_only_ready_packets() {
@@ -500,7 +714,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn common_egress_batch_wakes_once_and_keeps_drop_current_semantics() {
+    async fn common_egress_batch_waits_for_space_and_preserves_outcomes() {
         let wakes = Arc::new(AtomicUsize::new(0));
         let observed = wakes.clone();
         let (io, adapter) = memory_io(2, move || {
@@ -508,19 +722,25 @@ mod tests {
             Ok(())
         });
         let mut outcomes = Vec::new();
-        io.write_packets(&[IPV4, &[0xff], IPV6, IPV4], &mut outcomes)
-            .await
-            .unwrap();
+        let batch: [&[u8]; 4] = [IPV4, &[0xff], IPV6, IPV4];
+        {
+            let write = io.write_packets(&batch, &mut outcomes);
+            tokio::pin!(write);
+            assert!(poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx).is_pending())).await);
+            assert_eq!(wakes.load(Ordering::Relaxed), 1);
+            assert_eq!(adapter.pop_egress().as_deref(), Some(IPV4));
+            write.await.unwrap();
+        }
         assert_eq!(outcomes.len(), 4);
         assert!(matches!(outcomes[0], Ok(IpVersion::V4)));
         assert!(matches!(outcomes[1], Err(VoleError::InvalidPacket(_))));
         assert!(matches!(outcomes[2], Ok(IpVersion::V6)));
         assert!(matches!(outcomes[3], Ok(IpVersion::V4)));
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
-        assert_eq!(adapter.pop_egress().as_deref(), Some(IPV4));
         assert_eq!(adapter.pop_egress().as_deref(), Some(IPV6));
+        assert_eq!(adapter.pop_egress().as_deref(), Some(IPV4));
         assert!(adapter.pop_egress().is_none());
-        assert_eq!(adapter.stats().egress_queue_dropped, 1);
+        assert_eq!(adapter.stats().egress_queue_waits, 1);
 
         io.write_packets(&[IPV6], &mut outcomes).await.unwrap();
         assert_eq!(outcomes.len(), 1);
@@ -575,7 +795,7 @@ mod tests {
             let (io, adapter) = memory_io(1, || Ok(()));
             assert!(adapter.try_send(packet));
             assert!(matches!(
-                io.read_packet_batch(&mut Vec::new(), TUN_PACKET_BATCH_SIZE).await,
+                io.read_packet_batch(&mut Vec::new(), 1).await,
                 Err(VoleError::Io(error)) if error.kind() == io::ErrorKind::InvalidData
             ));
         }
@@ -640,9 +860,9 @@ mod tests {
         );
         assert_eq!(packet, IPV6);
 
-        assert_eq!(io.write_packet(IPV4).await.unwrap(), crate::IpVersion::V4);
-        assert_eq!(io.write_packet(IPV6).await.unwrap(), crate::IpVersion::V6);
-        assert_eq!(io.write_packet(IPV4).await.unwrap(), crate::IpVersion::V4);
+        io.write_packets(&[IPV4, IPV6], &mut Vec::new())
+            .await
+            .unwrap();
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
         assert_eq!(adapter.pop_egress().as_deref(), Some(IPV4));
         assert_eq!(adapter.pop_egress().as_deref(), Some(IPV6));
@@ -652,14 +872,98 @@ mod tests {
             WindowsPacketStats {
                 ingress_queue_dropped: 1,
                 ingress_closed: 0,
-                egress_queue_dropped: 1,
+                egress_queue_dropped: 0,
+                egress_queue_waits: 0,
             }
         );
 
-        io.write_packet(IPV4).await.unwrap();
+        io.write_packets(&[IPV4], &mut Vec::new()).await.unwrap();
         assert_eq!(wakes.load(Ordering::Relaxed), 2);
         drop(io);
         assert!(!adapter.try_send(IPV4.to_vec()));
         assert_eq!(adapter.stats().ingress_closed, 1);
+    }
+
+    #[tokio::test]
+    async fn provider_packet_batch_waits_for_callback_space_without_losing_prefix() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&wakes);
+        let (io, adapter) = memory_io(2, move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+        let mut read = Vec::new();
+        let mut batch = [IPV4.to_vec(), IPV6.to_vec(), IPV4.to_vec()];
+        let write = io.write_ordered_packet_batch(&mut batch);
+        tokio::pin!(write);
+        assert!(std::future::poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx).is_pending())).await);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        adapter.drain_egress(&mut read, 8).unwrap();
+        assert_eq!(read, [IPV4, IPV6]);
+        write.await.unwrap();
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        read.clear();
+        adapter.drain_egress(&mut read, 8).unwrap();
+        assert_eq!(read, [IPV4]);
+        read.clear();
+        adapter.drain_egress(&mut read, 8).unwrap();
+        assert!(read.is_empty());
+        assert_eq!(adapter.stats().egress_queue_dropped, 0);
+        assert_eq!(adapter.stats().egress_queue_waits, 1);
+    }
+
+    #[tokio::test]
+    async fn refill_uses_the_active_drain_until_it_observes_an_empty_queue() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&wakes);
+        let (io, adapter) = memory_io(2, move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+        let mut batch = Vec::new();
+        let mut outcomes = Vec::new();
+
+        io.write_ordered_packet_batch(&mut [IPV4.to_vec()])
+            .await
+            .unwrap();
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        adapter.drain_egress(&mut batch, 2).unwrap();
+        assert_eq!(batch, [IPV4]);
+
+        // Refill while the consumer delivers its batch outside the lock.
+        io.write_packets(&[IPV6], &mut outcomes).await.unwrap();
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        batch.clear();
+        adapter.drain_egress(&mut batch, 2).unwrap();
+        assert_eq!(batch, [IPV6]);
+
+        batch.clear();
+        adapter.drain_egress(&mut batch, 2).unwrap();
+        assert!(batch.is_empty());
+        io.write_packets(&[IPV4], &mut outcomes).await.unwrap();
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        io.write_ordered_packet_batch(&mut [IPV6.to_vec()])
+            .await
+            .unwrap();
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        adapter.drain_egress(&mut batch, 2).unwrap();
+        assert_eq!(batch, [IPV4, IPV6]);
+    }
+
+    #[tokio::test]
+    async fn session_waits_for_ingress_and_callback_drops_without_copying() {
+        let (io, adapter) = memory_io(1, || Ok(()));
+        adapter.try_reserve_ingress().unwrap().send(IPV4.to_vec());
+        assert!(adapter.try_reserve_ingress().is_none());
+        let write = adapter.send_packet(IPV6.to_vec());
+        tokio::pin!(write);
+        assert!(std::future::poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx).is_pending())).await);
+        let mut received = Vec::new();
+        io.read_packet(&mut received).await.unwrap();
+        assert_eq!(received, IPV4);
+        write.await.unwrap();
+        io.read_packet(&mut received).await.unwrap();
+        assert_eq!(received, IPV6);
+        assert_eq!(adapter.stats().ingress_queue_dropped, 1);
     }
 }

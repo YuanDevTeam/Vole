@@ -37,6 +37,32 @@ use std::{
     thread,
     time::Duration,
 };
+#[cfg(all(
+    test,
+    windows,
+    any(feature = "windows-uwp", feature = "windows-wintun")
+))]
+pub(crate) use windows_egress::udp_batch::unsupported_udp_segmentation_errors;
+#[cfg(all(windows, any(feature = "windows-uwp", feature = "windows-wintun")))]
+pub(crate) use windows_egress::udp_batch::{
+    is_udp_segmentation_unavailable, send_segmented_datagrams,
+};
+#[cfg(all(windows, not(any(feature = "windows-uwp", feature = "windows-wintun"))))]
+pub(crate) fn is_udp_segmentation_unavailable(_error: &io::Error) -> bool {
+    false
+}
+#[cfg(all(windows, not(any(feature = "windows-uwp", feature = "windows-wintun"))))]
+pub(crate) fn send_segmented_datagrams(
+    _socket: &PhysicalDatagram,
+    _peer: SocketAddr,
+    _buffers: &[io::IoSlice<'_>],
+    _segment_len: u32,
+) -> io::Result<usize> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        crate::dispatch::UdpSegmentationUnavailable,
+    ))
+}
 
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -473,6 +499,13 @@ struct InterfaceBinding {
     ipv6: Option<(Ipv6Addr, NonZeroU32)>,
 }
 
+#[cfg(all(windows, feature = "windows-uwp", feature = "interop-test"))]
+#[derive(Clone)]
+struct TestIpv4Egress {
+    destinations: Arc<[Ipv4Addr]>,
+    binding: (Ipv4Addr, NonZeroU32),
+}
+
 #[derive(Clone)]
 pub struct Dialer {
     tfo: bool,
@@ -501,6 +534,10 @@ pub struct Dialer {
     http_bound_interface: Option<u32>,
     #[cfg(all(windows, feature = "windows-uwp"))]
     interface_binding: Option<InterfaceBinding>,
+    #[cfg(all(windows, feature = "windows-uwp"))]
+    windows_route_epoch: Option<Arc<crate::windows::route_epoch::WindowsRouteEpoch>>,
+    #[cfg(all(windows, feature = "windows-uwp", feature = "interop-test"))]
+    test_ipv4_egress: Option<TestIpv4Egress>,
     ipv6: bool,
     connect_timeout: Duration,
 }
@@ -551,6 +588,10 @@ impl Default for Dialer {
             http_bound_interface: None,
             #[cfg(all(windows, feature = "windows-uwp"))]
             interface_binding: None,
+            #[cfg(all(windows, feature = "windows-uwp"))]
+            windows_route_epoch: None,
+            #[cfg(all(windows, feature = "windows-uwp", feature = "interop-test"))]
+            test_ipv4_egress: None,
             ipv6: true,
             connect_timeout: Duration::from_secs(10),
         }
@@ -597,26 +638,20 @@ impl Dialer {
                 .is_none_or(|(_, revoked)| revoked.is_cancelled());
         #[cfg(not(target_os = "android"))]
         let mptcp_changes_path = self.mptcp && !cfg!(target_vendor = "apple");
-        if self.dns_binding.is_some()
-            || self.source_binding.is_some()
-            || mptcp_changes_path
-            || self.ip_version != crate::config::IpVersion::Dual
-        {
-            return false;
-        }
+        let allowed = self.dns_binding.is_none()
+            && self.source_binding.is_none()
+            && !mptcp_changes_path
+            && self.ip_version == crate::config::IpVersion::Dual;
         #[cfg(all(windows, feature = "windows-uwp"))]
-        if self.physical_adapter.is_some() || self.interface_binding.is_some() {
-            return false;
-        }
+        let allowed =
+            allowed && self.physical_adapter.is_none() && self.interface_binding.is_none();
         #[cfg(all(target_os = "linux", feature = "tun"))]
-        if self
-            .linux_policy
-            .as_ref()
-            .is_some_and(|policy| policy.detects_interface())
-        {
-            return false;
-        }
-        true
+        let allowed = allowed
+            && !self
+                .linux_policy
+                .as_ref()
+                .is_some_and(|policy| policy.detects_interface());
+        allowed
     }
 
     #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
@@ -777,6 +812,124 @@ impl Dialer {
         self.physical_adapter = Some(adapter);
         self
     }
+
+    #[cfg(windows)]
+    pub(crate) fn permits_windows_udp_send_batch(&self, peer: SocketAddr) -> bool {
+        let address = peer.ip();
+        if self.connections.quic.disable_gso
+            || self.dns_binding.is_some()
+            || peer.port() == 0
+            || address.is_loopback()
+            || address.is_unspecified()
+            || address.is_multicast()
+            || address != address.to_canonical()
+            || matches!(peer, SocketAddr::V4(peer) if peer.ip().is_broadcast())
+        {
+            return false;
+        }
+        #[cfg(feature = "windows-uwp")]
+        {
+            // The first ordinary send still sets the source and interface on the
+            // socket, including any scoped auxiliary binding selected by the Provider.
+            let Some(binding) = self.interface_binding else {
+                return false;
+            };
+            if self.physical_adapter.is_none() || self.egress.interface.is_some() {
+                return false;
+            }
+            match peer {
+                SocketAddr::V4(_) => binding.ipv4.is_some(),
+                SocketAddr::V6(peer) => binding.ipv6.is_some_and(|(_, index)| {
+                    peer.scope_id() == 0 || peer.scope_id() == index.get()
+                }),
+            }
+        }
+        #[cfg(all(feature = "windows-wintun", not(feature = "windows-uwp")))]
+        {
+            true
+        }
+        #[cfg(not(any(feature = "windows-uwp", feature = "windows-wintun")))]
+        {
+            false
+        }
+    }
+
+    #[cfg(all(windows, feature = "windows-uwp"))]
+    pub(crate) fn with_windows_route_epoch(
+        mut self,
+        epoch: Arc<crate::windows::route_epoch::WindowsRouteEpoch>,
+    ) -> Self {
+        self.windows_route_epoch = Some(epoch);
+        self
+    }
+
+    #[cfg(all(windows, feature = "windows-uwp"))]
+    pub(crate) fn has_windows_route_epoch(&self) -> bool {
+        if self.tfo
+            || self.mptcp
+            || self.protector.is_some()
+            || self.dns_binding.is_some()
+            || self.source_binding.is_some()
+            || self.egress.interface.is_some()
+            || self.validate_egress().is_err()
+            || self.initialization.cancellation.is_cancelled()
+            || self
+                .interface_binding
+                .and_then(|binding| binding.ipv4)
+                .is_none()
+        {
+            return false;
+        }
+        self.windows_route_epoch
+            .as_ref()
+            .is_some_and(|epoch| epoch.is_active())
+    }
+
+    #[cfg(all(windows, feature = "windows-uwp"))]
+    pub(crate) fn windows_route_lease(
+        &self,
+        peer: SocketAddr,
+    ) -> Option<crate::windows::route_epoch::WindowsRouteLease> {
+        let SocketAddr::V4(ipv4) = peer else {
+            return None;
+        };
+        let address = ipv4.ip();
+        if ipv4.port() == 0
+            || address.is_loopback()
+            || address.is_unspecified()
+            || address.is_multicast()
+            || address.is_broadcast()
+            || self.tfo
+            || self.mptcp
+            || self.protector.is_some()
+            || self.dns_binding.is_some()
+            || self.source_binding.is_some()
+            || self.egress.interface.is_some()
+            || self.validate_egress().is_err()
+            || self.connected_address(peer).ok()? != peer
+            || self.initialization.cancellation.is_cancelled()
+        {
+            return None;
+        }
+        let binding = self.interface_binding?;
+        #[cfg(feature = "interop-test")]
+        let binding = if self.uses_test_ipv4_egress(peer) {
+            self.clone()
+                .with_test_ipv4_binding_for(peer)
+                .ok()?
+                .interface_binding?
+        } else {
+            binding
+        };
+        let (source, index) = binding.ipv4?;
+        if source == *address {
+            return None;
+        }
+        self.windows_route_epoch
+            .as_ref()?
+            .lease(ipv4, source, index.get())
+    }
+
     #[cfg(all(windows, feature = "windows-uwp"))]
     pub(crate) fn physical_dns_adapter(&self) -> Option<Arc<str>> {
         self.physical_adapter.clone()
@@ -1164,6 +1317,60 @@ impl Dialer {
         self
     }
 
+    #[cfg(all(windows, feature = "windows-uwp", feature = "interop-test"))]
+    pub(crate) fn with_test_ipv4_egress(
+        mut self,
+        destinations: Vec<Ipv4Addr>,
+        binding: (Ipv4Addr, NonZeroU32),
+    ) -> Self {
+        self.test_ipv4_egress = Some(TestIpv4Egress {
+            destinations: destinations.into(),
+            binding,
+        });
+        self
+    }
+
+    #[cfg(all(windows, feature = "windows-uwp", feature = "interop-test"))]
+    fn test_ipv4_binding(&self, destination: SocketAddr) -> Option<(Ipv4Addr, NonZeroU32)> {
+        let IpAddr::V4(address) = destination.ip().to_canonical() else {
+            return None;
+        };
+        self.test_ipv4_egress.as_ref().and_then(|egress| {
+            egress
+                .destinations
+                .contains(&address)
+                .then_some(egress.binding)
+        })
+    }
+
+    #[cfg(all(windows, feature = "windows-uwp", feature = "interop-test"))]
+    fn with_test_ipv4_binding_for(mut self, destination: SocketAddr) -> io::Result<Self> {
+        if let Some(binding) = self.test_ipv4_binding(destination) {
+            if self.egress.interface.is_some()
+                || self.dns_binding.is_some()
+                || destination.is_ipv6()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "test IPv4 egress requires a native IPv4 socket without a configured interface",
+                ));
+            }
+            let interfaces = self.interface_binding.as_mut().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "test IPv4 egress requires a Provider binding",
+                )
+            })?;
+            interfaces.ipv4 = Some(binding);
+        }
+        Ok(self)
+    }
+
+    #[cfg(all(windows, feature = "windows-uwp", feature = "interop-test"))]
+    pub(crate) fn uses_test_ipv4_egress(&self, destination: SocketAddr) -> bool {
+        self.test_ipv4_binding(destination).is_some()
+    }
+
     #[must_use]
     pub const fn with_timeout(mut self, connect_timeout: Duration) -> Self {
         self.connect_timeout = connect_timeout;
@@ -1285,16 +1492,20 @@ impl Dialer {
     ) -> io::Result<PhysicalDatagram> {
         self.require_permitted(destination)?;
         self.validate_egress()?;
-        let bind_address = self
-            .source_address_for(destination)?
-            .unwrap_or_else(|| wildcard_address(destination.is_ipv6()));
         #[cfg(target_os = "linux")]
         if self.permits_plain_native_socket_setup() {
             return self
-                .bind_plain_native_udp_socket(destination, bind_address, options)
+                .bind_plain_native_udp_socket(
+                    destination,
+                    self.udp_bind_address(destination)?,
+                    options,
+                )
                 .await;
         }
         let dialer = self.clone();
+        #[cfg(all(windows, feature = "windows-uwp", feature = "interop-test"))]
+        let dialer = dialer.with_test_ipv4_binding_for(destination)?;
+        let bind_address = dialer.udp_bind_address(destination)?;
         let (socket, guard) = self
             .initialization
             .run(move |check| {
@@ -1309,6 +1520,12 @@ impl Dialer {
             })
             .await?;
         Ok(ObservedIo::with_guard(UdpSocket::from_std(socket)?, guard))
+    }
+
+    fn udp_bind_address(&self, destination: SocketAddr) -> io::Result<SocketAddr> {
+        Ok(self
+            .source_address_for(destination)?
+            .unwrap_or_else(|| wildcard_address(destination.is_ipv6())))
     }
 
     fn configure_udp_socket(
@@ -1494,6 +1711,8 @@ impl Dialer {
             let stream = timeout(self.connect_timeout, socket.connect(address))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
+            // WinRT VPN egress already applies TCP_NODELAY before connecting.
+            #[cfg(not(all(windows, feature = "windows-uwp")))]
             stream.set_nodelay(true)?;
             Ok(ObservedIo::with_guard(stream, guard))
         };
@@ -1545,8 +1764,10 @@ impl Dialer {
         let address = self.connected_address(address)?;
         self.validate_egress()?;
         let ipv6 = address.is_ipv6();
-        let source_address = self.source_address_for(address)?;
         let dialer = self.clone();
+        #[cfg(all(windows, feature = "windows-uwp", feature = "interop-test"))]
+        let dialer = dialer.with_test_ipv4_binding_for(address)?;
+        let source_address = dialer.source_address_for(address)?;
         let (socket, guard) = self
             .initialization
             .run(move |check| {
@@ -1578,6 +1799,11 @@ impl Dialer {
         self.apply_interface_binding(socket.as_raw_socket(), address)?;
         #[cfg(all(windows, any(feature = "windows-uwp", feature = "windows-wintun")))]
         self.apply_configured_interface(socket.as_raw_socket(), address)?;
+        #[cfg(not(any(
+            unix,
+            all(windows, any(feature = "windows-uwp", feature = "windows-wintun"))
+        )))]
+        let _ = address;
         if let Some(source_address) = source_address {
             socket.bind(source_address)?;
         }
@@ -1873,6 +2099,37 @@ mod tests {
     }
 
     #[cfg(all(windows, feature = "windows-uwp"))]
+    #[test]
+    fn winrt_udp_send_prefix_requires_provider_and_bound_peer_family() {
+        let peer = "192.0.2.11:443".parse().unwrap();
+        let dialer = Dialer::default().with_windows_interface(
+            Some((Ipv4Addr::new(192, 0, 2, 10), NonZeroU32::new(10).unwrap())),
+            None,
+        );
+        assert!(!dialer.permits_windows_udp_send_batch(peer));
+
+        let provider = dialer.with_physical_adapter("test-provider".into());
+        assert!(provider.permits_windows_udp_send_batch(peer));
+        let mut settings = provider.connections();
+        settings.quic.disable_gso = true;
+        assert!(
+            !provider
+                .clone()
+                .with_connections(settings)
+                .permits_windows_udp_send_batch(peer)
+        );
+        for peer in [
+            "127.0.0.1:443",
+            "[::ffff:192.0.2.11]:443",
+            "[2001:db8::11]:443",
+            "192.0.2.11:0",
+            "255.255.255.255:443",
+        ] {
+            assert!(!provider.permits_windows_udp_send_batch(peer.parse().unwrap()));
+        }
+    }
+
+    #[cfg(all(windows, feature = "windows-uwp"))]
     #[tokio::test]
     async fn windows_physical_binding_exempts_explicit_loopback_tcp_and_udp() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1896,6 +2153,52 @@ mod tests {
         assert_eq!(
             udp.local_addr().unwrap().ip(),
             IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+    }
+
+    #[cfg(all(windows, feature = "windows-uwp", feature = "interop-test"))]
+    #[test]
+    fn windows_test_egress_changes_only_the_exact_native_ipv4_destination() {
+        let primary = (Ipv4Addr::new(192, 0, 2, 10), NonZeroU32::new(10).unwrap());
+        let secondary = (Ipv4Addr::new(172, 20, 0, 1), NonZeroU32::new(20).unwrap());
+        let target = Ipv4Addr::new(172, 20, 0, 7);
+        let dialer = Dialer::default()
+            .with_windows_interface(Some(primary), None)
+            .with_test_ipv4_egress(vec![target], secondary);
+
+        for port in [80, 53, 443] {
+            let destination = SocketAddr::from((target, port));
+            assert!(dialer.uses_test_ipv4_egress(destination));
+            let selected = dialer
+                .clone()
+                .with_test_ipv4_binding_for(destination)
+                .unwrap();
+            assert_eq!(selected.interface_binding.unwrap().ipv4, Some(secondary));
+            assert_eq!(
+                selected.udp_bind_address(destination).unwrap(),
+                SocketAddr::from((secondary.0, 0))
+            );
+        }
+        let other = dialer
+            .clone()
+            .with_test_ipv4_binding_for("172.20.0.8:80".parse().unwrap())
+            .unwrap();
+        assert_eq!(other.interface_binding.unwrap().ipv4, Some(primary));
+        assert_eq!(dialer.interface_binding.unwrap().ipv4, Some(primary));
+        assert_eq!(
+            dialer
+                .with_test_ipv4_binding_for("[::ffff:172.20.0.7]:53".parse().unwrap())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            Dialer::default()
+                .with_test_ipv4_egress(vec![target], secondary)
+                .with_test_ipv4_binding_for(SocketAddr::from((target, 53)))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
         );
     }
 

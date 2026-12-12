@@ -69,8 +69,7 @@ rules: ['MATCH,DIRECT']
     let mut vless = VlessOutbound::new_with_upstream(settings, upstream.clone()).unwrap();
     vless.configure_shared_xhttp_transport(proxy.smux.as_ref());
     let client = vless.test_xhttp_clients().unwrap().0;
-    let mux = SingMuxConnector::new(Arc::new(vless), proxy.smux.clone().unwrap())
-        .with_autonomous_xhttp(proxy);
+    let mux = SingMuxConnector::new(Arc::new(vless), proxy.smux.clone().unwrap());
     (mux, client, upstream)
 }
 fn tcp_session() -> StreamSession {
@@ -280,7 +279,7 @@ async fn native_prefix(fixture: &Fixture, native: &quinn::Connection, raised: bo
     };
     native_prefix_in(fixture, native, accepted).await;
 }
-async fn native_prefix_in(
+pub(super) async fn native_prefix_in(
     fixture: &Fixture,
     native: &quinn::Connection,
     accepted: std::ops::RangeInclusive<usize>,

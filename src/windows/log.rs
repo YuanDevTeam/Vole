@@ -8,6 +8,12 @@ use std::{
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
+#[path = "hop_log.rs"]
+mod hop_log;
+#[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
+pub(crate) use hop_log::append_hop_receipt;
+
 pub(crate) fn append(local_folder: &Path, name: &str, message: &str) {
     let _guard = LOG_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let directory = local_folder.join("logs");
