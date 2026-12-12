@@ -48,6 +48,8 @@ mod named_direct;
 mod reject;
 #[cfg(feature = "outbound-socks5")]
 mod socks5;
+#[cfg(any(feature = "outbound-wireguard", feature = "outbound-masque"))]
+mod udp_lease;
 #[cfg(feature = "outbound-vless")]
 mod vless;
 

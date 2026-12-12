@@ -258,7 +258,7 @@ async fn saturated() -> Saturated {
 
     let (outbound, _, _) = super::super::tests::outbound(false);
     let registry = Arc::new(Registry::default());
-    let (udp_slot, udp) = registry.memory_open(1200).unwrap();
+    let (udp_slot, udp) = registry.open("WireGuard", 1200).unwrap();
     let probe = Arc::new(Mutex::new(PendingMemoryCounts::default()));
     let (ready, _) = watch::channel(Ready::Established);
     let driver = Driver {
