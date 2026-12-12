@@ -12,7 +12,6 @@ pub(super) struct CompiledProgram {
     pub main: Box<[RuleSpec]>,
     pub sub_rules: Box<[NamedRuleProgram]>,
     pub uses_domain_routing: bool,
-    pub disabled: Arc<super::rule_disable::RuleDisable>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,8 +97,7 @@ impl RuleSet {
         addresses: Option<&[IpAddr]>,
         mut effect: impl FnMut(RuleAction, &RoutingContext) -> RuleTargetEffect,
     ) -> ProgramEvaluation {
-        let mut cursor =
-            cursor.unwrap_or_else(|| RuleCursor::new(0, self.graph.disabled.snapshot()));
+        let mut cursor = cursor.unwrap_or_else(|| RuleCursor::new(0, self.disabled.snapshot()));
         loop {
             if let Err(failure) = context.decision().check() {
                 return ProgramEvaluation::Failed(failure);
@@ -278,7 +276,7 @@ impl RuleSet {
         self.evaluate_program(
             context,
             geo,
-            Some(RuleCursor::new(index, self.graph.disabled.snapshot())),
+            Some(RuleCursor::new(index, self.disabled.snapshot())),
             Some(addresses),
             effect,
         )

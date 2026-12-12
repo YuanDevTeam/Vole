@@ -130,7 +130,7 @@ enum StartupConfig {
     #[cfg(test)]
     Yaml(String),
     Input(Box<http::StartPayload>),
-    Resolved(Box<crate::runtime::RecoverySnapshot>),
+    Resolved(Box<crate::runtime::ResolvedConfig>),
 }
 
 #[derive(Default)]
@@ -1392,7 +1392,7 @@ impl CoreController {
         // protect controller for a configuration that actually contains TUN;
         // non-TUN configurations do not depend on controller registration.
         let _data_directory = registry().data_directory()?;
-        let (mut config, http_input, resolved_cache) = match input {
+        let (mut config, http_input, resolved_resources) = match input {
             #[cfg(test)]
             StartupConfig::Yaml(yaml) => (parse_config_yaml(&yaml)?, None, None),
             StartupConfig::Input(mut payload) => {
@@ -1408,9 +1408,7 @@ impl CoreController {
                 std::mem::take(&mut payload.foreground_overrides).apply(&mut config);
                 (config, Some(payload), None)
             }
-            StartupConfig::Resolved(snapshot) => {
-                (snapshot.config, None, Some(snapshot.provider_cache))
-            }
+            StartupConfig::Resolved(snapshot) => (snapshot.config, None, Some(snapshot.resources)),
         };
         let dispatch = crate::logging::dispatch(config.log_level);
         let _logging = tracing::dispatcher::set_default(&dispatch);
@@ -1484,7 +1482,7 @@ impl CoreController {
                         return Err(error);
                     }
                 }
-                let prepared = match resolved_cache {
+                let prepared = match resolved_resources {
                     Some(cache) => {
                         PreparedCore::prepare_resolved_with_security(
                             config,
@@ -1575,10 +1573,8 @@ impl CoreController {
         let running = apply
             .recovery_snapshot()
             .map_err(|error| InvokeFailure::new(error.message()))?;
-        let mut config = parse_config_yaml_with_overrides(
-            &input.config_yaml,
-            input.runtime_overrides.as_ref(),
-        )?;
+        let mut config =
+            parse_config_yaml_with_overrides(&input.config_yaml, input.runtime_overrides.as_ref())?;
         if let (Some(template), Some(paths)) = (&mut config.providers, input.provider_paths) {
             Arc::make_mut(template).resource_paths = paths;
         } else if let (Some(template), Some(active)) =
@@ -1615,9 +1611,9 @@ impl CoreController {
         let next = runtime.block_on(PreparedCore::resolve_config(config, &manager));
         runtime.shutdown_timeout(Duration::from_millis(100));
         let (config, provider_cache) = next.map_err(InvokeFailure::from)?;
-        let next = Box::new(crate::runtime::RecoverySnapshot {
+        let next = Box::new(crate::runtime::ResolvedConfig {
             config,
-            provider_cache,
+            resources: crate::runtime::ResolvedResources::candidate(provider_cache),
         });
         let previous = apply
             .recovery_snapshot()
@@ -3289,6 +3285,47 @@ rules:
             assert_eq!(stopped["data"]["geoip"]["required"], false);
         }
         destroy_instance(&instance_id);
+        assert_registry_is_idle();
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn reconnect_restores_updated_rules_after_tun_startup_failure() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_registry();
+        let _directory = initialize_test_data_directory();
+        let id = create_instance();
+        let invoke = |method, payload| request(method, Some(&id), payload);
+        let initial = json!({"configYaml":"geo-auto-update: false\nrules: ['MATCH,DIRECT']"});
+        assert_eq!(invoke("start", initial.clone())["success"], true);
+        let updated = json!({"configYaml":"geo-auto-update: false\nrules: ['GEOSITE,cn,REJECT','GEOIP,cn,REJECT,no-resolve','MATCH,REJECT']"});
+        assert_eq!(invoke("updateConfig", updated)["success"], true);
+        let verify = || {
+            assert_eq!(state(&id)["data"]["state"], "running");
+            let geo = request("getGeoDataState", None, json!({}));
+            for kind in ["geoip", "geosite"] {
+                assert_eq!(geo["data"][kind]["required"], true, "{geo}");
+            }
+            assert!(lock(&registry().platform).tun_owner.is_none());
+        };
+        verify();
+        assert_failure(&invoke("reconnect", json!({"configYaml":"broken: ["})));
+        verify();
+        // The candidate resolves successfully. Its blocking socket is rejected
+        // only when the new engine tries to acquire the packet device.
+        let (invalid, _peer) = UnixDatagram::pair().unwrap();
+        let mut candidate = initial.clone();
+        candidate["runtimeOverrides"] = json!({"tun":{
+            "enable":true, "autoRoute":false, "fileDescriptor":invalid.as_raw_fd()
+        }});
+        for _ in 0..2 {
+            assert_failure(&invoke("reconnect", candidate.clone()));
+            verify();
+        }
+        assert_eq!(invoke("reconnect", initial)["success"], true);
+        let geo = request("getGeoDataState", None, json!({}));
+        assert_eq!(geo["data"]["geosite"]["required"], false);
+        destroy_instance(&id);
         assert_registry_is_idle();
     }
 

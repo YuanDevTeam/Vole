@@ -473,6 +473,7 @@ impl std::error::Error for RuleSetError {}
 #[derive(Debug, Clone)]
 pub struct RuleSet {
     graph: Arc<CompiledProgram>,
+    disabled: Arc<rule_disable::RuleDisable>,
     filter_udp: bool,
 }
 
@@ -510,8 +511,8 @@ impl RuleSet {
         crate::config::rules::validate_subrule_calls(&program.main, &program.sub_rules)
             .map_err(|_| RuleSetError::InvalidProgram)?;
         Ok(Self {
+            disabled: Arc::new(rule_disable::RuleDisable::new(program.main.len())),
             graph: Arc::new(CompiledProgram {
-                disabled: Arc::new(rule_disable::RuleDisable::new(program.main.len())),
                 main: program.main.into_boxed_slice(),
                 sub_rules: program.sub_rules.into_boxed_slice(),
                 uses_domain_routing,
@@ -527,8 +528,18 @@ impl RuleSet {
         Ok(rules)
     }
 
+    /// Share the immutable program but isolate later Controller writes.
+    #[cfg(any(feature = "invoke", test))]
+    pub(crate) fn for_recovery(&self) -> Self {
+        Self {
+            graph: self.graph.clone(),
+            disabled: Arc::new(self.disabled.fork()),
+            filter_udp: self.filter_udp,
+        }
+    }
+
     pub(crate) fn disable_state(&self) -> &Arc<rule_disable::RuleDisable> {
-        &self.graph.disabled
+        &self.disabled
     }
 
     #[must_use]

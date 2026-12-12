@@ -736,7 +736,7 @@ Core 验证原文摘要、已有参数声明及权限范围，并逐实例应用
 
 ### `reconnect`
 
-实例级、只允许 running，payload 与 start 相同。省略 HTTP 输入时继承活动会话的插件原文、本机设置与 CA。显式传 `httpPlugins: []` 或 `httpConfigYamls: []` 清除 HTTP 插件。先准备新候选，再经过停止屏障切换。准备失败保留旧会话，切换后启动失败则尝试恢复旧主配置和 HTTP 快照。普通 Stop 释放私密材料。
+实例级、只允许 running，payload 与 start 相同。省略 HTTP 输入时继承活动会话的插件原文、本机设置与 CA。显式传 `httpPlugins: []` 或 `httpConfigYamls: []` 清除 HTTP 插件。先准备新候选，再经过停止屏障切换。准备失败保留旧会话，切换后启动失败则尝试恢复停止前最后一次快照中的配置、Provider 内容、已编译分流规则、GeoData 需求、临时规则开关、组选择和 HTTP 策略。快照与 Controller 写入串行，快照之后对旧会话的修改不进入回退。成功发布新规则会重置临时规则开关。普通 Stop 释放私密材料。
 
 ### `testHttp`
 

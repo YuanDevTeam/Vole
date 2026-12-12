@@ -70,26 +70,31 @@ impl ProviderRuntime {
                 }
                 let current = self.current.load_full();
                 let mut config = current.config.clone();
-                for state in current.groups.list_states() {
-                    if state.kind == crate::config::GroupKind::LoadBalance {
+                // Controller mutations take the same publication lock. Changes
+                // after this cut belong only to the retiring session.
+                let mut forced_groups = Vec::new();
+                for (index, group) in config.proxy_groups.iter_mut().enumerate() {
+                    if group.kind == crate::config::GroupKind::LoadBalance {
                         continue;
                     }
-                    let Some(group) = config
-                        .proxy_groups
-                        .iter_mut()
-                        .find(|group| group.name == state.name)
-                    else {
-                        return Err(ApplyError::PreparationFailed);
+                    let selection = current.groups.selection(index);
+                    group.initial_member = if let Some(member) = selection.forced() {
+                        forced_groups.push(index);
+                        member
+                    } else {
+                        selection.load(std::sync::atomic::Ordering::Acquire)
                     };
-                    group.initial_member = group
-                        .members
-                        .iter()
-                        .position(|member| member.name == state.now)
-                        .ok_or(ApplyError::PreparationFailed)?;
                 }
-                let snapshot = Box::new(crate::runtime::RecoverySnapshot {
+                let snapshot = Box::new(ResolvedConfig {
                     config,
-                    provider_cache: Some(cache),
+                    resources: ResolvedResources {
+                        provider_cache: Some(cache),
+                        recovery: Some(RecoveredRouting {
+                            rules: current.rules.for_recovery(),
+                            requirements: current.requirements.clone(),
+                            forced_groups,
+                        }),
+                    },
                 });
                 return reply.send(snapshot).map_err(|_| ApplyError::Stopped);
             }
@@ -200,9 +205,7 @@ impl ProviderRuntime {
             if let Some(previous_template) = &previous.config.providers {
                 let template_mut = Arc::make_mut(&mut template);
                 template_mut.resource_paths = previous_template.resource_paths.clone();
-                if !patch
-                    && let Some(overrides) = &previous_template.runtime_overrides
-                {
+                if !patch && let Some(overrides) = &previous_template.runtime_overrides {
                     template_mut
                         .apply_runtime_overrides(overrides, false)
                         .map_err(|_| ApplyError::InvalidConfig)?;
@@ -388,22 +391,53 @@ mod tests {
     use crate::{dialer::SystemResolver, resource::config_apply::ConfigPatch};
 
     #[tokio::test]
-    async fn recovery_snapshot_keeps_current_group_member_without_selection_persistence() {
+    async fn recovery_isolates_rule_switches_and_manual_choices_from_retiring_session() {
+        use crate::routing::{RoutingContext, RuleEvaluation};
         let root = tempfile::tempdir().unwrap();
-        let config = Config::parse_yaml(b"profile: {store-selected: false}\nproxy-groups: [{name: chosen, type: select, proxies: [DIRECT, REJECT]}, {name: balanced, type: load-balance, proxies: [DIRECT, REJECT]}]\nrules: ['MATCH,chosen']\n").unwrap();
+        let config = Config::parse_yaml(
+            br"
+external-controller: 127.0.0.1:9090
+profile: {store-selected: false}
+proxy-groups:
+  - {name: chosen, type: select, proxies: [DIRECT, REJECT]}
+  - {name: fastest, type: url-test, proxies: [DIRECT, REJECT]}
+  - {name: backup, type: fallback, proxies: [DIRECT, REJECT]}
+rules: ['DOMAIN,disabled.test,DIRECT', 'SUB-RULE,(NETWORK,TCP),child', 'MATCH,REJECT']
+sub-rules: {child: ['DOMAIN,via.test,chosen', 'MATCH,REJECT']}
+",
+        )
+        .unwrap();
         let manager =
             GeoDataManager::open(&root.path().join("geodata"), Duration::from_secs(86400)).unwrap();
         let prepared = PreparedCore::prepare_config(
             config,
-            manager,
+            manager.clone(),
             &SystemResolver,
             ResourceLimits::default(),
         )
         .await
         .unwrap();
         let parts = prepared.build_dispatcher(Dialer::default()).unwrap();
-        let live = parts.resources.clone().unwrap();
-        live.select("chosen", "REJECT").unwrap();
+        let live = parts.resources.as_ref().unwrap();
+        let action = |rules: &RuleSet, host: &str| {
+            let destination = Destination::domain(host, 443).unwrap();
+            let context = RoutingContext::new(crate::config::Network::Tcp, &destination).unwrap();
+            let RuleEvaluation::Matched(result) = rules.evaluate(&context) else {
+                panic!("missing route for {host}")
+            };
+            result.action
+        };
+        let names = ["chosen", "fastest", "backup"];
+        for group in names {
+            live.select(group, "REJECT").unwrap();
+        }
+        live.disable_rules(&[(0, true)]).unwrap();
+        let before = action(&parts.rules, "via.test");
+        assert!(matches!(
+            before,
+            RuleAction::Route(crate::config::RouteTargetId::Group(_))
+        ));
+        assert_eq!(action(&parts.rules, "disabled.test"), RuleAction::Reject);
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         live.apply_update(
             ConfigUpdate::RecoverySnapshot(send),
@@ -412,11 +446,36 @@ mod tests {
         .await
         .unwrap();
         let snapshot = receive.recv().unwrap();
-        assert!(!snapshot.config.profile.store_selected);
-        let group = &snapshot.config.proxy_groups[0];
-        assert_eq!(group.members[group.initial_member].name, "REJECT");
-        assert_eq!(live.current.load().config.proxy_groups[0].initial_member, 0);
+        live.disable_rules(&[(0, false)]).unwrap();
+        assert_eq!(action(&parts.rules, "disabled.test"), RuleAction::Direct);
+        for group in names {
+            live.select(group, "DIRECT").unwrap();
+        }
         live.shutdown().await;
+        drop(parts);
+        drop(prepared);
+        let restored = PreparedCore::prepare_resolved_with_security(
+            snapshot.config,
+            snapshot.resources,
+            manager,
+            &SystemResolver,
+            ResourceLimits::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let parts = restored.build_dispatcher(Dialer::default()).unwrap();
+        assert_eq!(action(&parts.rules, "disabled.test"), RuleAction::Reject);
+        assert_eq!(action(&parts.rules, "via.test"), before);
+        for (index, name) in names.into_iter().enumerate() {
+            parts.proxy_groups.apply_health(index, &[Some(1), Some(99)]);
+            assert_eq!(
+                parts.proxy_groups.state(name).unwrap().now,
+                "REJECT",
+                "{name}"
+            );
+        }
+        parts.resources.as_ref().unwrap().shutdown().await;
     }
 
     #[tokio::test]
@@ -694,7 +753,9 @@ mod http_tests {
             config_digest(initial.as_bytes())
         );
         let geo = live.geodata_state().expect("geodata_state present");
-        assert!(geo.get("geosite").is_some() && geo.get("geoip").is_some() && geo.get("asn").is_some());
+        assert!(
+            geo.get("geosite").is_some() && geo.get("geoip").is_some() && geo.get("asn").is_some()
+        );
 
         // Replace with a clean YAML (no tun/controller fields) and explicit mode override.
         let updated = "mode: rule\nipv6: true\nrules: ['MATCH,REJECT']\n";

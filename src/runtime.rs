@@ -116,6 +116,7 @@ pub(crate) struct PreparedCore {
     #[cfg(windows)]
     tun_tcp_receive_buffer: Option<usize>,
     rules: RuleSet,
+    restored_groups: Option<Vec<usize>>,
     geodata_manager: Arc<GeoDataManager>,
     geodata_registration: GeoDataRegistration,
     // Shared TUN startup uses this in FFI, Windows CLI, and memory tests.
@@ -127,12 +128,30 @@ pub(crate) struct PreparedCore {
     traffic_stats: Option<Arc<TunTrafficStats>>,
 }
 
-/// A short-lived reconnect lease of actual configuration and provider content.
-/// It owns no live transports and never serializes private HTTP material.
-#[cfg(any(feature = "invoke", test))]
-pub(crate) struct RecoverySnapshot {
+/// Resolved provider content never needs to be read again during cutover.
+pub(crate) struct ResolvedConfig {
     pub(crate) config: Config,
-    pub(crate) provider_cache: Option<crate::resource::cache::ProviderCache>,
+    pub(crate) resources: ResolvedResources,
+}
+
+pub(crate) struct ResolvedResources {
+    provider_cache: Option<crate::resource::cache::ProviderCache>,
+    recovery: Option<RecoveredRouting>,
+}
+
+struct RecoveredRouting {
+    rules: RuleSet,
+    requirements: GeoRequirements,
+    forced_groups: Vec<usize>,
+}
+
+impl ResolvedResources {
+    pub(crate) fn candidate(provider_cache: Option<crate::resource::cache::ProviderCache>) -> Self {
+        Self {
+            provider_cache,
+            recovery: None,
+        }
+    }
 }
 
 /// A node-only outbound graph prepared for one built-in latency probe.
@@ -192,6 +211,7 @@ impl Drop for MeasurementRuntime {
 }
 
 struct BuiltRuntimeParts {
+    rules: RuleSet,
     connections: Arc<crate::connections::Registry>,
     diagnostics: Option<Arc<diagnostics::Diagnostics>>,
     dispatcher: Arc<dyn Dispatcher>,
@@ -325,7 +345,7 @@ impl PreparedCore {
             Ok((config, provider_cache)) => {
                 Self::prepare_resolved_with_security(
                     config,
-                    provider_cache,
+                    ResolvedResources::candidate(provider_cache),
                     geodata_manager,
                     resolver,
                     limits,
@@ -379,7 +399,7 @@ impl PreparedCore {
 
     pub(crate) async fn prepare_resolved_with_security(
         mut config: Config,
-        provider_cache: Option<crate::resource::cache::ProviderCache>,
+        resources: ResolvedResources,
         geodata_manager: Arc<GeoDataManager>,
         resolver: &dyn Resolver,
         limits: ResourceLimits,
@@ -393,13 +413,19 @@ impl PreparedCore {
             limits
                 .validate()
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            if let Some(recovery) = resources.recovery {
+                let registration =
+                    register_geodata(&config, &geodata_manager, recovery.requirements)?;
+                return Ok((recovery.rules, registration, Some(recovery.forced_groups)));
+            }
             crate::dns::hosts::materialize_lan(&mut config.dns.hosts)?;
-            prepare_routing(&mut config, &geodata_manager)
+            let (rules, registration) = prepare_routing(&mut config, &geodata_manager)?;
+            Ok::<_, io::Error>((rules, registration, None))
         })();
         // Platform trust and routing are independent. Join the blocking load
         // even on a routing error so no work outlives this preparation.
         let security = security.await;
-        let (rules, geodata_registration) = routing?;
+        let (rules, geodata_registration, restored_groups) = routing?;
         let security = security.map_err(io::Error::other)?;
         let _ = resolver;
         let endpoints = vec![PreparedProxyEndpoints::default(); config.proxies.len()];
@@ -410,7 +436,8 @@ impl PreparedCore {
         Ok(Self {
             config,
             security,
-            provider_cache: std::sync::Mutex::new(provider_cache),
+            provider_cache: std::sync::Mutex::new(resources.provider_cache),
+            restored_groups,
             endpoints,
             limits,
             #[cfg(windows)]
@@ -962,6 +989,7 @@ impl GraphBuilder {
         let router: Arc<dyn Dispatcher> = Arc::new(router);
         let session_stats = RuntimeResourceStats::new("runtime_session_observation");
         Ok(BuiltRuntimeParts {
+            rules: self.rules.clone(),
             connections: self.connections.clone(),
             diagnostics,
             dispatcher: observe_sessions_with_stats(router, session_stats),
@@ -1869,13 +1897,12 @@ fn standard_tls_resumption_sessions(standard_tls_count: usize) -> usize {
     }
 }
 
-fn prepare_routing(
-    config: &mut Config,
+fn register_geodata(
+    config: &Config,
     geodata_manager: &Arc<GeoDataManager>,
-) -> io::Result<(RuleSet, GeoDataRegistration)> {
-    let requirements = GeoRequirements::for_config(config)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    let geodata_registration = geodata_manager
+    requirements: GeoRequirements,
+) -> io::Result<GeoDataRegistration> {
+    geodata_manager
         .register_with_interval(
             requirements,
             Duration::from_secs(
@@ -1888,7 +1915,16 @@ fn prepare_routing(
                     * 3600,
             ),
         )
-        .map_err(io::Error::other)?;
+        .map_err(io::Error::other)
+}
+
+fn prepare_routing(
+    config: &mut Config,
+    geodata_manager: &Arc<GeoDataManager>,
+) -> io::Result<(RuleSet, GeoDataRegistration)> {
+    let requirements = GeoRequirements::for_config(config)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let geodata_registration = register_geodata(config, geodata_manager, requirements)?;
     // GeoData must inspect the normalized rule specifications first. Once that
     // borrowing load is complete, move the rules directly into the compiled
     // set so PreparedCore does not retain a second owned rule graph.

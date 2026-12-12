@@ -31,6 +31,7 @@ struct Generation {
     diagnostics: Option<Arc<diagnostics::Diagnostics>>,
     health: Arc<health::HealthRuntime>,
     requirements: GeoRequirements,
+    rules: RuleSet,
     config: Config,
     dispatcher: Arc<dyn Dispatcher>,
     dns: Option<Arc<RuntimeDns>>,
@@ -50,6 +51,7 @@ impl Generation {
             diagnostics: parts.diagnostics.clone(),
             health: parts.health.clone(),
             requirements,
+            rules: parts.rules.clone(),
             config,
             dispatcher: parts.dispatcher.clone(),
             dns: parts.dns.clone(),
@@ -107,7 +109,18 @@ impl ProviderRuntime {
             root,
             prepared.config.profile.store_selected,
         );
-        store.restore(&parts.proxy_groups);
+        if let Some(forced) = &prepared.restored_groups {
+            // The snapshot also covers non-persistent choices. Never replace
+            // them with a stale or subsequently modified on-disk selection.
+            for &index in forced {
+                parts
+                    .proxy_groups
+                    .selection(index)
+                    .force(prepared.config.proxy_groups[index].initial_member);
+            }
+        } else {
+            store.restore(&parts.proxy_groups);
+        }
         Arc::new(Self {
             security: prepared.security.clone(),
             store,
@@ -435,31 +448,29 @@ impl ProviderRuntime {
             if cancel.is_cancelled() {
                 Err(io::ErrorKind::Interrupted.into())
             } else {
-                cache
-                    .commit(index, candidate, &cancel)
-                    .map(|()| {
-                        for (index, state) in self
+                cache.commit(index, candidate, &cancel).map(|()| {
+                    for (index, state) in self
+                        .current
+                        .load()
+                        .groups
+                        .list_states()
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let forced = self
                             .current
                             .load()
                             .groups
-                            .list_states()
-                            .into_iter()
-                            .enumerate()
-                        {
-                            let forced = self
-                                .current
-                                .load()
-                                .groups
-                                .selection(index)
-                                .forced()
-                                .is_some();
-                            let _ = next
-                                .groups
-                                .inherit_selection(&state.name, &state.now, forced);
-                        }
-                        let old = self.current.swap(next.clone());
-                        self.retired.lock().unwrap().push(old);
-                    })
+                            .selection(index)
+                            .forced()
+                            .is_some();
+                        let _ = next
+                            .groups
+                            .inherit_selection(&state.name, &state.now, forced);
+                    }
+                    let old = self.current.swap(next.clone());
+                    self.retired.lock().unwrap().push(old);
+                })
             }
         };
         if result.is_err() {

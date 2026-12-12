@@ -26,7 +26,7 @@ pub(crate) enum ConfigUpdate {
         feature = "outbound-tuic",
         feature = "outbound-wireguard"
     ))]
-    RecoverySnapshot(mpsc::SyncSender<Box<crate::runtime::RecoverySnapshot>>),
+    RecoverySnapshot(mpsc::SyncSender<Box<crate::runtime::ResolvedConfig>>),
     Replace(String),
     ReplaceWithMode {
         yaml: String,
@@ -124,7 +124,7 @@ impl ConfigApplyHandle {
     ))]
     pub(crate) fn recovery_snapshot(
         &self,
-    ) -> Result<Box<crate::runtime::RecoverySnapshot>, ApplyError> {
+    ) -> Result<Box<crate::runtime::ResolvedConfig>, ApplyError> {
         let (send, receive) = mpsc::sync_channel(1);
         self.try_admit()?
             .submit(ConfigUpdate::RecoverySnapshot(send))?
