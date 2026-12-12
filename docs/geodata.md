@@ -80,7 +80,8 @@ MRS 不能直接替代 GeoSite/GeoIP 资产；sing-box 的 `geosite.db` 与 SRS 
   不区分大小写寻找 `Country.mmdb`、`geoip.db`、`geoip.metadb`，选择第一个并保留实际名称；
   不因它损坏而改选另一个数据库。缺省下载目标为 `geoip.metadb`。
 - 所有资产必须是普通文件；DAT 校验外层帧、code、分类引用、实际选中的 CIDR / Domain 记录。
-- DAT 第一遍扫描建立 code 到文件范围的索引，容量按需增长；第二遍只解析被配置引用的分类。
+- DAT 使用有界读缓冲和逻辑偏移校验消息边界。第一遍建立 code 到文件范围的索引，
+  第二遍只解析被配置引用的分类。读缓冲在加载结束后释放，不保留整份 DAT。
 - 只引用属性交集时，先流式检查属性；未命中任何交集的记录按 wire/length 边界跳过，
   不校验 value 或编译 Regex。引用无属性 selector 时则包含该分类的全部记录。
 - DAT 目标 code 缺失、重复或损坏时，整份对应种类的快照不可用，不能当作空分类。
@@ -302,8 +303,8 @@ fallible Vec 扩容、合法 protobuf 帧/长度、code、选中匹配值的 UTF
 前缀并合并对齐 sibling。分配失败可能返回错误；系统 OOM 或第三方不可恢复分配失败
 不保证可恢复。
 
-容量账本仅作诊断：统计 Vole 自有 matcher/index/value/临时 Vec 的可见容量，扩容时
-记录新旧缓冲可能重叠的容量；没有最大值、不控制准入。`regex::bytes::Regex` 不提供
+容量账本用于诊断，统计 Vole 自有 matcher/index/value/临时 Vec 的可见容量。加载峰值计入
+DAT 读缓冲和扩容时可能重叠的新旧缓冲。账本不控制准入。`regex::bytes::Regex` 不提供
 完整内部状态的准确 `memory_usage`；国家/ASN 文件缓冲容量计入快照容量，借用候选
 验证期的新旧字节重叠、Meta 投影构建期间的源字节、Reader 路径的多 code 临时引用索引与
 MMDB metadata/图校验状态未计入。因此账本**不包含正则内部编译状态、搜索缓存、

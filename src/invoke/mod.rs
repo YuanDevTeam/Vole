@@ -3226,45 +3226,49 @@ rules: ['MATCH,selected']
         assert_registry_is_idle();
     }
 
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn start_keeps_missing_geodata_rules_dormant_and_reports_state() {
         let _guard = TEST_LOCK.lock().unwrap();
         reset_registry();
         let _directory = initialize_test_data_directory();
-        let config_yaml = current_config(
-            free_ports(1)[0],
-            "  - GEOSITE,cn,DIRECT\n  - GEOIP,private,DIRECT,no-resolve\n  - MATCH,proxy",
-        );
         let instance_id = create_instance();
-
-        let prepared = request(
-            "start",
-            Some(&instance_id),
-            json!({"configYaml": config_yaml}),
-        );
-        assert_eq!(prepared["success"], true, "{prepared}");
-        let geodata = request("getGeoDataState", None, json!({}));
-        assert_eq!(geodata["success"], true, "{geodata}");
-        for kind in ["geosite", "geoip"] {
-            assert_eq!(geodata["data"][kind]["required"], true);
-            assert_eq!(geodata["data"][kind]["available"], false);
-            assert!(
-                geodata["data"][kind]["lastError"]
-                    .as_str()
-                    .is_some_and(|error| error.contains(".dat")),
-                "{geodata}"
+        for (mode, ip_file) in [("", "geoip.metadb"), ("geodata-mode: true", "geoip.dat")] {
+            let config_yaml = format!(
+                "{mode}
+geo-auto-update: false
+rules:
+  - GEOSITE,cn,DIRECT
+  - GEOIP,private,DIRECT,no-resolve
+  - MATCH,DIRECT"
             );
-        }
+            let started = request(
+                "start",
+                Some(&instance_id),
+                json!({"configYaml": config_yaml}),
+            );
+            assert_eq!(started["success"], true, "{started}");
+            assert_eq!(state(&instance_id)["data"]["state"], "running");
+            let geodata = request("getGeoDataState", None, json!({}));
+            for (kind, file) in [("geosite", "geosite.dat"), ("geoip", ip_file)] {
+                let status = &geodata["data"][kind];
+                assert_eq!(status["required"], true);
+                assert_eq!(status["available"], false);
+                assert!(
+                    status["lastError"]
+                        .as_str()
+                        .is_some_and(|error| error.contains(file)),
+                    "{geodata}"
+                );
+            }
 
-        assert_eq!(state(&instance_id)["data"]["state"], "running");
-        assert_eq!(
-            request("stop", Some(&instance_id), json!({}))["success"],
-            true
-        );
-        let stopped = request("getGeoDataState", None, json!({}));
-        assert_eq!(stopped["data"]["geosite"]["required"], false);
-        assert_eq!(stopped["data"]["geoip"]["required"], false);
+            assert_eq!(
+                request("stop", Some(&instance_id), json!({}))["success"],
+                true
+            );
+            let stopped = request("getGeoDataState", None, json!({}));
+            assert_eq!(stopped["data"]["geosite"]["required"], false);
+            assert_eq!(stopped["data"]["geoip"]["required"], false);
+        }
         destroy_instance(&instance_id);
         assert_registry_is_idle();
     }

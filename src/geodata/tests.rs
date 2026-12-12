@@ -269,6 +269,31 @@ fn attribute_filtered_load_skips_unselected_invalid_regex_and_shares_record_unio
 }
 
 #[test]
+fn geosite_revisits_values_across_large_fields_without_reading_into_the_next_record() {
+    let dir = tempdir().unwrap();
+    let mut record = domain(3, "first.example");
+    record.extend(field_bytes(42, &vec![0; 32 * 1024]));
+    record.extend(field_bytes(3, &field_bytes(1, b"ads")));
+    let next = attributed_domain(3, "second.example", &[("ads", 2, 1)]);
+    let rules = [rule(RuleKind::GeoSite("cn@ads".into()))];
+    let load = |first: Vec<u8>| {
+        write_asset(
+            dir.path(),
+            GEOSITE_FILE_NAME,
+            &site_list(&[site("cn", &[first, next.clone()])]),
+        );
+        GeoData::load(dir.path(), &rules)
+    };
+    let data = load(record.clone()).unwrap();
+    assert!(data.matches_geosite("cn@ads", "first.example"));
+    assert!(data.matches_geosite("cn@ads", "second.example"));
+
+    // The next field is readable but cannot complete this record's varint.
+    record.push(0x80);
+    assert!(matches!(load(record), Err(GeoDataError::Malformed { .. })));
+}
+
+#[test]
 fn dns_selectors_share_attributes_with_business_rules_and_reload() {
     let dir = tempdir().unwrap();
     let key = "Σ";
