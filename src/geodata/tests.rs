@@ -15,6 +15,9 @@ fn dat_reader_rewinds_in_buffer_and_tracks_partial_reads() {
     let mut asset = vec![0; 2 * DAT_READ_BUFFER_BYTES];
     asset[3] = 11;
     asset[10] = 22;
+    asset[11..21].fill(0xff);
+    asset[DAT_READ_BUFFER_BYTES - 1] = 0x80;
+    asset[DAT_READ_BUFFER_BYTES] = 0x01;
     asset[DAT_READ_BUFFER_BYTES + 7] = 33;
     fs::write(dir.path().join(kind.file_name()), asset).unwrap();
     let (mut reader, len) = DatReader::open(dir.path(), kind).unwrap();
@@ -26,8 +29,15 @@ fn dat_reader_rewinds_in_buffer_and_tracks_partial_reads() {
     assert_eq!(reader.position, 1);
 
     reader.seek_to(10, kind).unwrap();
-    reader.read_exact(&mut byte).unwrap();
-    assert_eq!(byte, [22]);
+    assert!(matches!(
+        read_varint(&mut reader, 10, kind),
+        Err(GeoDataError::Malformed { .. })
+    ));
+    assert_eq!(read_varint(&mut reader, 11, kind).unwrap(), 22);
+    assert!(matches!(
+        read_varint(&mut reader, len, kind),
+        Err(GeoDataError::Malformed { .. })
+    ));
     reader.seek_to(3, kind).unwrap();
     reader.read_exact(&mut byte).unwrap();
     assert_eq!(byte, [11]);
@@ -36,6 +46,11 @@ fn dat_reader_rewinds_in_buffer_and_tracks_partial_reads() {
         reader.reader.get_mut().stream_position().unwrap(),
         physical_position
     );
+
+    let boundary = DAT_READ_BUFFER_BYTES as u64;
+    reader.seek_to(boundary - 1, kind).unwrap();
+    assert_eq!(read_varint(&mut reader, len, kind).unwrap(), 128);
+    assert_eq!(reader.position, boundary + 1);
 
     let outside_buffer = (DAT_READ_BUFFER_BYTES + 7) as u64;
     reader.seek_to(outside_buffer, kind).unwrap();

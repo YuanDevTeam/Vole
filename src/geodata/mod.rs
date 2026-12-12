@@ -7,7 +7,7 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{BufReader, Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     mem,
     net::IpAddr,
     path::{Path, PathBuf},
@@ -2231,6 +2231,15 @@ fn read_key(file: &mut DatReader, end: u64, kind: GeoDataKind) -> Result<(u32, u
 }
 
 fn read_varint(file: &mut DatReader, end: u64, kind: GeoDataKind) -> Result<u64, GeoDataError> {
+    // A field key or short record length usually fits in one buffered byte.
+    // Never borrow a byte from the next enclosing message.
+    if file.position < end
+        && let Some(&byte @ 0..=127) = file.reader.buffer().first()
+    {
+        file.reader.consume(1);
+        file.position += 1;
+        return Ok(u64::from(byte));
+    }
     let mut value = 0_u64;
     for index in 0..10_u32 {
         if file.position >= end {
