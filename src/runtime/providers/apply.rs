@@ -407,8 +407,7 @@ mod tests {
     async fn recovery_isolates_rule_switches_and_manual_choices_from_retiring_session() {
         use crate::routing::{RoutingContext, RuleEvaluation};
         let root = tempfile::tempdir().unwrap();
-        let config = Config::parse_yaml(
-            br"
+        let yaml = r"
 external-controller: 127.0.0.1:9090
 profile: {store-selected: false}
 proxy-groups:
@@ -417,9 +416,8 @@ proxy-groups:
   - {name: backup, type: fallback, proxies: [DIRECT, REJECT]}
 rules: ['DOMAIN,disabled.test,DIRECT', 'SUB-RULE,(NETWORK,TCP),child', 'MATCH,REJECT']
 sub-rules: {child: ['DOMAIN,via.test,chosen', 'MATCH,REJECT']}
-",
-        )
-        .unwrap();
+";
+        let config = Config::parse_yaml(yaml.as_bytes()).unwrap();
         let manager =
             GeoDataManager::open(&root.path().join("geodata"), Duration::from_secs(86400)).unwrap();
         let prepared =
@@ -436,6 +434,24 @@ sub-rules: {child: ['DOMAIN,via.test,chosen', 'MATCH,REJECT']}
             };
             result.action
         };
+        async fn verify_dispatch(parts: &BuiltRuntimeParts) {
+            for host in ["disabled.test", "via.test"] {
+                let session = StreamSession {
+                    inbound: crate::session::InboundKind::Http,
+                    metadata: Default::default(),
+                    source: "127.0.0.1:18081".parse().unwrap(),
+                    destination: Destination::domain(host, 443).unwrap(),
+                    sniffed_domain: None,
+                };
+                assert!(
+                    matches!(
+                        parts.dispatcher.connect_tcp(session).await,
+                        Err(DispatchError::NotAllowed)
+                    ),
+                    "{host}"
+                );
+            }
+        }
         let names = ["chosen", "fastest", "backup"];
         for group in names {
             live.select(group, "REJECT").unwrap();
@@ -447,6 +463,7 @@ sub-rules: {child: ['DOMAIN,via.test,chosen', 'MATCH,REJECT']}
             RuleAction::Route(crate::config::RouteTargetId::Group(_))
         ));
         assert_eq!(action(&parts.rules, "disabled.test"), RuleAction::Reject);
+        verify_dispatch(&parts).await;
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         live.apply_update(
             ConfigUpdate::RecoverySnapshot(send),
@@ -484,7 +501,25 @@ sub-rules: {child: ['DOMAIN,via.test,chosen', 'MATCH,REJECT']}
                 "{name}"
             );
         }
-        parts.resources.as_ref().unwrap().shutdown().await;
+        verify_dispatch(&parts).await;
+        let live = parts.resources.as_ref().unwrap();
+        for (candidate, expected) in [
+            ("invalid: [", RuleAction::Reject),
+            (yaml, RuleAction::Direct),
+        ] {
+            let published = live
+                .apply_update(
+                    ConfigUpdate::Replace(candidate.to_owned()),
+                    CancellationToken::new(),
+                )
+                .await;
+            assert_eq!(published.is_ok(), candidate == yaml);
+            assert_eq!(
+                action(&live.current.load().rules, "disabled.test"),
+                expected
+            );
+        }
+        live.shutdown().await;
     }
 
     #[tokio::test]

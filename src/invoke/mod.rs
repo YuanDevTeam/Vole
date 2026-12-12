@@ -3282,6 +3282,39 @@ rules:
         assert_registry_is_idle();
     }
 
+    #[test]
+    fn reconnect_stops_at_a_failed_shutdown_barrier() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_registry();
+        let _directory = initialize_test_data_directory();
+        let id = create_instance();
+        let config = json!({"configYaml": "rules: ['MATCH,REJECT']"});
+        assert_eq!(request("start", Some(&id), config.clone())["success"], true);
+        // Join the real engine before simulating a failed shutdown result.
+        let instance = registry().instance(&id).unwrap();
+        {
+            let mut inner = lock(&instance.inner);
+            let engine = inner.engine.as_mut().unwrap();
+            let previous = engine.thread.take().unwrap();
+            engine.thread = Some(thread::spawn(move || {
+                previous.join().unwrap()?;
+                Err(io::Error::other("shutdown barrier failed"))
+            }));
+        }
+        let result = request("reconnect", Some(&id), config.clone());
+        assert_failure(&result);
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .contains("shutdown barrier failed")
+        );
+        assert_eq!(state(&id)["data"]["state"], "stopped");
+        assert_eq!(request("start", Some(&id), config)["success"], true);
+        destroy_instance(&id);
+        assert_registry_is_idle();
+    }
+
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     #[test]
     fn reconnect_restores_updated_rules_after_tun_startup_failure() {
