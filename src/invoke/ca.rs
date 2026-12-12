@@ -97,12 +97,7 @@ pub(super) fn decode_request(
     raw: &RawRequestEnvelope<'_>,
     envelope_len: usize,
 ) -> Result<Option<Request>, InvokeFailure> {
-    if raw.method.get().len() > 6 * "generateCertificateAuthority".len() + 2 {
-        return Ok(None);
-    }
-    let Ok(method) = serde_json::from_str::<String>(raw.method.get()) else {
-        return Ok(None);
-    };
+    let method = &raw.method;
     let payload = raw.payload.get();
     let payload_limit = match method.as_str() {
         "generateCertificateAuthority" => MAX_OVERHEAD,

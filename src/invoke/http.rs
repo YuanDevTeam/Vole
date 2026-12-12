@@ -14,15 +14,11 @@ use tokio_util::sync::CancellationToken;
 mod evaluation;
 pub(super) use evaluation::{TestPayload, TestResources, evaluate};
 
-pub(super) fn check_envelope(input: &str) -> Result<Option<TestResources>, InvokeFailure> {
+pub(super) fn check_envelope(
+    envelope: &super::RawRequestEnvelope<'_>,
+    len: usize,
+) -> Result<Option<TestResources>, InvokeFailure> {
     use serde_json::value::RawValue;
-    #[derive(Deserialize)]
-    struct Envelope<'a> {
-        #[serde(borrow)]
-        method: &'a RawValue,
-        #[serde(borrow)]
-        payload: &'a RawValue,
-    }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Input<'a> {
@@ -72,18 +68,14 @@ pub(super) fn check_envelope(input: &str) -> Result<Option<TestResources>, Invok
         status: Option<&'a RawValue>,
     }
     let invalid = |_| InvokeFailure::invalid_request("invalid HTTP input envelope");
-    let envelope: Envelope<'_> = serde_json::from_str(input).map_err(invalid)?;
-    if envelope.method.get().len() > 256 {
-        return Err(InvokeFailure::invalid_request("invalid method"));
-    }
-    let method: String = serde_json::from_str(envelope.method.get()).map_err(invalid)?;
+    let method = &envelope.method;
     if !matches!(
         method.as_str(),
         "start" | "reconnect" | "validateConfig" | "testHttp"
     ) {
         return Ok(None);
     }
-    if input.len().saturating_sub(envelope.payload.get().len()) > 64 * 1024 {
+    if len.saturating_sub(envelope.payload.get().len()) > 64 * 1024 {
         return Err(InvokeFailure::invalid_request(
             "HTTP envelope overhead exceeds limit",
         ));
@@ -570,8 +562,12 @@ mod tests {
                 }}
             }
         }).to_string();
-        assert!(check_envelope(&oversized).is_err());
+        assert!(
+            check_envelope(&serde_json::from_str(&oversized).unwrap(), oversized.len()).is_err()
+        );
         let validation = r#"{"method":"validateConfig","payload":{"configYaml":"","httpContext":{"ca":{"certificate":"public","privateKey":"secret"}}}}"#;
-        assert!(check_envelope(validation).is_err());
+        assert!(
+            check_envelope(&serde_json::from_str(validation).unwrap(), validation.len()).is_err()
+        );
     }
 }

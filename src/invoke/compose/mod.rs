@@ -160,12 +160,7 @@ pub(super) fn dispatch(
     raw: &RawRequestEnvelope<'_>,
     len: usize,
 ) -> Result<Option<InvokeResponse>, InvokeFailure> {
-    if raw.method.get().len() > 80
-        || serde_json::from_str::<String>(raw.method.get())
-            .ok()
-            .as_deref()
-            != Some("composeConfig")
-    {
+    if raw.method != "composeConfig" {
         return Ok(None);
     }
     if raw.instance_id.is_some() {

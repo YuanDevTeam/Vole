@@ -366,26 +366,10 @@ impl From<io::Error> for InvokeFailure {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RequestEnvelope {
     method: String,
     payload: Value,
-    #[serde(
-        rename = "instanceId",
-        default,
-        deserialize_with = "deserialize_present_instance_id"
-    )]
     instance_id: Option<String>,
-}
-
-fn deserialize_present_instance_id<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    String::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -821,8 +805,8 @@ fn invoke_instance_guarded<T>(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRequestEnvelope<'a> {
-    #[serde(borrow)]
-    method: &'a serde_json::value::RawValue,
+    #[serde(deserialize_with = "deserialize_method")]
+    method: String,
     #[serde(borrow)]
     payload: &'a serde_json::value::RawValue,
     #[serde(
@@ -832,6 +816,18 @@ struct RawRequestEnvelope<'a> {
         deserialize_with = "deserialize_present_raw_instance_id"
     )]
     instance_id: Option<&'a serde_json::value::RawValue>,
+}
+
+// Keep the original encoded bound even for escaped methods. The method
+// selects the preflight before allocating a payload or decoding secrets.
+fn deserialize_method<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let raw = <&serde_json::value::RawValue>::deserialize(deserializer)?.get();
+    if raw.len() > 256 {
+        return Err(serde::de::Error::custom("invalid method"));
+    }
+    serde_json::from_str(raw).map_err(serde::de::Error::custom)
 }
 
 fn deserialize_present_raw_instance_id<'de, D>(
@@ -847,14 +843,7 @@ fn check_dns_network_envelope(
     raw: &RawRequestEnvelope<'_>,
     envelope_len: usize,
 ) -> Result<(), InvokeFailure> {
-    // An ASCII method's JSON spelling can use at most six bytes per letter.
-    // Decode only that bounded scalar; never search request/config contents.
-    if raw.method.get().len() > 6 * "updateDnsNetwork".len() + 2 {
-        return Ok(());
-    }
-    let is_update = serde_json::from_str::<String>(raw.method.get())
-        .is_ok_and(|method| method == "updateDnsNetwork");
-    if !is_update {
+    if raw.method != "updateDnsNetwork" {
         return Ok(());
     }
     let bytes = raw.payload.get().len();
@@ -874,16 +863,11 @@ fn check_dns_network_envelope(
 
 // Admit configuration work before allocating a JSON Value or decoded YAML.
 // Both Controller and Invoke use the one runtime candidate worker.
-fn dispatch_config_update(request: &str) -> Result<Option<InvokeResponse>, InvokeFailure> {
-    let raw: RawRequestEnvelope<'_> = serde_json::from_str(request)
-        .map_err(|_| InvokeFailure::invalid_request("invalid request envelope"))?;
-    if raw.method.get().len() > 6 * "updateConfig".len() + 2
-        || !serde_json::from_str::<String>(raw.method.get())
-            .is_ok_and(|method| method == "updateConfig")
-    {
-        return Ok(None);
-    }
-    if request.len() - raw.payload.get().len() > 64 * 1024 {
+fn dispatch_config(
+    raw: &RawRequestEnvelope<'_>,
+    len: usize,
+) -> Result<InvokeResponse, InvokeFailure> {
+    if raw.method == "updateConfig" && len - raw.payload.get().len() > 64 * 1024 {
         return Err(InvokeFailure::invalid_request(
             "configuration envelope overhead exceeds 64 KiB",
         ));
@@ -892,7 +876,10 @@ fn dispatch_config_update(request: &str) -> Result<Option<InvokeResponse>, Invok
         .instance_id
         .filter(|id| id.get() != "null")
         .ok_or_else(|| {
-            InvokeFailure::invalid_request("instanceId is required for method `updateConfig`")
+            InvokeFailure::invalid_request(format!(
+                "instanceId is required for method `{}`",
+                raw.method
+            ))
         })?;
     if id.get().len() > 128 {
         return Err(InvokeFailure::invalid_request("invalid instanceId"));
@@ -902,6 +889,21 @@ fn dispatch_config_update(request: &str) -> Result<Option<InvokeResponse>, Invok
     let controller = registry().instance(&id)?;
     invoke_instance_guarded(&controller, || {
         let _command = controller.try_command()?;
+        if raw.method != "updateConfig" {
+            // Keep configuration and CA bytes borrowed until admission.
+            if !raw.payload.get().starts_with('{') {
+                return Err(InvokeFailure::invalid_request("payload must be an object"));
+            }
+            http::check_envelope(raw, len)?;
+            let payload: http::StartPayload = serde_json::from_str(raw.payload.get())
+                .map_err(|_| InvokeFailure::invalid_request("invalid startup payload"))?;
+            if raw.method == "reconnect" {
+                controller.reconnect_locked(payload)?;
+            } else {
+                controller.start_locked(StartupConfig::Input(Box::new(payload)))?;
+            }
+            return Ok(InvokeResponse::success(json!({})));
+        }
         let apply = {
             let mut inner = lock(&controller.inner);
             refresh_runtime_status(&mut inner);
@@ -955,7 +957,7 @@ fn dispatch_config_update(request: &str) -> Result<Option<InvokeResponse>, Invok
             .map_err(|e| InvokeFailure::new(e.message()))?
             .wait_blocking()
             .map_err(|e| InvokeFailure::new(e.message()))?;
-        Ok(Some(InvokeResponse::success(json!({}))))
+        Ok(InvokeResponse::success(json!({})))
     })
 }
 
@@ -1123,13 +1125,25 @@ fn decode_request(request: &[u8]) -> Result<DecodedRequest, InvokeFailure> {
         return Ok(DecodedRequest::Ca(request));
     }
     check_dns_network_envelope(&raw, request.len())?;
-    let http_test = http::check_envelope(request)?;
-    foreground::check_envelope(request)?;
-    if let Some(response) = dispatch_config_update(request)? {
-        return Ok(DecodedRequest::Complete(response));
+    if matches!(raw.method.as_str(), "updateConfig" | "start" | "reconnect") {
+        return dispatch_config(&raw, request.len()).map(DecodedRequest::Complete);
     }
-    let envelope: RequestEnvelope =
-        serde_json::from_str(request).map_err(InvokeFailure::invalid_request)?;
+    let http_test = http::check_envelope(&raw, request.len())?;
+    if raw.method == "foreground" {
+        foreground::check_envelope(raw.payload.get())?;
+    }
+    let instance_id = raw
+        .instance_id
+        .map(|value| serde_json::from_str(value.get()))
+        .transpose()
+        .map_err(|_| InvokeFailure::invalid_request("invalid instanceId"))?;
+    let payload = serde_json::from_str(raw.payload.get())
+        .map_err(|_| InvokeFailure::invalid_request("invalid payload"))?;
+    let envelope = RequestEnvelope {
+        method: raw.method,
+        instance_id,
+        payload,
+    };
     if !envelope.payload.is_object() {
         return Err(InvokeFailure::invalid_request("payload must be an object"));
     }
@@ -1224,19 +1238,6 @@ fn dispatch_request(request: DecodedRequest) -> Result<InvokeResponse, InvokeFai
             let payload: measure_delay::MeasureDelayPayload = decode_payload(envelope.payload)?;
             let results = measure_delay::measure_delay(payload)?;
             json!({"results": results})
-        }
-        "start" | "reconnect" => {
-            let controller = require_instance(&envelope)?;
-            let reconnect = envelope.method == "reconnect";
-            let payload: http::StartPayload = decode_payload(envelope.payload)?;
-            invoke_instance_guarded(&controller, || {
-                if reconnect {
-                    controller.reconnect(payload)?;
-                } else {
-                    controller.start_config(StartupConfig::Input(Box::new(payload)))?;
-                }
-                Ok(json!({}))
-            })?
         }
         "testHttp" => {
             require_instance_omitted(&envelope)?;
@@ -1538,6 +1539,10 @@ impl CoreController {
 
     fn start_config(&self, config: StartupConfig) -> Result<(), InvokeFailure> {
         let _command = self.try_command()?;
+        self.start_locked(config)
+    }
+
+    fn start_locked(&self, config: StartupConfig) -> Result<(), InvokeFailure> {
         self.prepare_locked(config)?;
         let result = self.start_prepared_locked();
         if result.is_err() {
@@ -1546,8 +1551,7 @@ impl CoreController {
         result
     }
 
-    fn reconnect(&self, input: http::StartPayload) -> Result<(), InvokeFailure> {
-        let _command = self.try_command()?;
+    fn reconnect_locked(&self, input: http::StartPayload) -> Result<(), InvokeFailure> {
         let apply = {
             let mut inner = lock(&self.inner);
             refresh_runtime_status(&mut inner);
@@ -2888,13 +2892,11 @@ rules:
         let max = crate::config::MAX_CONFIG_BYTES;
         let escaped = format!(r#"{{"configYaml":"{}"}}"#, r"\u0061".repeat(max + 1));
         assert!(decode_update_yaml(&escaped).is_err());
-        // A raw input of arbitrary JSON shape cannot bypass method matching.
-        assert!(
-            dispatch_config_update(r#"{"method":"version","payload":{}}"#)
-                .unwrap()
-                .is_none()
+        assert_eq!(
+            invoke(r#"{"method":"version","payload":{}}"#)["success"],
+            true
         );
-        assert!(dispatch_config_update(r#"{"method":"updateConfig","payload":{}}"#).is_err());
+        assert_failure(&invoke(r#"{"method":"\u0075pdateConfig","payload":{}}"#));
     }
 
     #[test]
@@ -3459,7 +3461,27 @@ rules:
         let response = request("stop", Some(&instance_id), json!({}));
         assert_failure(&response);
         assert!(response["error"].as_str().unwrap().contains("is busy"));
+        for method in ["start", "reconnect", "updateConfig"] {
+            let raw = format!(
+                r#"{{"method":"{method}","instanceId":"{instance_id}","payload":{{"configYaml":"secret","private":"{}"}}}}"#,
+                "x".repeat(256 * 1024)
+            );
+            let response = invoke(&raw);
+            assert!(response["error"].as_str().unwrap().contains("is busy"));
+        }
         drop(command);
+        let response = request(
+            "start",
+            Some(&instance_id),
+            json!({"configYaml":"", "sensitive-test-key": true}),
+        );
+        assert_failure(&response);
+        assert!(
+            !response["error"]
+                .as_str()
+                .unwrap()
+                .contains("sensitive-test-key")
+        );
         destroy_instance(&instance_id);
     }
 

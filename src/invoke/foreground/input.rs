@@ -218,16 +218,8 @@ impl MainInput {
 }
 
 /// Enforce text limits before creating a potentially escaped JSON String/Value.
-pub(super) fn check_envelope(request: &str) -> Result<(), InvokeFailure> {
+pub(super) fn check_envelope(payload: &str) -> Result<(), InvokeFailure> {
     use serde_json::value::RawValue;
-    let envelope: super::super::RawRequestEnvelope<'_> = serde_json::from_str(request)
-        .map_err(|_| failure("invalid foreground request envelope"))?;
-    if envelope.method.get().len() > 6 * "foreground".len() + 2
-        || !serde_json::from_str::<String>(envelope.method.get())
-            .is_ok_and(|method| method == "foreground")
-    {
-        return Ok(());
-    }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Input<'a> {
@@ -246,8 +238,8 @@ pub(super) fn check_envelope(request: &str) -> Result<(), InvokeFailure> {
         #[serde(borrow)]
         http_parameter_overrides: Option<&'a RawValue>,
     }
-    let input: Input<'_> = serde_json::from_str(envelope.payload.get())
-        .map_err(|_| failure("invalid foreground input"))?;
+    let input: Input<'_> =
+        serde_json::from_str(payload).map_err(|_| failure("invalid foreground input"))?;
     if input.http_parameter_overrides.is_some_and(|raw| {
         raw.get().len() > 6 * crate::http_processing::config::MAX_PARAMETER_OVERRIDES
     }) {
@@ -409,12 +401,10 @@ mod tests {
             } else {
                 MAX_SECRET_BYTES
             };
-            let request =
-                serde_json::json!({"method":"foreground", "payload":{field:"x".repeat(bytes+1)}})
-                    .to_string();
+            let request = serde_json::json!({field:"x".repeat(bytes+1)}).to_string();
             assert!(check_envelope(&request).is_err());
         }
-        let request = r#"{"method":"foreground","payload":{"ageSecretKey":"\u0078\u0078"}}"#;
+        let request = r#"{"ageSecretKey":"\u0078\u0078"}"#;
         assert!(check_envelope(request).is_ok());
     }
 }

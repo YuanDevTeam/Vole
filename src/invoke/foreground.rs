@@ -184,8 +184,8 @@ fn io_failure(stage: &str, error: io::Error) -> InvokeFailure {
 }
 static FOREGROUND: Mutex<()> = Mutex::new(());
 
-pub(super) fn check_envelope(request: &str) -> Result<(), InvokeFailure> {
-    input::check_envelope(request)
+pub(super) fn check_envelope(payload: &str) -> Result<(), InvokeFailure> {
+    input::check_envelope(payload)
 }
 
 pub(super) fn execute(payload: ForegroundPayload) -> Result<Value, InvokeFailure> {
