@@ -901,6 +901,8 @@ fn open_asset_path(path: &Path) -> Result<(File, u64), GeoDataError> {
     Ok((file, metadata.len()))
 }
 
+const DAT_READ_BUFFER_BYTES: usize = 64 * 1024;
+
 /// A logical cursor keeps protobuf bounds checks independent of the OS file
 /// offset. Both passes skip fields and revisit values within the same buffer.
 struct DatReader {
@@ -913,7 +915,7 @@ impl DatReader {
         let (file, len) = open_asset(dir, kind)?;
         Ok((
             Self {
-                reader: BufReader::new(file),
+                reader: BufReader::with_capacity(DAT_READ_BUFFER_BYTES, file),
                 position: 0,
             },
             len,

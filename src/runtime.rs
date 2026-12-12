@@ -304,8 +304,38 @@ impl PreparedCore {
         resolver: &dyn Resolver,
         limits: ResourceLimits,
     ) -> io::Result<Self> {
-        let (config, provider_cache) = Self::resolve_config(config, &geodata_manager).await?;
-        Self::prepare_resolved(config, provider_cache, geodata_manager, resolver, limits).await
+        Self::prepare_config_with_security(config, geodata_manager, resolver, limits, None).await
+    }
+
+    pub(crate) async fn prepare_config_with_security(
+        config: Config,
+        geodata_manager: Arc<GeoDataManager>,
+        resolver: &dyn Resolver,
+        limits: ResourceLimits,
+        preloaded_security: Option<JoinHandle<SecurityContext>>,
+    ) -> io::Result<Self> {
+        let security = preloaded_security.unwrap_or_else(|| {
+            let trust = config.tls.clone();
+            tokio::task::spawn_blocking(move || SecurityContext::load(&trust))
+        });
+        let resolved = Self::resolve_config(config, &geodata_manager).await;
+        match resolved {
+            Ok((config, provider_cache)) => {
+                Self::prepare_resolved_with_security(
+                    config,
+                    provider_cache,
+                    geodata_manager,
+                    resolver,
+                    limits,
+                    Some(security),
+                )
+                .await
+            }
+            Err(error) => {
+                let _ = security.await;
+                Err(error)
+            }
+        }
     }
 
     /// Resolve providers before stopping an existing session. Recovery uses
@@ -345,22 +375,27 @@ impl PreparedCore {
         Ok((config, provider_cache))
     }
 
-    pub(crate) async fn prepare_resolved(
+    pub(crate) async fn prepare_resolved_with_security(
         mut config: Config,
         provider_cache: Option<crate::resource::cache::ProviderCache>,
         geodata_manager: Arc<GeoDataManager>,
         resolver: &dyn Resolver,
         limits: ResourceLimits,
+        preloaded_security: Option<JoinHandle<SecurityContext>>,
     ) -> io::Result<Self> {
-        limits
-            .validate()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        crate::dns::hosts::materialize_lan(&mut config.dns.hosts)?;
+        let security = preloaded_security.unwrap_or_else(|| {
+            let trust = config.tls.clone();
+            tokio::task::spawn_blocking(move || SecurityContext::load(&trust))
+        });
+        let routing = (|| {
+            limits
+                .validate()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            crate::dns::hosts::materialize_lan(&mut config.dns.hosts)?;
+            prepare_routing(&mut config, &geodata_manager)
+        })();
         // Platform trust and routing are independent. Join the blocking load
         // even on a routing error so no work outlives this preparation.
-        let trust = config.tls.clone();
-        let security = tokio::task::spawn_blocking(move || SecurityContext::load(&trust));
-        let routing = prepare_routing(&mut config, &geodata_manager);
         let security = security.await;
         let (rules, geodata_registration) = routing?;
         let security = security.map_err(io::Error::other)?;
@@ -970,11 +1005,12 @@ impl PreparedMeasurement {
         limits
             .validate()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        let endpoints = prepare_proxy_endpoints(&config.proxies, &[], resolver, true).await?;
         let trust = config.tls.clone();
-        let security = tokio::task::spawn_blocking(move || SecurityContext::load(&trust))
-            .await
-            .map_err(io::Error::other)?;
+        let security = tokio::task::spawn_blocking(move || SecurityContext::load(&trust));
+        let endpoints = prepare_proxy_endpoints(&config.proxies, &[], resolver, true).await;
+        let security = security.await;
+        let endpoints = endpoints?;
+        let security = security.map_err(io::Error::other)?;
         Ok(Self {
             config,
             security,

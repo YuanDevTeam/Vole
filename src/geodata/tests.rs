@@ -272,7 +272,7 @@ fn attribute_filtered_load_skips_unselected_invalid_regex_and_shares_record_unio
 fn geosite_revisits_values_across_large_fields_without_reading_into_the_next_record() {
     let dir = tempdir().unwrap();
     let mut record = domain(3, "first.example");
-    record.extend(field_bytes(42, &vec![0; 32 * 1024]));
+    record.extend(field_bytes(42, &vec![0; 96 * 1024]));
     record.extend(field_bytes(3, &field_bytes(1, b"ads")));
     let next = attributed_domain(3, "second.example", &[("ads", 2, 1)]);
     let rules = [rule(RuleKind::GeoSite("cn@ads".into()))];

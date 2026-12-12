@@ -1453,37 +1453,56 @@ impl CoreController {
                 let cancellation = http_input
                     .as_ref()
                     .and_then(|input| input.cancellation.clone());
-                if let Some(input) = http_input {
-                    let inputs = http::HttpInputs::new(
-                        input.http_config_yaml,
-                        input.http_config_yamls,
-                        input.http_plugins,
-                        input.http_parameter_overrides,
-                    )?;
-                    http::attach(
+                let prepared_http = match http_input {
+                    Some(input) => Some((
+                        http::HttpInputs::new(
+                            input.http_config_yaml,
+                            input.http_config_yamls,
+                            input.http_plugins,
+                            input.http_parameter_overrides,
+                        )?,
+                        input.http_context,
+                        input.cancellation,
+                    )),
+                    None => None,
+                };
+                // Platform TLS roots do not depend on HTTP attachment, provider
+                // resolution, or routing compilation. Start loading them up front
+                // and always join before leaving this runtime.
+                let trust = config.tls.clone();
+                let security = tokio::task::spawn_blocking(move || {
+                    crate::security::SecurityContext::load(&trust)
+                });
+                if let Some((inputs, http_context, http_cancellation)) = prepared_http {
+                    if let Err(error) = http::attach(
                         &mut config,
                         inputs,
-                        input.http_context,
-                        input.cancellation.as_ref(),
-                    )?;
+                        http_context,
+                        http_cancellation.as_ref(),
+                    ) {
+                        let _ = security.await;
+                        return Err(error);
+                    }
                 }
                 let prepared = match resolved_cache {
                     Some(cache) => {
-                        PreparedCore::prepare_resolved(
+                        PreparedCore::prepare_resolved_with_security(
                             config,
                             cache,
                             geodata_manager,
                             &SystemResolver,
                             limits,
+                            Some(security),
                         )
                         .await
                     }
                     None => {
-                        PreparedCore::prepare_config(
+                        PreparedCore::prepare_config_with_security(
                             config,
                             geodata_manager,
                             &SystemResolver,
                             limits,
+                            Some(security),
                         )
                         .await
                     }
