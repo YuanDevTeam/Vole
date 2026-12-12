@@ -1,11 +1,17 @@
 //! Startup resources are owned by the host; a live candidate only replaces graphs.
-use super::{Config, providers::ProviderTemplate};
-use crate::{Result, VoleError, resource::config_apply::ConfigPatch};
+use super::providers::ProviderTemplate;
+use crate::{Result, VoleError};
 use serde::{Deserialize, Deserializer};
 use serde_yaml_ng::{Mapping, Value};
 use sha2::{Digest, Sha256};
-use std::{fmt, path::Path, sync::Arc};
+use std::fmt;
 use zeroize::{Zeroize, Zeroizing};
+#[cfg(any(feature = "invoke", test))]
+use {
+    super::Config,
+    crate::resource::config_apply::ConfigPatch,
+    std::{path::Path, sync::Arc},
+};
 
 fn deserialize_opt_zeroizing<'de, D>(
     deserializer: D,
@@ -170,6 +176,7 @@ pub(crate) fn extract_raw_tun_mtu(base: &Value) -> Result<Option<u16>> {
 }
 
 impl ProviderTemplate {
+    #[cfg(any(feature = "invoke", test))]
     pub(crate) fn update_yaml(bytes: &[u8], directory: &Path) -> Result<Arc<Self>> {
         let mut template = Self::extract(super::yaml::parse(bytes)?)?;
         template.identity_directory = Some(directory.to_owned());
@@ -190,6 +197,7 @@ impl ProviderTemplate {
         self.runtime_overrides = overrides.persistent();
         Ok(())
     }
+    #[cfg(any(feature = "invoke", test))]
     pub(crate) fn set_mode(&mut self, mode: &str) -> Result<()> {
         let base = self
             .base
@@ -198,6 +206,7 @@ impl ProviderTemplate {
         base.insert("mode".into(), Value::String(mode.to_owned()));
         Ok(())
     }
+    #[cfg(any(feature = "invoke", test))]
     pub(crate) fn patched(&self, patch: &ConfigPatch) -> Result<Arc<Self>> {
         let mut next = self.clone();
         let base = next
@@ -231,6 +240,7 @@ impl ProviderTemplate {
     }
 }
 
+#[cfg(any(feature = "invoke", test))]
 pub(crate) fn startup_compatible(current: &Config, next: &Config) -> bool {
     let host_overrides_mtu = current
         .runtime_overrides()

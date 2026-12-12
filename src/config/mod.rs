@@ -3,7 +3,6 @@ mod anytls;
 mod fake_ip;
 mod tun_network;
 pub use tun_network::{TunAddress6, TunNetworkConfig};
-#[cfg(any(feature = "invoke", test))]
 pub(crate) mod live_update;
 pub use anytls::AnyTlsSessionOptions;
 mod fallback;
@@ -2492,12 +2491,14 @@ impl Config {
             .and_then(|template| template.config_digest.as_deref())
     }
 
+    #[cfg(any(feature = "invoke", test))]
     pub(crate) fn raw_tun_mtu(&self) -> Option<u16> {
         self.providers
             .as_deref()
             .and_then(|template| template.raw_tun_mtu)
     }
 
+    #[cfg(any(feature = "invoke", test))]
     pub(crate) fn runtime_overrides(&self) -> Option<&live_update::RuntimeOverrides> {
         self.providers
             .as_deref()
