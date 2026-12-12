@@ -27,7 +27,7 @@ use crate::{
     config::Config,
     data_dir::DataDirectory,
     dialer::{Dialer, SocketProtector, SystemResolver},
-    geodata::{GeoDataManager, GeoDataStatus, GeoResourceState},
+    geodata::{GeoDataManager, GeoDataStatus},
     resource::config_apply::{ConfigApplyHandle, ConfigUpdate},
     runtime::PreparedCore,
 };
@@ -1201,11 +1201,23 @@ fn dispatch_request(request: DecodedRequest) -> Result<InvokeResponse, InvokeFai
             let summary_error = |_| InvokeFailure::new("HTTP plugin summary encoding failed");
             let targets = serde_json::to_value(targets).map_err(summary_error)?;
             let plugins = serde_json::to_value(plugins).map_err(summary_error)?;
+            let summary = json!({
+                "ipv6": config.ipv6,
+                "tunMtu": config.raw_tun_mtu(),
+                "dnsEnabled": config.dns.enable,
+                "configDigest": config.config_digest(),
+            });
             config
                 .set_http_policy(policy)
                 .map_err(InvokeFailure::from)?;
             PreparedCore::validate_config(config).map_err(InvokeFailure::from)?;
-            json!({"httpResourcesValidated":true,"httpsReady":false,"httpTargets":targets,"httpPlugins":plugins})
+            json!({
+                "httpResourcesValidated": true,
+                "httpsReady": false,
+                "httpTargets": targets,
+                "httpPlugins": plugins,
+                "summary": summary
+            })
         }
         "measureDelay" => {
             require_instance_omitted(&envelope)?;
@@ -1384,7 +1396,10 @@ impl CoreController {
             #[cfg(test)]
             StartupConfig::Yaml(yaml) => (parse_config_yaml(&yaml)?, None, None),
             StartupConfig::Input(mut payload) => {
-                let mut config = parse_config_yaml(&payload.config_yaml)?;
+                let mut config = parse_config_yaml_with_overrides(
+                    &payload.config_yaml,
+                    payload.runtime_overrides.as_ref(),
+                )?;
                 if let (Some(template), Some(paths)) =
                     (&mut config.providers, payload.provider_paths.clone())
                 {
@@ -1541,7 +1556,10 @@ impl CoreController {
         let running = apply
             .recovery_snapshot()
             .map_err(|error| InvokeFailure::new(error.message()))?;
-        let mut config = parse_config_yaml(&input.config_yaml)?;
+        let mut config = parse_config_yaml_with_overrides(
+            &input.config_yaml,
+            input.runtime_overrides.as_ref(),
+        )?;
         if let (Some(template), Some(paths)) = (&mut config.providers, input.provider_paths) {
             Arc::make_mut(template).resource_paths = paths;
         } else if let (Some(template), Some(active)) =
@@ -1888,9 +1906,19 @@ pub(crate) fn invalidate_bound_android_socket_protector(registration_id: i64) ->
 }
 
 fn parse_config_yaml(config_yaml: &str) -> Result<Config, InvokeFailure> {
+    parse_config_yaml_with_overrides(config_yaml, None)
+}
+
+fn parse_config_yaml_with_overrides(
+    config_yaml: &str,
+    overrides: Option<&crate::config::live_update::RuntimeOverrides>,
+) -> Result<Config, InvokeFailure> {
     let directory = registry().data_directory().ok();
-    let mut config =
-        parse_config_yaml_with_directory(config_yaml, directory.as_ref().map(|dir| dir.root()))?;
+    let mut config = parse_config_yaml_with_directory_and_overrides(
+        config_yaml,
+        directory.as_ref().map(|dir| dir.root()),
+        overrides,
+    )?;
     if let (Some(template), Some(paths)) = (&mut config.providers, registry().provider_paths()) {
         Arc::make_mut(template).resource_paths = paths;
     }
@@ -1901,32 +1929,23 @@ fn parse_config_yaml_with_directory(
     config_yaml: &str,
     directory: Option<&Path>,
 ) -> Result<Config, InvokeFailure> {
+    parse_config_yaml_with_directory_and_overrides(config_yaml, directory, None)
+}
+
+fn parse_config_yaml_with_directory_and_overrides(
+    config_yaml: &str,
+    directory: Option<&Path>,
+    overrides: Option<&crate::config::live_update::RuntimeOverrides>,
+) -> Result<Config, InvokeFailure> {
     if config_yaml.is_empty() {
         return Err(InvokeFailure::invalid_request("configYaml is empty"));
     }
-    Config::parse_yaml_with_directory(config_yaml.as_bytes(), directory)
+    Config::parse_yaml_with_overrides(config_yaml.as_bytes(), directory, overrides)
         .map_err(InvokeFailure::from)
 }
 
 fn geodata_status_data(status: GeoDataStatus) -> Value {
-    json!({
-        "geosite": geodata_resource_data(status.geosite),
-        "geoip": geodata_resource_data(status.geoip),
-        "asn": geodata_resource_data(status.asn),
-    })
-}
-
-fn geodata_resource_data(state: GeoResourceState) -> Value {
-    json!({
-        "required": state.required,
-        "available": state.available,
-        "updating": state.updating,
-        "lastSuccess": state.last_success,
-        "nextCheck": state.next_check,
-        "lastError": state.last_error,
-        "etag": state.etag,
-        "hash": state.hash,
-    })
+    status.to_json()
 }
 
 #[cfg(unix)]
@@ -3931,5 +3950,26 @@ rules: ['MATCH,selected']
             "httpConfigYamls": ["x".repeat(crate::http_processing::MAX_ADDENDUM), "y"],
         });
         assert!(decode_update_input(&input.to_string()).is_err());
+    }
+
+    #[test]
+    fn validate_config_returns_summary_and_rejects_runtime_overrides() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let yaml = "ipv6: false\ntun: {mtu: 1420}\ndns: {enable: true, nameserver: [1.1.1.1]}\nrules: ['MATCH,DIRECT']\n";
+        let result = request("validateConfig", None, json!({"configYaml": yaml}));
+        assert_eq!(result["success"], true, "{result}");
+        assert_eq!(result["data"]["summary"]["ipv6"], false);
+        assert_eq!(result["data"]["summary"]["tunMtu"], 1420);
+        assert_eq!(result["data"]["summary"]["dnsEnabled"], true);
+        assert_eq!(
+            result["data"]["summary"]["configDigest"],
+            crate::config::live_update::config_digest(yaml.as_bytes())
+        );
+        let rejected = request(
+            "validateConfig",
+            None,
+            json!({"configYaml": yaml, "runtimeOverrides": {"ipv6": false}}),
+        );
+        assert_failure(&rejected);
     }
 }

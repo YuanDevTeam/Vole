@@ -247,6 +247,27 @@ impl GeoDataStatus {
             GeoDataKind::Asn => &self.asn,
         }
     }
+
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        fn resource_json(state: &GeoResourceState) -> serde_json::Value {
+            serde_json::json!({
+                "required": state.required,
+                "available": state.available,
+                "updating": state.updating,
+                "lastSuccess": state.last_success,
+                "nextCheck": state.next_check,
+                "lastError": state.last_error,
+                "etag": state.etag,
+                "hash": state.hash,
+            })
+        }
+        serde_json::json!({
+            "geosite": resource_json(&self.geosite),
+            "geoip": resource_json(&self.geoip),
+            "asn": resource_json(&self.asn),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

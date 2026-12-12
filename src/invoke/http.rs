@@ -43,6 +43,8 @@ pub(super) fn check_envelope(input: &str) -> Result<Option<TestResources>, Invok
         #[serde(borrow)]
         url: Option<&'a RawValue>,
         execute_scripts: Option<bool>,
+        #[serde(borrow)]
+        runtime_overrides: Option<&'a RawValue>,
     }
     #[derive(Deserialize)]
     struct Context<'a> {
@@ -92,6 +94,18 @@ pub(super) fn check_envelope(input: &str) -> Result<Option<TestResources>, Invok
             "executeScripts requires testHttp",
         ));
     }
+    if input.runtime_overrides.is_some() && !matches!(method.as_str(), "start" | "reconnect") {
+        return Err(InvokeFailure::invalid_request(
+            "runtimeOverrides requires start or reconnect",
+        ));
+    }
+    if let Some(raw) = input.runtime_overrides
+        && raw.get().len() > 16 * 1024
+    {
+        return Err(InvokeFailure::invalid_request(
+            "runtimeOverrides exceeds size limit",
+        ));
+    }
     let known: usize = [
         input.config_yaml,
         input.http_config_yaml,
@@ -101,6 +115,7 @@ pub(super) fn check_envelope(input: &str) -> Result<Option<TestResources>, Invok
         input.request,
         input.response,
         input.url,
+        input.runtime_overrides,
     ]
     .into_iter()
     .flatten()
@@ -378,6 +393,8 @@ pub(super) struct StartPayload {
     #[serde(default, deserialize_with = "present")]
     pub(super) http_plugins: Option<Vec<PluginInput>>,
     pub(super) http_context: Option<HttpContextInput>,
+    #[serde(default)]
+    pub(super) runtime_overrides: Option<crate::config::live_update::RuntimeOverrides>,
     #[serde(skip)]
     pub(super) cancellation: Option<CancellationToken>,
     #[serde(skip)]

@@ -40,6 +40,9 @@ pub(crate) trait RuntimeResources: Send + Sync {
         None
     }
     fn configs(&self) -> serde_json::Value;
+    fn geodata_state(&self) -> Option<serde_json::Value> {
+        None
+    }
     fn rules(&self) -> serde_json::Value;
     fn disable_rules(&self, _changes: &[(usize, bool)]) -> Result<(), RuleUpdateError> {
         Err(RuleUpdateError::NotFound)

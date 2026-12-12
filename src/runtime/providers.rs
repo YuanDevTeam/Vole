@@ -271,27 +271,70 @@ impl ProviderRuntime {
                 },
                 ()=refresh=>{
                     let due=self.cache.lock().await.next_due();
-                    if let Some(index)=due { let _=self.update(index).await; }
+                    if let Some(index)=due {
+                        let refresh_cancel = self.cancellation.child_token();
+                        let update = self.update_with_cancel(index, refresh_cancel.clone());
+                        tokio::pin!(update);
+                        tokio::select! {
+                            biased;
+                            ()=parent.cancelled()=>{
+                                refresh_cancel.cancel();
+                                let _ = update.await;
+                                self.begin_shutdown();
+                                return Ok(());
+                            }
+                            ()=self.cancellation.cancelled()=>{
+                                refresh_cancel.cancel();
+                                let _ = update.await;
+                                return Ok(());
+                            }
+                            request=config_receiver.recv()=>{
+                                refresh_cancel.cancel();
+                                let _ = update.await;
+                                if let Some(request)=request {
+                                    self.apply_request(request).await;
+                                }
+                            }
+                            _=&mut update=>{}
+                        }
+                    }
                 },
                 _=maintenance.tick()=>self.maintain().await,
             }
         }
     }
     async fn update(self: &Arc<Self>, index: usize) -> Result<(), &'static str> {
-        let result = self.update_inner(index).await;
+        self.update_with_cancel(index, self.cancellation.clone())
+            .await
+    }
+    async fn update_with_cancel(
+        self: &Arc<Self>,
+        index: usize,
+        cancel: CancellationToken,
+    ) -> Result<(), &'static str> {
+        let result = self.update_inner(index, cancel.clone()).await;
         if result.is_err() && !self.cancellation.is_cancelled() {
             let mut cache = self.cache.lock().await;
-            // Fetch/parse and ordinary candidate failures already schedule
-            // backoff. Cover later preparation/publication errors that left an
-            // expired deadline so the exact timer cannot spin immediately.
-            if cache.entries[index].next <= tokio::time::Instant::now() {
+            if cancel.is_cancelled() {
+                if let Some(entry) = cache.entries.get_mut(index) {
+                    entry.state.updating = false;
+                }
+                self.record_states(&cache);
+            } else if cache.entries[index].next <= tokio::time::Instant::now() {
+                // Fetch/parse and ordinary candidate failures already schedule
+                // backoff. Cover later preparation/publication errors that left an
+                // expired deadline so the exact timer cannot spin immediately.
                 cache.reject(index);
                 self.record_states(&cache);
             }
         }
         result
     }
-    async fn update_inner(self: &Arc<Self>, index: usize) -> Result<(), &'static str> {
+    async fn update_inner(
+        self: &Arc<Self>,
+        index: usize,
+        cancel: CancellationToken,
+    ) -> Result<(), &'static str> {
         let mut cache = self.cache.lock().await;
         let proxy = cache.entries[index].spec.proxy.clone();
         let generation = self.current.load_full();
@@ -314,7 +357,7 @@ impl ProviderRuntime {
                 user_agent,
                 etag,
                 self.security.clone(),
-                self.cancellation.clone(),
+                cancel.clone(),
             )
             .await;
         self.record_states(&cache);
@@ -336,7 +379,7 @@ impl ProviderRuntime {
             .parent()
             .map(std::path::Path::to_path_buf);
         let security = self.security.clone();
-        let expression_cancellation = self.cancellation.clone();
+        let expression_cancellation = cancel.clone();
         let prepared = tokio::task::spawn_blocking(
             move || -> io::Result<(Config, BuiltRuntimeParts, GeoRequirements)> {
                 let mut config = template
@@ -377,23 +420,23 @@ impl ProviderRuntime {
         let requirements = self.combined_requirements(&requirements)?;
         let manager = self.manager.clone();
         let lease = self.lease.clone();
-        let cancellation = self.cancellation.clone();
+        let cancellation = cancel.clone();
         let updated = tokio::task::spawn_blocking(move || {
             manager.replace_requirements(&lease, requirements, &cancellation)
         })
         .await;
-        if !matches!(updated, Ok(Ok(()))) || self.cancellation.is_cancelled() {
+        if !matches!(updated, Ok(Ok(()))) || cancel.is_cancelled() {
             next.graph.begin_shutdown();
             next.graph.shutdown().await;
             return Err("provider update cancelled");
         }
         let result: io::Result<()> = {
             let _publication = self.publication.lock().unwrap();
-            if self.cancellation.is_cancelled() {
+            if cancel.is_cancelled() {
                 Err(io::ErrorKind::Interrupted.into())
             } else {
                 cache
-                    .commit(index, candidate, &self.cancellation)
+                    .commit(index, candidate, &cancel)
                     .map(|()| {
                         for (index, state) in self
                             .current
@@ -503,6 +546,9 @@ impl RuntimeResources for ProviderRuntime {
             .diagnostics
             .as_ref()
             .map_or(serde_json::Value::Null, |diagnostics| diagnostics.config())
+    }
+    fn geodata_state(&self) -> Option<serde_json::Value> {
+        self.manager.status().ok().map(|status| status.to_json())
     }
     fn rules(&self) -> serde_json::Value {
         self.current.load().diagnostics.as_ref().map_or_else(

@@ -133,6 +133,18 @@ impl ProviderRuntime {
                         next
                     })
                 }
+                ConfigUpdate::ReplaceWithMode { yaml, mode } => {
+                    crate::config::providers::ProviderTemplate::update_yaml(
+                        yaml.as_bytes(),
+                        &directory,
+                    )
+                    .and_then(|mut next| {
+                        let next_mut = Arc::make_mut(&mut next);
+                        next_mut.http_policy = previous.config.http_policy();
+                        next_mut.set_mode(&mode)?;
+                        Ok(next)
+                    })
+                }
                 ConfigUpdate::ReplaceTemplate(mut next) => {
                     Arc::make_mut(&mut next).http_policy = previous.config.http_policy();
                     Ok(next)
@@ -186,8 +198,15 @@ impl ProviderRuntime {
             }
             .map_err(|_| ApplyError::InvalidConfig)?;
             if let Some(previous_template) = &previous.config.providers {
-                Arc::make_mut(&mut template).resource_paths =
-                    previous_template.resource_paths.clone();
+                let template_mut = Arc::make_mut(&mut template);
+                template_mut.resource_paths = previous_template.resource_paths.clone();
+                if !patch
+                    && let Some(overrides) = &previous_template.runtime_overrides
+                {
+                    template_mut
+                        .apply_runtime_overrides(overrides, false)
+                        .map_err(|_| ApplyError::InvalidConfig)?;
+                }
             }
             let cache = ProviderCache::open_candidate(&directory, template, &blocking_cancel)
                 .map_err(|_| {
@@ -626,6 +645,87 @@ mod http_tests {
         ));
         assert!(pinned.candidate_port(80));
         drop(pinned);
+        live.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_replace_replays_runtime_overrides_updates_digest_and_exposes_geodata() {
+        use crate::config::live_update::{
+            ControllerRuntimeOverrides, RuntimeOverrides, TunRuntimeOverrides, config_digest,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let manager =
+            GeoDataManager::open(&root.path().join("geodata"), Duration::from_secs(86400)).unwrap();
+        let initial = "mode: rule\nipv6: true\nrules: ['MATCH,DIRECT']\n";
+        let overrides = RuntimeOverrides {
+            mode: Some("rule".into()),
+            ipv6: Some(false),
+            tun: Some(TunRuntimeOverrides {
+                enable: Some(true),
+                file_descriptor: Some(23),
+                mtu: Some(1500),
+                auto_route: Some(false),
+            }),
+            controller: Some(ControllerRuntimeOverrides {
+                http: Some("127.0.0.1:26790".into()),
+                tls: Some(String::new()),
+                unix: Some(String::new()),
+                secret: Some(zeroize::Zeroizing::new("session-secret".into())),
+            }),
+        };
+        let config = Config::parse_yaml_with_overrides(
+            initial.as_bytes(),
+            Some(root.path()),
+            Some(&overrides),
+        )
+        .unwrap();
+        let prepared = PreparedCore::prepare_config(
+            config,
+            manager,
+            &SystemResolver,
+            ResourceLimits::default(),
+        )
+        .await
+        .unwrap();
+        let parts = prepared.build_dispatcher(Dialer::default()).unwrap();
+        let live = parts.resources.clone().unwrap();
+        assert_eq!(
+            live.configs()["config-digest"],
+            config_digest(initial.as_bytes())
+        );
+        let geo = live.geodata_state().expect("geodata_state present");
+        assert!(geo.get("geosite").is_some() && geo.get("geoip").is_some() && geo.get("asn").is_some());
+
+        // Replace with a clean YAML (no tun/controller fields) and explicit mode override.
+        let updated = "mode: rule\nipv6: true\nrules: ['MATCH,REJECT']\n";
+        live.apply_update(
+            ConfigUpdate::ReplaceWithMode {
+                yaml: updated.into(),
+                mode: "global".into(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            live.configs()["config-digest"],
+            config_digest(updated.as_bytes())
+        );
+        assert_eq!(live.configs()["mode"], "global");
+        assert_eq!(live.configs()["ipv6"], false);
+        assert_eq!(live.configs()["tun"]["file-descriptor"], 23);
+        assert_eq!(live.configs()["tun"]["mtu"], 1500);
+
+        // Changing requested tun.mtu in raw YAML must require reconnect despite host override.
+        let changed_mtu = "mode: rule\nipv6: true\ntun: {mtu: 1400}\nrules: ['MATCH,REJECT']\n";
+        assert!(matches!(
+            live.apply_update(
+                ConfigUpdate::Replace(changed_mtu.into()),
+                CancellationToken::new()
+            )
+            .await,
+            Err(ApplyError::RestartRequired)
+        ));
         live.shutdown().await;
     }
 }

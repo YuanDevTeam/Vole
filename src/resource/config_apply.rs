@@ -28,6 +28,10 @@ pub(crate) enum ConfigUpdate {
     ))]
     RecoverySnapshot(mpsc::SyncSender<Box<crate::runtime::RecoverySnapshot>>),
     Replace(String),
+    ReplaceWithMode {
+        yaml: String,
+        mode: String,
+    },
     // An already decoded foreground input uses the same candidate worker.
     ReplaceTemplate(Arc<crate::config::providers::ProviderTemplate>),
     ReplaceWithHttp {

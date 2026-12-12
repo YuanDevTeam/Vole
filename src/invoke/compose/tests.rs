@@ -908,3 +908,166 @@ fn omitted_unsupported_source_proxies_do_not_trigger_composition_cycles() {
         "{bad}"
     );
 }
+
+#[test]
+fn node_only_yaml_synthesizes_groups_match_redir_host_dns_and_sniffer() {
+    let source = concat!(
+        "proxies:\n",
+        "  - {name: HK-01, type: socks5, server: 192.0.2.1, port: 1080}\n",
+        "  - {name: JP-01, type: socks5, server: 192.0.2.2, port: 1080}\n",
+        "  - {name: Legacy, type: unsupported-proto, server: 192.0.2.3, port: 1080}\n",
+    );
+    let res = invoke(json!({"method": "composeConfig", "payload": {
+        "sourceYaml": source, "profileName": "Airport"
+    }}));
+    assert_eq!(res["success"], true, "{res}");
+    let yaml_out = res["data"]["configYaml"].as_str().unwrap();
+    let parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml_out).unwrap();
+    assert_eq!(parsed["mode"], "rule");
+    assert_eq!(parsed["proxy-groups"][0]["name"], "PROXY");
+    assert_eq!(parsed["proxy-groups"][0]["type"], "select");
+    assert_eq!(
+        serde_json::to_value(&parsed["proxy-groups"][0]["proxies"]).unwrap(),
+        json!(["AUTO", "HK-01", "JP-01", "DIRECT"])
+    );
+    assert_eq!(parsed["proxy-groups"][1]["name"], "AUTO");
+    assert_eq!(parsed["proxy-groups"][1]["type"], "url-test");
+    assert_eq!(
+        serde_json::to_value(&parsed["proxy-groups"][1]["proxies"]).unwrap(),
+        json!(["HK-01", "JP-01"])
+    );
+    assert_eq!(
+        serde_json::to_value(&parsed["rules"]).unwrap(),
+        json!(["MATCH,PROXY"])
+    );
+    assert_eq!(parsed["dns"]["enable"], true);
+    assert_eq!(parsed["dns"]["enhanced-mode"], "redir-host");
+    assert_eq!(parsed["dns"]["respect-rules"], true);
+    assert_eq!(parsed["sniffer"]["enable"], true);
+    let cfg = crate::config::Config::parse_yaml(yaml_out.as_bytes()).expect("valid Core config");
+    assert!(cfg.dns.enable);
+    assert!(!cfg.dns.fake_ip.enabled);
+    assert!(cfg.sniffer.enable);
+    assert_eq!(cfg.rules.len(), 1);
+
+    // Single routable node skips AUTO and builds only PROXY.
+    let single = "proxies:\n  - {name: Solo, type: socks5, server: 192.0.2.1, port: 1080}\n";
+    let res_single = invoke(json!({"method": "composeConfig", "payload": {
+        "sourceYaml": single, "profileName": "Solo"
+    }}));
+    assert_eq!(res_single["success"], true, "{res_single}");
+    let out_single = res_single["data"]["configYaml"].as_str().unwrap();
+    let parsed_single: serde_yaml_ng::Value = serde_yaml_ng::from_str(out_single).unwrap();
+    assert_eq!(parsed_single["proxy-groups"].as_sequence().unwrap().len(), 1);
+    assert_eq!(
+        serde_json::to_value(&parsed_single["proxy-groups"][0]["proxies"]).unwrap(),
+        json!(["Solo", "DIRECT"])
+    );
+    assert!(crate::config::Config::parse_yaml(out_single.as_bytes()).is_ok());
+
+    // Empty {} standalone preflight and explicit-rules sources stay byte-identical.
+    let empty_doc = invoke(json!({"method": "composeConfig", "payload": {
+        "sourceYaml": "{}\n", "profileName": ""
+    }}));
+    assert_eq!(empty_doc["data"]["configYaml"], "{}\n");
+}
+
+#[test]
+fn node_only_uri_and_base64_subscriptions_normalize_and_compose_with_smart_overrides() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    // Include a colon-space inside the fragment (`#HK: 01`) to verify URI sniffing beats YAML parsing.
+    let uri_list = "socks5://192.0.2.10:1080#HK%3A%2001\nsocks5://192.0.2.11:1080#JP-01\n";
+    let b64 = format!("  {}\n", STANDARD.encode(uri_list));
+    let smart_override = document(
+        "smart-override",
+        concat!(
+            "name: Smart Override\n",
+            "merge:\n",
+            "  rules:\n",
+            "    - DOMAIN-SUFFIX,work.example,PASS\n",
+            "    - GEOSITE,CN,DIRECT\n",
+            "    - GEOIP,CN,DIRECT,no-resolve\n",
+            "  dns:\n",
+            "    direct-nameserver:\n",
+            "      - 223.5.5.5\n",
+            "      - 119.29.29.29\n",
+        ),
+    );
+
+    for raw in [uri_list, b64.as_str()] {
+        let res = scoped(raw, json!({"subscriptions": [smart_override]}), json!({}));
+        assert_eq!(res["success"], true, "{res}");
+        let out = res["data"]["configYaml"].as_str().unwrap();
+        let parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(out).unwrap();
+        assert_eq!(parsed["proxies"].as_sequence().unwrap().len(), 2);
+        assert_eq!(parsed["proxies"][0]["name"], "HK: 01");
+        assert_eq!(
+            serde_json::to_value(&parsed["rules"]).unwrap(),
+            json!([
+                "DOMAIN-SUFFIX,work.example,PASS",
+                "GEOSITE,CN,DIRECT",
+                "GEOIP,CN,DIRECT,no-resolve",
+                "MATCH,PROXY"
+            ])
+        );
+        assert_eq!(parsed["dns"]["enable"], true);
+        assert_eq!(parsed["dns"]["enhanced-mode"], "redir-host");
+        assert_eq!(parsed["dns"]["respect-rules"], true);
+        assert_eq!(
+            serde_json::to_value(&parsed["dns"]["direct-nameserver"]).unwrap(),
+            json!(["223.5.5.5", "119.29.29.29"])
+        );
+        let cfg = crate::config::Config::parse_yaml(out.as_bytes()).expect("valid Core config");
+        assert!(cfg.dns.enable);
+        assert!(!cfg.dns.fake_ip.enabled);
+    }
+}
+
+#[test]
+fn node_only_defaults_preserve_explicit_dns_sniffer_handle_providers_and_avoid_name_collisions() {
+    // Explicit dns/sniffer in a node-only YAML are preserved, and name collisions with PROXY/AUTO are avoided.
+    let source = concat!(
+        "proxies:\n",
+        "  - {name: PROXY, type: socks5, server: 192.0.2.1, port: 1080}\n",
+        "  - {name: AUTO, type: socks5, server: 192.0.2.2, port: 1080}\n",
+        "dns:\n",
+        "  enable: false\n",
+        "sniffer:\n",
+        "  enable: false\n",
+    );
+    let res = scoped(
+        source,
+        json!({}),
+        json!({"local": [yaml("user-group", "proxy-groups: [{name: Vole-PROXY, type: select, proxies: [PROXY]}]")]}),
+    );
+    assert_eq!(res["success"], true, "{res}");
+    let out = res["data"]["configYaml"].as_str().unwrap();
+    let parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(out).unwrap();
+    assert_eq!(parsed["dns"]["enable"], false);
+    assert_eq!(parsed["sniffer"]["enable"], false);
+    assert_eq!(parsed["proxy-groups"][0]["name"], "Vole-PROXY-2");
+    assert_eq!(parsed["proxy-groups"][1]["name"], "Vole-AUTO");
+    assert_eq!(parsed["rules"][0], "MATCH,Vole-PROXY-2");
+    assert!(crate::config::Config::parse_yaml(out.as_bytes()).is_ok());
+
+    // Provider-only source gets include-all-providers + empty-fallback: DIRECT.
+    let provider_only = concat!(
+        "proxy-providers:\n",
+        "  airport:\n",
+        "    type: http\n",
+        "    url: https://example.invalid/nodes.txt\n",
+        "    interval: 3600\n",
+    );
+    let prov_res = invoke(json!({"method": "composeConfig", "payload": {
+        "sourceYaml": provider_only, "profileName": "Remote"
+    }}));
+    assert_eq!(prov_res["success"], true, "{prov_res}");
+    let prov_out = prov_res["data"]["configYaml"].as_str().unwrap();
+    let prov_parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(prov_out).unwrap();
+    assert_eq!(prov_parsed["proxy-groups"][0]["include-all-providers"], true);
+    assert_eq!(prov_parsed["proxy-groups"][1]["include-all-providers"], true);
+    assert_eq!(prov_parsed["proxy-groups"][1]["empty-fallback"], "DIRECT");
+    assert_eq!(prov_parsed["rules"][0], "MATCH,PROXY");
+    assert!(crate::config::Config::parse_yaml(prov_out.as_bytes()).is_ok());
+}

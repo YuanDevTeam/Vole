@@ -172,6 +172,9 @@ impl ProviderSpec {
 pub struct ProviderTemplate {
     pub(crate) resource_paths: Arc<crate::resource::paths::ProviderPaths>,
     pub(crate) http_policy: Option<Arc<crate::http_processing::Policy>>,
+    pub(crate) config_digest: Option<String>,
+    pub(crate) raw_tun_mtu: Option<u16>,
+    pub(crate) runtime_overrides: Option<super::live_update::RuntimeOverrides>,
     pub(super) base: Value,
     pub(super) identity_directory: Option<std::path::PathBuf>,
     pub proxies: Vec<(String, ProviderSpec)>,
@@ -349,6 +352,9 @@ impl ProviderTemplate {
         Ok(Self {
             resource_paths: Arc::new(crate::resource::paths::ProviderPaths::default()),
             http_policy: None,
+            config_digest: None,
+            raw_tun_mtu: None,
+            runtime_overrides: None,
             base,
             identity_directory: None,
             proxies,
