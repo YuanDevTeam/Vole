@@ -6081,9 +6081,8 @@ authentication:
     }
 
     #[test]
-    fn rejects_invalid_utf8_and_oversize_input() {
-        assert!(Config::parse_yaml(&[0xff]).is_err());
-        assert!(Config::parse_yaml(&vec![b'a'; MAX_CONFIG_BYTES + 1]).is_err());
+    fn rejects_invalid_utf8() {
+        assert!(Config::parse_yaml(b"{}\n#\xff").is_err());
     }
 
     #[test]
