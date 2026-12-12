@@ -1,6 +1,10 @@
 //! Real upstream TLS over duplex IO, entered after downstream TLS decryption.
 //! These tests exercise `serve_h1(Scheme::Https)`, not the full MITM handshake.
 //! All identities are generated in memory; no sockets, DNS or files are used.
+#[cfg(any(feature = "outbound-shadowsocks", feature = "outbound-vmess"))]
+#[path = "https_h1_carrier_memory_tests.rs"]
+mod carrier;
+
 #[cfg(feature = "sing-mux")]
 #[path = "https_h1_sing_mux_reuse_memory_tests.rs"]
 mod sing_mux_reuse;
@@ -32,9 +36,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-#[cfg(feature = "outbound-vmess")]
 use futures_util::FutureExt;
-#[cfg(feature = "outbound-vmess")]
 use std::panic::AssertUnwindSafe;
 use std::{
     io,
@@ -473,6 +475,14 @@ async fn joined<T>(mut task: JoinHandle<T>) -> Result<T, String> {
     }
 }
 async fn finish(running: Running, fixture: &Fixture) -> io::Result<()> {
+    finish_with_shutdown(running, fixture, async {}).await
+}
+
+async fn finish_with_shutdown(
+    running: Running,
+    fixture: &Fixture,
+    shutdown: impl Future<Output = ()>,
+) -> io::Result<()> {
     // Keep the downstream open until serving has actually joined. EOF must not
     // be the only reason an idle or partly consumed TLS owner gets released.
     running.cancellation.cancel();
@@ -481,26 +491,17 @@ async fn finish(running: Running, fixture: &Fixture) -> io::Result<()> {
     if let Err(error) = &result {
         failures.push(error.clone());
     }
-    #[cfg(feature = "outbound-vmess")]
-    {
-        let factory = fixture
+    if AssertUnwindSafe(shutdown).catch_unwind().await.is_err() {
+        failures.push("carrier shutdown panicked".into());
+    }
+    let peers = std::mem::take(
+        &mut *fixture
             .origin
             .0
-            .vmess_http_cover
+            .peers
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        if let Some(factory) = factory {
-            if AssertUnwindSafe(factory.shutdown())
-                .catch_unwind()
-                .await
-                .is_err()
-            {
-                failures.push("actual VMess HTTP-cover owner shutdown panicked".into());
-            }
-        }
-    }
-    let peers = std::mem::take(&mut *fixture.origin.0.peers.lock().unwrap());
+            .unwrap_or_else(|error| error.into_inner()),
+    );
     for peer in peers {
         if let Err(error) = joined(peer).await {
             failures.push(error);
