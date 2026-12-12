@@ -29,7 +29,7 @@ use crate::{
     config::{SnifferConfig, TunConfig},
     dispatch::{DatagramTransport, DispatchError, Dispatcher},
     dns::{
-        classify_query,
+        ClassifiedDnsQuery, classify_query,
         runtime::{DnsQueryPermit, RuntimeDns},
     },
     http_processing::diagnostics::{Counter, increment, record_tun_ingress_header},
@@ -1365,10 +1365,13 @@ impl UdpIngress {
                 })
             && snapshot.dns.is_enabled()
         {
-            if let Err(error) = classify_query(datagram.payload) {
-                tracing::debug!(%error, "dropping invalid TUN DNS datagram");
-                return;
-            }
+            let classified = match classify_query(datagram.payload) {
+                Ok(query) => query,
+                Err(error) => {
+                    tracing::debug!(%error, "dropping invalid TUN DNS datagram");
+                    return;
+                }
+            };
             #[cfg(any(target_os = "android", all(unix, test)))]
             let (payload, flight) = {
                 let epoch = snapshot.dns.try_tun_query_epoch();
@@ -1392,10 +1395,13 @@ impl UdpIngress {
                 #[cfg(any(target_os = "android", all(unix, test)))]
                 flight,
             };
-            let request = UdpDatagram::new(datagram.source, datagram.destination, payload);
+            let request = TunDnsQuery {
+                datagram: UdpDatagram::new(datagram.source, datagram.destination, payload),
+                classified,
+                permit,
+            };
             self.dns_tasks.spawn(observation::task(run_tun_dns_query(
                 snapshot,
-                permit,
                 request,
                 self.dns_responses.clone(),
                 effective_tun_mtu(self.context.limits),
@@ -1550,10 +1556,17 @@ impl Deref for QueuedUdpResponse {
     }
 }
 
+// The classification belongs to these exact client bytes. Rewritten upstream
+// packets keep their own IDs, parsing, and response validation.
+struct TunDnsQuery {
+    datagram: UdpDatagram,
+    classified: ClassifiedDnsQuery,
+    permit: TunDnsQueryPermit,
+}
+
 async fn run_tun_dns_query(
     snapshot: crate::resource::control::DnsSnapshot,
-    permit: TunDnsQueryPermit,
-    request: UdpDatagram,
+    request: TunDnsQuery,
     responses: mpsc::Sender<QueuedUdpResponse>,
     tun_mtu: usize,
     resource_stats: RuntimeResourceStats,
@@ -1561,10 +1574,15 @@ async fn run_tun_dns_query(
 ) {
     // Keep the resource generation alive through the response handoff.
     let crate::resource::control::DnsSnapshot { dns, _generation } = snapshot;
+    let TunDnsQuery {
+        datagram,
+        classified,
+        permit,
+    } = request;
     let response = tokio::select! {
         biased;
         () = cancellation.cancelled() => return,
-        response = dns.exchange_admitted(&request.payload, &permit.dns) => match response {
+        response = dns.exchange_admitted(&datagram.payload, &classified, &permit.dns) => match response {
             Ok(response) => response,
             Err(error) => {
                 tracing::debug!(%error, "dropping invalid TUN DNS datagram");
@@ -1572,7 +1590,7 @@ async fn run_tun_dns_query(
             }
         },
     };
-    let Some(response) = complete_tun_dns_response(&request, response, tun_mtu) else {
+    let Some(response) = complete_tun_dns_response(&datagram, response, tun_mtu) else {
         return;
     };
     match responses.try_send(QueuedUdpResponse::dns(response, permit)) {

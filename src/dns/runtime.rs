@@ -2235,9 +2235,11 @@ impl RuntimeDns {
             permit.decision.check()?;
             match classified.kind {
                 DnsQueryKind::Address(_) => {
+                    let parsed = parse_query(query).map_err(RuntimeDnsError::InvalidQuery)?;
                     self.exchange_address_upstream(
                         query,
                         &classified,
+                        &parsed,
                         permit.deadline,
                         FailureMode::BoundedError,
                     )
@@ -2306,13 +2308,13 @@ impl RuntimeDns {
     pub(crate) async fn exchange_admitted(
         &self,
         query: &[u8],
+        classified: &ClassifiedDnsQuery,
         permit: &DnsQueryPermit,
     ) -> Result<Vec<u8>, RuntimeDnsError> {
         if !self.enabled {
             return Err(RuntimeDnsError::Disabled);
         }
-        let classified = classify_query(query).map_err(RuntimeDnsError::InvalidQuery)?;
-        self.exchange_classified_admitted(query, &classified, permit, FailureMode::WireServfail)
+        self.exchange_classified_admitted(query, classified, permit, FailureMode::WireServfail)
             .await
     }
 
@@ -2438,7 +2440,7 @@ impl RuntimeDns {
             return self.synthetic_answer(&parsed_query, &parsed_query.question.name);
         }
 
-        self.exchange_address_upstream(query, classified, deadline, failure_mode)
+        self.exchange_address_upstream(query, classified, &parsed_query, deadline, failure_mode)
             .await
     }
 
@@ -2446,11 +2448,10 @@ impl RuntimeDns {
         &self,
         query: &[u8],
         classified: &ClassifiedDnsQuery,
+        parsed_query: &DnsMessage,
         deadline: TokioInstant,
         failure_mode: FailureMode,
     ) -> Result<Vec<u8>, RuntimeDnsError> {
-        let parsed_query = parse_query(query).map_err(RuntimeDnsError::InvalidQuery)?;
-
         loop {
             let (role, epoch) = {
                 let epoch = self.cache_epoch.read().await;
@@ -2475,7 +2476,7 @@ impl RuntimeDns {
                             Instant::now(),
                             allow_stale,
                         )
-                        .map(|(value, ttl)| synthesize_response(&parsed_query, &value, ttl))
+                        .map(|(value, ttl)| synthesize_response(parsed_query, &value, ttl))
                 };
                 match cached {
                     super::CacheLookup::Fresh(wire) => {
@@ -8746,7 +8747,11 @@ dns:
         assert_eq!(active.dns_peak, 1);
 
         let query = build_query(91, "admitted.example", QueryType::A).unwrap();
-        let response = resolver.exchange_admitted(&query, &permit).await.unwrap();
+        let classified = classify_query(&query).unwrap();
+        let response = resolver
+            .exchange_admitted(&query, &classified, &permit)
+            .await
+            .unwrap();
         assert_eq!(parse_response(&response).unwrap().id, 91);
         drop(permit);
         assert_eq!(resolver.resource_stats.snapshot().dns_current, 0);
