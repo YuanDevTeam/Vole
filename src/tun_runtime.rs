@@ -78,8 +78,6 @@ fn closed_echo_lane() -> mpsc::Receiver<QueuedEchoResponse> {
     receiver
 }
 
-#[cfg(test)]
-use crate::dns::{ClassifiedDnsQuery, synthesize_servfail_response};
 #[cfg(all(test, unix))]
 use crate::quic_sniffer::{QuicSniffOutcome, quic_connection_key, quic_has_unsupported_version};
 #[cfg(test)]
@@ -1394,7 +1392,7 @@ impl UdpIngress {
                 flight,
             };
             let request = UdpDatagram::new(datagram.source, datagram.destination, payload);
-            self.dns_tasks.spawn(observation::task(run_tun_dns_snapshot(
+            self.dns_tasks.spawn(observation::task(run_tun_dns_query(
                 snapshot,
                 permit,
                 request,
@@ -1551,7 +1549,7 @@ impl Deref for QueuedUdpResponse {
     }
 }
 
-async fn run_tun_dns_snapshot(
+async fn run_tun_dns_query(
     snapshot: crate::resource::control::DnsSnapshot,
     permit: TunDnsQueryPermit,
     request: UdpDatagram,
@@ -1560,28 +1558,8 @@ async fn run_tun_dns_snapshot(
     resource_stats: RuntimeResourceStats,
     cancellation: CancellationToken,
 ) {
-    let _generation = snapshot._generation;
-    run_tun_dns_query(
-        snapshot.dns,
-        permit,
-        request,
-        responses,
-        tun_mtu,
-        resource_stats,
-        cancellation,
-    )
-    .await;
-}
-
-async fn run_tun_dns_query(
-    dns: Arc<RuntimeDns>,
-    permit: TunDnsQueryPermit,
-    request: UdpDatagram,
-    responses: mpsc::Sender<QueuedUdpResponse>,
-    tun_mtu: usize,
-    resource_stats: RuntimeResourceStats,
-    cancellation: CancellationToken,
-) {
+    // Keep the resource generation alive through the response handoff.
+    let crate::resource::control::DnsSnapshot { dns, _generation } = snapshot;
     let response = tokio::select! {
         biased;
         () = cancellation.cancelled() => return,
@@ -1593,22 +1571,10 @@ async fn run_tun_dns_query(
             }
         },
     };
-    if let Some(response) = complete_tun_dns_response(&request, response, tun_mtu) {
-        try_queue_tun_dns_response(&responses, response, Some(permit), &resource_stats);
-    }
-}
-
-fn try_queue_tun_dns_response(
-    responses: &mpsc::Sender<QueuedUdpResponse>,
-    response: UdpDatagram,
-    permit: Option<TunDnsQueryPermit>,
-    resource_stats: &RuntimeResourceStats,
-) {
-    let response = match permit {
-        Some(permit) => QueuedUdpResponse::dns(response, permit),
-        None => QueuedUdpResponse::ordinary(response),
+    let Some(response) = complete_tun_dns_response(&request, response, tun_mtu) else {
+        return;
     };
-    match responses.try_send(response) {
+    match responses.try_send(QueuedUdpResponse::dns(response, permit)) {
         Ok(()) => {}
         Err(mpsc::error::TrySendError::Full(_)) => {
             resource_stats.queue_drop(ResourceQueue::Dns, responses.max_capacity());
@@ -1662,15 +1628,6 @@ fn complete_tun_dns_response(
         request.source,
         response,
     ))
-}
-
-#[cfg(test)]
-fn tun_dns_servfail_response(request: &UdpDatagram, query: &ClassifiedDnsQuery) -> UdpDatagram {
-    UdpDatagram::new(
-        request.destination,
-        request.source,
-        synthesize_servfail_response(query),
-    )
 }
 
 enum AssociationEvent<'a> {
