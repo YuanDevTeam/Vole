@@ -1019,7 +1019,7 @@ async fn tls_close_write_sends_notify_without_closing_the_supplied_transport() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tls_close_notify_flush_has_a_five_second_bound() {
     let chain = chain(false);
     let client = client(&trusted(&chain), "fixture.invalid", Default::default());
@@ -1042,7 +1042,7 @@ async fn tls_close_notify_flush_has_a_five_second_bound() {
             .kind(),
         io::ErrorKind::TimedOut
     );
-    assert!(started.elapsed() >= Duration::from_secs(5));
+    assert_eq!(started.elapsed(), Duration::from_secs(5));
     drop(stream);
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());

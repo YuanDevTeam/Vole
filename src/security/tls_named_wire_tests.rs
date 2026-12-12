@@ -8,7 +8,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 struct FirstFlight {
     io: tokio::io::DuplexStream,
-    bytes: Arc<Mutex<Vec<u8>>>,
+    written: usize,
     reading: bool,
 }
 impl AsyncRead for FirstFlight {
@@ -31,9 +31,8 @@ impl AsyncWrite for FirstFlight {
         if !self.reading
             && let Poll::Ready(Ok(count)) = &result
         {
-            let mut bytes = self.bytes.lock().unwrap();
-            assert!(bytes.len() + count <= 65536);
-            bytes.extend_from_slice(&buf[..*count]);
+            self.written += *count;
+            assert!(self.written <= 65536);
         }
         result
     }
@@ -45,15 +44,11 @@ impl AsyncWrite for FirstFlight {
     }
 }
 
-async fn observed_handshake(
-    client: &StandardTlsClient,
-    server: Arc<ServerConfig>,
-) -> (bool, Vec<u8>) {
+async fn observed_handshake(client: &StandardTlsClient, server: Arc<ServerConfig>) -> bool {
     let (io, peer) = tokio::io::duplex(65536);
-    let bytes = Arc::new(Mutex::new(Vec::new()));
     let tap = FirstFlight {
         io,
-        bytes: bytes.clone(),
+        written: 0,
         reading: false,
     };
     let (resumed, ()) = tokio::time::timeout(Duration::from_secs(3), async {
@@ -79,8 +74,7 @@ async fn observed_handshake(
     })
     .await
     .unwrap();
-    let bytes = Arc::try_unwrap(bytes).unwrap().into_inner().unwrap();
-    (resumed, bytes)
+    resumed
 }
 
 #[derive(Debug)]
@@ -133,7 +127,7 @@ async fn selected_profiles_warm_wire_and_expired_tickets_use_real_handshakes() {
             .unwrap();
             let has_resumption = name != "firefox" || version == &TLS12;
             for (phase, expected) in [("cold", false), ("warm", has_resumption)] {
-                let (resumed, _) = observed_handshake(&client, peer.clone()).await;
+                let resumed = observed_handshake(&client, peer.clone()).await;
                 assert_eq!(resumed, expected, "{name}/{version:?}/{phase}");
             }
             clients.push((name, version, client, peer));
@@ -142,7 +136,7 @@ async fn selected_profiles_warm_wire_and_expired_tickets_use_real_handshakes() {
     // Native ticket timestamps use real UNIX time, not Tokio's paused clock.
     tokio::time::sleep(Duration::from_secs(3)).await;
     for (name, version, client, peer) in clients {
-        let (resumed, _) = observed_handshake(&client, peer).await;
+        let resumed = observed_handshake(&client, peer).await;
         // These TLS1.2 cold offers use session IDs with a stateful peer.
         // They have no ticket-lifetime hint to expire.
         let stateful_id = matches!(name, "firefox" | "safari" | "ios")
