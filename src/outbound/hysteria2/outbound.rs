@@ -512,7 +512,7 @@ impl OutboundConnector for Hysteria2Outbound {
         session: StreamSession,
         context: EstablishContext,
     ) -> Option<Box<dyn HttpTcpPlan>> {
-        if session.inbound != InboundKind::Tun || !self.supports_bound_http_tcp() {
+        if session.inbound != InboundKind::Tun {
             return None;
         }
         let (shared, generation) = self.ready_bound_http(session.source)?;
@@ -911,6 +911,16 @@ mod bound_http_memory_tests {
         config.as_ref().clone()
     }
 
+    fn tun_http_target() -> StreamSession {
+        StreamSession {
+            inbound: InboundKind::Tun,
+            source: "198.18.0.2:40000".parse().unwrap(),
+            destination: Destination::Ip("192.0.2.20:443".parse().unwrap()),
+            metadata: Default::default(),
+            sniffed_domain: None,
+        }
+    }
+
     #[cfg(target_vendor = "apple")]
     #[test]
     fn apple_bound_brutal_http_requires_exact_path_and_profile() {
@@ -949,12 +959,14 @@ mod bound_http_memory_tests {
         let direct = UpstreamPath::LazyDirect {
             dialer: dialer.clone(),
         };
-        let outbound = Hysteria2Outbound::new_with_path(&positive, direct.clone()).unwrap();
+        let outbound =
+            Arc::new(Hysteria2Outbound::new_with_path(&positive, direct.clone()).unwrap());
         assert!(outbound.bound_http_path(InboundKind::Tun).is_some());
         assert!(outbound.bound_http_path(InboundKind::Socks5).is_none());
         assert!(
             outbound
-                .ready_bound_http("198.18.0.2:40000".parse().unwrap())
+                .clone()
+                .prepare_bound_http_tcp(tun_http_target(), EstablishContext::default())
                 .is_none()
         );
         let mut domain = positive;
@@ -1014,8 +1026,8 @@ mod bound_http_memory_tests {
                 "expected WinRT bound HTTP reuse for {fields:?}"
             );
             assert!(
-                outbound
-                    .ready_bound_http("198.18.0.2:40000".parse().unwrap())
+                Arc::new(outbound)
+                    .prepare_bound_http_tcp(tun_http_target(), EstablishContext::default())
                     .is_none(),
                 "no warm carrier before first dial"
             );
