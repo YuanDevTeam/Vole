@@ -74,6 +74,29 @@ jobs:
         run: uv run --project scripts --locked vole-scripts build windows --backend uwp
       - name: Check unpackaged UWP COM lifecycle
         run: python scripts/check_windows_com.py --dll dist/windows/arm64/uwp/vole.dll
+      - name: Prepare UWP dependencies for native tests
+        shell: pwsh
+        run: uv run --project scripts --locked vole-scripts deps --backend uwp --github-env "$env:GITHUB_ENV"
+      - name: Test UWP queue ownership and route revocation
+        shell: pwsh
+        run: |
+          $filters = @(
+            'windows::shared_packet_queue::tests::'
+            'windows::route_epoch::tests::'
+            'platform::windows_tun_io::tests::'
+            'windows_bound_origin_shares_h2c_only_on_the_current_route'
+            'windows_bound_origin_requires_a_live_proved_reality_carrier'
+            'winrt_bound_http_admits_direct_static_tuic_profiles_and_revokes_on_route_change'
+            'winrt_bound_http_admits_direct_static_and_gecko_profiles_and_revokes_on_route_change'
+          )
+          cargo test --locked --target aarch64-pc-windows-msvc --no-default-features --features ffi,windows-uwp --lib -- --test-threads=1 @filters |
+            Tee-Object -Variable results
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($filter in $filters) {
+            if (-not ($results -like "test *$filter* ... ok")) {
+              throw "No passing UWP test matched $filter"
+            }
+          }
 
   android:
     name: Android
