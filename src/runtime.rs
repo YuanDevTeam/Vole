@@ -356,17 +356,20 @@ impl PreparedCore {
             .validate()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         crate::dns::hosts::materialize_lan(&mut config.dns.hosts)?;
-        let (rules, geodata_registration) = prepare_routing(&mut config, &geodata_manager)?;
+        // Platform trust and routing are independent. Join the blocking load
+        // even on a routing error so no work outlives this preparation.
+        let trust = config.tls.clone();
+        let security = tokio::task::spawn_blocking(move || SecurityContext::load(&trust));
+        let routing = prepare_routing(&mut config, &geodata_manager);
+        let security = security.await;
+        let (rules, geodata_registration) = routing?;
+        let security = security.map_err(io::Error::other)?;
         let _ = resolver;
         let endpoints = vec![PreparedProxyEndpoints::default(); config.proxies.len()];
         let traffic_stats = config
             .tun
             .enable
             .then(|| Arc::new(TunTrafficStats::default()));
-        let trust = config.tls.clone();
-        let security = tokio::task::spawn_blocking(move || SecurityContext::load(&trust))
-            .await
-            .map_err(io::Error::other)?;
         Ok(Self {
             config,
             security,

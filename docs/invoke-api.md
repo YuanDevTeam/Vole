@@ -332,7 +332,8 @@ Apple 由系统 JavaScriptCore 执行，其他平台由 QuickJS-NG 执行。两�
 
 同一命令内先准备配置，再获取平台资源并启动：
 
-- 读取当时可用的本地 GeoData，不启动或等待下载。
+- 每次启动为本次会话加载 TLS 信任根，同时准备路由并读取规则引用的本地 GeoData。
+  两项工作都结束后才启动引擎。准备阶段不启动或等待 GeoData 下载。
 - 准备阶段只构建并校验代理图；实际建立物理首跳时，通过运行时节点 resolver 解析服务器及独立 VLESS 下载端点。未选中的备用节点不会因 DNS 故障阻塞启动。仅经代理访问的域名交给下一跳；系统解析仅用于 DNS 关闭的配置。
 - 按当前资源构建代理组。`profile.store-selected` 开启时优先恢复仍有效的缓存选择，否则使用有效的 `default-selected` 或首成员；动态空组使用 `empty-fallback`。自动组随后依据健康探测选择成员。
 - 含 TUN 的配置从内部 preparing 阶段起持有运行时本地的 TUN/protect 租约，直到停止或销毁。Android 必须在 `start` 前注册 protect controller。
