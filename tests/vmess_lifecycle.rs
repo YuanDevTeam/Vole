@@ -1,47 +1,15 @@
 #![cfg(all(unix, feature = "outbound-vmess"))]
-use std::{
-    io,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+#[path = "support/outbound_lifecycle.rs"]
+mod lifecycle;
+
+use std::time::Duration;
 use vole::{
     config::{Config, ProxyProtocol},
-    dialer::{Dialer, ResolvedEndpoint, SocketProtector},
     outbound::{EstablishContext, OutboundConnector, UpstreamPath, vmess::VmessOutbound},
-    session::{InboundKind, StreamSession},
 };
-
-struct SuppliedStream {
-    io: std::sync::Mutex<Option<tokio::io::DuplexStream>>,
-}
-#[async_trait::async_trait]
-impl OutboundConnector for SuppliedStream {
-    async fn connect_stream(
-        &self,
-        session: StreamSession,
-        _context: &EstablishContext,
-    ) -> Result<vole::outbound::ConnectedStream, vole::dispatch::DispatchError> {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        Ok(vole::outbound::ConnectedStream {
-            io: Box::new(self.io.lock().unwrap().take().unwrap()),
-            effective_peer: session.destination,
-        })
-    }
-    async fn open_datagram(
-        &self,
-        _: vole::outbound::DatagramRequest,
-        _: &EstablishContext,
-    ) -> Result<Box<dyn vole::dispatch::DatagramTransport>, vole::dispatch::DispatchError> {
-        Err(vole::dispatch::DispatchError::NotAllowed)
-    }
-}
 
 #[tokio::test(start_paused = true)]
 async fn vmess_all_handshakes_keep_the_original_deadline_and_join_cancelled_io() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     // Plain TCP has already submitted its request before business IO;
     // a delayed VMess response is not an unfinished transport handshake.
     for mode in ["tls", "ws", "grpc", "http", "h2", "upgrade", "upgrade-fast"] {
@@ -76,64 +44,10 @@ async fn vmess_all_handshakes_keep_the_original_deadline_and_join_cancelled_io()
         // HTTP's request prefix stays unsubmitted. The other transports still
         // reach their original handshake-response or HTTP/2 SETTINGS wait.
         let capacity = if mode == "http" { 1 } else { 65536 };
-        let (io, mut peer) = tokio::io::duplex(capacity);
-        let supplied = Arc::new(SuppliedStream {
-            io: std::sync::Mutex::new(Some(io)),
-        });
-        let outbound =
-            VmessOutbound::new_with_path(node, UpstreamPath::proxy(supplied.clone())).unwrap();
-        let session = StreamSession {
-            metadata: Default::default(),
-            inbound: InboundKind::InternalMeasure,
-            source: "127.0.0.1:1".parse().unwrap(),
-            destination: "192.0.2.2:80"
-                .parse::<std::net::SocketAddr>()
-                .unwrap()
-                .into(),
-            sniffed_domain: None,
-        };
-        let start = tokio::time::Instant::now();
-        let context = EstablishContext::with_timeout(Duration::from_millis(250));
-        let task = async {
-            if let Ok(mut connected) = outbound.connect_stream(session, &context).await {
-                let _ = connected.io.write_all(b"first").await;
-                let _ = connected.io.flush().await;
-                assert!(connected.io.read(&mut [0; 1]).await.is_err());
-            }
-        };
-        let result = tokio::time::timeout(Duration::from_millis(325), task).await;
-        let elapsed = start.elapsed();
-        let stopped = tokio::time::timeout(Duration::from_secs(1), outbound.shutdown()).await;
-        let mut observed = Vec::new();
-        let joined =
-            tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut observed)).await;
-        assert!(
-            supplied.io.lock().unwrap().is_none(),
-            "{mode}: upstream stream was not handed to the transport"
-        );
-        stopped.unwrap_or_else(|_| panic!("{mode}: Core Stop did not join"));
-        joined
-            .unwrap_or_else(|_| panic!("{mode}: memory peer did not finish"))
-            .unwrap();
-        result.unwrap_or_else(|_| panic!("{mode}: consumer reset the original deadline"));
-        assert!(
-            elapsed >= Duration::from_millis(240),
-            "{mode}: elapsed {elapsed:?}"
-        );
-        assert!(!observed.is_empty(), "{mode}: peer observed no bytes");
-        assert!(
-            observed.len() <= capacity,
-            "{mode}: observed {} > {capacity}",
-            observed.len()
-        );
-    }
-}
-
-struct RejectProtect(AtomicUsize);
-impl SocketProtector for RejectProtect {
-    fn protect(&self, _: i32) -> io::Result<()> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Err(io::ErrorKind::PermissionDenied.into())
+        lifecycle::check_handshake_deadline(mode, capacity, |path| {
+            VmessOutbound::new_with_path(node, path).unwrap()
+        })
+        .await;
     }
 }
 
@@ -143,52 +57,8 @@ async fn vmess_expired_deadline_and_protect_failure_never_fall_back() {
     let ProxyProtocol::Vmess(config) = &parsed.proxies[0].protocol else {
         unreachable!()
     };
-    let protect = Arc::new(RejectProtect(AtomicUsize::new(0)));
-    let endpoint = ResolvedEndpoint {
-        logical_host: "192.0.2.1".into(),
-        port: 443,
-        addresses: vec!["192.0.2.1:443".parse().unwrap()],
-    };
-    let outbound = VmessOutbound::new_with_path(
-        config,
-        UpstreamPath::direct(endpoint, Dialer::default().with_protector(protect.clone())),
-    )
-    .unwrap();
-    let session = StreamSession {
-        metadata: Default::default(),
-        inbound: InboundKind::InternalMeasure,
-        source: "127.0.0.1:1".parse().unwrap(),
-        destination: "192.0.2.2:80"
-            .parse::<std::net::SocketAddr>()
-            .unwrap()
-            .into(),
-        sniffed_domain: None,
-    };
-    assert!(
-        outbound
-            .connect_stream(
-                session.clone(),
-                &EstablishContext::with_timeout(Duration::ZERO)
-            )
-            .await
-            .is_err()
-    );
-    assert_eq!(protect.0.load(Ordering::SeqCst), 0);
-    assert!(
-        outbound
-            .connect_stream(session.clone(), &EstablishContext::default())
-            .await
-            .is_err()
-    );
-    assert_eq!(protect.0.load(Ordering::SeqCst), 1);
-    outbound.shutdown().await;
-    assert!(
-        outbound
-            .connect_stream(session, &EstablishContext::default())
-            .await
-            .is_err()
-    );
-    assert_eq!(protect.0.load(Ordering::SeqCst), 1);
+    lifecycle::check_protect_failure(|path| VmessOutbound::new_with_path(config, path).unwrap())
+        .await;
 }
 
 // This tests the actual outbound call site and complete-request submission,
@@ -205,24 +75,9 @@ rules: ['MATCH,edge']
         unreachable!()
     };
     // A complete authenticated VMess request cannot fit this unread pipe.
-    let (io, mut peer) = tokio::io::duplex(1);
-    let outbound = VmessOutbound::new_with_path(
-        node,
-        UpstreamPath::proxy(Arc::new(SuppliedStream {
-            io: std::sync::Mutex::new(Some(io)),
-        })),
-    )
-    .unwrap();
-    let session = StreamSession {
-        metadata: Default::default(),
-        inbound: InboundKind::InternalMeasure,
-        source: "127.0.0.1:1".parse().unwrap(),
-        destination: "192.0.2.2:80"
-            .parse::<std::net::SocketAddr>()
-            .unwrap()
-            .into(),
-        sniffed_domain: None,
-    };
+    let (supplied, mut peer) = lifecycle::memory_upstream(1);
+    let outbound = VmessOutbound::new_with_path(node, UpstreamPath::proxy(supplied)).unwrap();
+    let session = lifecycle::session();
     let context = EstablishContext::with_timeout(Duration::from_millis(250));
     {
         let connect = outbound.connect_stream(session, &context);
