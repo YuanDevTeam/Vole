@@ -277,6 +277,9 @@ mod tests {
         assert_eq!(limits.event_queue_capacity, 128);
         assert_eq!(limits.max_datagram_size, 65_535);
         assert_eq!(limits.tun_max_datagram_size, 1_500);
+        #[cfg(target_os = "android")]
+        assert_eq!(limits.tcp_buffer_per_direction, 64 * 1024);
+        #[cfg(not(target_os = "android"))]
         assert_eq!(limits.tcp_buffer_per_direction, 32 * 1024);
         assert_eq!(limits.tun_tcp_send_buffer, 128 * 1024);
         assert_eq!(limits.dns_address_cache_entries, 256);
