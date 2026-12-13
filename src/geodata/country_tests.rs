@@ -228,7 +228,11 @@ fn country_mmdb_discovery_uses_first_name_and_preserves_missing_semantics() {
     let session = manager.begin_update(GeoDataKind::GeoIp).unwrap();
     assert_eq!(
         session.temporary_path().file_name().unwrap(),
-        "COUNTRY.MMDB"
+        "geoip.metadb"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("COUNTRY.MMDB")).unwrap(),
+        b"broken"
     );
     drop(session);
     drop(registration);
@@ -242,8 +246,12 @@ fn country_mmdb_discovery_uses_first_name_and_preserves_missing_semantics() {
     assert_eq!(update.temporary_path().file_name().unwrap(), "geoip.metadb");
     let (hash, size) = stage(&update, META);
     assert!(update.commit(None, hash, size).unwrap().geoip_available);
-    assert_eq!(fs::read(dir.path().join("geoip.metadb")).unwrap(), META);
-    assert!(!manager.store_dir().join("geoip.metadb").exists());
+    assert!(!dir.path().join("geoip.metadb").exists());
+    drop(registration);
+    let registration = manager
+        .register(GeoRequirements::for_config(&config()).unwrap())
+        .unwrap();
+    assert!(registration.initial_report().geoip.available);
 }
 
 #[test]
@@ -291,7 +299,8 @@ fn country_mmdb_update_rejects_bad_candidate_and_drains_before_publish() {
             .unwrap()
             .geoip_available
     );
-    assert_eq!(fs::read(&path).unwrap(), META);
+    // Publishing a managed update never replaces the local seed.
+    assert_eq!(fs::read(&path).unwrap(), COUNTRY);
     assert!(matcher.matches_geoip("cn", "1.2.3.4".parse().unwrap()));
 }
 
@@ -300,10 +309,14 @@ fn country_mmdb_mode_changes_do_not_reuse_dat_etag_for_the_same_url() {
     let dir = tempfile::tempdir().unwrap();
     let manager =
         GeoDataManager::open(dir.path().join("geodata"), Duration::from_secs(3600)).unwrap();
-    let registration = manager
-        .register(GeoRequirements::for_config(&config()).unwrap())
-        .unwrap();
     let url = "https://assets.example.test/shared";
+    let mut config = config();
+    let urls = &mut config.geodata_update.as_mut().unwrap().urls;
+    urls.mmdb = url.into();
+    urls.geoip = url.into();
+    let registration = manager
+        .register(GeoRequirements::for_config(&config).unwrap())
+        .unwrap();
     let lease = registration.updater_lease();
     let update = manager
         .begin_update_for_active_registration(
@@ -317,7 +330,6 @@ fn country_mmdb_mode_changes_do_not_reuse_dat_etag_for_the_same_url() {
     let (hash, size) = stage(&update, COUNTRY);
     update.commit(Some("country".into()), hash, size).unwrap();
     drop(registration);
-    let mut config = config();
     config.geodata_update.as_mut().unwrap().geodata_mode = true;
     let registration = manager
         .register(GeoRequirements::for_config(&config).unwrap())
@@ -335,6 +347,17 @@ fn country_mmdb_mode_changes_do_not_reuse_dat_etag_for_the_same_url() {
     assert_eq!(
         update.temporary_path().file_name().unwrap(),
         GEOIP_FILE_NAME
+    );
+    drop(update);
+    drop(registration);
+    config.geodata_update.as_mut().unwrap().geodata_mode = false;
+    let registration = manager
+        .register(GeoRequirements::for_config(&config).unwrap())
+        .unwrap();
+    assert!(registration.initial_report().geoip.available);
+    assert_eq!(
+        manager.status().unwrap().geoip.etag.as_deref(),
+        Some("country")
     );
 }
 

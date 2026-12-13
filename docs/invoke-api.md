@@ -205,7 +205,7 @@ stopped -> preparing -> prepared -> starting -> running
 
 `asn` 使用相同的 `required`、`available`、`updating`、`lastSuccess`、`nextCheck`、
 `lastError`、`etag` 和 `hash` 字段。
-时间使用 Unix 秒，hash 为小写 SHA-256。调用不会创建实例、联网或改变更新调度。
+时间使用 Unix 秒，hash 为小写 SHA-256。活动会话只报告所引用类型及当前下载来源的状态，不合并其他来源的记录。调用不会创建实例、联网或改变更新调度。
 
 ### `createInstance`
 
@@ -338,7 +338,7 @@ Apple 由系统 JavaScriptCore 执行，其他平台由 QuickJS-NG 执行。两�
 - 按当前资源构建代理组。`profile.store-selected` 开启时优先恢复仍有效的缓存选择，否则使用有效的 `default-selected` 或首成员；动态空组使用 `empty-fallback`。自动组随后依据健康探测选择成员。
 - 含 TUN 的配置从内部 preparing 阶段起持有运行时本地的 TUN/protect 租约，直到停止或销毁。Android 必须在 `start` 前注册 protect controller。
 - 所有监听器和关键数据面成功后才进入 running。准备、资源获取或启动失败均清理本次临时资源并回到 stopped；重试需要再次提交完整 `configYaml`。
-- GeoData 更新只在启动后按需后台运行，不属于启动关键路径。
+- GeoData 在启动后按需后台更新。在线应用首次引入 Geo 规则时自动检查并下载缺少的资产，具体见 [GeoData 缓存](geodata.md#缓存与本地预置)。
 
 `tun.file-descriptor > 0` 时，Core 优先借用当前进程已设为 nonblocking 的 TUN fd。
 借用失败直接返回启动错误。

@@ -370,10 +370,37 @@ struct PersistentState {
     geoip: PersistentResourceState,
     #[serde(default)]
     asn: PersistentResourceState,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    cache: std::collections::BTreeMap<String, PersistentResourceState>,
 }
 
 impl PersistentState {
-    fn resource_mut(&mut self, kind: GeoDataKind) -> &mut PersistentResourceState {
+    fn local(&self, kind: GeoDataKind) -> &PersistentResourceState {
+        match kind {
+            GeoDataKind::GeoSite => &self.geosite,
+            GeoDataKind::GeoIp => &self.geoip,
+            GeoDataKind::Asn => &self.asn,
+        }
+    }
+
+    fn selected(&self, assets: &AssetPaths, kind: GeoDataKind) -> &PersistentResourceState {
+        static EMPTY: std::sync::LazyLock<PersistentResourceState> =
+            std::sync::LazyLock::new(Default::default);
+        match assets.cache(kind) {
+            Some(entry) => self.cache.get(&entry.key).unwrap_or(&EMPTY),
+            None if assets.check(kind).is_err() => &EMPTY,
+            None => self.local(kind),
+        }
+    }
+
+    fn resource_mut(
+        &mut self,
+        assets: &AssetPaths,
+        kind: GeoDataKind,
+    ) -> &mut PersistentResourceState {
+        if let Some(entry) = assets.cache(kind) {
+            return self.cache.entry(entry.key.clone()).or_default();
+        }
         match kind {
             GeoDataKind::GeoSite => &mut self.geosite,
             GeoDataKind::GeoIp => &mut self.geoip,
@@ -479,96 +506,8 @@ fn restore_requirement_matcher(
     entry.publish(snapshot, report);
 }
 
-/// Fixed paths for one registration. MMDB discovery never changes the store
-/// used by GeoSite/ASN, state, locks, or provider data-directory derivation.
-#[derive(Debug, Clone)]
-struct AssetPaths {
-    store_dir: PathBuf,
-    geoip: PathBuf,
-    mmdb: bool,
-    discovery_error: Option<String>,
-}
-
-impl AssetPaths {
-    fn dat(store_dir: &Path) -> Self {
-        Self {
-            store_dir: store_dir.into(),
-            geoip: store_dir.join(super::GEOIP_FILE_NAME),
-            mmdb: false,
-            discovery_error: None,
-        }
-    }
-
-    fn for_registration(store_dir: &Path, geodata_mode: bool) -> Self {
-        Self::discover(store_dir, geodata_mode).unwrap_or_else(|error| Self {
-            store_dir: store_dir.into(),
-            geoip: store_dir.parent().unwrap_or(store_dir).join("geoip.metadb"),
-            mmdb: true,
-            discovery_error: Some(bounded_error(error.to_string())),
-        })
-    }
-
-    fn discover(store_dir: &Path, geodata_mode: bool) -> Result<Self, GeoDataManagerError> {
-        if geodata_mode {
-            return Ok(Self::dat(store_dir));
-        }
-        let root = store_dir.parent().unwrap_or(store_dir);
-        let mut selected = None;
-        for entry in fs::read_dir(root).map_err(|source| io_at(root, source))? {
-            let entry = entry.map_err(|source| io_at(root, source))?;
-            let name = entry.file_name();
-            let Some(text) = name.to_str() else { continue };
-            if !["Country.mmdb", "geoip.db", "geoip.metadb"]
-                .iter()
-                .any(|expected| text.eq_ignore_ascii_case(expected))
-                || entry
-                    .file_type()
-                    .map_err(|source| io_at(&entry.path(), source))?
-                    .is_dir()
-            {
-                continue;
-            }
-            if selected.as_ref().is_none_or(|old| &name < old) {
-                selected = Some(name);
-            }
-        }
-        Ok(Self {
-            store_dir: store_dir.into(),
-            geoip: root.join(selected.unwrap_or_else(|| "geoip.metadb".into())),
-            mmdb: true,
-            discovery_error: None,
-        })
-    }
-
-    fn path(&self, kind: GeoDataKind) -> PathBuf {
-        if kind == GeoDataKind::GeoIp {
-            self.geoip.clone()
-        } else {
-            self.store_dir.join(kind.file_name())
-        }
-    }
-
-    fn identity(&self, kind: GeoDataKind) -> String {
-        if kind == GeoDataKind::GeoIp {
-            format!(
-                "{}:{}",
-                if self.mmdb { "mmdb" } else { "dat" },
-                self.geoip.file_name().unwrap().to_string_lossy()
-            )
-        } else {
-            kind.file_name().into()
-        }
-    }
-
-    fn staged(&self, directory: &Path) -> Self {
-        Self {
-            store_dir: directory.into(),
-            geoip: directory.join(self.geoip.file_name().unwrap()),
-            mmdb: self.mmdb,
-            discovery_error: self.discovery_error.clone(),
-        }
-    }
-}
+mod cache;
+use cache::AssetPaths;
 
 enum VerifiedCandidate {
     Asn(super::asn::AsnCandidate),
@@ -665,7 +604,7 @@ impl GeoDataManager {
         }
         self.update_interval
             .store(interval.as_secs(), Ordering::Relaxed);
-        let assets = AssetPaths::for_registration(&self.store_dir, requirements.geodata_mode);
+        let assets = self.select_assets(&requirements);
         let (snapshot, report) = load_snapshot(&assets, &requirements);
         let matcher = Arc::new(DynamicGeoData::new(snapshot));
         let lease = Arc::new(());
@@ -684,6 +623,20 @@ impl GeoDataManager {
             initial_report: report,
             manager: Arc::downgrade(self),
         })
+    }
+
+    fn select_assets(&self, requirements: &GeoRequirements) -> AssetPaths {
+        let assets =
+            AssetPaths::for_registration(&self.store_dir, requirements, &lock(&self.state));
+        if requirements.sources.is_some()
+            && let Ok(_lock) = self.acquire_update_lock()
+            && let Ok(mut state) = read_state(&self.store_dir)
+            && cache::prune(&self.store_dir, &mut state, SystemTime::now())
+            && let Err(error) = persist_state(&self.store_dir, &state)
+        {
+            tracing::warn!(%error, "could not persist GeoData cache cleanup");
+        }
+        assets
     }
 
     /// Unloads the active matchers before loading current resource files.
@@ -709,10 +662,9 @@ impl GeoDataManager {
             // even when cancellation prevents unloading the current matcher.
             entry.reload_pending = true;
             check_cancellation(cancellation)?;
-            if entry.assets.discovery_error.is_some() {
-                entry.assets =
-                    AssetPaths::for_registration(&self.store_dir, entry.requirements.geodata_mode);
-            }
+            entry
+                .assets
+                .retry_failed(&self.store_dir, &entry.requirements, &lock(&self.state));
             entry.unload();
             entry.drain(cancellation)?;
             let (snapshot, report) = load_snapshot(&entry.assets, &entry.requirements);
@@ -742,11 +694,7 @@ impl GeoDataManager {
         // reload the original requirements from their unchanged asset paths.
         let old = Arc::downgrade(&entry.matcher.snapshot());
         let old_report = entry.report.clone();
-        let next_assets = if entry.requirements.geodata_mode != requirements.geodata_mode {
-            AssetPaths::for_registration(&self.store_dir, requirements.geodata_mode)
-        } else {
-            entry.assets.clone()
-        };
+        let next_assets = self.select_assets(&requirements);
         entry.unload();
         if let Err(error) = entry.drain(cancellation) {
             restore_requirement_matcher(entry, &old, old_report);
@@ -770,7 +718,11 @@ impl GeoDataManager {
     ) -> Result<PersistentState, GeoDataManagerError> {
         check_cancellation(cancellation)?;
         let mut disk = read_state(&self.store_dir)?;
-        if disk.geosite.updating || disk.geoip.updating || disk.asn.updating {
+        if disk.geosite.updating
+            || disk.geoip.updating
+            || disk.asn.updating
+            || disk.cache.values().any(|s| s.updating)
+        {
             self.recover_interrupted_state()?;
             disk = read_state(&self.store_dir)?;
         }
@@ -783,16 +735,21 @@ impl GeoDataManager {
         disk: &PersistentState,
         cancellation: &CancellationToken,
     ) -> Result<(), GeoDataManagerError> {
-        let generation_changed = {
-            let mut cached = lock(&self.state);
-            let changed = asset_generation_changed(&cached, disk);
-            *cached = disk.clone();
-            changed
-        };
-        let reload_pending = lock(&self.registration)
-            .as_ref()
-            .is_some_and(|entry| entry.reload_pending);
-        if generation_changed || reload_pending {
+        let previous = std::mem::replace(&mut *lock(&self.state), disk.clone());
+        let reload = lock(&self.registration).as_mut().is_some_and(|entry| {
+            entry.reload_pending
+                || entry
+                    .assets
+                    .retry_failed(&self.store_dir, &entry.requirements, disk)
+                || GeoDataKind::ALL.into_iter().any(|kind| {
+                    entry.requirements.requires(kind)
+                        && asset_generation_changed(
+                            previous.selected(&entry.assets, kind),
+                            disk.selected(&entry.assets, kind),
+                        )
+                })
+        });
+        if reload {
             self.reload_with_cancellation(cancellation)?;
         }
         Ok(())
@@ -815,7 +772,7 @@ impl GeoDataManager {
         Ok(registration
             .as_ref()
             .filter(|entry| lease.matches(entry))
-            .map(|entry| scoped_status(&disk, &entry.report)))
+            .map(|entry| scoped_status(&disk, entry)))
     }
 
     /// Returns required resources whose durable next-check time has elapsed.
@@ -894,10 +851,17 @@ impl GeoDataManager {
     ) -> Result<GeoUpdateSession, GeoDataManagerError> {
         let lock_file = self.acquire_update_lock()?;
         let state = read_state(&self.store_dir)?;
-        let assets = lock(&self.registration).as_ref().map_or_else(
-            || AssetPaths::dat(&self.store_dir),
-            |entry| entry.assets.clone(),
-        );
+        let assets = match lock(&self.registration).as_ref() {
+            Some(entry)
+                if entry.requirements.sources.is_some() && !entry.requirements.requires(kind) =>
+            {
+                return Err(GeoDataManagerError::Validation(format!(
+                    "GeoData active registration does not require {kind}"
+                )));
+            }
+            Some(entry) => entry.assets.clone(),
+            None => AssetPaths::dat(&self.store_dir),
+        };
         self.start_update_session(
             kind,
             UpdateSource::default(),
@@ -979,13 +943,21 @@ impl GeoDataManager {
             registration
                 .as_ref()
                 .filter(|entry| lease.matches(entry))
-                .map(|entry| (scoped_status(&state, &entry.report), entry.assets.clone()))
+                .map(|entry| (scoped_status(&state, entry), entry.assets.clone()))
         };
         let Some((status, assets)) = selected else {
             return Ok(None);
         };
         if !status.resource(kind).required {
             return Ok(None);
+        }
+        if assets
+            .cache(kind)
+            .is_some_and(|entry| !entry.matches(source_url))
+        {
+            return Err(GeoDataManagerError::Validation(
+                "GeoData source changed during update".into(),
+            ));
         }
         if !force
             && !resource_due(
@@ -1006,7 +978,7 @@ impl GeoDataManager {
             && resource
                 .hash
                 .as_deref()
-                .is_some_and(|expected| asset_matches_hash(&assets.path(kind), expected)))
+                .is_some_and(|expected| asset_matches_hash(assets.path(kind), expected)))
         .then(|| resource.etag.clone())
         .flatten();
         self.start_update_session(
@@ -1040,30 +1012,22 @@ impl GeoDataManager {
         validation_lease: Option<GeoDataRegistrationLease>,
         lock_file: File,
         mut state: PersistentState,
-        mut assets: AssetPaths,
+        assets: AssetPaths,
     ) -> Result<GeoUpdateSession, GeoDataManagerError> {
-        if kind == GeoDataKind::GeoIp && assets.discovery_error.is_some() {
-            assets = AssetPaths::discover(&self.store_dir, !assets.mmdb)?;
-            if let Some(entry) = lock(&self.registration).as_mut()
-                && entry.assets.discovery_error.is_some()
-                && entry.assets.mmdb == assets.mmdb
-                && validation_lease
-                    .as_ref()
-                    .is_none_or(|lease| lease.matches(entry))
-            {
-                entry.assets = assets.clone();
-            }
-        }
+        assets.check(kind)?;
         let staging_dir = assets.path(kind).parent().unwrap().join(format!(
             ".update-{}-{}",
             std::process::id(),
             next_nonzero_id(&NEXT_TEMP_ID)
         ));
         create_private_directory_new(&staging_dir)?;
-        let staging_path = assets.staged(&staging_dir).path(kind);
+        let staging_path = staging_dir.join(assets.path(kind).file_name().unwrap());
 
-        state.resource_mut(kind).updating = true;
-        persist_state(&self.store_dir, &state)?;
+        state.resource_mut(&assets, kind).updating = true;
+        if let Err(error) = persist_state(&self.store_dir, &state) {
+            let _ = fs::remove_dir(&staging_dir);
+            return Err(error);
+        }
         *lock(&self.state) = state;
 
         Ok(GeoUpdateSession {
@@ -1094,8 +1058,10 @@ impl GeoDataManager {
         }
         let mut state = read_state(&self.store_dir)?;
         let mut changed = false;
-        for kind in GeoDataKind::ALL {
-            let resource = state.resource_mut(kind);
+        for resource in [&mut state.geosite, &mut state.geoip, &mut state.asn]
+            .into_iter()
+            .chain(state.cache.values_mut())
+        {
             if resource.updating {
                 resource.updating = false;
                 resource.last_error = Some("previous GeoData update was interrupted".to_owned());
@@ -1123,8 +1089,10 @@ impl GeoDataManager {
             ))
         } else if kind == GeoDataKind::GeoIp && assets.mmdb {
             Some(VerifiedCandidate::Country(
-                super::country::CountryCandidate::load(&assets.staged(candidate_dir).geoip)
-                    .map_err(|error| GeoDataManagerError::Validation(error.to_string()))?,
+                super::country::CountryCandidate::load(
+                    &candidate_dir.join(assets.path(kind).file_name().unwrap()),
+                )
+                .map_err(|error| GeoDataManagerError::Validation(error.to_string()))?,
             ))
         } else {
             None
@@ -1134,84 +1102,46 @@ impl GeoDataManager {
                 .map_err(|error| GeoDataManagerError::Validation(error.to_string()))?;
         }
 
-        for other in GeoDataKind::ALL.into_iter().filter(|other| *other != kind) {
-            let other_source = assets.path(other);
-            let other_candidate = assets.staged(candidate_dir).path(other);
-            if other_source.is_file() && fs::hard_link(&other_source, &other_candidate).is_err() {
-                fs::copy(&other_source, &other_candidate)
-                    .map_err(|source| io_at(&other_candidate, source))?;
-            }
-        }
-
         Ok(verified)
     }
 
     fn finish_success(
         &self,
         kind: GeoDataKind,
-        source_url: Option<String>,
+        assets: &AssetPaths,
+        source_url: Option<&str>,
         etag: Option<String>,
-        hash: String,
-        asset_identity: String,
+        hash: Option<String>,
     ) -> Result<(), GeoDataManagerError> {
         let now = unix_seconds(SystemTime::now());
         let interval = self.update_interval.load(Ordering::Relaxed);
         let mut state = read_state(&self.store_dir)?;
-        let resource = state.resource_mut(kind);
-        resource.available = true;
+        let resource = state.resource_mut(assets, kind);
         resource.updating = false;
         resource.last_success = Some(now);
         resource.next_check = Some(now.saturating_add(interval));
         resource.last_error = None;
-        resource.etag = etag;
-        resource.hash = Some(hash);
-        resource.source_identity = source_url
-            .as_deref()
-            .map(crate::resource::http::source_identity);
-        resource.source_url = source_url
-            .as_deref()
-            .and_then(crate::resource::http::source_origin);
-        resource.asset_identity = Some(asset_identity);
-        persist_state(&self.store_dir, &state)?;
-        *lock(&self.state) = state;
-        Ok(())
-    }
-
-    fn finish_not_modified(
-        &self,
-        kind: GeoDataKind,
-        source_url: Option<String>,
-        etag: Option<String>,
-        asset_identity: String,
-    ) -> Result<(), GeoDataManagerError> {
-        let now = unix_seconds(SystemTime::now());
-        let mut state = read_state(&self.store_dir)?;
-        let resource = state.resource_mut(kind);
-        resource.updating = false;
-        resource.last_success = Some(now);
-        resource.next_check =
-            Some(now.saturating_add(self.update_interval.load(Ordering::Relaxed)));
-        resource.last_error = None;
-        if etag.is_some() {
+        // A 304 retains the previous hash and any omitted ETag.
+        if let Some(hash) = hash {
+            resource.available = true;
+            resource.hash = Some(hash);
+            resource.etag = etag;
+        } else if etag.is_some() {
             resource.etag = etag;
         }
-        resource.source_identity = source_url
-            .as_deref()
-            .map(crate::resource::http::source_identity);
-        resource.source_url = source_url
-            .as_deref()
-            .and_then(crate::resource::http::source_origin);
-        resource.asset_identity = Some(asset_identity);
+        resource.source_identity = source_url.map(crate::resource::http::source_identity);
+        resource.source_url = source_url.and_then(crate::resource::http::source_origin);
+        resource.asset_identity = Some(assets.identity(kind));
         persist_state(&self.store_dir, &state)?;
         *lock(&self.state) = state;
         Ok(())
     }
 
-    fn finish_failure(&self, kind: GeoDataKind, error: &str) {
+    fn finish_failure(&self, kind: GeoDataKind, assets: &AssetPaths, error: &str) {
         let Ok(mut state) = read_state(&self.store_dir) else {
             return;
         };
-        let resource = state.resource_mut(kind);
+        let resource = state.resource_mut(assets, kind);
         resource.updating = false;
         resource.last_error = Some(bounded_error(error.to_owned()));
         let _ = persist_state(&self.store_dir, &state);
@@ -1407,11 +1337,12 @@ impl GeoUpdateSession {
             None
         };
         check_cancellation(cancellation)?;
-        self.manager.finish_not_modified(
+        self.manager.finish_success(
             self.kind,
-            self.source_url.clone(),
+            &self.assets,
+            self.source_url.as_deref(),
             etag,
-            self.assets.identity(self.kind),
+            None,
         )?;
         check_cancellation(cancellation)?;
         if let Some(entry) = registration.as_mut()
@@ -1424,7 +1355,8 @@ impl GeoUpdateSession {
 
     pub fn fail(mut self, message: impl Into<String>) -> Result<(), GeoDataManagerError> {
         let message = bounded_error(message.into());
-        self.manager.finish_failure(self.kind, &message);
+        self.manager
+            .finish_failure(self.kind, &self.assets, &message);
         self.completed = true;
         let cleanup = fs::remove_dir_all(&self.staging_dir);
         let _ = self.lock_file.unlock();
@@ -1478,8 +1410,10 @@ impl GeoUpdateSession {
         {
             entry.unload();
             entry.drain(cancellation)?;
-            let (snapshot, report) =
-                load_snapshot(&self.assets.staged(&self.staging_dir), &entry.requirements);
+            let (snapshot, report) = load_snapshot(
+                &entry.assets.staged(self.kind, &self.staging_dir),
+                &entry.requirements,
+            );
             check_cancellation(cancellation)?;
             let target = report.resource(self.kind);
             if !target.available {
@@ -1498,16 +1432,15 @@ impl GeoUpdateSession {
         };
         check_cancellation(cancellation)?;
         let destination = self.assets.path(self.kind);
-        fs::rename(&self.staging_path, &destination)
-            .map_err(|source| io_at(&destination, source))?;
+        fs::rename(&self.staging_path, destination).map_err(|source| io_at(destination, source))?;
         sync_directory(destination.parent().unwrap())?;
 
         self.manager.finish_success(
             self.kind,
-            self.source_url.clone(),
+            &self.assets,
+            self.source_url.as_deref(),
             etag,
-            hex_digest(&sha256),
-            self.assets.identity(self.kind),
+            Some(hex_digest(&sha256)),
         )?;
         check_cancellation(cancellation)?;
         if let Some(entry) = registration.as_mut()
@@ -1533,8 +1466,8 @@ impl GeoUpdateSession {
         let previous_path = self.staging_dir.join("previous.mmdb");
         let previous = read_state(&self.manager.store_dir)?;
         let had_file = destination.is_file();
-        if had_file && fs::hard_link(&destination, &previous_path).is_err() {
-            fs::copy(&destination, &previous_path)
+        if had_file && fs::hard_link(destination, &previous_path).is_err() {
+            fs::copy(destination, &previous_path)
                 .map_err(|source| io_at(&previous_path, source))?;
         }
         let mut retired = false;
@@ -1547,7 +1480,7 @@ impl GeoUpdateSession {
                 entry.unload_verified_database(cancellation)?;
                 retired = true;
                 let (snapshot, report) = load_snapshot_with_candidate(
-                    &self.assets.staged(&self.staging_dir),
+                    &entry.assets.staged(self.kind, &self.staging_dir),
                     &entry.requirements,
                     Some(candidate),
                 );
@@ -1565,16 +1498,16 @@ impl GeoUpdateSession {
                 None
             };
             check_cancellation(cancellation)?;
-            fs::rename(&self.staging_path, &destination)
-                .map_err(|source| io_at(&destination, source))?;
+            fs::rename(&self.staging_path, destination)
+                .map_err(|source| io_at(destination, source))?;
             file_published = true;
             sync_directory(destination.parent().unwrap())?;
             self.manager.finish_success(
                 self.kind,
-                self.source_url.clone(),
+                &self.assets,
+                self.source_url.as_deref(),
                 etag,
-                hex_digest(&sha256),
-                self.assets.identity(self.kind),
+                Some(hex_digest(&sha256)),
             )?;
             check_cancellation(cancellation)?;
             if let Some(entry) = registration.as_mut()
@@ -1591,11 +1524,11 @@ impl GeoUpdateSession {
             let rollback = if file_published {
                 (|| {
                     if had_file {
-                        fs::rename(&previous_path, &destination)
-                            .map_err(|source| io_at(&destination, source))?;
+                        fs::rename(&previous_path, destination)
+                            .map_err(|source| io_at(destination, source))?;
                     } else {
-                        fs::remove_file(&destination)
-                            .map_err(|source| io_at(&destination, source))?;
+                        fs::remove_file(destination)
+                            .map_err(|source| io_at(destination, source))?;
                     }
                     disk_restored = true;
                     sync_directory(destination.parent().unwrap())?;
@@ -1645,7 +1578,8 @@ impl GeoUpdateSession {
         registration: Option<&RegistrationEntry>,
     ) -> Result<(), GeoDataManagerError> {
         if registration.is_some_and(|entry| {
-            entry.assets.mmdb != self.assets.mmdb || entry.assets.geoip != self.assets.geoip
+            entry.assets.mmdb != self.assets.mmdb
+                || entry.assets.path(self.kind) != self.assets.path(self.kind)
         }) {
             return Err(GeoDataManagerError::Validation(
                 "GeoData update asset selection is no longer active".into(),
@@ -1670,7 +1604,8 @@ impl GeoUpdateSession {
     }
 
     fn finish_error<T>(mut self, error: GeoDataManagerError) -> Result<T, GeoDataManagerError> {
-        self.manager.finish_failure(self.kind, &error.to_string());
+        self.manager
+            .finish_failure(self.kind, &self.assets, &error.to_string());
         self.completed = true;
         let _ = fs::remove_dir_all(&self.staging_dir);
         let _ = self.lock_file.unlock();
@@ -1694,7 +1629,7 @@ impl Drop for GeoUpdateSession {
             return;
         }
         self.manager
-            .finish_failure(self.kind, "GeoData update was cancelled");
+            .finish_failure(self.kind, &self.assets, "GeoData update was cancelled");
         let _ = fs::remove_dir_all(&self.staging_dir);
         let _ = self.lock_file.unlock();
     }
@@ -1728,12 +1663,17 @@ fn load_snapshot_with_candidate(
     };
 
     if requirements.requires(GeoDataKind::GeoIp)
-        && let Some(error) = &assets.discovery_error
+        && let Err(error) = assets.check(GeoDataKind::GeoIp)
     {
         ip_report = GeoDataResourceReport::degraded(error);
     } else if requirements.requires(GeoDataKind::GeoIp) && assets.mmdb {
         match country_candidate.map_or_else(
-            || super::country::CountryDb::load(&assets.geoip, &requirements.ips.selectors),
+            || {
+                super::country::CountryDb::load(
+                    assets.read_path(GeoDataKind::GeoIp),
+                    &requirements.ips.selectors,
+                )
+            },
             |candidate| candidate.into_database(&requirements.ips.selectors),
         ) {
             Ok(database) => {
@@ -1751,7 +1691,7 @@ fn load_snapshot_with_candidate(
         }
     } else if requirements.requires(GeoDataKind::GeoIp) {
         match load_ips_for_requirements(
-            &assets.store_dir,
+            assets.read_path(GeoDataKind::GeoIp).parent().unwrap(),
             requirements.code_set(GeoDataKind::GeoIp),
             used,
             peak,
@@ -1766,9 +1706,13 @@ fn load_snapshot_with_candidate(
             Err(error) => ip_report = GeoDataResourceReport::degraded(error),
         }
     }
-    if requirements.requires(GeoDataKind::GeoSite) {
+    if requirements.requires(GeoDataKind::GeoSite)
+        && let Err(error) = assets.check(GeoDataKind::GeoSite)
+    {
+        site_report = GeoDataResourceReport::degraded(error);
+    } else if requirements.requires(GeoDataKind::GeoSite) {
         match load_sites_for_requirements(
-            &assets.store_dir,
+            assets.read_path(GeoDataKind::GeoSite).parent().unwrap(),
             requirements.code_set(GeoDataKind::GeoSite),
             used,
             peak,
@@ -1783,9 +1727,13 @@ fn load_snapshot_with_candidate(
         }
     }
 
-    if requirements.requires(GeoDataKind::Asn) {
+    if requirements.requires(GeoDataKind::Asn)
+        && let Err(error) = assets.check(GeoDataKind::Asn)
+    {
+        asn_report = GeoDataResourceReport::degraded(error);
+    } else if requirements.requires(GeoDataKind::Asn) {
         match asn_candidate.map_or_else(
-            || super::asn::AsnDb::load(&assets.store_dir),
+            || super::asn::AsnDb::load(assets.read_path(GeoDataKind::Asn).parent().unwrap()),
             super::asn::AsnCandidate::into_database,
         ) {
             Ok(database) => {
@@ -1830,17 +1778,19 @@ fn reload_report(registration: Option<&RegistrationEntry>) -> GeoDataReloadRepor
     }
 }
 
-fn scoped_status(disk: &PersistentState, report: &GeoDataLoadReport) -> GeoDataStatus {
-    let site_error = report_error(&report.geosite);
-    let ip_error = report_error(&report.geoip);
+fn scoped_status(disk: &PersistentState, entry: &RegistrationEntry) -> GeoDataStatus {
+    let read = |kind| {
+        let report = entry.report.resource(kind);
+        if !report.required && entry.requirements.sources.is_some() {
+            return PersistentResourceState::default().with_required(false, None);
+        }
+        disk.selected(&entry.assets, kind)
+            .with_required(report.required, report_error(report))
+    };
     GeoDataStatus {
-        geosite: disk
-            .geosite
-            .with_required(report.geosite.required, site_error),
-        geoip: disk.geoip.with_required(report.geoip.required, ip_error),
-        asn: disk
-            .asn
-            .with_required(report.asn.required, report_error(&report.asn)),
+        geosite: read(GeoDataKind::GeoSite),
+        geoip: read(GeoDataKind::GeoIp),
+        asn: read(GeoDataKind::Asn),
     }
 }
 
@@ -1854,7 +1804,7 @@ fn status_for_entry(
             geoip: disk.geoip.with_required(false, None),
             asn: disk.asn.with_required(false, None),
         },
-        |entry| scoped_status(disk, &entry.report),
+        |entry| scoped_status(disk, entry),
     )
 }
 
@@ -1883,7 +1833,7 @@ fn resource_due(
 }
 
 fn asset_matches_hash(path: &Path, expected: &str) -> bool {
-    let Ok(mut file) = File::open(path) else {
+    let Ok((mut file, _)) = super::open_asset_path(path) else {
         return false;
     };
     let mut digest = Sha256::new();
@@ -2068,14 +2018,13 @@ fn unix_seconds(time: SystemTime) -> u64 {
         .as_secs()
 }
 
-fn asset_generation_changed(previous: &PersistentState, current: &PersistentState) -> bool {
-    previous.geosite.hash != current.geosite.hash
-        || previous.geosite.last_success != current.geosite.last_success
-        || previous.geoip.asset_identity != current.geoip.asset_identity
-        || previous.geoip.hash != current.geoip.hash
-        || previous.geoip.last_success != current.geoip.last_success
-        || previous.asn.hash != current.asn.hash
-        || previous.asn.last_success != current.asn.last_success
+fn asset_generation_changed(
+    previous: &PersistentResourceState,
+    current: &PersistentResourceState,
+) -> bool {
+    previous.hash != current.hash
+        || previous.last_success != current.last_success
+        || previous.asset_identity != current.asset_identity
 }
 
 fn hex_digest(value: &[u8; 32]) -> String {
@@ -2393,6 +2342,180 @@ mod tests {
         file.sync_all().unwrap();
         let hash = Sha256::digest(contents).into();
         (hash, contents.len() as u64)
+    }
+
+    fn sourced(rules: &[RuleSpec], url: &str) -> GeoRequirements {
+        let mut req = requirements(rules);
+        req.sources = Some(Arc::new(crate::config::GeoDataUrls {
+            geosite: url.into(),
+            geoip: url.into(),
+            asn: url.into(),
+            ..Default::default()
+        }));
+        req
+    }
+
+    #[test]
+    fn managed_sources_share_only_the_unchanged_siblings_and_ignore_local_seeds() {
+        let root = tempdir().unwrap();
+        let store = root.path();
+        let a = "https://geo.example/main";
+        let b = "https://geo.example/mirror";
+        let site = GeoDataKind::GeoSite;
+        let ip = GeoDataKind::GeoIp;
+        let asn = GeoDataKind::Asn;
+        let rules = [
+            rule(RuleKind::GeoSite("cn".into())),
+            rule(RuleKind::GeoIp("cn".into())),
+            rule(RuleKind::IpAsn("15169".into())),
+        ];
+        fs::write(
+            store.join(site.file_name()),
+            site_file("cn", "seed.example"),
+        )
+        .unwrap();
+        let manager = GeoDataManager::open(store, Duration::from_secs(3600)).unwrap();
+        let original = sourced(&rules, a);
+        let active = manager.register(original.clone()).unwrap();
+        assert!(!active.initial_report().geosite.available);
+        let publish = |owner: &Arc<GeoDataManager>,
+                       reg: &GeoDataRegistration,
+                       kind,
+                       url: &str,
+                       body: &[u8],
+                       tag: &str| {
+            let update = owner
+                .begin_update_for_active_registration(
+                    &reg.updater_lease(),
+                    kind,
+                    url,
+                    SystemTime::now(),
+                )
+                .unwrap()
+                .unwrap();
+            let (hash, size) = stage_candidate(&update, body);
+            update.commit(Some(tag.into()), hash, size).unwrap();
+        };
+        publish(
+            &manager,
+            &active,
+            site,
+            a,
+            &site_file("cn", "a.example"),
+            "site-a",
+        );
+        publish(
+            &manager,
+            &active,
+            ip,
+            a,
+            &ip_file("cn", [10, 0, 0, 0], 8),
+            "ip-a",
+        );
+        publish(
+            &manager,
+            &active,
+            asn,
+            a,
+            super::super::asn_tests::FIXTURE,
+            "asn-a",
+        );
+        assert!(active.matcher().matches_geosite("cn", "a.example"));
+        let original_snapshot = Arc::downgrade(&active.matcher().snapshot());
+
+        let peer = GeoDataManager::open(store, Duration::from_secs(3600)).unwrap();
+        let mut other = original.clone();
+        Arc::make_mut(other.sources.as_mut().unwrap()).geosite = b.into();
+        let second = peer.register(other).unwrap();
+        let status = peer.status().unwrap();
+        assert!(!status.geosite.available);
+        assert_eq!(status.geosite.etag, None);
+        assert_eq!(status.geoip.etag.as_deref(), Some("ip-a"));
+        assert_eq!(status.asn.etag.as_deref(), Some("asn-a"));
+        publish(
+            &peer,
+            &second,
+            site,
+            b,
+            &site_file("cn", "b.example"),
+            "site-b",
+        );
+        let matcher = second.matcher();
+        assert!(matcher.matches_geosite("cn", "b.example"));
+        assert!(matcher.matches_geoip("cn", "10.2.3.4".parse().unwrap()));
+        assert!(matcher.matches_asn("15169", "1.0.0.1".parse().unwrap()));
+        assert_eq!(
+            manager.status().unwrap().geosite.etag.as_deref(),
+            Some("site-a")
+        );
+        assert!(original_snapshot.ptr_eq(&Arc::downgrade(&active.matcher().snapshot())));
+        assert!(!active.matcher().matches_geosite("cn", "b.example"));
+        assert_eq!(
+            fs::read(store.join(site.file_name())).unwrap(),
+            site_file("cn", "seed.example")
+        );
+    }
+
+    #[test]
+    fn live_demand_change_during_download_uses_the_current_sibling_cache() {
+        let dir = tempdir().unwrap();
+        let manager = GeoDataManager::open(dir.path(), Duration::from_secs(3600)).unwrap();
+        let url = "https://geo.example/shared";
+        let rules = [
+            rule(RuleKind::GeoSite("cn".into())),
+            rule(RuleKind::GeoIp("cn".into())),
+        ];
+        let original = manager.register(sourced(&rules[1..], url)).unwrap();
+        let ip = manager.begin_update(GeoDataKind::GeoIp).unwrap();
+        let (hash, size) = stage_candidate(&ip, &ip_file("cn", [10, 0, 0, 0], 8));
+        ip.commit(None, hash, size).unwrap();
+        drop(original);
+        let reg = manager.register(sourced(&rules[..1], url)).unwrap();
+        assert!(manager.begin_update(GeoDataKind::GeoIp).is_err());
+        let site = manager.begin_update(GeoDataKind::GeoSite).unwrap();
+        let (hash, size) = stage_candidate(&site, &site_file("cn", "site.example"));
+        manager
+            .replace_requirements(
+                &reg.updater_lease(),
+                sourced(&rules, url),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        site.commit(None, hash, size).unwrap();
+        assert!(reg.matcher().matches_geosite("cn", "site.example"));
+        assert!(
+            reg.matcher()
+                .matches_geoip("cn", "10.2.3.4".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn temporarily_busy_cache_recovers_without_restarting_or_retiring_healthy_siblings() {
+        let root = tempdir().unwrap();
+        let manager = GeoDataManager::open(root.path(), Duration::from_secs(3600)).unwrap();
+        let url = "https://geo.example/site";
+        let req = sourced(&[rule(RuleKind::GeoSite("cn".into()))], url);
+        let reg = manager.register(req.clone()).unwrap();
+        let update = manager.begin_update(GeoDataKind::GeoSite).unwrap();
+        let marker = update
+            .temporary_path()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("use.lock");
+        let (hash, size) = stage_candidate(&update, &site_file("cn", "cache.example"));
+        update.commit(None, hash, size).unwrap();
+        drop(reg);
+        let exclusive = open_lock_file(&marker).unwrap();
+        exclusive.try_lock().unwrap();
+        let reg = manager.register(req).unwrap();
+        let snapshot = Arc::downgrade(&reg.matcher().snapshot());
+        assert!(!manager.status().unwrap().geosite.available);
+        assert!(snapshot.ptr_eq(&Arc::downgrade(&reg.matcher().snapshot())));
+        drop(exclusive);
+        assert!(manager.status().unwrap().geosite.available);
+        assert!(reg.matcher().matches_geosite("cn", "cache.example"));
     }
 
     #[test]

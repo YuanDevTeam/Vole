@@ -570,6 +570,9 @@ pub struct GeoRequirements {
     ips: CodeSet,
     asn: bool,
     geodata_mode: bool,
+    // Raw file registrations have no download sources. Runtime registrations
+    // select each source before the first snapshot, including live additions.
+    sources: Option<std::sync::Arc<crate::config::GeoDataUrls>>,
 }
 
 impl GeoRequirements {
@@ -632,6 +635,10 @@ impl GeoRequirements {
             sites: requested.sites,
             ips: requested.ips,
             asn: requested.asn,
+            sources: config
+                .geodata_update
+                .as_ref()
+                .map(|update| std::sync::Arc::new(update.urls.clone())),
             geodata_mode: config
                 .geodata_update
                 .as_ref()
@@ -677,6 +684,7 @@ impl GeoRequirements {
             ips: requested.ips,
             asn: requested.asn,
             geodata_mode: false,
+            sources: None,
         })
     }
 

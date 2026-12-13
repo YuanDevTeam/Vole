@@ -263,6 +263,19 @@ pub struct GeoDataUrls {
     pub geosite: String,
     pub asn: String,
 }
+
+impl Default for GeoDataUrls {
+    fn default() -> Self {
+        let urls = RawGeoDataUrls::default();
+        Self {
+            geoip: urls.geoip,
+            mmdb: urls.mmdb,
+            geosite: urls.geosite,
+            asn: urls.asn,
+        }
+    }
+}
+
 impl std::fmt::Debug for GeoDataUrls {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GeoDataUrls")
