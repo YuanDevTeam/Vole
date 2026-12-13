@@ -1459,6 +1459,11 @@ impl IVpnPlugIn_Impl for VpnProvider_Impl {
             let session_result = self.stop_session();
             let transport = session_result.as_ref().copied().unwrap_or_default();
             let channel_result = channel.Stop();
+            let wake = self
+                .lock_state()?
+                .packets
+                .as_ref()
+                .map(|p| Arc::clone(&p.wake));
             let stats = self.reset_state()?;
             log(&format!(
                 "disconnect: encapsulated={} decapsulated={} ingress_queue_dropped={} ingress_closed={} \
@@ -1479,10 +1484,14 @@ impl IVpnPlugIn_Impl for VpnProvider_Impl {
                 stats.decapsulation_empty_calls,
                 stats.decapsulation_elapsed_us,
             ));
+            channel_result?;
+            session_result?;
+            if let Some(wake) = wake {
+                wake.confirm_disconnect();
+            }
             VPN_RUNNING.store(false, Ordering::Release);
             EXIT_AFTER_RUN.store(true, Ordering::Release);
-            channel_result?;
-            session_result.map(|_| ())
+            Ok(())
         });
         if result.is_err() {
             VPN_RUNNING.store(false, Ordering::Release);

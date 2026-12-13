@@ -136,7 +136,7 @@ fn run_initialized() -> io::Result<()> {
     let result = runtime.block_on(run_async(&local_folder, &installed_folder, &mut recover));
     drop(runtime);
     if result.is_ok()
-        && let Some(intent) = recover
+        && let Some((intent, receipt)) = recover
     {
         // Drop the old runtime and both pipe handles before asking Windows
         // to activate a new Provider. No old Core state is passed forward.
@@ -148,7 +148,7 @@ fn run_initialized() -> io::Result<()> {
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()?
-            .block_on(intent.request())?;
+            .block_on(intent.request(receipt))?;
     }
     #[cfg(feature = "http-diagnostics")]
     log::append(
@@ -180,7 +180,10 @@ fn log_startup_failure() {
 async fn run_async(
     local_folder: &Path,
     installed_folder: &Path,
-    recover: &mut Option<super::host::recovery::Intent>,
+    recover: &mut Option<(
+        super::host::recovery::Intent,
+        shared_packet_queue::DisconnectReceipt,
+    )>,
 ) -> io::Result<()> {
     let rendezvous = wait_for_rendezvous(local_folder).await?;
     let token = rendezvous.snapshot_token.clone();
@@ -304,6 +307,7 @@ async fn run_async(
         }
     };
     let (online, ready) = oneshot::channel();
+    let receipt = wake_progress.disconnect_receipt();
     let wake_counters = Arc::new(WakeCounters::default());
     data_tasks.spawn(run_wake_transport(
         back,
@@ -412,7 +416,7 @@ async fn run_async(
                 super::hy2_hop_witness::emit(local_folder);
             }
             if result.is_ok() && stop.network_rebuild && backend_healthy {
-                *recover = intent;
+                *recover = intent.map(|intent| (intent, receipt));
             }
             result
         }

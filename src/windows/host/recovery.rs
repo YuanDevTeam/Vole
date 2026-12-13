@@ -34,6 +34,7 @@ use windows::{
 
 use super::super::{
     log,
+    shared_packet_queue::DisconnectReceipt,
     snapshot::{read_regular_file, session_directory},
 };
 use super::{WindowsProfileConfiguration, display_error, package_environment, select_profile};
@@ -45,6 +46,12 @@ const GUARD: &str = "vole/windows/network-intent.lock";
 const CONNECTING: &str = "vole/windows/network-activation.lock";
 const TIMEOUT: Duration = Duration::from_secs(10);
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+fn orderly_exit(code: u32, confirmed: bool) -> bool {
+    // CoreApplication::Exit can terminate the AppContainer with code 1.
+    // Neither exit code alone proves that Disconnect completed successfully.
+    confirmed && matches!(code, 0 | 1)
+}
 
 fn single_attempt_probe() -> bool {
     cfg!(feature = "interop-test") && option_env!("VOLE_UWP_VERIFY_REBUILD") == Some("1")
@@ -358,7 +365,7 @@ impl Intent {
         Ok(None)
     }
 
-    pub(in crate::windows) async fn request(self) -> io::Result<()> {
+    pub(in crate::windows) async fn request(self, receipt: DisconnectReceipt) -> io::Result<()> {
         let Some(active) = self.active else {
             return Ok(());
         };
@@ -372,7 +379,14 @@ impl Intent {
                     // SAFETY: the live handle supports querying its exit code.
                     unsafe { GetExitCodeProcess(*self.provider, &mut code) }
                         .map_err(io::Error::other)?;
-                    if code != 0 {
+                    let confirmed = receipt.confirmed();
+                    drop(receipt);
+                    log::append(
+                        &self.root,
+                        "session",
+                        &format!("Windows VPN Provider exit code={code} disconnected={confirmed}"),
+                    );
+                    if !orderly_exit(code, confirmed) {
                         return Ok(());
                     }
                     return active.reconnect(&self.root, deadline).await;
@@ -605,6 +619,16 @@ fn eligible_default(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_application_exit_requires_a_completed_disconnect() {
+        assert!(orderly_exit(1, true));
+        assert!(orderly_exit(0, true));
+        assert!(!orderly_exit(1, false));
+        assert!(!orderly_exit(0, false));
+        assert!(!orderly_exit(0xc0000005, true));
+        assert!(!orderly_exit(259, true));
+    }
 
     fn configuration(ipv6: bool) -> WindowsProfileConfiguration {
         let value = serde_json::json!({

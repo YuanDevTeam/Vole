@@ -194,6 +194,8 @@ Provider 订阅 `NetworkStatusChanged`，稳定 2 秒后复验主传输的适配
 
 仅在 `interop-test` 构建时设置 `VOLE_UWP_VERIFY_BINDING=1`，启用专用绑定检查。Provider 只接受 `Vole.BindingProbe.Dev`、IPv4 单目标 `10.253.0.5/32`、MTU 1400、自动选卡和自动路由均开启的隔离配置。使用 `198.18.0.2` 及保留的 DNS 地址 `198.18.0.1`，关闭 DNS、Always On 和固定出口，允许本地网络，无额外排除项。该构建不注册系统 DNS。Session Host 每次换路后用业务 Dialer 核对 TCP 和 UDP 的源 IP 与 `IP_UNICAST_IF`。仅记录本机绑定和批准状态，未向测试目的地发送数据。发布构建没有这个开关。
 
+Provider 仅在 Session Host 停止握手、通道停止和传输清理均成功后，在本次会话独有的共享映射中写入断开确认。Session Host 等待已认证的 Provider 进程结束后读取确认。Windows 的 `CoreApplication::Exit` 可能产生退出码 1，因此只在具备断开确认且退出码为 0 或 1 时继续核对启动意图及 profile。缺失确认、其他退出码或新一次用户操作都会阻止旧会话重新激活。
+
 普通动态包分别验证双卡在线时的优先级切换，以及只断开主卡、备用卡始终在线时的自动恢复。对照业务 socket、对端来源、系统路由和 DNS。只观察到选卡变化只能确认本地选择。双卡同时离线属于单独场景。以下两个附加探针要求 `interop-test` 及显式自动选卡。
 
 - 编译时设置 `VOLE_UWP_VERIFY_REPLACEMENT=1`，启动期间在同一物理地址上用未连接的 UDP socket 调用 [ReplaceAndAssociateTransport](https://learn.microsoft.com/en-us/uwp/api/windows.networking.vpn.vpnchannel.replaceandassociatetransport)。交换新端口后，Session Host 验证地址、端口及随机挑战回包。该探针只验证同地址换端口。空闲唤醒、实际来源、旧资源释放和跨卡替换仍需单独验收。

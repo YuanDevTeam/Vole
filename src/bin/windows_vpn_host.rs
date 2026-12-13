@@ -57,8 +57,15 @@ mod app {
 }
 
 #[cfg(windows)]
-fn main() -> windows::core::Result<()> {
-    app::run()
+fn main() -> std::process::ExitCode {
+    match app::run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            // Keep host errors distinct from CoreApplication::Exit's code 1.
+            eprintln!("Windows VPN host failed: {error}");
+            std::process::ExitCode::from(2)
+        }
+    }
 }
 
 #[cfg(not(windows))]
