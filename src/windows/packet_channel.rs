@@ -518,14 +518,15 @@ async fn run_provider_session(
         return Ok(TransportCounters::default());
     }
 
-    let result = tokio::select! {
-        result = provider_control(&mut control_read, &mut control_write, &mut policy, stop, online) => result,
-        joined = data_tasks.join_next() => Err(match joined {
-            Some(Ok(Ok(()))) | None => io::Error::new(io::ErrorKind::UnexpectedEof, "packet task exited"),
-            Some(Ok(Err(error))) => error,
-            Some(Err(error)) => io::Error::other(error),
-        }),
-    };
+    let result = provider_control(
+        &mut control_read,
+        &mut control_write,
+        &mut policy,
+        stop,
+        online,
+        &mut data_tasks,
+    )
+    .await;
     data_tasks.abort_all();
     while data_tasks.join_next().await.is_some() {}
     log::append(
@@ -569,6 +570,7 @@ async fn provider_control(
     policy: &mut ChannelPolicy,
     mut stop: oneshot::Receiver<PacketCounters>,
     online: oneshot::Receiver<Option<NonZeroU16>>,
+    data_tasks: &mut JoinSet<io::Result<()>>,
 ) -> io::Result<TransportCounters> {
     tokio::pin!(online);
     let mut active = false;
@@ -593,6 +595,13 @@ async fn provider_control(
                         }).await??;
                         break Err((packet_counters, response));
                     }
+                    // The Host closes its data pipe before acknowledging Stop.
+                    // Only monitor data tasks while still accepting proposals.
+                    joined = data_tasks.join_next() => return Err(match joined {
+                        Some(Ok(Ok(()))) | None => io::Error::new(io::ErrorKind::UnexpectedEof, "packet task exited"),
+                        Some(Ok(Err(error))) => error,
+                        Some(Err(error)) => io::Error::other(error),
+                    }),
                     ready = &mut online, if !active => {
                         let _replacement = ready.map_err(|_| io::Error::other("Windows VPN startup cancelled"))?;
                         write_control_async(control_write, &ControlMessage::ProviderOnline {
@@ -1002,6 +1011,8 @@ mod tests {
         let (online, ready) = oneshot::channel();
         let (stop, stopping) = oneshot::channel();
         let mut policy = ChannelPolicy::fixed(binding());
+        let mut data_tasks = JoinSet::new();
+        data_tasks.spawn(std::future::pending());
         let counters = PacketCounters {
             encapsulated: 17,
             ..Default::default()
@@ -1051,10 +1062,117 @@ mod tests {
             .unwrap();
         };
         let (result, ()) = tokio::join!(
-            provider_control(&mut reader, &mut writer, &mut policy, stopping, ready),
+            provider_control(
+                &mut reader,
+                &mut writer,
+                &mut policy,
+                stopping,
+                ready,
+                &mut data_tasks
+            ),
             host_task
         );
         assert_eq!(result.unwrap(), TransportCounters::default());
+    }
+
+    #[tokio::test]
+    async fn stop_waits_for_ack_after_the_host_closes_its_data_pipe() {
+        let (provider, mut host) = tokio::io::duplex(4096);
+        let (mut reader, mut writer) = tokio::io::split(provider);
+        let (mut data, host_data) = tokio::io::duplex(1);
+        let mut data_tasks = JoinSet::new();
+        let task = data_tasks.spawn(async move { data.read_u8().await.map(drop) });
+        let (online, ready) = oneshot::channel();
+        let (stop, stopping) = oneshot::channel();
+        let mut policy = ChannelPolicy::fixed(binding());
+        let expected = TransportCounters {
+            wake_sent: 11,
+            ..Default::default()
+        };
+        let host_task = async {
+            online.send(None).unwrap();
+            assert!(matches!(
+                read_control_async(&mut host).await.unwrap(),
+                ControlMessage::ProviderOnline { .. }
+            ));
+            let counters = PacketCounters {
+                encapsulated: 7,
+                ..Default::default()
+            };
+            stop.send(counters).unwrap();
+            assert!(matches!(
+                read_control_async(&mut host).await.unwrap(),
+                ControlMessage::Stop { packet_counters, .. } if packet_counters == counters
+            ));
+            drop(host_data);
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            write_control_async(
+                &mut host,
+                &ControlMessage::Stopped {
+                    version: PROTOCOL_VERSION,
+                    packet_counters: counters,
+                    transport_counters: expected,
+                },
+            )
+            .await
+            .unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            biased;
+            provider_control(&mut reader, &mut writer, &mut policy, stopping, ready, &mut data_tasks),
+            host_task
+        );
+        assert_eq!(result.unwrap(), expected);
+        assert_eq!(
+            data_tasks
+                .join_next()
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[tokio::test]
+    async fn data_pipe_eof_while_online_without_stop_fails_the_session() {
+        let (provider, mut host) = tokio::io::duplex(4096);
+        let (mut reader, mut writer) = tokio::io::split(provider);
+        let (mut data, host_data) = tokio::io::duplex(1);
+        let mut data_tasks = JoinSet::new();
+        data_tasks.spawn(async move { data.read_u8().await.map(drop) });
+        let (online, ready) = oneshot::channel();
+        let (_stop, stopping) = oneshot::channel();
+        let mut policy = ChannelPolicy::fixed(binding());
+        let host_task = async {
+            online.send(None).unwrap();
+            assert!(matches!(
+                read_control_async(&mut host).await.unwrap(),
+                ControlMessage::ProviderOnline { .. }
+            ));
+            drop(host_data);
+        };
+        let (result, ()) = tokio::join!(
+            timeout(
+                Duration::from_secs(2),
+                provider_control(
+                    &mut reader,
+                    &mut writer,
+                    &mut policy,
+                    stopping,
+                    ready,
+                    &mut data_tasks,
+                )
+            ),
+            host_task
+        );
+        assert_eq!(
+            result.unwrap().unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 
     #[tokio::test]
