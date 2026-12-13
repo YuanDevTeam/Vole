@@ -82,6 +82,7 @@ struct State {
     connections: Vec<Connection>,
 }
 struct Connection {
+    paths: crate::resources::CarrierPaths,
     sender: Sender,
     active: Arc<AtomicUsize>,
     issued: AtomicUsize,
@@ -127,7 +128,7 @@ mod bound_http {
         #[cfg(any(target_vendor = "apple", target_os = "linux"))]
         H3Smux(Weak<super::super::xhttp::BoundH3Path>),
         // The H2 driver owns one immutable TCP socket after the bound dial.
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
         NativeH2Mux((std::net::SocketAddr, u32)),
         #[cfg(windows)]
         Key(crate::dispatch::HttpTcpReuseKey),
@@ -278,7 +279,7 @@ impl Pool {
             return None;
         }
         // The qualified Body/PacketUp factory already separates TCP and UDP.
-        if self.udp_lane.is_some() || (cfg!(target_vendor = "apple") && self.captures_h3_udp()) {
+        if self.udp_lane.is_some() || self.captures_h3_udp() {
             Some(self.options.protocol)
         } else {
             None
@@ -396,12 +397,15 @@ impl Pool {
                         if state.closed {
                             return Err(io::ErrorKind::ConnectionAborted.into());
                         }
-                        let existing = state
-                            .select(&self.options)
-                            .map(|c| c.reserve(lane_state, self.drained.as_ref()));
+                        let existing = if let Some(c) = state.select(&self.options) {
+                            c.paths.admit()?;
+                            Some(c.reserve(lane_state, self.drained.as_ref()))
+                        } else {
+                            None
+                        };
                         let retiring = self.options.brutal.is_some()
                             && existing.is_none()
-                            && !state.connections.is_empty();
+                            && state.connections.iter().any(|c| c.paths.current());
                         (existing, retiring)
                     };
                     if let Some(pair) = existing {
@@ -411,7 +415,11 @@ impl Pool {
                         notified.expect("Brutal retirement notification").await;
                         continue;
                     }
-                    let supplied = connect.take().expect("one physical creation")().await?;
+                    let (supplied, paths) = crate::resources::CarrierPaths::capture(connect
+                        .take()
+                        .expect("one physical creation")(
+                    ))
+                    .await?;
                     let mut raw = supplied.io;
                     let protocol = match self.options.protocol {
                         SingMuxProtocol::Smux => 0,
@@ -455,6 +463,7 @@ impl Pool {
                         credit
                     };
                     let mut connection = self.establish(raw, lane_state, credit).await?;
+                    connection.paths = paths;
                     #[cfg(feature = "outbound-vless")]
                     {
                         connection.h3_udp = supplied.h3_udp;
@@ -495,6 +504,7 @@ impl Pool {
                     if state.closed {
                         return Err(io::ErrorKind::ConnectionAborted.into());
                     }
+                    connection.paths.admit()?;
                     let pair = connection.reserve(lane_state, self.drained.as_ref());
                     state.connections.push(connection);
                     break pair;
@@ -661,6 +671,7 @@ impl Pool {
             }
         }));
         Ok(Connection {
+            paths: Default::default(),
             sender,
             active: Arc::default(),
             issued: AtomicUsize::new(0),
@@ -718,12 +729,16 @@ impl State {
             return None;
         }
         self.connections.iter().find(|connection| {
+            #[cfg(target_os = "linux")]
+            if !connection.paths.bound_to(peer) {
+                return false;
+            }
             !connection.cancel.is_cancelled()
+                && connection.paths.current()
                 && match (&connection.sender, &connection.bound_http) {
                     (Sender::Smux(_), Some(BoundMuxPath::H3Smux(path))) => {
                         path.upgrade().is_some_and(|path| path.is_open_on(peer))
                     }
-                    #[cfg(target_vendor = "apple")]
                     (Sender::H2(_), Some(BoundMuxPath::NativeH2Mux(bound))) => *bound == peer,
                     _ => false,
                 }
@@ -756,11 +771,13 @@ impl State {
         if self.closed {
             return None;
         }
-        self.connections
-            .retain(|connection| !connection.cancel.is_cancelled());
+        self.connections.retain(|connection| {
+            !connection.cancel.is_cancelled()
+                && (connection.paths.current() || connection.active.load(Ordering::Acquire) > 0)
+        });
         self.connections
             .iter()
-            .filter(|c| c.can_admit())
+            .filter(|c| c.paths.current() && c.can_admit())
             .min_by_key(|c| c.active.load(Ordering::Acquire))
             .filter(|c| {
                 let active = c.active.load(Ordering::Acquire);
@@ -888,6 +905,9 @@ impl Drop for Lease {
                 }
                 if c.active.load(Ordering::Acquire) > 0 {
                     return true;
+                }
+                if !c.paths.current() {
+                    return false;
                 }
                 if matches!(c.sender, Sender::Yamux(_))
                     && c.issued.load(Ordering::Acquire) >= yamux_driver::STREAMS

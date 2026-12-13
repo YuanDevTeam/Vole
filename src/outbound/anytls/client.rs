@@ -171,7 +171,9 @@ impl AnyTlsClient {
             })
             .map_err(|_| DispatchError::Other("AnyTLS session sequence exhausted".to_owned()))?
             + 1;
-        let transport = self.dialer.connect(session, context).await?;
+        let (transport, paths) =
+            crate::resources::CarrierPaths::capture(self.dialer.connect(session, context)).await?;
+        paths.admit()?;
         let padding_snapshot = self.padding.load_full();
         let prepared = context
             .run_io(
@@ -180,6 +182,7 @@ impl AnyTlsClient {
                     sequence,
                     Arc::downgrade(self),
                     transport,
+                    paths,
                     self.password_hash,
                     padding_snapshot,
                     self.padding.clone(),
@@ -256,7 +259,12 @@ impl AnyTlsClient {
                 continue;
             };
             if !session.is_closed() {
-                return Some(session);
+                drop(state);
+                if session.paths.admit().is_ok() {
+                    return Some(session);
+                }
+                session.begin_shutdown();
+                return None;
             }
         }
         None
@@ -269,7 +277,11 @@ impl AnyTlsClient {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.closed || session.is_closed() || self.options.disable_reuse {
+            if state.closed
+                || session.is_closed()
+                || !session.paths.current()
+                || self.options.disable_reuse
+            {
                 close = true;
             } else if state.sessions.contains_key(&session.sequence()) {
                 state

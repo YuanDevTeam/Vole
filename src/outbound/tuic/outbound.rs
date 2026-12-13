@@ -51,6 +51,7 @@ pub struct TuicOutbound {
 }
 
 struct Session {
+    paths: crate::resources::CarrierPaths,
     connection: quinn::Connection,
     cancel: CancellationToken,
     datagrams: Arc<super::datagram::Registry>,
@@ -62,7 +63,8 @@ struct Session {
 
 impl Session {
     fn is_open(&self) -> bool {
-        !self.cancel.is_cancelled()
+        self.paths.current()
+            && !self.cancel.is_cancelled()
             && self.connection.close_reason().is_none()
             && !self.datagrams.exhausted()
     }
@@ -256,7 +258,7 @@ impl TuicOutbound {
             result = context.run("TUIC session", async {
                 let mut current = self.current[lane].lock().await;
                 if let Some(session) = current.as_ref().filter(|s| s.is_open())
-                    && let Some(lease) = session.activity.try_acquire(self.config.max_open_streams) { return Ok((session.clone(),lease)); }
+                    && let Some(lease) = session.activity.try_acquire(self.config.max_open_streams) { session.paths.admit()?; return Ok((session.clone(),lease)); }
                 if let Some(previous)=current.take() { previous.activity.retire(); }
                 let cancel = self.cancel.child_token();
                 let guard = cancel.clone().drop_guard();
@@ -297,6 +299,7 @@ impl TuicOutbound {
                     }));
                 }
                 let session = reply.await.map_err(|_|DispatchError::ConnectionRefused)??;
+                session.paths.admit()?;
                 guard.disarm();
                 *current = Some(session.clone());
                 let lease=session.activity.acquire();
@@ -530,56 +533,66 @@ async fn drive(
     let activity = Arc::new(Activity::default());
     let operation = async {
         let handshake = observation::track(ResourceKind::Handshake);
-        let destination = upstream.datagram_server(&server, &context).await?;
-        let peer = context.resolve_ip(&destination).await?;
+        // DIRECT selects its physical leg while resolving the peer. A proxy
+        // chain may not create or admit its carrier until open_datagram.
+        let carrier = async {
+            let destination = upstream.datagram_server(&server, &context).await?;
+            let peer = context.resolve_ip(&destination).await?;
+            if matches!(destination, Destination::Domain { .. }) {
+                upstream.capture_datagram_peer(peer, &context)?;
+            }
+            let direct_tun = direct_literal_tun_datagrams(&datagram, &upstream, &server, peer);
+            let wider_uni_scope = cfg!(target_vendor = "apple") || direct_tun;
+            #[cfg(windows)]
+            let windows_send_batch =
+                windows_udp_send_batch_enabled(&datagram, &upstream, &server, peer);
+            let budget = DatagramBudget::new(
+                crate::limits::TUIC_QUIC_PAYLOAD as u16,
+                crate::limits::TUIC_QUIC_PAYLOAD as u16,
+            );
+            let request = DatagramRequest::new(datagram).with_budget(budget);
+            let request = if cfg!(windows) && direct_tun {
+                request.with_udp_receive_buffer_size(1024 * 1024)
+            } else {
+                match (config.udp_mode, config.udp_over_stream) {
+                    (crate::config::TuicUdpMode::Native, false) => {
+                        request.with_udp_receive_buffer_size(512 * 1024)
+                    }
+                    #[cfg(target_os = "android")]
+                    (crate::config::TuicUdpMode::Quic, false) if wider_uni_scope => {
+                        // Both the reliable and UDP lanes receive bursts on their physical sockets.
+                        request.with_udp_receive_buffer_size(2 * 1024 * 1024)
+                    }
+                    _ => request,
+                }
+            };
+            #[cfg(target_vendor = "apple")]
+            let raw =
+                if config.udp_mode == crate::config::TuicUdpMode::Quic && !config.udp_over_stream {
+                    // Both business lanes keep this one authenticated physical peer.
+                    // Groups and proxy codecs retain the original datagram factory.
+                    upstream
+                        .open_fixed_peer_datagram(request, peer, &context)
+                        .await?
+                } else {
+                    upstream.open_datagram(request, &context).await?
+                };
+            #[cfg(not(target_vendor = "apple"))]
+            let raw = upstream.open_datagram(request, &context).await?;
+            #[cfg(windows)]
+            let (socket, owned) = if windows_send_batch {
+                quic::attach_windows_udp_batch(raw, peer, budget)?
+            } else {
+                quic::attach_quinn(raw, peer, budget).await?
+            };
+            #[cfg(not(windows))]
+            let (socket, owned) = quic::attach_quinn(raw, peer, budget).await?;
+            Ok::<_, DispatchError>((peer, wider_uni_scope, socket, owned))
+        };
+        let ((peer, wider_uni_scope, socket, owned), egress) =
+            crate::resources::CarrierPaths::capture(carrier).await?;
         #[cfg(all(feature = "inbound-http", feature = "tun"))]
         let bound_http = bound_http.filter(|route| route.matches_peer(peer));
-        let direct_tun = direct_literal_tun_datagrams(&datagram, &upstream, &server, peer);
-        let wider_uni_scope = cfg!(target_vendor = "apple") || direct_tun;
-        #[cfg(windows)]
-        let windows_send_batch =
-            windows_udp_send_batch_enabled(&datagram, &upstream, &server, peer);
-        let budget = DatagramBudget::new(
-            crate::limits::TUIC_QUIC_PAYLOAD as u16,
-            crate::limits::TUIC_QUIC_PAYLOAD as u16,
-        );
-        let request = DatagramRequest::new(datagram).with_budget(budget);
-        let request = if cfg!(windows) && direct_tun {
-            request.with_udp_receive_buffer_size(1024 * 1024)
-        } else {
-            match (config.udp_mode, config.udp_over_stream) {
-                (crate::config::TuicUdpMode::Native, false) => {
-                    request.with_udp_receive_buffer_size(512 * 1024)
-                }
-                #[cfg(target_os = "android")]
-                (crate::config::TuicUdpMode::Quic, false) if wider_uni_scope => {
-                    // Both the reliable and UDP lanes receive bursts on their physical sockets.
-                    request.with_udp_receive_buffer_size(2 * 1024 * 1024)
-                }
-                _ => request,
-            }
-        };
-        #[cfg(target_vendor = "apple")]
-        let raw = if config.udp_mode == crate::config::TuicUdpMode::Quic && !config.udp_over_stream
-        {
-            // Both business lanes keep this one authenticated physical peer.
-            // Groups and proxy codecs retain the original datagram factory.
-            upstream
-                .open_fixed_peer_datagram(request, peer, &context)
-                .await?
-        } else {
-            upstream.open_datagram(request, &context).await?
-        };
-        #[cfg(not(target_vendor = "apple"))]
-        let raw = upstream.open_datagram(request, &context).await?;
-        #[cfg(windows)]
-        let (socket, owned) = if windows_send_batch {
-            quic::attach_windows_udp_batch(raw, peer, budget)?
-        } else {
-            quic::attach_quinn(raw, peer, budget).await?
-        };
-        #[cfg(not(windows))]
-        let (socket, owned) = quic::attach_quinn(raw, peer, budget).await?;
         driver = Some(owned);
         let mtu = socket.budget().quic_payload_limit()?;
         let mut limits = quinn::TransportConfig::default();
@@ -674,7 +687,9 @@ async fn drive(
         auth.fill(0);
         log_active_congestion(&connection);
         drop(handshake);
+        egress.admit()?;
         let session = Arc::new(Session {
+            paths: egress.clone(),
             connection: connection.clone(),
             cancel: cancel.clone(),
             datagrams: datagrams.clone(),
@@ -694,6 +709,7 @@ async fn drive(
         tokio::select! {
             _=connection.closed()=>{},
             ()=activity.retired_and_idle()=>{},
+            ()=egress.revoked()=>{},
             _ = async {
                 #[cfg(all(feature = "inbound-http", feature = "tun"))]
                 if let Some(route) = &bound_http {

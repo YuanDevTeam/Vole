@@ -282,6 +282,7 @@ impl Drop for Lease {
     }
 }
 struct Entry {
+    paths: crate::resources::CarrierPaths,
     sender: Sender,
     physical: Arc<Physical>,
     draining: bool,
@@ -563,12 +564,15 @@ impl Pool {
             }
             let mut current = self.connection.lock().unwrap();
             if let Some(entry) = current.as_mut() {
-                let available = entry.sender.can_open_request();
+                let available = entry.paths.current() && entry.sender.can_open_request();
                 if !available {
                     entry.retire();
                 }
                 match available.then(|| entry.physical.reserve()) {
-                    Some(Ok(lease)) => return Ok((entry.sender.clone(), lease)),
+                    Some(Ok(lease)) => {
+                        entry.paths.admit()?;
+                        return Ok((entry.sender.clone(), lease));
+                    }
                     Some(Err(error)) if error.kind() != io::ErrorKind::ConnectionAborted => {
                         return Err(error);
                     }
@@ -606,6 +610,7 @@ impl Pool {
         if self.cancellation.is_cancelled() {
             return Err(closed());
         }
+        entry.paths.admit()?;
         let lease = entry.physical.reserve()?;
         let sender = entry.sender.clone();
         *self.connection.lock().unwrap() = Some(entry);
@@ -652,10 +657,10 @@ async fn drive<F, Fut>(
     let mut ready = Some(ready);
     let raw = tokio::select! {biased;
         () = physical.cancel.cancelled() => Err(closed()),
-        result = timeout_at(deadline, connect()) => result.map_err(|_| io::Error::from(io::ErrorKind::TimedOut)).and_then(|result| result),
+        result = timeout_at(deadline, crate::resources::CarrierPaths::capture(connect())) => result.map_err(|_| io::Error::from(io::ErrorKind::TimedOut)).and_then(|result| result),
     };
     let mut pool_observation = None;
-    if let Ok(raw) = raw {
+    if let Ok((raw, paths)) = raw {
         let mut options = quiche_h3::Options {
             idle: if flavor.deferred() {
                 QUIC_IDLE
@@ -696,6 +701,7 @@ async fn drive<F, Fut>(
                         .take()
                         .unwrap()
                         .send(Ok(Entry {
+                            paths,
                             sender,
                             physical: physical.clone(),
                             draining: false,

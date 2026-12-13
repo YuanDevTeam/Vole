@@ -6,7 +6,7 @@ use crate::{
     dispatch::DispatchError,
     dns::resolution::ResolutionContext,
     outbound::{ConnectedStream, EstablishContext, owned_stream::OwnedStream},
-    resources::observation,
+    resources::{CarrierPaths, observation},
     security::SecurityContext,
     session::{Destination, StreamSession},
     transport::{GrpcPool, h3_connect, masque_codec as codec},
@@ -23,17 +23,19 @@ use tokio::{
     task::JoinHandle,
     time::Instant,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{
+    sync::CancellationToken,
+    task::{TaskTracker, task_tracker::TaskTrackerToken},
+};
 use vole_netstack::{
     ClientConfig, ClientNetStackParts, ClientPrefix, MAX_RECEIVE_PACKET_SIZE, NetStack,
     NetStackConfig, NetStackControl, Packet, PacketSink, PacketStream, TcpConnector,
 };
 
 const CONTROL_ENTRIES: usize = 8192;
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Ready {
     Pending,
-    Open,
+    Open(CarrierPaths),
     Failed,
 }
 
@@ -49,6 +51,7 @@ pub(super) struct Engine {
     pub tx: mpsc::Sender<Packet>,
     pub registry: Arc<Registry>,
     ready: watch::Receiver<Ready>,
+    users: TaskTracker,
     #[cfg(all(feature = "inbound-http", feature = "tun"))]
     bound_http: Option<Arc<BoundIpGeneration>>,
     control: NetStackControl,
@@ -138,6 +141,7 @@ impl Engine {
             tx,
             registry: registry.clone(),
             ready,
+            users: TaskTracker::new(),
             #[cfg(all(feature = "inbound-http", feature = "tun"))]
             bound_http: factory.bound_ip.clone(),
             control: control.clone(),
@@ -176,8 +180,8 @@ impl Engine {
         let mut ready = self.ready.clone();
         context.run("MASQUE IP handshake",async {
             loop {
-                match *ready.borrow_and_update() {
-                    Ready::Open=>return Ok(()),
+                match &*ready.borrow_and_update() {
+                    Ready::Open(_)=>return Ok(()),
                     Ready::Failed=>return Err(DispatchError::ConnectionRefused),
                     Ready::Pending=>{},
                 }
@@ -189,11 +193,43 @@ impl Engine {
         }).await
     }
     pub(super) fn initializing(&self) -> bool {
-        *self.ready.borrow() == Ready::Pending
+        matches!(*self.ready.borrow(), Ready::Pending)
+    }
+
+    pub(super) fn accepting(&self) -> bool {
+        !self.cancel.is_cancelled()
+            && match &*self.ready.borrow() {
+                Ready::Pending => true,
+                Ready::Open(paths) => paths.current(),
+                Ready::Failed => false,
+            }
+    }
+
+    // Acquire the token first so a concurrent retirement either waits for
+    // this user or makes the path check reject it before any packet is sent.
+    pub(super) fn lease(&self) -> Result<TaskTrackerToken, DispatchError> {
+        let user = self.users.token();
+        if let Ready::Open(paths) = &*self.ready.borrow()
+            && !self.cancel.is_cancelled()
+            && !self.users.is_closed()
+        {
+            paths.admit()?;
+            return Ok(user);
+        }
+        Err(DispatchError::ConnectionRefused)
+    }
+
+    pub(super) async fn retire(&self) {
+        self.users.close();
+        tokio::select! {
+            () = self.cancel.cancelled() => {},
+            () = self.users.wait() => {},
+        }
+        self.stop().await;
     }
     #[cfg(all(feature = "inbound-http", feature = "tun"))]
     pub(super) fn ready_bound_http(&self) -> Option<&Arc<BoundIpGeneration>> {
-        if self.cancel.is_cancelled() || *self.ready.borrow() != Ready::Open {
+        if self.initializing() || !self.accepting() {
             return None;
         }
         self.bound_http.as_ref()
@@ -221,6 +257,7 @@ impl Engine {
         target: &Destination,
         context: &EstablishContext,
     ) -> Result<ConnectedStream, DispatchError> {
+        let lease = self.lease()?;
         let remote = self
             .resolve(target, &context.resolution(), context.deadline())
             .await?;
@@ -229,7 +266,9 @@ impl Engine {
             result=context.run_io("MASQUE IP TCP",self.tcp.connect(remote,context.deadline()))=>result?,
         };
         Ok(ConnectedStream {
-            io: Box::new(OwnedStream::new(Box::new(io), self.cancel.child_token())),
+            io: Box::new(
+                OwnedStream::new(Box::new(io), self.cancel.child_token()).with_lease(lease),
+            ),
             effective_peer: Destination::Ip(remote),
         })
     }
@@ -356,7 +395,9 @@ async fn run(
         H2(crate::dispatch::BoxStream),
         H3(h3_connect::IpConnect),
     }
-    let setup_fut = tokio::time::timeout_at(context.deadline(), async {
+    // The IP tunnel outlives individual inner flows. Both H2 and H3 may
+    // satisfy CONNECT from a pool hit in this worker's own capture scope.
+    let connect = async {
         let setup = context.clone();
         if config.network == MasqueNetwork::H2 {
             let request = h2_request(&config.uri)?;
@@ -406,8 +447,9 @@ async fn run(
             }
         }
         Ok::<_, io::Error>(Tunnel::H3(tunnel))
-    });
-    let tunnel = tokio::select! {biased;
+    };
+    let setup_fut = tokio::time::timeout_at(context.deadline(), CarrierPaths::capture(connect));
+    let (tunnel, paths) = tokio::select! {biased;
         () = cancel.cancelled() => return Err(closed()),
         result = setup_fut => result.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??,
     };
@@ -429,12 +471,14 @@ async fn run(
             ) => result?,
         }
     }
-    ready.send_replace(Ready::Open);
+    paths.admit()?;
+    ready.send_replace(Ready::Open(paths.clone()));
     match tunnel {
         #[cfg(windows)]
         Tunnel::H2Split(read, write) => {
             run_full_duplex(
                 cancel,
+                &paths,
                 move || pump_h2_output_pipelined(packets, output, write),
                 pump_capsules(read, &sink, &registry, &client, true),
             )
@@ -445,6 +489,7 @@ async fn run(
             let (read, write) = tokio::io::split(io);
             tokio::select! {biased;
                 () = cancel.cancelled() => return Err(closed()),
+                () = paths.revoked() => return Err(closed()),
                 result = async {
                     tokio::try_join!(
                         pump_h2_output(packets, output, write),
@@ -461,6 +506,7 @@ async fn run(
                 let tx_sink = sink.clone();
                 run_full_duplex(
                     cancel,
+                    &paths,
                     move || async move {
                         pump_output(packets, output, tx_datagrams.as_ref(), &tx_sink).await
                     },
@@ -478,6 +524,7 @@ async fn run(
             {
                 tokio::select! {biased;
                     () = cancel.cancelled() => return Err(closed()),
+                    () = paths.revoked() => return Err(closed()),
                     result = async {
                         tokio::try_join!(
                             pump_output(packets, output, &tunnel.datagrams, &sink),
@@ -495,6 +542,7 @@ async fn run(
 #[cfg(windows)]
 async fn run_full_duplex<Tx, TxFut, RxFut>(
     cancel: &CancellationToken,
+    paths: &CarrierPaths,
     tx: Tx,
     rx: RxFut,
 ) -> io::Result<()>
@@ -514,6 +562,7 @@ where
     let mut tx_done = false;
     let result = tokio::select! {biased;
         () = io_cancel.cancelled() => Err(closed()),
+        () = paths.revoked() => Err(closed()),
         rx = rx => rx,
         tx = &mut tx_task => {
             tx_done = true;
@@ -958,8 +1007,7 @@ pub(super) mod tests {
         assert!(routes[1].start.is_ipv6());
     }
 
-    #[tokio::test]
-    async fn masque_ip_cancelled_stop_keeps_the_join_barrier() {
+    fn memory_engine(state: Ready, job: Option<JoinHandle<()>>) -> Engine {
         let client = ClientConfig {
             prefixes: [
                 Some(ClientPrefix {
@@ -973,12 +1021,8 @@ pub(super) mod tests {
         };
         let parts = NetStack::start_client(NetStackConfig::default(), client).unwrap();
         let (tx, _output) = mpsc::channel(1);
-        let (_, ready) = watch::channel(Ready::Pending);
-        let (release, work) = tokio::sync::oneshot::channel();
-        let job = tokio::spawn(async move {
-            let _ = work.await;
-        });
-        let engine = Engine {
+        let (_, ready) = watch::channel(state);
+        Engine {
             config: test_config(),
             #[cfg(all(feature = "inbound-http", feature = "tun"))]
             bound_http: None,
@@ -992,10 +1036,19 @@ pub(super) mod tests {
             tx,
             registry: Arc::new(Registry::default()),
             ready,
+            users: TaskTracker::new(),
             control: parts.control,
-            job: AsyncMutex::new(Some(job)),
+            job: AsyncMutex::new(job),
             stop: AsyncMutex::new(()),
-        };
+        }
+    }
+    #[tokio::test]
+    async fn masque_ip_cancelled_stop_keeps_the_join_barrier() {
+        let (release, work) = tokio::sync::oneshot::channel();
+        let job = tokio::spawn(async move {
+            let _ = work.await;
+        });
+        let engine = memory_engine(Ready::Pending, Some(job));
         let mut first = Box::pin(engine.stop());
         assert!(futures_util::poll!(first.as_mut()).is_pending());
         assert!(engine.cancel.is_cancelled());
@@ -1004,6 +1057,57 @@ pub(super) mod tests {
         release.send(()).unwrap();
         engine.stop().await;
         assert!(engine.job.try_lock().unwrap().is_none());
+    }
+
+    #[cfg(feature = "tun")]
+    #[tokio::test]
+    async fn masque_ip_route_change_rejects_new_flows_and_drains_tcp_and_udp() {
+        use crate::{
+            dispatch::{DatagramBudget, DatagramTransport},
+            egress::{EgressManager, Route},
+        };
+        let manager = EgressManager::default();
+        let route = |index| Route {
+            interface: format!("lan{index}"),
+            index,
+            address: [192, 0, 2, index as u8].into(),
+            prefix: 0,
+            gateway: None,
+            metric: index.into(),
+        };
+        manager.publish(vec![route(2)]);
+        let (_, paths) = CarrierPaths::capture(async {
+            CarrierPaths::record(&manager.select([198, 51, 100, 1].into())?);
+            Ok::<_, io::Error>(())
+        })
+        .await
+        .unwrap();
+        let engine = Arc::new(memory_engine(Ready::Open(paths), None));
+        let (tcp, mut echo) = tokio::io::duplex(64);
+        let mut stream = OwnedStream::new(Box::new(tcp), engine.cancel.child_token())
+            .with_lease(engine.lease().unwrap());
+        let open = || {
+            super::super::datagram::Datagrams::new(
+                engine.clone(),
+                DatagramBudget::new(1200, 1200),
+                ResolutionContext::default(),
+            )
+        };
+        let (mut udp, outer) = CarrierPaths::capture(async { open() }).await.unwrap();
+        manager.publish(vec![route(1), route(2)]);
+        assert!(!outer.current());
+        assert!(!engine.accepting() && open().is_err());
+        let mut retired = Box::pin(engine.retire());
+        assert!(futures_util::poll!(retired.as_mut()).is_pending());
+        stream.write_all(b"a").await.unwrap();
+        assert_eq!(echo.read_u8().await.unwrap(), b'a');
+        drop(stream);
+        assert!(futures_util::poll!(retired.as_mut()).is_pending());
+        udp.close().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), retired)
+            .await
+            .unwrap();
+        assert!(engine.cancel.is_cancelled());
     }
 
     #[tokio::test]
@@ -1056,7 +1160,7 @@ pub(super) mod tests {
                 let parts = NetStack::start_client(NetStackConfig::default(), client).unwrap();
                 // One packet slot makes cancellation at the actual raw-IP handoff observable.
                 let (tx, mut output) = mpsc::channel(1);
-                let (_, ready) = watch::channel(Ready::Open);
+                let (_, ready) = watch::channel(Ready::Open(CarrierPaths::default()));
                 let engine = Arc::new(Engine {
                     config: test_config(),
                     #[cfg(all(feature = "inbound-http", feature = "tun"))]
@@ -1071,6 +1175,7 @@ pub(super) mod tests {
                     tx,
                     registry: Arc::new(Registry::default()),
                     ready,
+                    users: TaskTracker::new(),
                     control: parts.control,
                     job: AsyncMutex::new(None),
                     stop: AsyncMutex::new(()),

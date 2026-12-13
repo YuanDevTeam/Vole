@@ -13,7 +13,10 @@ use crate::{
     config::{MieruMultiplexing, MieruOutboundConfig, MieruTransport},
     dispatch::BoxStream,
     outbound::{EstablishContext, UpstreamPath, server_destination},
-    resources::observation::{self, ResourceKind},
+    resources::{
+        CarrierPaths,
+        observation::{self, ResourceKind},
+    },
     session::StreamSession,
 };
 use bytes::Bytes;
@@ -73,6 +76,7 @@ pub(super) struct WriterCommand {
     pub _bytes: OwnedSemaphorePermit,
 }
 pub(super) struct Schedule {
+    paths: CarrierPaths,
     pending: usize,
     last_schedule: Instant,
     disabled: Option<Instant>,
@@ -102,6 +106,7 @@ impl Shared {
             sessions: Mutex::new(HashMap::new()),
             control,
             schedule: Mutex::new(Schedule {
+                paths: CarrierPaths::default(),
                 pending: 0,
                 last_schedule: Instant::now(),
                 disabled: None,
@@ -136,11 +141,27 @@ impl Shared {
         self.out_bytes.fetch_add(count as u64, Ordering::Relaxed);
     }
 
+    // Physical setup runs in the owned driver. Publish its actual paths before
+    // waking the caller, which may itself be creating an outer pooled carrier.
+    pub(super) fn ready(
+        &self,
+        paths: &CarrierPaths,
+        ready: oneshot::Sender<io::Result<()>>,
+    ) -> bool {
+        if !paths.current() {
+            let _ = ready.send(Err(io::ErrorKind::NetworkUnreachable.into()));
+            return false;
+        }
+        self.schedule.lock().unwrap().paths = paths.clone();
+        ready.send(Ok(())).is_ok()
+    }
+
     fn reserve(&self, idle_only: bool) -> bool {
         let active = idle_only && self.count() != 0;
         let mut schedule = self.schedule.lock().unwrap();
         if schedule.closed
             || schedule.disabled.is_some()
+            || !schedule.paths.current()
             || self.cancel.is_cancelled()
             || active
             || (idle_only && schedule.pending != 0)
@@ -170,6 +191,19 @@ impl Shared {
     pub(super) fn clean(&self) -> bool {
         let active = self.count();
         let mut schedule = self.schedule.lock().unwrap();
+        // A pending reservation can become a session before the schedule
+        // lock is acquired. Confirm the map is empty before early retirement.
+        if active == 0
+            && schedule.pending == 0
+            && !schedule.paths.current()
+            && self
+                .sessions
+                .try_lock()
+                .is_ok_and(|sessions| sessions.is_empty())
+        {
+            schedule.closed = true;
+            return true;
+        }
         let now = Instant::now();
         if self.udp && now >= self.created + Duration::from_secs(60) && schedule.disabled.is_none()
         {
@@ -532,6 +566,7 @@ impl Client {
                 let schedule = carrier.shared.schedule.lock().unwrap();
                 path.matches(carrier)
                     && carrier.shared.business == pool
+                    && schedule.paths.current()
                     && !schedule.closed
                     && schedule.disabled.is_none()
                     && !active
@@ -668,6 +703,7 @@ impl Client {
                 if self.cancel.is_cancelled() || carrier.shared.cancel.is_cancelled() {
                     return Err(closed());
                 }
+                carrier.shared.schedule.lock().unwrap().paths.admit()?;
                 let mut sessions = carrier.shared.sessions.lock().unwrap();
                 let id = loop {
                     let id = rand::random::<u32>();
@@ -724,6 +760,7 @@ impl Client {
             control,
             sessions: Mutex::new(HashMap::new()),
             schedule: Mutex::new(Schedule {
+                paths: CarrierPaths::default(),
                 pending: 1,
                 last_schedule: Instant::now(),
                 disabled: None,
@@ -813,6 +850,9 @@ impl Client {
         let _admission = self.admission.lock().unwrap();
         if self.cancel.is_cancelled() || carrier.shared.cancel.is_cancelled() {
             return Err(closed());
+        }
+        if !carrier.shared.schedule.lock().unwrap().paths.current() {
+            return Err(io::ErrorKind::NetworkUnreachable.into());
         }
         self.registry
             .lock()
@@ -981,16 +1021,18 @@ async fn drive(
             StreamDecoder::new(key),
         ))
     };
+    let setup = CarrierPaths::capture(setup);
     let setup = tokio::select! {biased;()=shared.cancel.cancelled()=>Err(closed()),result=timeout_at(context.deadline(),setup)=>result.map_err(|_|io::ErrorKind::TimedOut.into()).and_then(|result|result)};
     match setup {
-        Ok((io, mut encoder, mut decoder)) => {
-            if ready.send(Ok(())).is_ok() {
+        Ok(((io, mut encoder, mut decoder), paths)) => {
+            if shared.ready(&paths, ready) {
                 let (mut reader, mut writer) = tokio::io::split(CountedIo {
                     io,
                     shared: shared.clone(),
                 });
                 tokio::select! {biased;
                     ()=shared.cancel.cancelled()=>{},
+                    ()=paths.revoked()=>{},
                     _=read_loop(&mut reader,&mut decoder,&shared)=>{},
                     _=write_loop(&mut writer,&mut encoder,commands,control_frames,&shared,&factory.pattern)=>{},
                     ()=idle_loop(&shared)=>{},
@@ -1757,6 +1799,56 @@ mod tests {
             .await;
         assert!(probe.snapshot().is_idle());
     }
+    #[cfg(feature = "tun")]
+    #[tokio::test]
+    async fn mieru_old_route_drains_until_the_physical_link_disappears() {
+        use crate::egress::{EgressManager, Route};
+        let manager = EgressManager::default();
+        let route = |index| Route {
+            interface: format!("lan{index}"),
+            index,
+            address: [192, 0, 2, index as u8].into(),
+            prefix: 0,
+            gateway: None,
+            metric: index.into(),
+        };
+        manager.publish(vec![route(2)]);
+        let mut peer = Peer::new(false);
+        Arc::get_mut(&mut peer).unwrap().path =
+            Some(manager.select([203, 0, 113, 2].into()).unwrap());
+        let client = Client::new(
+            &config(MieruHandshake::NoWait),
+            UpstreamPath::proxy(peer.clone()),
+            1024,
+        )
+        .unwrap();
+        let context = EstablishContext::with_timeout(Duration::from_secs(5));
+        let (raw, outer) =
+            CarrierPaths::capture(client.open(session(), Business::TcpConnect, None, &context))
+                .await
+                .unwrap();
+        let stop = raw.state.cancel.clone();
+        let mut io: BoxStream = Box::new(Stream::no_wait(raw, &session().destination, 1).unwrap());
+        echo(&mut io, b"before").await;
+        let available = || {
+            client
+                .reserve_reusable(Business::TcpConnect, |_| 0)
+                .unwrap()
+                .is_some()
+        };
+        assert!(available());
+        manager.publish(vec![route(1), route(2)]);
+        assert!(!outer.current());
+        assert!(!available());
+        echo(&mut io, b"draining").await;
+        manager.publish(vec![route(1)]);
+        tokio::time::timeout(Duration::from_secs(1), stop.cancelled())
+            .await
+            .unwrap();
+        client.shutdown().await;
+        peer.stop().await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn mieru_udp_carrier_age_disables_new_reservations_and_drains() {
         let cancellation = CancellationToken::new();
@@ -1767,6 +1859,7 @@ mod tests {
             sessions: Mutex::new(HashMap::from([(1, state.clone())])),
             control,
             schedule: Mutex::new(Schedule {
+                paths: CarrierPaths::default(),
                 pending: 0,
                 last_schedule: Instant::now(),
                 disabled: None,

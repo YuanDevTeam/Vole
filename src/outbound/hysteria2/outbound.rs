@@ -54,6 +54,7 @@ pub struct Hysteria2Outbound {
 }
 
 struct Session {
+    paths: crate::resources::CarrierPaths,
     connection: quinn::Connection,
     cancel: CancellationToken,
     udp_enabled: bool,
@@ -71,7 +72,9 @@ struct Session {
 
 impl Session {
     fn is_open(&self) -> bool {
-        !self.cancel.is_cancelled() && self.connection.close_reason().is_none()
+        self.paths.current()
+            && !self.cancel.is_cancelled()
+            && self.connection.close_reason().is_none()
     }
 }
 
@@ -129,7 +132,11 @@ impl Handshake {
     }
 
     fn finished(&self) -> bool {
-        matches!(*self.ready.borrow(), Ready::Failed(_))
+        match &*self.ready.borrow() {
+            Ready::Failed(_) => true,
+            Ready::Open(session) => !session.paths.current(),
+            Ready::Pending => false,
+        }
     }
 
     async fn wait_ready(&self) -> Result<Arc<Session>, DispatchError> {
@@ -141,6 +148,7 @@ impl Handshake {
                     if !session.is_open() {
                         return Err(DispatchError::ConnectionRefused);
                     }
+                    session.paths.admit()?;
                     return Ok(session);
                 }
                 Ready::Failed(error) => return Err(copy_failure(&error)),
@@ -665,7 +673,7 @@ async fn drive(
             .quic_config_with_context(&context)
             .await
             .map_err(failure)?;
-        let path = super::paths::Paths::open(
+        let path = crate::resources::CarrierPaths::capture(super::paths::Paths::open(
             config.clone(),
             upstream,
             &server,
@@ -681,7 +689,7 @@ async fn drive(
                 any(unix, all(windows, feature = "windows-uwp", feature = "interop-test"))
             ))]
             hop_observer,
-        )
+        ))
         .await;
         #[cfg(all(
             feature = "interop-test-hy2-hop",
@@ -692,7 +700,7 @@ async fn drive(
                 observer.error("initial_path_failed");
             }
         });
-        let (path, socket) = path?;
+        let ((path, socket), egress) = path?;
         let peer = path.peer;
         let mtu = path.mtu;
         paths = Some(path);
@@ -799,7 +807,9 @@ async fn drive(
             result = auth => result?,
         };
         drop(_handshake);
+        egress.admit()?;
         let session = Arc::new(Session {
+            paths: egress.clone(),
             connection: connection.clone(),
             cancel: cancel.clone(),
             udp_enabled,
@@ -834,6 +844,7 @@ async fn drive(
         ready.send_replace(Ready::Open(session));
         tokio::select! {
             _ = connection.closed() => {},
+            () = egress.revoked() => {},
             _ = control.wait_idle() => {},
             _ = super::datagram::receive(&connection, &datagrams) => {},
             _ = super::datagram::transmit(&connection, &datagrams, submissions) => {},

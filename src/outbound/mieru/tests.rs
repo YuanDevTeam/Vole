@@ -62,6 +62,8 @@ pub(super) fn session() -> StreamSession {
     }
 }
 pub(super) struct Peer {
+    #[cfg(feature = "tun")]
+    pub path: Option<crate::egress::Lease>,
     pub calls: AtomicUsize,
     stall: bool,
     cancel: CancellationToken,
@@ -72,6 +74,8 @@ pub(super) struct Peer {
 impl Peer {
     pub fn new(stall: bool) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(feature = "tun")]
+            path: None,
             calls: AtomicUsize::new(0),
             stall,
             cancel: CancellationToken::new(),
@@ -98,6 +102,10 @@ impl OutboundConnector for Peer {
         request: StreamSession,
         _: &EstablishContext,
     ) -> Result<ConnectedStream, DispatchError> {
+        #[cfg(feature = "tun")]
+        if let Some(path) = &self.path {
+            crate::resources::CarrierPaths::record(path);
+        }
         self.calls.fetch_add(1, Ordering::AcqRel);
         self.ports.lock().unwrap().push(request.destination.port());
         let (client, server) = tokio::io::duplex(if self.stall { 8 } else { 128 });

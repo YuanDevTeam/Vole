@@ -701,6 +701,14 @@ pub(super) fn test_bound_http_dialer() -> Dialer {
 /// protocols adjust their upstream response budget.
 #[async_trait]
 pub trait OutboundConnector: Send + Sync {
+    /// A named DIRECT connector can construct its UDP socket later in a
+    /// driver task. Record the selected peer before the task is spawned.
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    #[doc(hidden)]
+    fn capture_datagram_peer(&self, _peer: SocketAddr) -> Result<(), DispatchError> {
+        Ok(())
+    }
+
     #[cfg(feature = "sing-mux")]
     #[doc(hidden)]
     fn carrier_writes(&self) -> CarrierWrites {
@@ -1301,6 +1309,24 @@ impl UpstreamPath {
         }
     }
 
+    #[cfg(any(feature = "outbound-hysteria2", feature = "outbound-tuic"))]
+    pub(crate) fn capture_datagram_peer(
+        &self,
+        peer: SocketAddr,
+        context: &EstablishContext,
+    ) -> Result<(), DispatchError> {
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+        match self.resolve(context)? {
+            ResolvedUpstream::Direct(_, dialer) | ResolvedUpstream::LazyDirect(dialer) => {
+                dialer.capture_datagram_peer(peer)?;
+            }
+            ResolvedUpstream::Proxy(connector) => connector.capture_datagram_peer(peer)?,
+        }
+        #[cfg(not(all(feature = "tun", any(target_os = "linux", windows))))]
+        let _ = (peer, context);
+        Ok(())
+    }
+
     /// Pins a native UDP server using the node resolver when first needed.
     /// Resolving here and opening IO below share the context's group snapshot.
     #[cfg(any(
@@ -1340,11 +1366,19 @@ impl UpstreamPath {
             (
                 ResolvedUpstream::Direct(_, dialer) | ResolvedUpstream::LazyDirect(dialer),
                 Destination::Ip(address),
-            ) => Destination::Ip(
-                dialer
+            ) => {
+                let peer = dialer
                     .connected_address(address)
-                    .map_err(DispatchError::from)?,
-            ),
+                    .map_err(DispatchError::from)?;
+                #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+                dialer.capture_datagram_peer(peer)?;
+                Destination::Ip(peer)
+            }
+            #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+            (ResolvedUpstream::Proxy(connector), Destination::Ip(peer)) => {
+                connector.capture_datagram_peer(peer)?;
+                Destination::Ip(peer)
+            }
             (_, relay) => relay,
         })
     }
@@ -1366,6 +1400,15 @@ impl UpstreamPath {
         context: &EstablishContext,
         ip4p: bool,
     ) -> Result<Destination, DispatchError> {
+        let destination =
+            |dialer: &Dialer, address: SocketAddr| -> Result<Destination, DispatchError> {
+                // A QUIC driver can open its UDP socket in a separate task after
+                // the peer has been resolved. Capture the intended physical leg.
+                #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+                dialer.capture_datagram_peer(address)?;
+                let _ = dialer;
+                Ok(Destination::Ip(address))
+            };
         match self.resolve(context)? {
             ResolvedUpstream::Direct(endpoint, dialer) => {
                 validate_prepared_endpoint(server, endpoint)?;
@@ -1382,8 +1425,8 @@ impl UpstreamPath {
                 addresses
                     .first()
                     .copied()
-                    .map(Destination::Ip)
                     .ok_or(DispatchError::HostUnreachable)
+                    .and_then(|addr| destination(dialer, addr))
             }
             ResolvedUpstream::LazyDirect(dialer) => {
                 let mut resolution = context
@@ -1399,10 +1442,17 @@ impl UpstreamPath {
                     .addresses
                     .first()
                     .copied()
-                    .map(Destination::Ip)
                     .ok_or(DispatchError::HostUnreachable)
+                    .and_then(|addr| destination(dialer, addr))
             }
-            ResolvedUpstream::Proxy(_) => Ok(server.clone()),
+            ResolvedUpstream::Proxy(connector) => {
+                #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+                if let Destination::Ip(address) = server {
+                    connector.capture_datagram_peer(*address)?;
+                }
+                let _ = connector;
+                Ok(server.clone())
+            }
         }
     }
 }
@@ -1413,6 +1463,11 @@ pub(crate) struct IpVersionConnector {
 }
 #[async_trait]
 impl OutboundConnector for IpVersionConnector {
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    fn capture_datagram_peer(&self, peer: SocketAddr) -> Result<(), DispatchError> {
+        self.inner.capture_datagram_peer(peer)
+    }
+
     #[cfg(feature = "sing-mux")]
     fn carrier_writes(&self) -> CarrierWrites {
         self.inner.carrier_writes()

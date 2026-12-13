@@ -66,6 +66,7 @@ struct ActiveStream {
 }
 
 pub(crate) struct Session {
+    pub(super) paths: crate::resources::CarrierPaths,
     sequence: u64,
     client: Weak<AnyTlsClient>,
     state: AtomicU8,
@@ -161,6 +162,7 @@ impl Session {
         sequence: u64,
         client: Weak<AnyTlsClient>,
         mut transport: BoxStream,
+        paths: crate::resources::CarrierPaths,
         password_hash: [u8; 32],
         padding_snapshot: Arc<PaddingScheme>,
         client_padding: Arc<ArcSwap<PaddingScheme>>,
@@ -185,6 +187,7 @@ impl Session {
         let (active, stream_receiver, shared, _ack_receiver) =
             make_active_stream(1, incoming_capacity);
         let session = Arc::new(Self {
+            paths,
             sequence,
             client,
             state: AtomicU8::new(STATE_ACTIVE),
@@ -943,6 +946,7 @@ mod tests {
                 1,
                 Weak::new(),
                 Box::new(raw),
+                Default::default(),
                 [0; 32],
                 padding.clone(),
                 Arc::new(ArcSwap::new(padding)),

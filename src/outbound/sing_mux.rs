@@ -254,6 +254,23 @@ impl SingMuxConnector {
             feature = "tun"
         ))]
         let bound_plan = self.prepare_bound_carrier(&session, context);
+        // Keep the Linux TCP control capture (including Brutal) on the normal
+        // connect path. Admission also checks the physical lease it recorded.
+        #[cfg(all(
+            target_os = "linux",
+            feature = "inbound-http",
+            feature = "tun",
+            feature = "outbound-vless"
+        ))]
+        let bound_http = if session.inbound == InboundKind::Tun
+            && self.pool.warm_http_protocol() == Some(SingMuxProtocol::H2Mux)
+        {
+            self.inner
+                .bound_sing_mux_http_peer(SingMuxProtocol::H2Mux)
+                .map(BoundMuxPath::NativeH2Mux)
+        } else {
+            None
+        };
         let connect = || async move {
             self.inner
                 .connect_stream(session, context)
@@ -318,9 +335,7 @@ impl SingMuxConnector {
                 .as_ref()
                 .and_then(|capture| capture.take_bound_smux())
                 .map(BoundMuxPath::H3Smux);
-            #[cfg(target_vendor = "apple")]
-            let smux_path = bound_http.or(smux_path);
-            smux_path
+            bound_http.or(smux_path)
         };
         Ok(SuppliedStream {
             io,

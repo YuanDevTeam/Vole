@@ -448,8 +448,8 @@ impl MasqueOutbound {
                 let mut current=self.current.lock().await;
                 let _admission=self.admission.lock().unwrap();
                 if self.cancel.is_cancelled() { return Err(DispatchError::NotAllowed); }
-                if let Some(engine)=current.as_ref().filter(|engine|!engine.cancel.is_cancelled()) {return Ok((engine.clone(),false));}
-                if let Some(old)=current.take() {self.retired.spawn(crate::resources::observation::task(async move{old.stop().await;}));}
+                if let Some(engine)=current.as_ref().filter(|engine|engine.accepting()) {return Ok((engine.clone(),false));}
+                if let Some(old)=current.take() {self.retired.spawn(crate::resources::observation::task(async move{old.retire().await;}));}
                 let setup = context.clone().with_metadata(&session.metadata);
                 let setup = if self.config.handshake_timeout > 0 {
                     setup.masque_handshake(self.config.handshake_timeout)

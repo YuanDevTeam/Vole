@@ -67,7 +67,11 @@ impl Paths {
             SocketAddr::from(([0, 0, 0, 0], config.port))
         } else {
             let destination = upstream.datagram_server(server, &context).await?;
-            context.resolve_ip(&destination).await?
+            let peer = context.resolve_ip(&destination).await?;
+            if matches!(destination, Destination::Domain { .. }) {
+                upstream.capture_datagram_peer(peer, &context)?;
+            }
+            peer
         };
         let mut paths = Self {
             config,

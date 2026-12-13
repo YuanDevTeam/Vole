@@ -1727,7 +1727,6 @@ impl OutboundConnector for VlessOutbound {
             SingMuxProtocol::Smux
                 if self.upload.permits_http_security_reuse(true)
                     && self.xhttp.as_ref()?.permits_bound_smux_h3() => {}
-            #[cfg(target_vendor = "apple")]
             SingMuxProtocol::H2Mux
                 if matches!(self.transport, StreamTransport::Tcp)
                     && self.xhttp.is_none()

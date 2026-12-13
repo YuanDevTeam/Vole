@@ -41,6 +41,7 @@ struct State {
 }
 #[derive(Clone, Debug)]
 struct Physical {
+    paths: crate::resources::CarrierPaths,
     sender: SendRequest,
     driver: Arc<ConnectionGuard>,
 }
@@ -82,7 +83,7 @@ impl Entry {
     }
 
     fn retired(&self) -> bool {
-        matches!(&self.transport, Transport::Multiplexed(physical) if physical.driver.task.is_finished() || matches!(&physical.sender, SendRequest::H3(sender) if !sender.requests.can_open_request()))
+        matches!(&self.transport, Transport::Multiplexed(physical) if !physical.paths.current() || physical.driver.task.is_finished() || matches!(&physical.sender, SendRequest::H3(sender) if !sender.requests.can_open_request()))
             || self.remaining == Some(0)
             || self.max_reuses > 0 && self.reuses >= self.max_reuses
             || self.expires.is_some_and(|at| Instant::now() >= at)
@@ -110,7 +111,7 @@ impl Entry {
             Transport::Multiplexed(physical) => Some(physical.clone()),
             Transport::Http1(idle) if policy == Policy::Recyclable => {
                 while let Some(physical) = idle.pop() {
-                    if !physical.driver.task.is_finished() {
+                    if physical.paths.current() && !physical.driver.task.is_finished() {
                         return Some(physical);
                     }
                 }
@@ -218,13 +219,23 @@ impl Pool {
             let physical = if let Some(physical) = physical {
                 physical
             } else {
-                let (sender, driver) = make().await?;
-                Physical { sender, driver }
+                let ((sender, driver), paths) =
+                    crate::resources::CarrierPaths::capture(make()).await?;
+                Physical {
+                    sender,
+                    driver,
+                    paths,
+                }
             };
             (physical, usage)
         } else {
-            let (sender, driver) = make().await?;
-            let physical = Physical { sender, driver };
+            let ((sender, driver), paths) = crate::resources::CarrierPaths::capture(make()).await?;
+            paths.admit()?;
+            let physical = Physical {
+                sender,
+                driver,
+                paths,
+            };
             let mut state = self.state.lock().unwrap();
             if state.closed {
                 return Err(connection_closed());
@@ -255,6 +266,7 @@ impl Pool {
             state.entries.push(entry);
             (physical, usage)
         };
+        physical.paths.admit()?;
         if policy == Policy::Recyclable {
             usage.recycle = Some(physical.clone());
         }
@@ -313,6 +325,7 @@ impl Drop for Usage {
                 if self.reusable
                     && !entry.retired()
                     && let Some(physical) = self.recycle.take()
+                    && physical.paths.current()
                     && !physical.driver.task.is_finished()
                     && let Transport::Http1(idle) = &mut entry.transport
                     && idle.len() < MAX_IDLE_HTTP1_CONNECTIONS

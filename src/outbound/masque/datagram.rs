@@ -137,6 +137,7 @@ impl Drop for Slot {
 
 pub(super) struct Datagrams {
     engine: Arc<Engine>,
+    lease: Option<tokio_util::task::task_tracker::TaskTrackerToken>,
     slot: Option<Arc<Slot>>,
     receiver: mpsc::Receiver<Datagram>,
     resolution: ResolutionContext,
@@ -149,9 +150,7 @@ impl Datagrams {
         budget: DatagramBudget,
         resolution: ResolutionContext,
     ) -> Result<Self, DispatchError> {
-        if engine.cancel.is_cancelled() {
-            return Err(DispatchError::ConnectionRefused);
-        }
+        let lease = engine.lease()?;
         let maximum = engine
             .client
             .prefixes()
@@ -178,6 +177,7 @@ impl Datagrams {
         }
         Ok(Self {
             engine,
+            lease: Some(lease),
             slot: Some(slot),
             receiver,
             resolution,
@@ -272,6 +272,7 @@ impl DatagramTransport for Datagrams {
 
     async fn close(&mut self) -> Result<(), DispatchError> {
         self.slot.take();
+        self.lease.take();
         self.receiver.close();
         while self.receiver.try_recv().is_ok() {}
         self.frame = Vec::new();
