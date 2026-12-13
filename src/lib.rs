@@ -14,6 +14,8 @@ pub mod data_dir;
 pub mod dialer;
 pub mod dispatch;
 pub mod dns;
+#[cfg(any(test, all(feature = "tun", any(target_os = "linux", windows))))]
+mod egress;
 pub mod error;
 #[cfg(feature = "ffi")]
 pub mod ffi;
