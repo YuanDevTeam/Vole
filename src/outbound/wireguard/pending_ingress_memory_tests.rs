@@ -260,7 +260,7 @@ async fn saturated() -> Saturated {
     let registry = Arc::new(Registry::default());
     let (udp_slot, udp) = registry.memory_open(1200).unwrap();
     let probe = Arc::new(Mutex::new(PendingMemoryCounts::default()));
-    let (ready, _) = watch::channel(Ready::Established);
+    let (ready, _) = watch::channel(Ready::Established(Generation::default()));
     let driver = Driver {
         config,
         index: 0,
@@ -775,7 +775,7 @@ mod ready_data_batch_memory_tests {
                 let cancel = CancellationToken::new();
                 let (packets_tx, mut packets) = mpsc::channel(32);
                 let (commands_tx, mut commands) = mpsc::channel(1);
-                let (ready, _ready_rx) = watch::channel(Ready::Established);
+                let (ready, _ready_rx) = watch::channel(Ready::Established(Generation::default()));
                 let (outbound, _, _) = super::super::super::tests::outbound(false);
                 let driver = Driver {
                     config,
@@ -1081,7 +1081,7 @@ mod ready_data_batch_memory_tests {
                 let cancel = CancellationToken::new();
                 let (packets_tx, mut packets) = mpsc::channel(32);
                 let (commands_tx, mut commands) = mpsc::channel(1);
-                let (ready, _ready_rx) = watch::channel(Ready::Established);
+                let (ready, _ready_rx) = watch::channel(Ready::Established(Generation::default()));
                 let (outbound, _, _) = super::super::super::tests::outbound(false);
                 let driver = Driver {
                     config,

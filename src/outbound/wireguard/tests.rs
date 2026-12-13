@@ -738,6 +738,88 @@ async fn wireguard_peers_longest_prefix_reserved_and_remote_dns_have_owned_io() 
         assert!(probe.snapshot().is_idle());
     }).await;
 }
+#[cfg(feature = "tun")]
+#[tokio::test]
+async fn wireguard_same_endpoint_rebinds_on_route_change_and_stops_on_link_loss() {
+    use crate::{
+        egress::{EgressManager, Route},
+        resources::CarrierPaths,
+    };
+
+    struct RoutedPeer {
+        paths: EgressManager,
+        upstream: UpstreamPath,
+    }
+    #[async_trait]
+    impl OutboundConnector for RoutedPeer {
+        async fn connect_stream(
+            &self,
+            _: StreamSession,
+            _: &EstablishContext,
+        ) -> Result<ConnectedStream, DispatchError> {
+            Err(DispatchError::NotAllowed)
+        }
+        async fn open_datagram(
+            &self,
+            request: DatagramRequest,
+            context: &EstablishContext,
+        ) -> Result<Box<dyn DatagramTransport>, DispatchError> {
+            CarrierPaths::record(&self.paths.select([198, 51, 100, 1].into())?);
+            self.upstream.open_datagram(request, context).await
+        }
+    }
+    let route = |index| Route {
+        interface: format!("lan{index}"),
+        index,
+        address: [192, 0, 2, index as u8].into(),
+        prefix: 0,
+        gateway: None,
+        metric: index.into(),
+    };
+    let (memory, _, closes) = outbound(false);
+    let peer = Arc::new(RoutedPeer {
+        paths: EgressManager::default(),
+        upstream: memory.upstream.clone(),
+    });
+    peer.paths.publish(vec![route(2)]);
+    let node =
+        WireGuardOutbound::new_with_path(&config(), UpstreamPath::proxy(peer.clone())).unwrap();
+    let context = EstablishContext::with_timeout(Duration::from_secs(3));
+    let request = DatagramRequest::new(DatagramSession::new(InboundKind::Tun, session().source));
+    let mut udp = node.open_datagram(request, &context).await.unwrap();
+    for payload in [b"one", b"two", b"new"] {
+        let packet = Datagram {
+            remote: Destination::Ip("10.0.0.1:53".parse().unwrap()),
+            payload: Bytes::from_static(payload),
+            sniffed_domain: None,
+        };
+        let ((), parent) = CarrierPaths::capture(udp.send(packet)).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), udp.receive())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.payload.as_ref(), payload);
+        assert!(parent.current());
+        if payload == b"two" {
+            assert_eq!(closes.load(Ordering::Relaxed), 0);
+            peer.paths.publish(vec![route(1), route(2)]);
+            assert!(!parent.current());
+        }
+    }
+    assert_eq!(closes.load(Ordering::Relaxed), 1);
+    peer.paths.publish(Vec::new());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while closes.load(Ordering::Relaxed) != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    udp.close().await.unwrap();
+    node.shutdown().await;
+    memory.shutdown().await;
+}
+
 #[tokio::test]
 async fn wireguard_endpoint_refresh_keeps_the_stack_and_releases_old_peer_io() {
     let probe = ResourceProbe::default();
