@@ -33,15 +33,17 @@ use windows::{
 };
 
 use super::{
+    egress::{Approval, Proposal},
     log,
     shared_packet_queue::{self, Mapping, ProviderWake, Side},
     snapshot::SessionReference,
+    vpn::ChannelPolicy,
 };
 use crate::platform::{TunIo, WindowsPacketAdapter};
 
-pub(crate) const PROTOCOL_VERSION: u32 = 4;
-pub(crate) const CONTROL_LEAF: &str = "Vole.Vpn.Control.v4";
-pub(crate) const DATA_LEAF: &str = "Vole.Vpn.Data.v4";
+pub(crate) const PROTOCOL_VERSION: u32 = 5;
+pub(crate) const CONTROL_LEAF: &str = "Vole.Vpn.Control.v5";
+pub(crate) const DATA_LEAF: &str = "Vole.Vpn.Data.v5";
 pub(super) const TRANSPORT_ACTIVITY_MARKER: u8 = 0x56;
 pub(crate) const RENDEZVOUS_FILE: &str = "vole/windows/rendezvous.json";
 const MAX_CONTROL_BYTES: usize = 16 * 1024;
@@ -152,7 +154,7 @@ pub(crate) struct TransportCounters {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) enum ControlMessage {
+pub(super) enum ControlMessage {
     SessionHello {
         version: u32,
         snapshot_token: String,
@@ -161,7 +163,16 @@ pub(crate) enum ControlMessage {
         version: u32,
         snapshot_token: String,
         physical_binding: PhysicalBinding,
+        dynamic_channel: Option<[u8; 16]>,
         front_port: NonZeroU16,
+    },
+    EgressProposal {
+        version: u32,
+        proposal: Proposal,
+    },
+    EgressApproval {
+        version: u32,
+        approval: Approval,
     },
     RuntimeReady {
         version: u32,
@@ -169,6 +180,8 @@ pub(crate) enum ControlMessage {
     },
     ProviderOnline {
         version: u32,
+        #[cfg(feature = "interop-test")]
+        replacement_port: Option<NonZeroU16>,
     },
     RuntimeFailed {
         version: u32,
@@ -178,6 +191,8 @@ pub(crate) enum ControlMessage {
     Stop {
         version: u32,
         packet_counters: PacketCounters,
+        #[cfg(feature = "interop-test")]
+        network_rebuild: bool,
     },
     Stopped {
         version: u32,
@@ -191,8 +206,10 @@ impl ControlMessage {
         let version = match self {
             Self::SessionHello { version, .. }
             | Self::ProviderHello { version, .. }
+            | Self::EgressProposal { version, .. }
+            | Self::EgressApproval { version, .. }
             | Self::RuntimeReady { version, .. }
-            | Self::ProviderOnline { version }
+            | Self::ProviderOnline { version, .. }
             | Self::RuntimeFailed { version, .. }
             | Self::Stop { version, .. }
             | Self::Stopped { version, .. } => *version,
@@ -293,7 +310,7 @@ impl Rendezvous {
 }
 
 pub(crate) struct ProviderPacketSession {
-    online: Option<oneshot::Sender<()>>,
+    online: Option<oneshot::Sender<Option<NonZeroU16>>>,
     stop: Option<oneshot::Sender<PacketCounters>>,
     stop_requested: Arc<AtomicBool>,
     thread: Option<JoinHandle<io::Result<TransportCounters>>>,
@@ -303,7 +320,7 @@ impl ProviderPacketSession {
     pub(super) fn start(
         local_folder: PathBuf,
         token: String,
-        physical_binding: PhysicalBinding,
+        policy: ChannelPolicy,
         front_port: NonZeroU16,
         tun: TunIo,
         wake: Arc<ProviderWake>,
@@ -329,7 +346,7 @@ impl ProviderPacketSession {
                 let result = runtime.block_on(run_provider_session(
                     &local_folder,
                     &token,
-                    physical_binding,
+                    policy,
                     front_port,
                     tun,
                     wake,
@@ -370,11 +387,11 @@ impl ProviderPacketSession {
         }
     }
 
-    pub(crate) fn mark_online(&mut self) -> io::Result<()> {
+    pub(crate) fn mark_online(&mut self, replacement: Option<NonZeroU16>) -> io::Result<()> {
         self.online
             .take()
             .ok_or_else(|| invalid_data("Windows packet channel is already online"))?
-            .send(())
+            .send(replacement)
             .map_err(|_| io::Error::other("Windows packet channel closed before startup"))
     }
 
@@ -404,11 +421,11 @@ impl Drop for ProviderPacketSession {
 async fn run_provider_session(
     local_folder: &Path,
     token: &str,
-    physical_binding: PhysicalBinding,
+    mut policy: ChannelPolicy,
     front_port: NonZeroU16,
     tun: TunIo,
     wake: Arc<ProviderWake>,
-    online: oneshot::Receiver<()>,
+    online: oneshot::Receiver<Option<NonZeroU16>>,
     stop: oneshot::Receiver<PacketCounters>,
     startup: mpsc::SyncSender<Result<NonZeroU16, String>>,
     startup_complete: &AtomicBool,
@@ -428,7 +445,7 @@ async fn run_provider_session(
     let _cleanup = RendezvousCleanup(local_folder);
 
     let mut stop = stop;
-    let startup_future = async move {
+    let startup_future = async {
         tokio::try_join!(control.connect(), data.connect())?;
         shared_packet_queue::pipe_peer(&control, &data, true)?;
         remove_rendezvous(local_folder)?;
@@ -440,7 +457,7 @@ async fn run_provider_session(
             &mut control_read,
             &mut control_write,
             token,
-            physical_binding,
+            &mut policy,
             front_port,
             async {
                 let address = (*handle).0 as usize as u64;
@@ -502,55 +519,13 @@ async fn run_provider_session(
         return Ok(TransportCounters::default());
     }
 
-    enum End {
-        Stop(PacketCounters),
-        Failed(io::Error),
-    }
-    let end = tokio::select! {
-        counters = wait_for_stop(&mut control_write, stop, online) => match counters {
-            Ok(counters) => End::Stop(counters),
-            Err(error) => End::Failed(error),
-        },
-        message = read_control_async(&mut control_read) => End::Failed(match message {
-            Ok(ControlMessage::RuntimeFailed { .. }) => io::Error::other("Session Host runtime failed"),
-            Ok(_) => invalid_data("unexpected Session Host control message"),
-            Err(error) => error,
-        }),
-        joined = data_tasks.join_next() => End::Failed(match joined {
+    let result = tokio::select! {
+        result = provider_control(&mut control_read, &mut control_write, &mut policy, stop, online) => result,
+        joined = data_tasks.join_next() => Err(match joined {
             Some(Ok(Ok(()))) | None => io::Error::new(io::ErrorKind::UnexpectedEof, "packet task exited"),
             Some(Ok(Err(error))) => error,
             Some(Err(error)) => io::Error::other(error),
         }),
-    };
-
-    let result = match end {
-        End::Stop(packet_counters) => {
-            async {
-                write_control_async(
-                    &mut control_write,
-                    &ControlMessage::Stop {
-                        version: PROTOCOL_VERSION,
-                        packet_counters,
-                    },
-                )
-                .await?;
-                match timeout(SESSION_STOP_TIMEOUT, read_control_async(&mut control_read)).await {
-                    Ok(Ok(ControlMessage::Stopped {
-                        packet_counters: returned,
-                        transport_counters,
-                        ..
-                    })) if returned == packet_counters => Ok(transport_counters),
-                    Ok(Ok(_)) => Err(invalid_data("invalid Session Host stop response")),
-                    Ok(Err(error)) => Err(error),
-                    Err(_) => Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "Session Host stop timed out",
-                    )),
-                }
-            }
-            .await
-        }
-        End::Failed(error) => Err(error),
     };
     data_tasks.abort_all();
     while data_tasks.join_next().await.is_some() {}
@@ -568,24 +543,94 @@ async fn run_provider_session(
     result
 }
 
-async fn wait_for_stop(
-    control_write: &mut (impl AsyncWrite + Unpin),
-    mut stop: oneshot::Receiver<PacketCounters>,
-    online: oneshot::Receiver<()>,
-) -> io::Result<PacketCounters> {
-    tokio::select! {
-        biased;
-        counters = &mut stop => return Ok(counters.unwrap_or_default()),
-        ready = online => ready.map_err(|_| io::Error::other("Windows VPN startup cancelled"))?,
-    }
-    write_control_async(
-        control_write,
-        &ControlMessage::ProviderOnline {
-            version: PROTOCOL_VERSION,
-        },
+async fn send_approval(
+    control: &mut (impl AsyncWrite + Unpin),
+    policy: &mut ChannelPolicy,
+    proposal: Proposal,
+) -> io::Result<()> {
+    let approval = policy.approve(proposal)?;
+    timeout(
+        SESSION_STOP_TIMEOUT,
+        write_control_async(
+            control,
+            &ControlMessage::EgressApproval {
+                version: PROTOCOL_VERSION,
+                approval,
+            },
+        ),
     )
-    .await?;
-    Ok(stop.await.unwrap_or_default())
+    .await?
+}
+
+async fn provider_control(
+    control_read: &mut (impl AsyncRead + Unpin),
+    control_write: &mut (impl AsyncWrite + Unpin),
+    policy: &mut ChannelPolicy,
+    mut stop: oneshot::Receiver<PacketCounters>,
+    online: oneshot::Receiver<Option<NonZeroU16>>,
+) -> io::Result<TransportCounters> {
+    tokio::pin!(online);
+    let mut active = false;
+    loop {
+        // The length-prefixed read is not cancellation-safe. Keep the same
+        // future alive through Online and Stop, even with a partial proposal.
+        let proposal = {
+            let message = read_control_async(control_read);
+            tokio::pin!(message);
+            loop {
+                tokio::select! {
+                    biased;
+                    counters = &mut stop => {
+                        let packet_counters = counters.unwrap_or_default();
+                        let response = timeout(SESSION_STOP_TIMEOUT, async {
+                            write_control_async(control_write, &ControlMessage::Stop {
+                                version: PROTOCOL_VERSION,
+                                packet_counters,
+                                #[cfg(feature = "interop-test")]
+                                network_rebuild: active && policy.network_rebuild(),
+                            }).await?;
+                            message.await
+                        }).await??;
+                        break Err((packet_counters, response));
+                    }
+                    ready = &mut online, if !active => {
+                        let _replacement = ready.map_err(|_| io::Error::other("Windows VPN startup cancelled"))?;
+                        write_control_async(control_write, &ControlMessage::ProviderOnline {
+                            version: PROTOCOL_VERSION,
+                            #[cfg(feature = "interop-test")]
+                            replacement_port: _replacement,
+                        }).await?;
+                        active = true;
+                    }
+                    incoming = &mut message => match incoming? {
+                        ControlMessage::EgressProposal { proposal, .. } if active => break Ok(proposal),
+                        ControlMessage::RuntimeFailed { .. } => return Err(io::Error::other("Session Host runtime failed")),
+                        _ => return Err(invalid_data("unexpected Session Host control message")),
+                    }
+                }
+            }
+        };
+        match proposal {
+            Ok(proposal) => send_approval(control_write, policy, proposal).await?,
+            Err((packet_counters, response)) => {
+                // The Host can have one outstanding proposal. Stop wins and
+                // the pending revision must never be acknowledged.
+                let response = if matches!(response, ControlMessage::EgressProposal { .. }) {
+                    timeout(SESSION_STOP_TIMEOUT, read_control_async(control_read)).await??
+                } else {
+                    response
+                };
+                return match response {
+                    ControlMessage::Stopped {
+                        packet_counters: returned,
+                        transport_counters,
+                        ..
+                    } if returned == packet_counters => Ok(transport_counters),
+                    _ => Err(invalid_data("invalid Session Host stop response")),
+                };
+            }
+        }
+    }
 }
 
 async fn wait_for_provider_startup<T>(
@@ -605,7 +650,7 @@ async fn complete_provider_handshake(
     control_read: &mut (impl AsyncRead + Unpin),
     control_write: &mut (impl AsyncWrite + Unpin),
     token: &str,
-    physical_binding: PhysicalBinding,
+    policy: &mut ChannelPolicy,
     front_port: NonZeroU16,
     initialize_data: impl Future<Output = io::Result<()>>,
 ) -> io::Result<NonZeroU16> {
@@ -619,11 +664,20 @@ async fn complete_provider_handshake(
         &ControlMessage::ProviderHello {
             version: PROTOCOL_VERSION,
             snapshot_token: token.to_owned(),
-            physical_binding,
+            physical_binding: policy.binding.clone(),
+            dynamic_channel: policy.channel_id(),
             front_port,
         },
     )
     .await?;
+    if policy.channel_id().is_some() {
+        let ControlMessage::EgressProposal { proposal, .. } =
+            read_control_async(control_read).await?
+        else {
+            return Err(invalid_data("missing Session Host egress proposal"));
+        };
+        send_approval(control_write, policy, proposal).await?;
+    }
     match read_control_async(control_read).await? {
         ControlMessage::RuntimeReady { back_port, .. } if back_port != front_port => Ok(back_port),
         ControlMessage::RuntimeFailed { .. } => {
@@ -690,7 +744,7 @@ fn current_appcontainer_object_path() -> io::Result<String> {
     String::from_utf16(&buffer[..length]).map_err(io::Error::other)
 }
 
-pub(crate) async fn write_control_async(
+pub(super) async fn write_control_async(
     writer: &mut (impl AsyncWrite + Unpin),
     message: &ControlMessage,
 ) -> io::Result<()> {
@@ -708,7 +762,7 @@ pub(crate) async fn write_control_async(
     writer.flush().await
 }
 
-pub(crate) async fn read_control_async(
+pub(super) async fn read_control_async(
     reader: &mut (impl AsyncRead + Unpin),
 ) -> io::Result<ControlMessage> {
     let length = reader.read_u32().await? as usize;
@@ -822,6 +876,7 @@ mod tests {
             version: PROTOCOL_VERSION,
             snapshot_token: TOKEN.to_owned(),
             physical_binding: binding(),
+            dynamic_channel: None,
             front_port: NonZeroU16::new(42).unwrap(),
         };
         let mut wire = CountingAsyncWriter::default();
@@ -854,6 +909,7 @@ mod tests {
             version: PROTOCOL_VERSION,
             snapshot_token: TOKEN.to_owned(),
             physical_binding: physical.clone(),
+            dynamic_channel: None,
             front_port: NonZeroU16::new(42).unwrap(),
         };
         let mut wire = CountingAsyncWriter::default();
@@ -892,10 +948,10 @@ mod tests {
     #[tokio::test]
     async fn control_messages_reject_unknown_fields_and_versions() {
         for payload in [
-            br#"{"type":"providerOnline","version":4,"extra":true}"#.as_slice(),
+            br#"{"type":"providerOnline","version":5,"extra":true}"#.as_slice(),
             br#"{"type":"providerOnline","version":2}"#.as_slice(),
-            br#"{"type":"runtimeReady","version":4,"back_port":0}"#.as_slice(),
-            br#"{"type":"runtimeReady","version":4}"#.as_slice(),
+            br#"{"type":"runtimeReady","version":5,"back_port":0}"#.as_slice(),
+            br#"{"type":"runtimeReady","version":5}"#.as_slice(),
         ] {
             let mut wire = Vec::with_capacity(payload.len() + 4);
             wire.extend_from_slice(&(payload.len() as u32).to_be_bytes());
@@ -921,13 +977,74 @@ mod tests {
             &mut host.as_slice(),
             &mut Vec::new(),
             TOKEN,
-            binding(),
+            &mut ChannelPolicy::fixed(binding()),
             NonZeroU16::new(42).unwrap(),
             std::future::ready(Ok(())),
         )
         .await
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn stop_survives_partial_egress_proposal_and_never_approves_it() {
+        let (provider, mut host) = tokio::io::duplex(4096);
+        let (mut reader, mut writer) = tokio::io::split(provider);
+        let (online, ready) = oneshot::channel();
+        let (stop, stopping) = oneshot::channel();
+        let mut policy = ChannelPolicy::fixed(binding());
+        let counters = PacketCounters {
+            encapsulated: 17,
+            ..Default::default()
+        };
+        let host_task = async {
+            online.send(None).unwrap();
+            assert!(matches!(
+                read_control_async(&mut host).await.unwrap(),
+                ControlMessage::ProviderOnline { .. }
+            ));
+            let mut wire = Vec::new();
+            write_control_async(
+                &mut wire,
+                &ControlMessage::EgressProposal {
+                    version: PROTOCOL_VERSION,
+                    proposal: Proposal {
+                        revision: super::super::egress::Revision {
+                            channel_id: [1; 16],
+                            sequence: std::num::NonZeroU64::MIN,
+                        },
+                        transport: super::super::egress::Endpoint::transport(&binding()).unwrap(),
+                        candidates: Vec::new(),
+                        wake_confirmed: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            host.write_all(&wire[..2]).await.unwrap();
+            tokio::task::yield_now().await;
+            stop.send(counters).unwrap();
+            assert!(matches!(
+                read_control_async(&mut host).await.unwrap(),
+                ControlMessage::Stop { .. }
+            ));
+            host.write_all(&wire[2..]).await.unwrap();
+            write_control_async(
+                &mut host,
+                &ControlMessage::Stopped {
+                    version: PROTOCOL_VERSION,
+                    packet_counters: counters,
+                    transport_counters: TransportCounters::default(),
+                },
+            )
+            .await
+            .unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            provider_control(&mut reader, &mut writer, &mut policy, stopping, ready),
+            host_task
+        );
+        assert_eq!(result.unwrap(), TransportCounters::default());
     }
 
     #[tokio::test]
@@ -962,7 +1079,7 @@ mod tests {
                     &mut control_read,
                     &mut control_write,
                     TOKEN,
-                    binding(),
+                    &mut ChannelPolicy::fixed(binding()),
                     NonZeroU16::new(42).unwrap(),
                     std::future::ready(Ok(())),
                 ),
@@ -1004,7 +1121,7 @@ mod tests {
             &mut host.as_slice(),
             &mut Vec::new(),
             TOKEN,
-            binding(),
+            &mut ChannelPolicy::fixed(binding()),
             front_port,
             std::future::ready(Ok(())),
         )
@@ -1058,8 +1175,11 @@ mod tests {
         let invalid = [
             Vec::new(),
             vec![b' '; MAX_RENDEZVOUS_BYTES + 1],
-            json.replace("\"protocolVersion\":4", "\"protocolVersion\":2")
-                .into_bytes(),
+            json.replace(
+                &format!("\"protocolVersion\":{PROTOCOL_VERSION}"),
+                "\"protocolVersion\":2",
+            )
+            .into_bytes(),
             json.replace(CONTROL_LEAF, "Vole.Vpn.Control.v1")
                 .into_bytes(),
             json.replace(DATA_LEAF, "Vole.Vpn.Data.v1").into_bytes(),

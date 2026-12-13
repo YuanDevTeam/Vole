@@ -1,3 +1,4 @@
+mod egress;
 pub(crate) mod host;
 pub(crate) mod http_ca;
 #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
@@ -6,6 +7,8 @@ pub(crate) mod log;
 pub(crate) mod managed_processes;
 pub(crate) mod packet_channel;
 pub(crate) mod policy;
+#[cfg(feature = "interop-test")]
+mod probe;
 pub(crate) mod profile;
 pub(crate) mod route_epoch;
 #[doc(hidden)]

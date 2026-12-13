@@ -39,6 +39,9 @@ use crate::{
     platform::validate_packet_channel_config,
 };
 
+#[cfg(feature = "interop-test")]
+pub(super) mod recovery;
+
 const BRIDGE_VERSION: u32 = 3;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 4096;
@@ -389,6 +392,14 @@ fn start_vpn(payload: StartPayload) -> Result<Value, String> {
     require_management_ok(status, "save Windows VPN profile")?;
     _ = snapshot.prune(&environment.local_folder, previous.as_ref());
 
+    #[cfg(feature = "interop-test")]
+    let _pending = recovery::prepare(
+        &environment.local_folder,
+        &profile_name.0,
+        &profile_configuration,
+        config.tun.auto_detect_interface,
+    )?;
+
     let status = agent
         .ConnectProfileAsync(&profile)
         .and_then(|operation| operation.join())
@@ -403,6 +414,8 @@ fn start_vpn(payload: StartPayload) -> Result<Value, String> {
 
 fn stop_vpn(payload: ProfilePayload) -> Result<Value, String> {
     let environment = package_environment()?;
+    #[cfg(feature = "interop-test")]
+    recovery::cancel(&environment.local_folder, Some(&payload.profile_name.0));
     let agent = VpnManagementAgent::new().map_err(display_error)?;
     let Some(profile) = find_profile(&agent, &environment.family_name, &payload.profile_name.0)?
     else {
@@ -501,6 +514,14 @@ fn find_profile(
         .GetProfilesAsync()
         .and_then(|operation| operation.join())
         .map_err(display_error)?;
+    select_profile(&profiles, family_name, profile_name)
+}
+
+fn select_profile(
+    profiles: &windows_collections::IVectorView<IVpnProfile>,
+    family_name: &str,
+    profile_name: &str,
+) -> Result<Option<ProfileMatch>, String> {
     let mut found = None;
     for index in 0..profiles.Size().map_err(display_error)? {
         let profile: IVpnProfile = profiles.GetAt(index).map_err(display_error)?;

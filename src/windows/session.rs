@@ -36,6 +36,7 @@ use windows::{
 };
 
 use super::{
+    egress::{BusinessEgress, WakeProof},
     log,
     managed_processes::ManagedProcessSet,
     packet_channel::{
@@ -64,6 +65,11 @@ const PROCESS_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const PENDING_WAKE_GRACE: Duration = Duration::from_millis(40);
 const WAKE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
+struct SessionBinding<'a> {
+    transport: PhysicalBinding,
+    business: Option<&'a BusinessEgress>,
+}
+
 struct SessionRuntime {
     running: RunningCore,
     data_tasks: JoinSet<io::Result<()>>,
@@ -91,10 +97,10 @@ impl WakeCounters {
     }
 }
 
-struct WinRtGuard;
+pub(super) struct WinRtGuard;
 
 impl WinRtGuard {
-    fn enter() -> io::Result<Self> {
+    pub(super) fn enter() -> io::Result<Self> {
         unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
             .map(|()| Self)
             .map_err(io::Error::other)
@@ -126,7 +132,31 @@ fn run_initialized() -> io::Result<()> {
         .enable_io()
         .enable_time()
         .build()?;
-    let result = runtime.block_on(run_async(&local_folder, &installed_folder));
+    #[cfg(feature = "interop-test")]
+    let mut recover = None;
+    let result = runtime.block_on(run_async(
+        &local_folder,
+        &installed_folder,
+        #[cfg(feature = "interop-test")]
+        &mut recover,
+    ));
+    drop(runtime);
+    #[cfg(feature = "interop-test")]
+    if result.is_ok()
+        && let Some(intent) = recover
+    {
+        // Drop the old runtime and both pipe handles before asking Windows
+        // to activate a new Provider. No old Core state is passed forward.
+        log::append(
+            &local_folder,
+            "session",
+            "validating one Windows network recovery",
+        );
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?
+            .block_on(intent.request())?;
+    }
     #[cfg(feature = "http-diagnostics")]
     log::append(
         &local_folder,
@@ -154,7 +184,11 @@ fn log_startup_failure() {
     }
 }
 
-async fn run_async(local_folder: &Path, installed_folder: &Path) -> io::Result<()> {
+async fn run_async(
+    local_folder: &Path,
+    installed_folder: &Path,
+    #[cfg(feature = "interop-test")] recover: &mut Option<super::host::recovery::Intent>,
+) -> io::Result<()> {
     let rendezvous = wait_for_rendezvous(local_folder).await?;
     let token = rendezvous.snapshot_token.clone();
     let session_id = current_session_id()?;
@@ -167,16 +201,22 @@ async fn run_async(local_folder: &Path, installed_folder: &Path) -> io::Result<(
 
     let (mut control_read, mut control_write) = tokio::io::split(control);
     // Authenticate the candidate token before reading Snapshot or starting processes.
-    let (binding, front_port) = timeout_at(
+    let (binding, front_port, dynamic_channel) = timeout_at(
         deadline,
         complete_session_handshake(&mut control_read, &mut control_write, &token),
     )
     .await??;
 
+    #[cfg(feature = "interop-test")]
+    let mut intent = None;
     let started = async {
         let mapping = async {
             let handle = timeout_at(deadline, data.read_u64_le()).await??;
             let provider = open_provider(provider_pid, session_id, installed_folder)?;
+            #[cfg(feature = "interop-test")]
+            if dynamic_channel.is_some() {
+                intent = super::host::recovery::Intent::claim(local_folder, &token, provider_pid);
+            }
             Mapping::duplicate(*provider, handle)
         }
         .await
@@ -189,16 +229,54 @@ async fn run_async(local_folder: &Path, installed_folder: &Path) -> io::Result<(
         })?;
         log::append(local_folder, "session", "shared packet mapping opened");
         let (back, back_port) = timeout_at(deadline, bind_wake(&binding, front_port)).await??;
+        let business = if let Some(id) = dynamic_channel {
+            let egress = BusinessEgress::start(id, &binding)?;
+            timeout_at(deadline, async {
+                // The first snapshot arrives synchronously when the monitor
+                // registers. The Provider must approve it before Core starts.
+                let proposal = egress
+                    .propose()?
+                    .filter(|p| !p.candidates.is_empty())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NetworkUnreachable,
+                            "Windows VPN transport has no active physical interface",
+                        )
+                    })?;
+                write_control_async(
+                    &mut control_write,
+                    &ControlMessage::EgressProposal {
+                        version: PROTOCOL_VERSION,
+                        proposal,
+                    },
+                )
+                .await?;
+                match read_control_async(&mut control_read).await? {
+                    ControlMessage::EgressApproval { approval, .. } => {
+                        egress.confirm(approval)?;
+                        egress.ready_manager().map(drop)
+                    }
+                    _ => Err(invalid_data("invalid initial Provider egress approval")),
+                }
+            })
+            .await??;
+            Some(egress)
+        } else {
+            None
+        };
         let (session, managed_processes) = start_session(
             local_folder,
             installed_folder,
             &token,
-            binding,
+            SessionBinding {
+                transport: binding,
+                business: business.as_ref(),
+            },
             data,
             mapping,
         )
         .await?;
-        Ok::<_, io::Error>((session, managed_processes, back, back_port))
+        Ok::<_, io::Error>((session, managed_processes, back, back_port, business))
     }
     .await;
     let (
@@ -213,6 +291,7 @@ async fn run_async(local_folder: &Path, installed_folder: &Path) -> io::Result<(
         mut managed_processes,
         back,
         back_port,
+        business,
     ) = match started {
         Ok(started) => started,
         Err(error) => {
@@ -235,6 +314,7 @@ async fn run_async(local_folder: &Path, installed_folder: &Path) -> io::Result<(
         ready,
         wake_progress,
         Arc::clone(&wake_counters),
+        business.as_ref().map(|b| b.wake.clone()),
     ));
     write_control_async(
         &mut control_write,
@@ -249,7 +329,10 @@ async fn run_async(local_folder: &Path, installed_folder: &Path) -> io::Result<(
     let result = running
         .run_until_shutdown(async {
             tokio::select! {
-                message = read_session_control(&mut control_read, online) => {
+                message = read_session_control(&mut control_read, &mut control_write, online, business.as_ref(),
+                    #[cfg(feature = "interop-test")]
+                    intent.as_ref(),
+                ) => {
                     stopped_counters = message?;
                     Ok(())
                 },
@@ -269,6 +352,7 @@ async fn run_async(local_folder: &Path, installed_folder: &Path) -> io::Result<(
         })
         .await;
     drop(route_monitor);
+    drop(business);
     data_tasks.abort_all();
     while data_tasks.join_next().await.is_some() {}
     let transport_counters = wake_counters.snapshot();
@@ -302,6 +386,11 @@ async fn run_async(local_folder: &Path, installed_folder: &Path) -> io::Result<(
             counters.egress_queue_waits,
         ),
     );
+    #[cfg(feature = "interop-test")]
+    let backend_healthy = intent.is_some()
+        && managed_processes
+            .as_ref()
+            .is_none_or(|process| process.ensure_running().is_ok());
     let process_stop = match managed_processes.as_mut() {
         Some(processes) => processes.terminate_and_wait(PROCESS_STOP_TIMEOUT).await,
         None => Ok(()),
@@ -313,7 +402,8 @@ async fn run_async(local_folder: &Path, installed_folder: &Path) -> io::Result<(
     };
 
     match (result, stopped_counters) {
-        (Ok(()), Some(packet_counters)) => {
+        (Ok(()), Some(stop)) => {
+            let packet_counters = stop.packet_counters;
             let result = write_control_async(
                 &mut control_write,
                 &ControlMessage::Stopped {
@@ -326,6 +416,10 @@ async fn run_async(local_folder: &Path, installed_folder: &Path) -> io::Result<(
             #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
             if result.is_ok() {
                 super::hy2_hop_witness::emit(local_folder);
+            }
+            #[cfg(feature = "interop-test")]
+            if result.is_ok() && stop.network_rebuild && backend_healthy {
+                *recover = intent;
             }
             result
         }
@@ -350,7 +444,7 @@ async fn complete_session_handshake(
     control_read: &mut (impl AsyncRead + Unpin),
     control_write: &mut (impl AsyncWrite + Unpin),
     token: &str,
-) -> io::Result<(PhysicalBinding, NonZeroU16)> {
+) -> io::Result<(PhysicalBinding, NonZeroU16, Option<[u8; 16]>)> {
     write_control_async(
         control_write,
         &ControlMessage::SessionHello {
@@ -364,30 +458,100 @@ async fn complete_session_handshake(
             snapshot_token,
             physical_binding,
             front_port,
+            dynamic_channel,
             ..
-        } if snapshot_token == token => Ok((physical_binding, front_port)),
+        } if snapshot_token == token => Ok((physical_binding, front_port, dynamic_channel)),
         _ => Err(invalid_data("invalid Provider handshake")),
     }
 }
 
+struct StopReceipt {
+    packet_counters: PacketCounters,
+    #[cfg(feature = "interop-test")]
+    network_rebuild: bool,
+}
+
 async fn read_session_control(
     control: &mut (impl AsyncRead + Unpin),
-    online: oneshot::Sender<()>,
-) -> io::Result<Option<PacketCounters>> {
+    writer: &mut (impl AsyncWrite + Unpin),
+    online: oneshot::Sender<Option<NonZeroU16>>,
+    business: Option<&BusinessEgress>,
+    #[cfg(feature = "interop-test")] intent: Option<&super::host::recovery::Intent>,
+) -> io::Result<Option<StopReceipt>> {
+    #[cfg(feature = "interop-test")]
+    let mut recovery_armed = false;
     let mut online = Some(online);
+    let mut awaiting = false;
+    let mut retry = false;
+    let mut deadline = Instant::now();
     loop {
-        match read_control_async(control).await {
-            Ok(ControlMessage::ProviderOnline { .. }) => {
+        // Reading a partial frame must survive a concurrent network event.
+        let incoming = read_control_async(control);
+        tokio::pin!(incoming);
+        let result = loop {
+            tokio::select! {
+                biased;
+                result = &mut incoming => break result,
+                _ = sleep_until(deadline), if awaiting => {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "Provider egress approval timed out"));
+                }
+                _ = async {
+                    if retry {
+                        sleep_until(deadline).await;
+                    } else if let Some(egress) = business {
+                        egress.wake.changed.notified().await;
+                    }
+                }, if business.is_some() && online.is_none() && !awaiting => {
+                    let Some(egress) = business else { unreachable!() };
+                    let Some(proposal) = egress.propose()? else { continue; };
+                    awaiting = true;
+                    deadline = Instant::now() + STARTUP_TIMEOUT;
+                    timeout_at(deadline, write_control_async(writer, &ControlMessage::EgressProposal {
+                        version: PROTOCOL_VERSION, proposal,
+                    })).await??;
+                }
+            }
+        };
+        match result {
+            Ok(ControlMessage::EgressApproval { approval, .. }) => {
+                let egress =
+                    business.ok_or_else(|| invalid_data("egress approval in a fixed session"))?;
+                awaiting = false;
+                retry = egress.confirm(approval)?;
+                if retry {
+                    deadline = Instant::now() + Duration::from_millis(500);
+                }
+            }
+            Ok(ControlMessage::ProviderOnline {
+                #[cfg(feature = "interop-test")]
+                replacement_port,
+                ..
+            }) => {
+                #[cfg(not(feature = "interop-test"))]
+                let replacement_port = None;
                 let online = online
                     .take()
                     .ok_or_else(|| invalid_data("duplicate Provider online message"))?;
-                online.send(()).map_err(|_| {
+                online.send(replacement_port).map_err(|_| {
                     io::Error::other("Windows wake transport closed before startup")
                 })?;
+                #[cfg(feature = "interop-test")]
+                if let Some(intent) = intent {
+                    recovery_armed = intent.active_profile_matches().await;
+                }
             }
             Ok(ControlMessage::Stop {
-                packet_counters, ..
-            }) => return Ok(Some(packet_counters)),
+                packet_counters,
+                #[cfg(feature = "interop-test")]
+                network_rebuild,
+                ..
+            }) => {
+                return Ok(Some(StopReceipt {
+                    packet_counters,
+                    #[cfg(feature = "interop-test")]
+                    network_rebuild: network_rebuild && recovery_armed && business.is_some(),
+                }));
+            }
             Err(error) if is_pipe_closed(&error) => return Ok(None),
             Ok(_) => return Err(invalid_data("invalid control message during runtime")),
             Err(error) => return Err(error),
@@ -457,13 +621,23 @@ impl WakeSchedule {
 
 async fn run_wake_transport(
     socket: PhysicalDatagram,
-    online: oneshot::Receiver<()>,
+    online: oneshot::Receiver<Option<NonZeroU16>>,
     progress: WakeProgress,
     counters: Arc<WakeCounters>,
+    proof: Option<Arc<WakeProof>>,
 ) -> io::Result<()> {
-    online
+    let _replacement = online
         .await
         .map_err(|_| io::Error::other("Windows VPN did not become ready"))?;
+    #[cfg(feature = "interop-test")]
+    if let Some(port) = _replacement {
+        if !super::probe::replace_enabled() {
+            return Err(invalid_data(
+                "unrequested Windows VPN replacement transport",
+            ));
+        }
+        super::probe::verify_wake(&socket, port).await?;
+    }
     let mut received = [0; 2];
     let mut schedule = WakeSchedule::default();
     loop {
@@ -486,6 +660,9 @@ async fn run_wake_transport(
                     counters.fallback_wakes.fetch_add(1, Ordering::Relaxed);
                 }
                 counters.wake_sent.fetch_add(1, Ordering::Relaxed);
+                if let Some(proof) = &proof {
+                    proof.sent();
+                }
                 counters
                     .wake_elapsed_us
                     .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -505,6 +682,7 @@ async fn run_wake_transport(
             result = socket.recv(&mut received) => {
                 if result? == 1 && received[0] == TRANSPORT_ACTIVITY_MARKER {
                     counters.activity_received.fetch_add(1, Ordering::Relaxed);
+                    if let Some(proof) = &proof { proof.received(); }
                 }
             }
         }
@@ -515,7 +693,7 @@ async fn start_session(
     local_folder: &Path,
     installed_folder: &Path,
     token: &str,
-    binding: PhysicalBinding,
+    binding: SessionBinding<'_>,
     data: NamedPipeClient,
     mapping: Mapping,
 ) -> io::Result<(SessionRuntime, Option<ManagedProcessSet>)> {
@@ -545,6 +723,7 @@ async fn start_session(
         .session_backend()
         .map(|backend| ManagedProcessSet::start(installed_folder, backend))
         .transpose()?;
+    let business = binding.business;
     let started = start_vole(
         local_folder,
         snapshot.config_yaml(),
@@ -565,9 +744,11 @@ async fn start_session(
             return Err(error);
         }
     };
-    if let Some(processes) = managed_processes.as_ref()
-        && let Err(error) = processes.ensure_running()
-    {
+    let startup_check = managed_processes
+        .as_ref()
+        .map_or(Ok(()), ManagedProcessSet::ensure_running)
+        .and_then(|()| business.map_or(Ok(()), |selection| selection.ready_manager().map(drop)));
+    if let Err(error) = startup_check {
         _ = runtime.running.stop().await;
         runtime.data_tasks.abort_all();
         while runtime.data_tasks.join_next().await.is_some() {}
@@ -586,13 +767,33 @@ async fn start_vole(
         &super::hy2_hop_witness::HopWitness,
     >,
     http_policy: Option<Arc<Policy>>,
-    binding: PhysicalBinding,
+    binding: SessionBinding<'_>,
     data: NamedPipeClient,
     mapping: Mapping,
 ) -> io::Result<SessionRuntime> {
     let mut config = Config::parse_yaml(config_yaml.as_bytes()).map_err(|_| {
         io::Error::new(io::ErrorKind::InvalidInput, "invalid session configuration")
     })?;
+    let SessionBinding {
+        transport: binding,
+        business,
+    } = binding;
+    let auto_detect = config.tun.auto_detect_interface;
+    #[cfg(feature = "interop-test")]
+    let auto_detect = auto_detect && binding.test_ipv4_egress.is_none();
+    if auto_detect != business.is_some() {
+        return Err(invalid_data("inconsistent Windows VPN egress policy"));
+    }
+    log::append(
+        local_folder,
+        "session",
+        &format!(
+            "auto-route={} (routes and DNS managed by VpnChannel), auto-detect-interface={} (business egress {})",
+            config.tun.auto_route,
+            config.tun.auto_detect_interface,
+            if auto_detect { "dynamic" } else { "fixed" },
+        ),
+    );
     #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
     if let Some(witness) = hy2_hop_witness {
         let egress = binding
@@ -664,7 +865,12 @@ async fn start_vole(
 
     let mut dialer =
         dialer_from_binding(&binding)?.with_physical_adapter(binding.adapter_id.as_str().into());
-    let route_monitor = WindowsRouteMonitor::start(&binding);
+    let route_monitor = if let Some(selection) = business {
+        dialer = dialer.with_windows_egress(selection.ready_manager()?);
+        None
+    } else {
+        WindowsRouteMonitor::start(&binding)
+    };
     if let Some(monitor) = &route_monitor {
         dialer = dialer.with_windows_route_epoch(monitor.epoch());
     }
@@ -854,6 +1060,7 @@ mod tests {
                     test_ipv4_egress: None,
                 },
                 front_port: NonZeroU16::new(42).unwrap(),
+                dynamic_channel: None,
             },
         )
         .await
