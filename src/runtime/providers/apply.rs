@@ -362,10 +362,9 @@ impl ProviderRuntime {
                         dns.retire_configuration_hints();
                     }
                 }
-                let old = self.current.swap(next.clone());
+                self.publish_generation(&next);
                 *active_cache = cache;
                 self.record_states(&active_cache);
-                self.retired.lock().unwrap().push(old);
                 if let Some(logs) = &self.logs {
                     logs.set_level(next.config.log_level);
                 }
@@ -402,6 +401,139 @@ impl ProviderRuntime {
 mod tests {
     use super::*;
     use crate::resource::config_apply::ConfigPatch;
+
+    #[tokio::test]
+    async fn first_live_geo_rule_wakes_idle_downloader_and_activates_the_asset() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct MemoryPeer(mpsc::Sender<tokio::io::DuplexStream>);
+        #[async_trait]
+        impl Dispatcher for MemoryPeer {
+            async fn connect_tcp(
+                &self,
+                session: StreamSession,
+            ) -> Result<BoxStream, DispatchError> {
+                assert_eq!(
+                    session.destination,
+                    Destination::domain("geo.example", 443).unwrap()
+                );
+                let (client, peer) = tokio::io::duplex(16 * 1024);
+                self.0.try_send(peer).unwrap();
+                Ok(Box::new(client))
+            }
+            async fn open_datagram(
+                &self,
+                _: DatagramSession,
+            ) -> Result<Box<dyn DatagramTransport>, DispatchError> {
+                panic!("unexpected datagram")
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let manager =
+            GeoDataManager::open(&root.path().join("geodata"), Duration::from_secs(86400)).unwrap();
+        let yaml = |rules: &str| {
+            format!(
+                "geox-url: {{geosite: https://geo.example/site.dat}}\ngeo-auto-update: false\nrules: [{rules}'MATCH,REJECT']\n"
+            )
+        };
+        let prepared = PreparedCore::prepare_config(
+            Config::parse_yaml(yaml("").as_bytes()).unwrap(),
+            manager.clone(),
+            ResourceLimits::default(),
+        )
+        .await
+        .unwrap();
+        let matcher = prepared.geodata_registration.matcher();
+        let mut parts = prepared.build_dispatcher(Dialer::default()).unwrap();
+        let demand = parts.resources.as_ref().unwrap().geo_demand();
+        assert!(!*demand.borrow());
+
+        // Exercise the real scheduler, HTTPS client and publication against an
+        // in-memory peer. Neither the listener nor the network is needed.
+        let certificate = rcgen::generate_simple_self_signed(vec!["geo.example".into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate.cert.der().clone()).unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(certificate.signing_key.serialize_der().into()),
+        )
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        parts.geodata_updater.as_mut().unwrap().set_test_transport(
+            Arc::new(MemoryPeer(tx)),
+            SecurityContext::with_tls_roots(roots),
+        );
+        let running = RunningCore::start_components(
+            &[],
+            parts.dispatcher,
+            None,
+            None,
+            None,
+            parts.geodata_updater,
+            prepared.geodata_registration,
+            parts.proxy_graph,
+            parts.resources,
+        )
+        .await
+        .unwrap();
+        let handle = running.config_apply_handle().unwrap();
+        let replace = |rules: &str| {
+            handle
+                .try_admit()
+                .unwrap()
+                .submit(ConfigUpdate::Replace(yaml(rules)))
+                .unwrap()
+                .wait()
+        };
+
+        assert_eq!(
+            replace("'GEOSITE,cn,missing',").await,
+            Err(ApplyError::InvalidConfig)
+        );
+        assert!(!*demand.borrow());
+        assert!(rx.try_recv().is_err());
+        replace("'GEOSITE,cn,DIRECT',").await.unwrap();
+        assert!(*demand.borrow());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let peer = rx.recv().await.unwrap();
+            let mut stream = tokio_rustls::TlsAcceptor::from(Arc::new(server))
+                .accept(peer)
+                .await
+                .unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+                assert!(head.len() < 16 * 1024);
+            }
+            assert!(head.starts_with(b"GET /site.dat HTTP/1.1\r\n"));
+            let data = b"\x0a\x15\x0a\x02cn\x12\x0f\x08\x02\x12\x0bold.example";
+            stream
+                .write_all(
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", data.len()).as_bytes(),
+                )
+                .await
+                .unwrap();
+            stream.write_all(data).await.unwrap();
+            stream.flush().await.unwrap();
+            while !matcher.matches_geosite("cn", "www.old.example") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("live rule must trigger an immediate download");
+        assert!(manager.status().unwrap().geosite.available);
+        replace("").await.unwrap();
+        assert!(!*demand.borrow());
+        running.stop().await.unwrap();
+        assert!(rx.try_recv().is_err());
+    }
 
     #[tokio::test]
     async fn recovery_isolates_rule_switches_and_manual_choices_from_retiring_session() {

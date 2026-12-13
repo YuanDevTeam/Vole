@@ -507,14 +507,10 @@ impl PreparedCore {
         }
         let report = self.geodata_registration.initial_report();
         if let Some(update) = self.config.geodata_update.as_ref().filter(|_| {
-            report.geosite.required
+            parts.resources.is_some()
+                || report.geosite.required
                 || report.geoip.required
                 || report.asn.required
-                || self
-                    .config
-                    .providers
-                    .as_ref()
-                    .is_some_and(|providers| !providers.rules.is_empty())
         }) {
             parts.geodata_updater = Some(GeoDataUpdateService::new(
                 self.geodata_manager.clone(),
@@ -1946,9 +1942,10 @@ impl RunningCore {
 
         if let Some(geodata_updater) = geodata_updater {
             let child = cancellation.clone();
-            tasks.push(crate::resources::observation::spawn(
-                geodata_updater.run(child),
-            ));
+            tasks.push(crate::resources::observation::spawn(geodata_updater.run(
+                child,
+                resources.as_ref().map(|runtime| runtime.geo_demand()),
+            )));
         }
 
         if let Some(resources) = &resources {
@@ -3038,7 +3035,17 @@ geo-update-interval: 24
         let asn_only = config_with_rules("rules:\n  - IP-ASN,0,proxy\n  - MATCH,proxy\n");
         assert!(updater_for(&asn_only).await.is_some());
         assert!(updater_for(&configured(false, true)).await.is_some());
-        assert!(updater_for(&configured(true, false)).await.is_none());
+        // Live configuration can introduce the first GeoData dependency later.
+        let idle = PreparedCore::prepare(
+            configured(true, false).as_bytes(),
+            ResourceLimits::default(),
+        )
+        .await
+        .unwrap()
+        .build_dispatcher(Dialer::default())
+        .unwrap();
+        assert!(idle.geodata_updater.is_some());
+        assert!(!*idle.resources.unwrap().geo_demand().borrow());
 
         let updater = updater_for(&configured(true, true))
             .await

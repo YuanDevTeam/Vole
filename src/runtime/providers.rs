@@ -23,7 +23,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
 };
 
 struct Generation {
@@ -87,6 +87,7 @@ pub(super) struct ProviderRuntime {
     manager: Arc<GeoDataManager>,
     lease: crate::geodata::GeoDataRegistrationLease,
     geo: Arc<dyn GeoMatcher>,
+    geo_demand: watch::Sender<bool>,
 }
 impl ProviderRuntime {
     pub(super) fn new(
@@ -125,6 +126,7 @@ impl ProviderRuntime {
             security: prepared.security.clone(),
             store,
             persistence_error: RwLock::new(None),
+            geo_demand: watch::Sender::new(!requirements.is_empty()),
             current: ArcSwap::from_pointee(Generation::from_parts(
                 prepared.config.clone(),
                 parts,
@@ -152,6 +154,16 @@ impl ProviderRuntime {
             lease: prepared.geodata_registration.updater_lease(),
             geo: prepared.geodata_registration.matcher(),
         })
+    }
+    pub(super) fn geo_demand(&self) -> watch::Receiver<bool> {
+        self.geo_demand.subscribe()
+    }
+    fn publish_generation(&self, next: &Arc<Generation>) {
+        let old = self.current.swap(next.clone());
+        if old.requirements != next.requirements {
+            self.geo_demand.send_replace(!next.requirements.is_empty());
+        }
+        self.retired.lock().unwrap().push(old);
     }
     pub(super) fn config_apply_handle(&self) -> ConfigApplyHandle {
         self.config_apply.clone()
@@ -466,8 +478,7 @@ impl ProviderRuntime {
                             .groups
                             .inherit_selection(&state.name, &state.now, forced);
                     }
-                    let old = self.current.swap(next.clone());
-                    self.retired.lock().unwrap().push(old);
+                    self.publish_generation(&next);
                 })
             }
         };
