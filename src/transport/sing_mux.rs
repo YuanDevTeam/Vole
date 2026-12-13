@@ -47,7 +47,10 @@ pub(crate) struct SuppliedStream {
     pub h3_udp: Option<Weak<super::xhttp::UdpAssociationControl>>,
     #[cfg(all(
         any(
-            all(target_vendor = "apple", feature = "outbound-vless"),
+            all(
+                any(target_vendor = "apple", target_os = "linux"),
+                feature = "outbound-vless"
+            ),
             all(windows, feature = "windows-uwp")
         ),
         feature = "inbound-http",
@@ -88,7 +91,10 @@ struct Connection {
     h3_udp: Option<Weak<super::xhttp::UdpAssociationControl>>,
     #[cfg(all(
         any(
-            all(target_vendor = "apple", feature = "outbound-vless"),
+            all(
+                any(target_vendor = "apple", target_os = "linux"),
+                feature = "outbound-vless"
+            ),
             all(windows, feature = "windows-uwp")
         ),
         feature = "inbound-http",
@@ -105,7 +111,10 @@ struct Reservation {
 
 #[cfg(all(
     any(
-        all(target_vendor = "apple", feature = "outbound-vless"),
+        all(
+            any(target_vendor = "apple", target_os = "linux"),
+            feature = "outbound-vless"
+        ),
         all(windows, feature = "windows-uwp")
     ),
     feature = "inbound-http",
@@ -115,7 +124,7 @@ mod bound_http {
     use super::*;
 
     pub(crate) enum BoundMuxPath {
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
         H3Smux(Weak<super::super::xhttp::BoundH3Path>),
         // The H2 driver owns one immutable TCP socket after the bound dial.
         #[cfg(target_vendor = "apple")]
@@ -126,8 +135,8 @@ mod bound_http {
 
     #[derive(Clone)]
     pub(crate) enum CarrierProof {
-        #[cfg(target_vendor = "apple")]
-        Apple((std::net::SocketAddr, u32)),
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        Interface((std::net::SocketAddr, u32)),
         #[cfg(all(windows, feature = "outbound-vless"))]
         WinrtH3 {
             peer: (std::net::SocketAddr, u32),
@@ -143,8 +152,8 @@ mod bound_http {
     impl PartialEq for CarrierProof {
         fn eq(&self, other: &Self) -> bool {
             match (self, other) {
-                #[cfg(target_vendor = "apple")]
-                (Self::Apple(a), Self::Apple(b)) => a == b,
+                #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+                (Self::Interface(a), Self::Interface(b)) => a == b,
                 #[cfg(all(windows, feature = "outbound-vless"))]
                 (Self::WinrtH3 { peer: a, .. }, Self::WinrtH3 { peer: b, .. }) => a == b,
                 #[cfg(windows)]
@@ -175,7 +184,10 @@ mod bound_http {
 
 #[cfg(all(
     any(
-        all(target_vendor = "apple", feature = "outbound-vless"),
+        all(
+            any(target_vendor = "apple", target_os = "linux"),
+            feature = "outbound-vless"
+        ),
         all(windows, feature = "windows-uwp")
     ),
     feature = "inbound-http",
@@ -256,7 +268,7 @@ impl Pool {
     }
 
     #[cfg(all(
-        target_vendor = "apple",
+        any(target_vendor = "apple", target_os = "linux"),
         feature = "inbound-http",
         feature = "tun",
         feature = "outbound-vless"
@@ -266,7 +278,7 @@ impl Pool {
             return None;
         }
         // The qualified Body/PacketUp factory already separates TCP and UDP.
-        if self.udp_lane.is_some() || self.captures_h3_udp() {
+        if self.udp_lane.is_some() || (cfg!(target_vendor = "apple") && self.captures_h3_udp()) {
             Some(self.options.protocol)
         } else {
             None
@@ -274,7 +286,7 @@ impl Pool {
     }
 
     #[cfg(all(
-        target_vendor = "apple",
+        any(target_vendor = "apple", target_os = "linux"),
         feature = "inbound-http",
         feature = "tun",
         feature = "outbound-vless"
@@ -288,7 +300,7 @@ impl Pool {
             .unwrap()
             .bound_http(peer)
             .map(|connection| WarmHttpCarrier {
-                proof: CarrierProof::Apple(peer),
+                proof: CarrierProof::Interface(peer),
                 generation: connection.active.clone(),
             })
     }
@@ -309,7 +321,10 @@ impl Pool {
 
     #[cfg(all(
         any(
-            all(target_vendor = "apple", feature = "outbound-vless"),
+            all(
+                any(target_vendor = "apple", target_os = "linux"),
+                feature = "outbound-vless"
+            ),
             all(windows, feature = "windows-uwp")
         ),
         feature = "inbound-http",
@@ -446,7 +461,10 @@ impl Pool {
                     }
                     #[cfg(all(
                         any(
-                            all(target_vendor = "apple", feature = "outbound-vless"),
+                            all(
+                                any(target_vendor = "apple", target_os = "linux"),
+                                feature = "outbound-vless"
+                            ),
                             all(windows, feature = "windows-uwp")
                         ),
                         feature = "inbound-http",
@@ -652,7 +670,10 @@ impl Pool {
             h3_udp: None,
             #[cfg(all(
                 any(
-                    all(target_vendor = "apple", feature = "outbound-vless"),
+                    all(
+                        any(target_vendor = "apple", target_os = "linux"),
+                        feature = "outbound-vless"
+                    ),
                     all(windows, feature = "windows-uwp")
                 ),
                 feature = "inbound-http",
@@ -681,14 +702,17 @@ impl Pool {
 
 #[cfg(all(
     any(
-        all(target_vendor = "apple", feature = "outbound-vless"),
+        all(
+            any(target_vendor = "apple", target_os = "linux"),
+            feature = "outbound-vless"
+        ),
         all(windows, feature = "windows-uwp")
     ),
     feature = "inbound-http",
     feature = "tun"
 ))]
 impl State {
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     fn bound_http(&self, peer: (std::net::SocketAddr, u32)) -> Option<&Connection> {
         if self.closed {
             return None;
@@ -699,6 +723,7 @@ impl State {
                     (Sender::Smux(_), Some(BoundMuxPath::H3Smux(path))) => {
                         path.upgrade().is_some_and(|path| path.is_open_on(peer))
                     }
+                    #[cfg(target_vendor = "apple")]
                     (Sender::H2(_), Some(BoundMuxPath::NativeH2Mux(bound))) => *bound == peer,
                     _ => false,
                 }
@@ -710,10 +735,10 @@ impl State {
         options: &SingMuxConfig,
         carrier: &WarmHttpCarrier,
     ) -> Option<&Connection> {
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
         {
             let _ = options;
-            let &CarrierProof::Apple(peer) = &carrier.proof;
+            let &CarrierProof::Interface(peer) = &carrier.proof;
             self.bound_http(peer)
                 .filter(|connection| Arc::ptr_eq(&connection.active, &carrier.generation))
         }
@@ -1380,7 +1405,7 @@ rules: ['MATCH,DIRECT']
                         h3_udp: None,
                         #[cfg(any(
                             all(
-                                target_vendor = "apple",
+                                any(target_vendor = "apple", target_os = "linux"),
                                 feature = "inbound-http",
                                 feature = "tun",
                                 feature = "outbound-vless"

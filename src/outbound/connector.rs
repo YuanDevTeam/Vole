@@ -756,7 +756,7 @@ pub trait OutboundConnector: Send + Sync {
     }
 
     #[cfg(all(
-        target_vendor = "apple",
+        any(target_vendor = "apple", target_os = "linux"),
         feature = "inbound-http",
         feature = "tun",
         feature = "outbound-vless",

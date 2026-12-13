@@ -633,7 +633,7 @@ async fn ordinary_h3_batch_boundary_keeps_eager_progress_receipts_and_owner_stop
             #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
             udp_control: None,
             #[cfg(all(
-                target_vendor = "apple",
+                any(target_vendor = "apple", target_os = "linux"),
                 feature = "inbound-http",
                 feature = "tun",
                 feature = "sing-mux"
