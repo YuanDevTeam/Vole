@@ -40,6 +40,10 @@ use windows::{
         NetworkManagement::IpHelper::{
             GET_ADAPTERS_ADDRESSES_FLAGS, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
         },
+        NetworkManagement::Ndis::{
+            IF_OPER_STATUS, IfOperStatusDown, IfOperStatusLowerLayerDown, IfOperStatusNotPresent,
+            IfOperStatusUp,
+        },
         Networking::WinSock::{
             AF_INET, AF_INET6, AF_UNSPEC, IpDadStatePreferred, SOCKADDR_IN, SOCKADDR_IN6,
             SOCKET_ADDRESS,
@@ -92,6 +96,7 @@ const FAIL_CLOSED_IDLE: u8 = 0;
 const FAIL_CLOSED_STOPPING: u8 = 1;
 const FAIL_CLOSED_CANCELLED: u8 = 2;
 const NETWORK_CHANGE_DEBOUNCE: Duration = Duration::from_secs(2);
+const CONFIRM_LINK_LOSS: Duration = Duration::from_millis(250);
 static VPN_RUNNING: AtomicBool = AtomicBool::new(false);
 static EXIT_AFTER_RUN: AtomicBool = AtomicBool::new(false);
 
@@ -109,6 +114,12 @@ struct FailClosedSignal {
 }
 
 impl FailClosedSignal {
+    fn checking(&self, generation: u64) -> bool {
+        self.phase.load(Ordering::Acquire) == FAIL_CLOSED_IDLE
+            && self.requested.load(Ordering::Acquire) == NO_REQUEST
+            && self.network_generation.load(Ordering::Acquire) == generation
+    }
+
     fn wake(&self) {
         if let Some(worker) = self.worker.get() {
             worker.unpark();
@@ -156,12 +167,48 @@ struct FailClosedStop {
     thread: Option<JoinHandle<()>>,
 }
 
+// Only the same usable physical default can complete a short confirmation.
+// An unrelated notification must not restart the entire grace period.
+#[derive(Default)]
+struct LinkLoss {
+    pending: Option<(crate::egress::Route, Instant)>,
+}
+
+impl LinkLoss {
+    fn definite(status: Option<IF_OPER_STATUS>) -> bool {
+        status.is_none_or(|state| {
+            [
+                IfOperStatusDown,
+                IfOperStatusLowerLayerDown,
+                IfOperStatusNotPresent,
+            ]
+            .contains(&state)
+        })
+    }
+
+    fn observe(&mut self, now: Instant, backup: Option<crate::egress::Route>) -> Option<Instant> {
+        let Some(backup) = backup else {
+            self.pending = None;
+            return None;
+        };
+        if let Some((route, until)) = &self.pending
+            && *route == backup
+        {
+            return Some(*until);
+        }
+        let until = now + CONFIRM_LINK_LOSS;
+        self.pending = Some((backup, until));
+        Some(until)
+    }
+}
+
 impl FailClosedStop {
     fn start(
         channel: &VpnChannel,
         physical: PhysicalNetwork,
         anchor_only: bool,
         route_plan: Arc<RoutePlan>,
+        recovery: Option<WindowsProfileConfiguration>,
     ) -> Result<(Self, FailClosedHandle)> {
         let channel = AgileReference::new(channel)?;
         let signal = Arc::new(FailClosedSignal {
@@ -186,6 +233,7 @@ impl FailClosedStop {
                     }
                 }
                 let mut checked_network_generation = 0;
+                let mut loss = LinkLoss::default();
                 loop {
                     if worker_signal.phase.load(Ordering::Acquire) == FAIL_CLOSED_CANCELLED {
                         break;
@@ -215,31 +263,42 @@ impl FailClosedStop {
                         && network_generation != checked_network_generation
                     {
                         let deadline = Instant::now() + NETWORK_CHANGE_DEBOUNCE;
-                        while Instant::now() < deadline
-                            && worker_signal.phase.load(Ordering::Acquire) == FAIL_CLOSED_IDLE
-                            && worker_signal.requested.load(Ordering::Acquire) == NO_REQUEST
-                            && worker_signal.network_generation.load(Ordering::Acquire)
-                                == network_generation
+                        while worker_signal.checking(network_generation)
+                            && Instant::now() < deadline
                         {
-                            thread::park_timeout(
-                                deadline.saturating_duration_since(Instant::now()),
-                            );
+                            let backup = recovery
+                                .as_ref()
+                                .and_then(|config| physical.backup_after_loss(config));
+                            let now = Instant::now();
+                            let confirmation = loss.observe(now, backup);
+                            if confirmation.is_some_and(|at| now >= at) {
+                                if worker_signal.checking(network_generation) {
+                                    worker_signal.request_stop(
+                                        ANCHOR_LOST,
+                                        "physical network is no longer available",
+                                    );
+                                }
+                                break;
+                            }
+                            let wake = confirmation.map_or(deadline, |at| at.min(deadline));
+                            thread::park_timeout(wake.saturating_duration_since(now));
                         }
-                        if worker_signal.network_generation.load(Ordering::Acquire)
-                            != network_generation
-                            || worker_signal.phase.load(Ordering::Acquire) != FAIL_CLOSED_IDLE
-                            || worker_signal.requested.load(Ordering::Acquire) != NO_REQUEST
-                        {
+                        if !worker_signal.checking(network_generation) {
                             continue;
                         }
+                        loss = LinkLoss::default();
                         checked_network_generation = network_generation;
-                        match physical.is_available(anchor_only).and_then(|available| {
+                        let current = physical.is_available(anchor_only).and_then(|available| {
                             if available {
                                 route_plan.is_current()
                             } else {
                                 Ok(false)
                             }
-                        }) {
+                        });
+                        if !worker_signal.checking(network_generation) {
+                            continue;
+                        }
+                        match current {
                             Ok(true) => {}
                             Ok(false) => worker_signal.request_stop(
                                 ANCHOR_LOST,
@@ -322,7 +381,7 @@ struct InterfaceIndices {
 struct AdapterProperties {
     indices: InterfaceIndices,
     addresses: AdapterAddresses,
-    is_up: bool,
+    status: IF_OPER_STATUS,
 }
 
 fn adapter_name_matches(name: &str, adapter_id: GUID) -> bool {
@@ -439,8 +498,7 @@ fn read_adapters(
                             ipv6: NonZeroU32::new(adapter.Ipv6IfIndex),
                         },
                         addresses,
-                        is_up: adapter.OperStatus
-                            == windows::Win32::NetworkManagement::Ndis::IfOperStatusUp,
+                        status: adapter.OperStatus,
                     });
                 }
             }
@@ -558,7 +616,7 @@ impl TestIpv4Network {
         let index = properties
             .indices
             .ipv4
-            .filter(|_| properties.is_up)
+            .filter(|_| properties.status == IfOperStatusUp)
             .ok_or_else(|| Error::new(E_FAIL, "Windows test IPv4 egress adapter is unavailable"))?;
         if properties
             .addresses
@@ -627,7 +685,9 @@ impl PhysicalNetwork {
         let identity = network_identity(&profile)?;
         let properties = adapter_properties(adapter_id)?;
         let addresses = properties.addresses;
-        if !properties.is_up || (addresses.ipv4.is_empty() && addresses.ipv6.is_empty()) {
+        if properties.status != IfOperStatusUp
+            || (addresses.ipv4.is_empty() && addresses.ipv6.is_empty())
+        {
             return Err(Error::new(
                 E_FAIL,
                 "physical network has no usable IP address",
@@ -744,13 +804,28 @@ impl PhysicalNetwork {
         }
     }
 
+    fn backup_after_loss(
+        &self,
+        config: &WindowsProfileConfiguration,
+    ) -> Option<crate::egress::Route> {
+        // A failed enumeration, an ambiguous state or just a changed address
+        // must take the normal validation path. No proposal can force a restart.
+        let status = find_adapter_properties(self.adapter_id)
+            .ok()?
+            .map(|a| a.status);
+        if !LinkLoss::definite(status) {
+            return None;
+        }
+        super::host::recovery::physical_default(config, |id| id != self.adapter_id)
+    }
+
     fn is_available(&self, anchor_only: bool) -> Result<bool> {
         // An absent adapter is a confirmed network change. An enumeration
         // error is not evidence of one and must never authorize a restart.
         let Some(properties) = find_adapter_properties(self.adapter_id)? else {
             return Ok(false);
         };
-        if !properties.is_up {
+        if properties.status != IfOperStatusUp {
             return Ok(false);
         }
         let addresses = properties.addresses;
@@ -910,7 +985,7 @@ impl ChannelPolicy {
             let Ok(properties) = adapter_properties(adapter) else {
                 continue;
             };
-            if !properties.is_up || !routes.permits(&properties.addresses) {
+            if properties.status != IfOperStatusUp || !routes.permits(&properties.addresses) {
                 continue;
             }
             if properties
@@ -1207,8 +1282,13 @@ impl VpnProvider {
         #[cfg(feature = "interop-test")]
         let auto_detect = auto_detect && binding.test_ipv4_egress.is_none();
         let anchor_only = auto_detect && route_plan.independent();
-        let (fail_closed, fail_closed_handle) =
-            FailClosedStop::start(channel, physical.clone(), anchor_only, route_plan.clone())?;
+        let (fail_closed, fail_closed_handle) = FailClosedStop::start(
+            channel,
+            physical.clone(),
+            anchor_only,
+            route_plan.clone(),
+            (auto_detect && !profile.policy().always_on()).then(|| profile.clone()),
+        )?;
 
         {
             let mut state = self.lock_state()?;
@@ -1978,6 +2058,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_missing_or_explicitly_down_interfaces_get_short_confirmation() {
+        use windows::Win32::NetworkManagement::Ndis::{
+            IfOperStatusDormant, IfOperStatusTesting, IfOperStatusUnknown,
+        };
+        for status in [
+            IfOperStatusUp,
+            IfOperStatusUnknown,
+            IfOperStatusDormant,
+            IfOperStatusTesting,
+        ] {
+            assert!(!LinkLoss::definite(Some(status)));
+        }
+        assert!(LinkLoss::definite(None));
+        for status in [
+            IfOperStatusDown,
+            IfOperStatusNotPresent,
+            IfOperStatusLowerLayerDown,
+        ] {
+            assert!(LinkLoss::definite(Some(status)));
+        }
+    }
+
+    #[test]
+    fn link_confirmation_yields_to_a_new_generation_stop_or_failure() {
+        let signal = FailClosedSignal {
+            armed: AtomicBool::new(true),
+            requested: AtomicU8::new(NO_REQUEST),
+            network_generation: AtomicU64::new(3),
+            phase: AtomicU8::new(FAIL_CLOSED_IDLE),
+            worker: OnceLock::new(),
+        };
+        assert!(!signal.checking(2));
+        assert!(signal.checking(3));
+        signal.phase.store(FAIL_CLOSED_CANCELLED, Ordering::Release);
+        assert!(!signal.checking(3));
+        signal.phase.store(FAIL_CLOSED_IDLE, Ordering::Release);
+        signal.requested.store(SESSION_FAILURE, Ordering::Release);
+        assert!(!signal.checking(3));
+    }
+
+    #[test]
+    fn link_loss_needs_the_same_backup_across_the_confirmation_interval() {
+        let mut loss = LinkLoss::default();
+        let route = crate::egress::Route {
+            interface: format!("{:?}", GUID::from_u128(3)),
+            index: 3,
+            address: "192.0.2.3".parse().unwrap(),
+            prefix: 0,
+            gateway: None,
+            metric: 20,
+        };
+        let start = Instant::now();
+        let end = start + CONFIRM_LINK_LOSS;
+        assert_eq!(loss.observe(start, None), None);
+        assert_eq!(loss.observe(start, Some(route.clone())), Some(end));
+        let midway = start + CONFIRM_LINK_LOSS / 2;
+        assert_eq!(loss.observe(midway, Some(route.clone())), Some(end));
+        assert_eq!(loss.observe(end, Some(route.clone())), Some(end));
+
+        let replacement = crate::egress::Route {
+            index: 4,
+            ..route.clone()
+        };
+        assert!(loss.observe(end, Some(replacement)).unwrap() > end);
+        assert_eq!(loss.observe(end, None), None);
+        assert!(loss.observe(end, Some(route)).unwrap() > end);
+    }
+
+    #[test]
     fn cross_adapter_approval_needs_a_round_trip_after_each_withdrawal() {
         let proof = TransportProof::new(true);
         assert!(!proof.acknowledge(false).unwrap());
@@ -2219,7 +2368,7 @@ mod tests {
                 ipv4: vec![(source, 20)],
                 ..Default::default()
             },
-            is_up: true,
+            status: IfOperStatusUp,
         };
         let destinations = [
             Ipv4Addr::new(172, 30, 194, 2),
@@ -2245,7 +2394,7 @@ mod tests {
             .push((Ipv4Addr::new(172, 30, 192, 9), 20));
         assert!(TestIpv4Network::source_binding(&properties, &destinations).is_err());
         properties.addresses.ipv4.pop();
-        properties.is_up = false;
+        properties.status = IfOperStatusDown;
         assert!(TestIpv4Network::source_binding(&properties, &destinations).is_err());
     }
 

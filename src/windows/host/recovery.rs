@@ -17,7 +17,7 @@ use tokio::{
 };
 use windows::{
     Networking::{
-        Connectivity::NetworkInformation,
+        Connectivity::{NetworkInformation, NetworkStatusChangedEventHandler},
         Vpn::{
             VpnManagementAgent, VpnManagementConnectionStatus as Status, VpnManagementErrorStatus,
         },
@@ -45,6 +45,7 @@ const RECORD: &str = "vole/windows/network-intent.json";
 const GUARD: &str = "vole/windows/network-intent.lock";
 const CONNECTING: &str = "vole/windows/network-activation.lock";
 const TIMEOUT: Duration = Duration::from_secs(10);
+const STOP_RECHECK: Duration = Duration::from_millis(100);
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 fn orderly_exit(code: u32, confirmed: bool) -> bool {
@@ -371,9 +372,14 @@ impl Intent {
         };
         let deadline = Instant::now() + TIMEOUT;
         while active.stamp.live(&self.root) && Instant::now() < deadline {
+            // Only recovery runs on this thread after the old runtime exits.
+            // Wake on process exit, periodically checking for Stop or a new Start.
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(STOP_RECHECK);
             // SAFETY: the authenticated Provider handle belongs to this Intent.
-            match unsafe { WaitForSingleObject(*self.provider, 0) } {
-                WAIT_TIMEOUT => sleep(Duration::from_millis(100)).await,
+            match unsafe { WaitForSingleObject(*self.provider, wait.as_millis().max(1) as u32) } {
+                WAIT_TIMEOUT => continue,
                 WAIT_OBJECT_0 => {
                     let mut code = 1;
                     // SAFETY: the live handle supports querying its exit code.
@@ -386,7 +392,10 @@ impl Intent {
                         "session",
                         &format!("Windows VPN Provider exit code={code} disconnected={confirmed}"),
                     );
-                    if !orderly_exit(code, confirmed) {
+                    if !orderly_exit(code, confirmed)
+                        || !active.stamp.live(&self.root)
+                        || Instant::now() >= deadline
+                    {
                         return Ok(());
                     }
                     return active.reconnect(&self.root, deadline).await;
@@ -395,6 +404,14 @@ impl Intent {
             }
         }
         Ok(())
+    }
+}
+
+struct NetworkEvents(i64);
+
+impl Drop for NetworkEvents {
+    fn drop(&mut self) {
+        let _ = NetworkInformation::RemoveNetworkStatusChanged(self.0);
     }
 }
 
@@ -431,6 +448,18 @@ impl Activated {
 
     async fn reconnect(&self, root: &Path, deadline: Instant) -> io::Result<()> {
         let agent = VpnManagementAgent::new().map_err(io::Error::other)?;
+        // WinRT can publish connectivity after IP Helper has already signalled.
+        // Notifications only prompt a fresh check. Neither registration nor
+        // delivery is required for recovery.
+        let changed = Arc::new(Notify::new());
+        let signal = changed.clone();
+        let handler = NetworkStatusChangedEventHandler::new(move |_| {
+            signal.notify_one();
+            Ok(())
+        });
+        let events = NetworkInformation::NetworkStatusChanged(&handler)
+            .ok()
+            .map(NetworkEvents);
         loop {
             if !self.stamp.live(root) || Instant::now() >= deadline {
                 return Ok(());
@@ -439,20 +468,29 @@ impl Activated {
                 return Ok(());
             };
             match current.status {
-                Status::Disconnecting => sleep(Duration::from_millis(100)).await,
+                Status::Disconnecting => {
+                    let until = deadline.min(Instant::now() + STOP_RECHECK);
+                    let _ = timeout_at(until, changed.notified()).await;
+                }
                 Status::Disconnected => break,
                 _ => return Ok(()), // Windows or another user action won.
             }
         }
         // A verified disconnect can be much longer than a shutdown or connect
         // timeout. The old graphs, pipes and Job have already been released.
-        let changed = Arc::new(Notify::new());
         let signal = changed.clone();
         // Registration itself takes a snapshot. During device removal that
         // first snapshot can fail. The timer still requires a fresh, verified
         // default route before any activation can proceed.
         let monitor = Monitor::start_with_reset(None, move |_, _| signal.notify_one()).ok();
         let mut recheck = None;
+        let bounded = |at: Instant| {
+            if single_attempt_probe() {
+                deadline.min(at)
+            } else {
+                at
+            }
+        };
         while self.stamp.live(root) {
             if single_attempt_probe() && Instant::now() >= deadline {
                 return Ok(());
@@ -464,7 +502,7 @@ impl Activated {
                 } else if recheck.is_some_and(|at| Instant::now() >= at) {
                     // A profile can be removed, edited or reactivated while
                     // both uplinks are down. Retire the waiter in that case.
-                    let until = Instant::now() + Duration::from_secs(2);
+                    let until = bounded(Instant::now() + Duration::from_secs(2));
                     if !matches!(
                         self.profile(&agent, until).await?,
                         Some(super::ProfileMatch {
@@ -476,19 +514,12 @@ impl Activated {
                     }
                     recheck = Some(Instant::now() + Duration::from_secs(5));
                 }
-                // WinRT may publish the new Internet profile after IP Helper
-                // and without another interface event. Also observe user Stop.
-                tokio::select! {
-                    _ = changed.notified() => {}
-                    _ = sleep(Duration::from_millis(500)) => {}
-                }
+                // Recheck Stop even if neither source delivers another event.
+                let until = bounded(Instant::now() + Duration::from_millis(500));
+                let _ = timeout_at(until, changed.notified()).await;
                 continue;
             }
-            let until = if single_attempt_probe() {
-                deadline
-            } else {
-                Instant::now() + TIMEOUT
-            };
+            let until = bounded(Instant::now() + TIMEOUT);
             // A rapid second change may have already stopped the next
             // Provider while Windows is completing the preceding Connect.
             // Serialize activations, then revalidate before touching Windows.
@@ -517,6 +548,7 @@ impl Activated {
                 continue;
             }
             drop(monitor);
+            drop(events);
             if !self.stamp.live(root) || Instant::now() >= until {
                 return Ok(());
             }
@@ -595,23 +627,33 @@ fn available(configuration: &WindowsProfileConfiguration) -> bool {
     else {
         return false;
     };
-    let Ok(routes) = windows_network::snapshot(None) else {
-        return false;
-    };
-    routes.iter().any(|route| {
-        eligible_default(configuration, adapter, route)
-            && windows_network::check_route(route, route.gateway.unwrap_or(route.address)).is_ok()
-    })
+    physical_default(configuration, |id| id == adapter).is_some()
+}
+
+// Before shutdown this is a hint for shortening the link-loss grace period.
+// Activation separately requires WinRT's current adapter and a fresh snapshot.
+pub(in crate::windows) fn physical_default(
+    configuration: &WindowsProfileConfiguration,
+    accept: impl Fn(GUID) -> bool,
+) -> Option<Route> {
+    windows_network::snapshot(None)
+        .ok()?
+        .into_iter()
+        .find(|route| {
+            eligible_default(configuration, &accept, route)
+                && windows_network::check_route(route, route.gateway.unwrap_or(route.address))
+                    .is_ok()
+        })
 }
 
 fn eligible_default(
     configuration: &WindowsProfileConfiguration,
-    adapter: GUID,
+    accept: impl Fn(GUID) -> bool,
     route: &Route,
 ) -> bool {
     route.prefix == 0
         && (configuration.ipv6_enabled() || route.address.is_ipv4())
-        && GUID::try_from(route.interface.as_str()).ok() == Some(adapter)
+        && GUID::try_from(route.interface.as_str()).is_ok_and(accept)
         && route.address != configuration.network_settings().ipv4_address()
         && route.address != configuration.network_settings().ipv6_address()
 }
@@ -655,6 +697,7 @@ mod tests {
     fn recovery_needs_a_default_on_the_selected_physical_adapter() {
         let settings = configuration(true);
         let adapter = GUID::from_u128(42);
+        let selected = |id| id == adapter;
         let mut route = Route {
             interface: format!("{adapter:?}"),
             index: 3,
@@ -663,18 +706,20 @@ mod tests {
             gateway: None,
             metric: 10,
         };
-        assert!(eligible_default(&settings, adapter, &route));
-        assert!(!eligible_default(&settings, GUID::from_u128(43), &route));
+        assert!(eligible_default(&settings, selected, &route));
+        assert!(!eligible_default(&settings, |id| id != adapter, &route));
         route.prefix = 24;
-        assert!(!eligible_default(&settings, adapter, &route));
+        assert!(!eligible_default(&settings, selected, &route));
+        route.prefix = 32;
+        assert!(!eligible_default(&settings, selected, &route));
         route.prefix = 0;
         route.address = settings.network_settings().ipv4_address().into();
-        assert!(!eligible_default(&settings, adapter, &route));
+        assert!(!eligible_default(&settings, selected, &route));
         route.address = "2001:db8::1".parse().unwrap();
-        assert!(eligible_default(&settings, adapter, &route));
-        assert!(!eligible_default(&configuration(false), adapter, &route));
+        assert!(eligible_default(&settings, selected, &route));
+        assert!(!eligible_default(&configuration(false), selected, &route));
         route.address = settings.network_settings().ipv6_address().into();
-        assert!(!eligible_default(&settings, adapter, &route));
+        assert!(!eligible_default(&settings, selected, &route));
     }
 
     #[test]

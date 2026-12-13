@@ -62,6 +62,7 @@ const PACKET_QUEUE_CAPACITY: usize = 256;
 const TUN_TCP_RECEIVE_BUFFER: usize = 64 * 1024;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const PROCESS_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const APPROVAL_RETRY: Duration = Duration::from_millis(500);
 const PENDING_WAKE_GRACE: Duration = Duration::from_millis(40);
 const WAKE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -467,6 +468,17 @@ struct StopReceipt {
     network_rebuild: bool,
 }
 
+async fn wait_for_approval_retry(changed: &Notify, deadline: Instant, next_event: &mut Instant) {
+    // A new snapshot may resolve an empty grant immediately. Coalesce bursts
+    // so they cannot spend all of Selection's retries in a single link change.
+    if *next_event > Instant::now() {
+        sleep_until((*next_event).min(deadline)).await;
+    }
+    if timeout_at(deadline, changed.notified()).await.is_ok() {
+        *next_event = Instant::now() + APPROVAL_RETRY;
+    }
+}
+
 async fn read_session_control(
     control: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
@@ -479,6 +491,7 @@ async fn read_session_control(
     let mut awaiting = false;
     let mut retry = false;
     let mut deadline = Instant::now();
+    let mut next_event = deadline;
     loop {
         // Reading a partial frame must survive a concurrent network event.
         let incoming = read_control_async(control);
@@ -491,13 +504,15 @@ async fn read_session_control(
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "Provider egress approval timed out"));
                 }
                 _ = async {
+                    let Some(egress) = business else { unreachable!() };
                     if retry {
-                        sleep_until(deadline).await;
-                    } else if let Some(egress) = business {
+                        wait_for_approval_retry(&egress.wake.changed, deadline, &mut next_event).await;
+                    } else {
                         egress.wake.changed.notified().await;
                     }
                 }, if business.is_some() && online.is_none() && !awaiting => {
                     let Some(egress) = business else { unreachable!() };
+                    retry = false;
                     let Some(proposal) = egress.propose()? else { continue; };
                     awaiting = true;
                     deadline = Instant::now() + STARTUP_TIMEOUT;
@@ -514,7 +529,7 @@ async fn read_session_control(
                 awaiting = false;
                 retry = egress.confirm(approval)?;
                 if retry {
-                    deadline = Instant::now() + Duration::from_millis(500);
+                    deadline = Instant::now() + APPROVAL_RETRY;
                 }
             }
             Ok(ControlMessage::ProviderOnline {
@@ -1085,6 +1100,25 @@ fn invalid_data(message: &'static str) -> io::Error {
 mod tests {
     use super::*;
     use crate::windows::packet_channel::AddressBindingV4;
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_grant_wakes_early_but_coalesces_a_burst_and_retries_without_events() {
+        let changed = Notify::new();
+        let start = Instant::now();
+        let mut next_event = start;
+        changed.notify_one();
+        wait_for_approval_retry(&changed, start + APPROVAL_RETRY, &mut next_event).await;
+        assert_eq!(Instant::now(), start);
+
+        changed.notify_one();
+        changed.notify_one();
+        wait_for_approval_retry(&changed, start + APPROVAL_RETRY, &mut next_event).await;
+        assert_eq!(Instant::now(), start + APPROVAL_RETRY);
+
+        let fallback = Instant::now() + APPROVAL_RETRY;
+        wait_for_approval_retry(&changed, fallback, &mut next_event).await;
+        assert_eq!(Instant::now(), fallback);
+    }
 
     #[tokio::test]
     async fn provider_cannot_bind_a_candidate_to_another_snapshot() {
