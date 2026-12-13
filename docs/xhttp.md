@@ -256,6 +256,6 @@ H3 的 QUIC 驱动、数据报适配器和后台任务归节点所有。物理�
 
 Apple TUN 的 VLESS XHTTP/H1/H2 可在每个配置腿都使用独占载体、固定 IPv4 直连对端和固定物理接口时复用业务 HTTP 逻辑流。支持明文、固定标准 TLS、REALITY 和固定 JLS 身份。标准 TLS 的文件客户端证书和动态 ECH、显式复用设置或活动载体池不符合此路径。新逻辑流所需的每条物理连接均验证自己的接口绑定。配置独立下载腿时，两腿保持并行建链，共用原绝对建链期限。
 
-Apple TUN 也可复用 VLESS XHTTP/H3 `packet-up` Body 的业务 HTTP 逻辑流，包括归一到该模式的 `auto`。上传与独立下载腿均要求 H3、固定标准 TLS 身份、字面 IPv4 直连对端和当前物理接口索引，且无显式 `reuse-settings`。此路径不启用 sing-mux 或 VLESS Encryption。新建业务流时，两腿在同一绝对期限内并行创建各自独占的 QUIC 连接，每个物理 UDP socket 设置并读回 `IP_BOUND_IF`。普通代理 TCP 和业务 UDP 沿用原有 H3 载体池策略。
+Apple TUN 和启用接口自动探测的 Linux 自建 TUN 也可复用 VLESS XHTTP/H3 `packet-up` Body 的业务 HTTP 逻辑流，包括归一到该模式的 `auto`。上传与独立下载腿均要求 H3、固定标准 TLS 身份、字面 IPv4 直连对端和当前物理接口索引，且无显式 `reuse-settings`。此路径不启用 sing-mux 或 VLESS Encryption。新建业务流时，两腿在同一绝对期限内并行创建各自独占的 QUIC 连接，Apple 的每个物理 UDP socket 设置并读回 `IP_BOUND_IF`，Linux 保留防环标记并在 `SO_BINDTODEVICE` 绑定前后核对接口索引。普通代理 TCP 和业务 UDP 沿用原有 H3 载体池策略。
 
 WinRT 的同源 HTTP 业务流使用路由已验证的专属 H3 连接时，隐式间隔的 `packet-up` Body 最多可等待两个有序 POST 应答。部分填充的正文默认按 2 ms 间隔提交，填满后可立即提交。两个应答均在等待时，写端可预填已归还的同一个正文缓冲。单个缓冲按需增长至 80 KiB，可以容纳一次 64 KiB 业务写入及其记录头，配置的较小上限优先。专属 Quinn 连接的本地发送窗口至少容纳这个正文和 16 KiB 请求头，最大为 96 KiB。前序应答完成后才可提交下一次 POST。先到达的后续应答必须等待前序确认才能完成 flush。显式配置的 POST 间隔继续按配置执行。

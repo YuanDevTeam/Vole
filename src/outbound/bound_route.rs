@@ -236,7 +236,7 @@ impl BoundRouteLease {
 }
 
 impl UpstreamPath {
-    // This proof covers a new exclusive TCP stream, never the network
+    // This proof covers an exclusive TCP or QUIC connection, never the network
     // registration or lifetime of a separately shared datagram carrier.
     #[allow(dead_code)]
     pub(crate) fn acquire_exclusive_http_route(
