@@ -29,7 +29,13 @@ pub(crate) mod datagram;
 mod h2_driver;
 mod padding;
 mod smux_driver;
-#[cfg(any(all(target_os = "android", feature = "outbound-vless"), test))]
+#[cfg(any(
+    all(
+        any(target_os = "android", target_os = "linux"),
+        feature = "outbound-vless"
+    ),
+    test
+))]
 mod udp_upload;
 mod yamux_driver;
 use datagram::WriteMode;
@@ -543,23 +549,31 @@ impl Pool {
         #[cfg(all(target_os = "android", feature = "outbound-vless"))]
         let (stream, buffers) =
             if h3_udp.is_some() && self.autonomous_writes && self.captures_h3_udp() {
-                // Stop closes this same state before waiting for all stream owners.
-                let state = self.state.lock().unwrap();
-                if state.closed {
-                    return Err(io::ErrorKind::ConnectionAborted.into());
-                }
-                (
-                    udp_upload::wrap(stream, &self.cancel, &self.tasks),
-                    datagram::DatagramBuffers {
-                        write_mode: WriteMode::Batched,
-                        ..buffers
-                    },
-                )
+                self.batch_udp_upload(stream, buffers)?
             } else {
                 (stream, buffers)
             };
         Ok((stream, buffers))
     }
+
+    #[cfg(all(
+        feature = "outbound-vless",
+        any(target_os = "linux", target_os = "android")
+    ))]
+    pub(crate) fn batch_udp_upload(
+        &self,
+        stream: BoxStream,
+        mut buffers: datagram::DatagramBuffers,
+    ) -> io::Result<(BoxStream, datagram::DatagramBuffers)> {
+        // Stop closes this same state before waiting for all stream owners.
+        let state = self.state.lock().unwrap();
+        if state.closed {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        buffers.write_mode = WriteMode::Batched;
+        Ok((udp_upload::wrap(stream, &self.cancel, &self.tasks), buffers))
+    }
+
     fn default_datagram_buffers(
         &self,
         #[cfg_attr(not(windows), allow(unused_variables))] udp: bool,

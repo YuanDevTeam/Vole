@@ -534,6 +534,12 @@ impl OutboundConnector for SingMuxConnector {
                     .pool
                     .open(&target, true, context.deadline(), || self.connect(session, context))
                     .await?;
+                #[cfg(all(target_os = "linux", feature = "outbound-vless"))]
+                let (io, buffers) = if request.session.inbound == InboundKind::Tun && buffers.can_batch_h3_udp() {
+                    self.pool.batch_udp_upload(io, buffers)?
+                } else {
+                    (io, buffers)
+                };
                 let transport = DatagramIo::new(io,request.budget(),context.resolution(),context.deadline(),self.cancellation.clone());
                 let transport = if self.pool.autonomous_writes() { transport.with_autonomous_writes() } else { transport };
                 let transport =
