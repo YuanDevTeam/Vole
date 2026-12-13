@@ -24,6 +24,15 @@ pub(crate) struct SocketPolicy {
     pub(crate) egress: Option<Arc<EgressManager>>,
 }
 impl SocketPolicy {
+    #[cfg(test)]
+    pub(crate) fn for_routes(egress: Arc<EgressManager>) -> Self {
+        Self {
+            mark: false,
+            _monitor: None,
+            egress: Some(egress),
+        }
+    }
+
     // A kernel-created subflow can replace its inherited bound interface with
     // the path manager's endpoint. SO_MARK is inherited; interface discovery
     // requires ordinary TCP until all subflows can be constrained as well.

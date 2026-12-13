@@ -1341,6 +1341,56 @@ impl RuntimeDns {
         }
     }
 
+    /// Only a tree of literal DIRECT servers can prove its physical paths
+    /// before a query. Include every fallback, policy and bootstrap endpoint.
+    /// System discovery, proxy routing and hostname resolution always require
+    /// invalidation. The answer family says nothing about the resolver path.
+    #[cfg(feature = "tun")]
+    pub(super) fn direct_paths(&self) -> Option<Vec<crate::egress::Lease>> {
+        let dialer = self.source_dialer.as_ref()?;
+        dialer.egress_manager()?;
+        if !matches!(self.egress, DnsEgress::Routed { .. }) || self.ech_system_resolver.is_some() {
+            return None;
+        }
+        let mut servers = HashMap::new();
+        for resolver in [
+            Some(self),
+            self.bootstrap.as_deref(),
+            self.proxy_resolver.as_deref(),
+            self.direct_resolver.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for server in resolver
+                .nameservers
+                .iter()
+                .chain(resolver.fallback.nameservers.iter())
+                .chain(
+                    resolver
+                        .nameserver_policies
+                        .iter()
+                        .flat_map(|p| p.nameservers.iter()),
+                )
+            {
+                let DnsAddress::Ip(ip) = server.address else {
+                    return None;
+                };
+                if server.route != DnsRoute::Direct || server.options.interface.is_some() {
+                    return None;
+                }
+                if let std::collections::hash_map::Entry::Vacant(slot) = servers.entry(ip) {
+                    slot.insert(
+                        dialer
+                            .egress_lease(SocketAddr::new(ip, server.port))
+                            .ok()??,
+                    );
+                }
+            }
+        }
+        (!servers.is_empty()).then(|| servers.into_values().collect())
+    }
+
     pub(super) async fn clear_cache_tree(&self) {
         let mut pending = vec![self];
         let mut seen = HashSet::new();
@@ -5709,6 +5759,59 @@ dns:
         assert_eq!(resolver.resolve("swap.example").await.unwrap(), [new]);
         assert_eq!(dispatcher.tcp_calls.load(Ordering::Acquire), 2);
         assert!(resolver.domain_hint(old).await.is_none());
+    }
+
+    #[cfg(all(feature = "tun", target_os = "linux"))]
+    #[tokio::test]
+    async fn dns_egress_change_preserves_hints_only_while_all_resolver_paths_survive() {
+        use crate::{
+            egress::{EgressManager, Route},
+            platform::linux_network::SocketPolicy,
+        };
+        let manager = Arc::new(EgressManager::default());
+        let route = |index, ip: &str, prefix| Route {
+            interface: format!("wan{index}"),
+            index,
+            address: ip.parse().unwrap(),
+            prefix,
+            gateway: None,
+            metric: 0,
+        };
+        let wan = route(1, "192.0.2.2", 0);
+        manager.publish(vec![wan.clone()]);
+        let mut server = nameserver(1, DnsTransport::Tcp);
+        server.route = DnsRoute::Direct;
+        let mut cfg = config(false, vec![server.clone()]);
+        server.address = DnsAddress::Ip("198.51.100.53".parse().unwrap());
+        cfg.nameserver_policies = vec![dns_policy(&["cn"], vec![server])];
+        let ip = "203.0.113.55".parse().unwrap();
+        let dispatcher = Arc::new(ScriptedTcpDispatcher::new(vec![vec![
+            TcpScriptReply::Response(ResponseSpec::answer(ip)),
+        ]]));
+        let dialer = crate::dialer::Dialer::default()
+            .with_linux_policy(Arc::new(SocketPolicy::for_routes(manager.clone())));
+        let resolver = Arc::new(
+            RuntimeDns::new_routed(
+                &cfg,
+                dispatcher.clone(),
+                dispatcher.clone(),
+                RuleSet::compile(vec![rule(RuleKind::Match, RuleAction::Direct)]).unwrap(),
+                Arc::new(EmptyGeoMatcher),
+            )
+            .with_network_sources(dialer, Default::default()),
+        );
+        resolver.sources.register(&resolver);
+        resolver.resolve("origin.example").await.unwrap();
+        manager.publish(vec![wan.clone(), route(2, "fe80::1", 64)]);
+        assert_eq!(
+            resolver.domain_hint(ip).await.as_deref(),
+            Some("origin.example")
+        );
+        assert_eq!(resolver.resolve("origin.example").await.unwrap(), [ip]);
+        assert_eq!(dispatcher.tcp_calls.load(Ordering::Acquire), 1);
+        // Only the policy server moved. It can supply answers to this tree.
+        manager.publish(vec![wan, route(3, "198.51.100.1", 24)]);
+        assert!(resolver.domain_hint(ip).await.is_none());
     }
 
     #[tokio::test]

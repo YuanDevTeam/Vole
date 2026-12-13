@@ -185,12 +185,18 @@ struct SourceState {
     discovery: HashMap<DnsSource, Discovery>,
 }
 
+struct Root {
+    resolver: Weak<super::runtime::RuntimeDns>,
+    #[cfg(feature = "tun")]
+    paths: Option<Vec<crate::egress::Lease>>,
+}
+
 /// Shared by resource generations. Weak roots make invalidation cover every
 /// still-live DNS tree without retaining retired resource generations.
 pub(crate) struct NetworkSources {
     epoch: Arc<RwLock<u64>>,
     state: StdMutex<SourceState>,
-    roots: StdMutex<Vec<Weak<super::runtime::RuntimeDns>>>,
+    roots: StdMutex<Vec<Root>>,
     discovery: Mutex<()>,
     #[cfg(feature = "tun")]
     egress: arc_swap::ArcSwapOption<Egress>,
@@ -264,8 +270,19 @@ impl NetworkSources {
         let mut epoch = self.epoch.write().await;
         let revision = *egress.changes.borrow();
         if egress.applied.load(Ordering::Acquire) != revision {
-            *epoch = epoch.wrapping_add(1);
-            self.clear_roots().await;
+            if !self.paths_unchanged() {
+                *epoch = epoch.wrapping_add(1);
+                self.clear_roots().await;
+                // Re-arm only after clearing. A cancelled invalidation must
+                // never leave an old answer guarded by the new path.
+                let mut roots = self
+                    .roots
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for root in roots.iter_mut() {
+                    root.paths = root.resolver.upgrade().and_then(|r| r.direct_paths());
+                }
+            }
             // Mark applied only after the whole tree is clear. A cancelled
             // writer leaves the revision pending for the next reader.
             egress.applied.store(revision, Ordering::Release);
@@ -278,13 +295,32 @@ impl NetworkSources {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .generation
     }
+    #[cfg(feature = "tun")]
+    fn paths_unchanged(&self) -> bool {
+        let mut roots = self
+            .roots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        roots.retain(|root| root.resolver.strong_count() != 0);
+        !roots.is_empty()
+            && roots.iter().all(|root| {
+                root.paths
+                    .as_ref()
+                    .is_some_and(|paths| paths.iter().all(crate::egress::Lease::is_current))
+            })
+    }
+
     pub(crate) fn register(&self, root: &Arc<super::runtime::RuntimeDns>) {
         let mut roots = self
             .roots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        roots.retain(|root| root.strong_count() != 0);
-        roots.push(Arc::downgrade(root));
+        roots.retain(|root| root.resolver.strong_count() != 0);
+        roots.push(Root {
+            resolver: Arc::downgrade(root),
+            #[cfg(feature = "tun")]
+            paths: root.direct_paths(),
+        });
     }
     async fn clear_roots(&self) {
         let roots = {
@@ -292,8 +328,11 @@ impl NetworkSources {
                 .roots
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            roots.retain(|root| root.strong_count() != 0);
-            roots.iter().filter_map(Weak::upgrade).collect::<Vec<_>>()
+            roots.retain(|root| root.resolver.strong_count() != 0);
+            roots
+                .iter()
+                .filter_map(|root| root.resolver.upgrade())
+                .collect::<Vec<_>>()
         };
         for root in roots {
             root.clear_cache_tree().await;
