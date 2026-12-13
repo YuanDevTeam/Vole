@@ -4,7 +4,11 @@ pub(crate) mod apple_logging;
 pub(crate) mod apple_runtime_qos;
 #[cfg(all(
     feature = "tun",
-    any(target_os = "linux", test, all(windows, feature = "windows-wintun"))
+    any(
+        target_os = "linux",
+        test,
+        all(windows, any(feature = "windows-wintun", feature = "windows-uwp"))
+    )
 ))]
 pub(crate) mod capture_routes;
 #[cfg(all(feature = "tun", any(target_os = "linux", test)))]

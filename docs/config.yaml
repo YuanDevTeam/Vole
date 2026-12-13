@@ -170,7 +170,7 @@ secret: "vole-runtime-secret"
 tun:
   # icmp-timeout: 10 # 仅 Linux；0 同缺省，其他平台不要填写
   # disable-icmp-forwarding: false # 仅 Linux；true 保留本地合成回应
-  # auto-route: true # Linux 或 Wintun 自动路由。UWP 始终保留系统 VPN 必需路由
+  # auto-route: true # Linux、Wintun 自动路由。UWP 按下方 CIDR 捕获，始终保留 VPN 必需路由和 DNS
   # auto-detect-interface: true # Linux、Wintun 和 UWP 动态选卡，UWP 默认固定绑定
   # inet6-address: ["fdfe:dcba:9876::1/126"] # 顶层 ipv6 关闭时不添加；[] 关闭 IPv6 捕获
   # route-address: [] # 各地址族省略时捕获其默认网段

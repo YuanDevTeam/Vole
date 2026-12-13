@@ -1,62 +1,211 @@
-//! Signed-package validation only. A foreground Start grants one attempt;
-//! the new Session Host never inherits its predecessor's restart permission.
+//! Every authenticated, online dynamic session may hand over once. A new
+//! Provider must authenticate again. A file alone never authorizes a restart.
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Write},
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, sleep, timeout_at};
+use sha2::{Digest as _, Sha256};
+use tokio::{
+    sync::Notify,
+    time::{Instant, sleep, timeout_at},
+};
 use windows::{
-    Networking::Vpn::{
-        VpnManagementAgent, VpnManagementConnectionStatus as Status, VpnManagementErrorStatus,
+    Networking::{
+        Connectivity::NetworkInformation,
+        Vpn::{
+            VpnManagementAgent, VpnManagementConnectionStatus as Status, VpnManagementErrorStatus,
+        },
     },
     Win32::{
-        Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{ERROR_SHARING_VIOLATION, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         System::Threading::{
             GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
             PROCESS_SYNCHRONIZE, WaitForSingleObject,
         },
     },
-    core::{GUID, Owned},
+    core::{GUID, Interface as _, Owned},
 };
 
-use super::super::snapshot::{read_regular_file, session_directory};
+use super::super::{
+    log,
+    snapshot::{read_regular_file, session_directory},
+};
 use super::{WindowsProfileConfiguration, display_error, package_environment, select_profile};
+use crate::egress::Route;
+use crate::windows_network::{self, Monitor};
 
-const PENDING: &str = "vole/windows/rebuild-pending.json";
-const ACTIVE: &str = "vole/windows/rebuild-active.json";
+const RECORD: &str = "vole/windows/network-intent.json";
+const GUARD: &str = "vole/windows/network-intent.lock";
+const CONNECTING: &str = "vole/windows/network-activation.lock";
+const TIMEOUT: Duration = Duration::from_secs(10);
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
-pub(in crate::windows) fn enabled() -> bool {
-    option_env!("VOLE_UWP_VERIFY_REBUILD") == Some("1")
+fn single_attempt_probe() -> bool {
+    cfg!(feature = "interop-test") && option_env!("VOLE_UWP_VERIFY_REBUILD") == Some("1")
 }
 
-#[derive(Serialize, Deserialize, Eq, PartialEq)]
+// An outstanding Connect can still cause Windows to launch a new Host after
+// Stop. A Host that observes this barrier must not overwrite that Stop as if
+// it were a fresh request from Windows Settings. Kernel release covers a crash.
+fn reserve_activation(root: &Path) -> io::Result<File> {
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    session_directory(root, false).map_err(io::Error::other)?;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE)
+        .open(root.join(CONNECTING))
+}
+
+#[derive(Debug, Serialize, Deserialize, Eq, PartialEq)]
+enum Phase {
+    Requested([u8; 32]),
+    Online,
+    Stopped,
+}
+
+fn requested(configuration: &WindowsProfileConfiguration) -> io::Result<Phase> {
+    // Bind a foreground grant to the exact canonical profile without writing
+    // the snapshot token or policy to the coordinator's state file.
+    Ok(Phase::Requested(
+        Sha256::digest(serde_json::to_vec(configuration)?).into(),
+    ))
+}
+
+#[derive(Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Start {
-    nonce: String,
+struct Stamp {
+    id: String,
     profile: String,
-    configuration: WindowsProfileConfiguration,
+    phase: Phase,
 }
 
-pub(super) fn cancel(root: &Path, name: Option<&str>) {
-    if enabled() {
-        revoke(root, name);
+impl Stamp {
+    fn new(name: &str, phase: Phase) -> io::Result<Self> {
+        Ok(Self {
+            id: format!("{:?}", GUID::new().map_err(io::Error::other)?),
+            profile: name.to_owned(),
+            phase,
+        })
+    }
+
+    fn read(root: &Path) -> io::Result<Option<Self>> {
+        session_directory(root, false).map_err(io::Error::other)?;
+        let path = root.join(RECORD);
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let bytes = read_regular_file(&path, 4096).map_err(io::Error::other)?;
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    fn live(&self, root: &Path) -> bool {
+        matches!(Self::read(root), Ok(Some(current)) if current == *self)
     }
 }
 
-fn revoke(root: &Path, name: Option<&str>) {
-    if session_directory(root, false).is_err() {
-        return;
-    }
-    // A different package-owned profile must not consume this intent.
-    for path in [root.join(PENDING), root.join(ACTIVE)] {
-        if name.is_none_or(|name| read(&path).is_some_and(|start| start.profile == name)) {
-            let _ = fs::remove_file(path);
+// Serialize compare-and-replace with Start/Stop in other full-trust processes.
+// Never hold this file across a WinRT call, an await, or a process wait.
+struct Guard<'a> {
+    root: &'a Path,
+    _file: File,
+}
+
+impl<'a> Guard<'a> {
+    fn acquire(root: &'a Path) -> io::Result<Self> {
+        session_directory(root, false).map_err(io::Error::other)?;
+        let path = root.join(GUARD);
+        let deadline = std::time::Instant::now() + Duration::from_millis(250);
+        loop {
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .share_mode(0)
+                .open(&path)
+            {
+                Ok(file) => return Ok(Self { root, _file: file }),
+                Err(error)
+                    if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
+
+    fn publish(&self, stamp: &Stamp) -> io::Result<()> {
+        let destination = self.root.join(RECORD);
+        let tmp = destination.with_file_name(format!("{}.tmp", stamp.id));
+        let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        let result = file.write_all(&serde_json::to_vec(stamp)?);
+        drop(file);
+        let result = result.and_then(|()| fs::rename(&tmp, destination));
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result
+    }
+
+    fn activate(
+        &self,
+        previous: Option<&Stamp>,
+        name: &str,
+        probe: Option<&WindowsProfileConfiguration>,
+    ) -> io::Result<Option<Stamp>> {
+        // A Stop or a replacement Start during GetProfilesAsync wins.
+        if Stamp::read(self.root)?.as_ref() != previous {
+            return Ok(None);
+        }
+        if let Some(configuration) = probe {
+            let expected = requested(configuration)?;
+            if !previous.is_some_and(|s| s.profile == name && s.phase == expected) {
+                return Ok(None);
+            }
+        }
+        if previous.is_some_and(|s| s.phase == Phase::Stopped && s.profile == name)
+            && reserve_activation(self.root).is_err()
+        {
+            return Ok(None);
+        }
+        let next = Stamp::new(name, Phase::Online)?;
+        self.publish(&next)?;
+        Ok(Some(next))
+    }
+}
+
+pub(super) fn cancel(root: &Path, name: &str) -> Result<(), String> {
+    if session_directory(root, false).is_err() {
+        return Ok(());
+    }
+    let guard = Guard::acquire(root).map_err(display_error)?;
+    if Stamp::read(root)
+        .map_err(display_error)?
+        .is_some_and(|stamp| stamp.profile != name)
+    {
+        return Ok(());
+    }
+    let stamp = Stamp::new(name, Phase::Stopped).map_err(display_error)?;
+    guard.publish(&stamp).map_err(display_error)
+}
+
+fn eligible(configuration: &WindowsProfileConfiguration) -> bool {
+    #[cfg(feature = "interop-test")]
+    if configuration.policy().test_ipv4_egress().is_some() {
+        return false;
+    }
+    !configuration.policy().always_on()
 }
 
 pub(super) fn prepare(
@@ -64,86 +213,39 @@ pub(super) fn prepare(
     name: &str,
     configuration: &WindowsProfileConfiguration,
     auto_detect: bool,
-) -> Result<Option<Marker>, String> {
-    cancel(root, None);
-    if !enabled()
-        || !auto_detect
-        || configuration.policy().always_on()
-        || configuration.policy().test_ipv4_egress().is_some()
-    {
-        return Ok(None);
+) -> Result<(), String> {
+    if (!auto_detect || !eligible(configuration)) && !root.join(RECORD).exists() {
+        return Ok(());
     }
-    let start = Start {
-        nonce: format!("{:?}", GUID::new().map_err(display_error)?),
-        profile: name.to_owned(),
-        configuration: configuration.clone(),
-    };
-    let path = root.join(PENDING);
-    session_directory(root, false).map_err(display_error)?;
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&path)
-        .map_err(display_error)?;
-    file.write_all(&serde_json::to_vec(&start).map_err(display_error)?)
-        .map_err(display_error)?;
-    Ok(Some(Marker {
-        start,
-        active: path,
-    }))
+    let guard = Guard::acquire(root).map_err(display_error)?;
+    if auto_detect && eligible(configuration) {
+        let expected = requested(configuration).map_err(display_error)?;
+        let stamp = Stamp::new(name, expected).map_err(display_error)?;
+        guard.publish(&stamp).map_err(display_error)?;
+    } else if root.join(RECORD).exists() {
+        // Even a fixed replacement supersedes a disconnected dynamic session.
+        fs::remove_file(root.join(RECORD)).map_err(display_error)?;
+    }
+    Ok(())
 }
 
-fn read(path: &Path) -> Option<Start> {
-    serde_json::from_slice(&read_regular_file(path, 64 * 1024).ok()?).ok()
-}
-
-pub(super) struct Marker {
-    start: Start,
-    active: PathBuf,
-}
-
-impl Marker {
-    fn claim(root: &Path, token: &str) -> Option<Self> {
-        session_directory(root, false).ok()?;
-        let pending = root.join(PENDING);
-        let active = root.join(ACTIVE);
-        // Ignore an abandoned arm from a foreground crash before activation.
-        if fs::symlink_metadata(&pending)
-            .ok()?
-            .modified()
-            .ok()?
-            .elapsed()
-            .ok()?
-            > Duration::from_secs(15)
-        {
-            return None;
-        }
-        let start = read(&pending)?;
-        if start.configuration.snapshot_token() != token || active.exists() {
-            return None;
-        }
-        fs::rename(pending, &active).ok()?;
-        let marker = Marker { start, active };
-        marker.live().then_some(marker)
-    }
-
-    fn live(&self) -> bool {
-        read(&self.active).as_ref() == Some(&self.start)
-    }
+struct Activated {
+    stamp: Stamp,
+    configuration: WindowsProfileConfiguration,
 }
 
 pub(in crate::windows) struct Intent {
-    marker: Marker,
+    root: PathBuf,
     provider: Owned<HANDLE>,
+    token: String,
+    previous: Option<Stamp>,
+    active: Option<Activated>,
 }
 
 impl Intent {
     pub(in crate::windows) fn claim(root: &Path, token: &str, pid: u32) -> Option<Self> {
-        if !enabled() {
-            return None;
-        }
-        // The caller still holds the authenticated peer's handle. Avoid
-        // reopening an unrelated process if Windows reuses its PID later.
+        // SAFETY: the caller still owns the authenticated peer handle, so
+        // this PID cannot have been recycled during the handshake.
         let handle = unsafe {
             OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
@@ -154,10 +256,135 @@ impl Intent {
         .ok()?;
         // SAFETY: OpenProcess returned an owned, non-inheritable handle.
         let provider = unsafe { Owned::new(handle) };
-        let marker = Marker::claim(root, token)?;
-        Some(Self { marker, provider })
+        let previous = Stamp::read(root).ok()?;
+        if previous.as_ref().is_some_and(|s| s.phase == Phase::Stopped) {
+            // Capture a Stop that races with launch even if the old Host
+            // completes its cancellation before GetProfilesAsync returns.
+            drop(reserve_activation(root).ok()?);
+        }
+        if single_attempt_probe()
+            && fs::metadata(root.join(RECORD))
+                .ok()?
+                .modified()
+                .ok()?
+                .elapsed()
+                .ok()?
+                > Duration::from_secs(15)
+        {
+            return None;
+        }
+        Some(Self {
+            root: root.to_path_buf(),
+            provider,
+            token: token.to_owned(),
+            previous,
+            active: None,
+        })
     }
 
+    pub(in crate::windows) async fn active_profile_matches(&mut self) -> bool {
+        match self.arm().await {
+            Ok(Some(active)) => {
+                self.active = Some(active);
+                log::append(&self.root, "session", "Windows network recovery armed");
+                true
+            }
+            _ => {
+                log::append(&self.root, "session", "Windows network recovery not armed");
+                false
+            }
+        }
+    }
+
+    async fn arm(&self) -> io::Result<Option<Activated>> {
+        let environment = package_environment().map_err(io::Error::other)?;
+        let agent = VpnManagementAgent::new().map_err(io::Error::other)?;
+        let profiles = timeout_at(
+            Instant::now() + Duration::from_secs(2),
+            agent.GetProfilesAsync().map_err(io::Error::other)?,
+        )
+        .await?
+        .map_err(io::Error::other)?;
+
+        // Discover the active profile even when Windows Settings started it.
+        // select_profile also rejects a second active profile or duplicate name.
+        for i in 0..profiles.Size().map_err(io::Error::other)? {
+            let entry = profiles.GetAt(i).map_err(io::Error::other)?;
+            let Some(profile) = super::plugin_profile(entry.cast()).map_err(io::Error::other)?
+            else {
+                continue;
+            };
+            if profile
+                .VpnPluginPackageFamilyName()
+                .map_err(io::Error::other)?
+                != environment.family_name.as_str()
+                || !matches!(
+                    profile.ConnectionStatus().map_err(io::Error::other)?,
+                    Status::Connecting | Status::Connected
+                )
+                || profile.AlwaysOn().map_err(io::Error::other)?
+            {
+                continue;
+            }
+            let name = profile.ProfileName().map_err(io::Error::other)?.to_string();
+            if name.is_empty()
+                || name.len() > super::MAX_PROFILE_NAME_BYTES
+                || select_profile(&profiles, &environment.family_name, &name)
+                    .map_err(io::Error::other)?
+                    .is_none()
+            {
+                return Ok(None);
+            }
+            let configuration = WindowsProfileConfiguration::parse(
+                &profile
+                    .CustomConfiguration()
+                    .map_err(io::Error::other)?
+                    .to_string(),
+            )
+            .map_err(io::Error::other)?;
+            if configuration.snapshot_token() != self.token || !eligible(&configuration) {
+                return Ok(None);
+            }
+            let stamp = Guard::acquire(&self.root)?.activate(
+                self.previous.as_ref(),
+                &name,
+                single_attempt_probe().then_some(&configuration),
+            )?;
+            return Ok(stamp.map(|stamp| Activated {
+                stamp,
+                configuration,
+            }));
+        }
+        Ok(None)
+    }
+
+    pub(in crate::windows) async fn request(self) -> io::Result<()> {
+        let Some(active) = self.active else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + TIMEOUT;
+        while active.stamp.live(&self.root) && Instant::now() < deadline {
+            // SAFETY: the authenticated Provider handle belongs to this Intent.
+            match unsafe { WaitForSingleObject(*self.provider, 0) } {
+                WAIT_TIMEOUT => sleep(Duration::from_millis(100)).await,
+                WAIT_OBJECT_0 => {
+                    let mut code = 1;
+                    // SAFETY: the live handle supports querying its exit code.
+                    unsafe { GetExitCodeProcess(*self.provider, &mut code) }
+                        .map_err(io::Error::other)?;
+                    if code != 0 {
+                        return Ok(());
+                    }
+                    return active.reconnect(&self.root, deadline).await;
+                }
+                _ => return Err(io::Error::last_os_error()),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Activated {
     async fn profile(
         &self,
         agent: &VpnManagementAgent,
@@ -170,12 +397,9 @@ impl Intent {
         )
         .await?
         .map_err(io::Error::other)?;
-        let Some(current) = select_profile(
-            &profiles,
-            &environment.family_name,
-            &self.marker.start.profile,
-        )
-        .map_err(io::Error::other)?
+        let Some(current) =
+            select_profile(&profiles, &environment.family_name, &self.stamp.profile)
+                .map_err(io::Error::other)?
         else {
             return Ok(None);
         };
@@ -186,90 +410,139 @@ impl Intent {
         let matches = WindowsProfileConfiguration::parse(&actual.to_string())
             .ok()
             .as_ref()
-            == Some(&self.marker.start.configuration)
+            == Some(&self.configuration)
             && !current.profile.AlwaysOn().map_err(io::Error::other)?;
         Ok(matches.then_some(current))
     }
 
-    pub(in crate::windows) async fn active_profile_matches(&self) -> bool {
-        let Ok(agent) = VpnManagementAgent::new() else {
-            return false;
-        };
-        let deadline = Instant::now() + Duration::from_secs(1);
-        matches!(
-            self.profile(&agent, deadline).await,
-            Ok(Some(super::ProfileMatch {
-                status: Status::Connecting | Status::Connected,
-                ..
-            }))
-        ) && self.marker.live()
-    }
-
-    pub(in crate::windows) async fn request(self) -> io::Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(10);
+    async fn reconnect(&self, root: &Path, deadline: Instant) -> io::Result<()> {
         let agent = VpnManagementAgent::new().map_err(io::Error::other)?;
-        while self.marker.live() && Instant::now() < deadline {
-            // Disconnected alone is not proof the AppContainer released the
-            // old pipes. A crash or an ambiguous shutdown must not reactivate.
-            match unsafe { WaitForSingleObject(*self.provider, 0) } {
-                WAIT_TIMEOUT => {
-                    sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-                WAIT_OBJECT_0 => {
-                    let mut exit_code = 1;
-                    unsafe { GetExitCodeProcess(*self.provider, &mut exit_code) }
-                        .map_err(io::Error::other)?;
-                    if exit_code != 0 {
-                        return Ok(());
-                    }
-                }
-                _ => return Err(io::Error::last_os_error()),
+        loop {
+            if !self.stamp.live(root) || Instant::now() >= deadline {
+                return Ok(());
             }
             let Some(current) = self.profile(&agent, deadline).await? else {
                 return Ok(());
             };
             match current.status {
-                Status::Disconnecting => {
-                    sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-                Status::Disconnected if self.marker.live() && Instant::now() < deadline => {}
-                _ => return Ok(()), // The system or another user action won.
+                Status::Disconnecting => sleep(Duration::from_millis(100)).await,
+                Status::Disconnected => break,
+                _ => return Ok(()), // Windows or another user action won.
             }
+        }
+        // A verified disconnect can be much longer than a shutdown or connect
+        // timeout. The old graphs, pipes and Job have already been released.
+        let changed = Arc::new(Notify::new());
+        let signal = changed.clone();
+        // Registration itself takes a snapshot. During device removal that
+        // first snapshot can fail. The timer still requires a fresh, verified
+        // default route before any activation can proceed.
+        let monitor = Monitor::start_with_reset(None, move |_, _| signal.notify_one()).ok();
+        let mut recheck = None;
+        while self.stamp.live(root) {
+            if single_attempt_probe() && Instant::now() >= deadline {
+                return Ok(());
+            }
+            if !available(&self.configuration) {
+                if recheck.is_none() {
+                    log::append(root, "session", "waiting for a physical Windows VPN uplink");
+                    recheck = Some(Instant::now() + Duration::from_secs(5));
+                } else if recheck.is_some_and(|at| Instant::now() >= at) {
+                    // A profile can be removed, edited or reactivated while
+                    // both uplinks are down. Retire the waiter in that case.
+                    let until = Instant::now() + Duration::from_secs(2);
+                    if !matches!(
+                        self.profile(&agent, until).await?,
+                        Some(super::ProfileMatch {
+                            status: Status::Disconnected,
+                            ..
+                        })
+                    ) {
+                        return Ok(());
+                    }
+                    recheck = Some(Instant::now() + Duration::from_secs(5));
+                }
+                // WinRT may publish the new Internet profile after IP Helper
+                // and without another interface event. Also observe user Stop.
+                tokio::select! {
+                    _ = changed.notified() => {}
+                    _ = sleep(Duration::from_millis(500)) => {}
+                }
+                continue;
+            }
+            let until = if single_attempt_probe() {
+                deadline
+            } else {
+                Instant::now() + TIMEOUT
+            };
+            // A rapid second change may have already stopped the next
+            // Provider while Windows is completing the preceding Connect.
+            // Serialize activations, then revalidate before touching Windows.
+            let _activation = loop {
+                if !self.stamp.live(root) || Instant::now() >= until {
+                    return Ok(());
+                }
+                match reserve_activation(root) {
+                    Ok(file) => break file,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::AlreadyExists
+                            || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) =>
+                    {
+                        sleep(Duration::from_millis(50)).await;
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            let Some(current) = self.profile(&agent, until).await? else {
+                return Ok(());
+            };
+            if current.status != Status::Disconnected || !self.stamp.live(root) {
+                return Ok(());
+            }
+            if !available(&self.configuration) {
+                continue;
+            }
+            drop(monitor);
+            if !self.stamp.live(root) || Instant::now() >= until {
+                return Ok(());
+            }
+            log::append(
+                root,
+                "session",
+                "requesting one Windows VPN profile activation",
+            );
             let operation = agent
                 .ConnectProfileAsync(&current.profile)
                 .map_err(io::Error::other)?;
             let result = tokio::select! {
                 biased;
                 _ = async {
-                    while self.marker.live() && Instant::now() < deadline {
+                    while !self.stopped(root) && Instant::now() < until {
                         sleep(Duration::from_millis(50)).await;
                     }
                 } => {
                     let _ = operation.Cancel();
                     None
                 }
-                result = operation.clone() => Some(result.map_err(io::Error::other)?),
+                result = operation.clone() => Some(result),
             };
-            if !self.marker.live() {
-                // A simultaneous Stop may have observed Disconnected before
-                // Windows accepted the asynchronous request. Never roll back
-                // a replacement Start or a changed profile.
-                let idle = || {
-                    !self.marker.active.exists()
-                        && !self
-                            .marker
-                            .active
-                            .with_file_name("rebuild-pending.json")
-                            .exists()
-                };
+            // The foreground can observe Disconnected just before Windows
+            // accepts our request. Only roll back this exact stopped profile.
+            if self.stopped(root) {
                 let until = Instant::now() + Duration::from_secs(1);
-                if idle()
-                    && let Some(latest) = self.profile(&agent, until).await?
-                    && matches!(latest.status, Status::Connecting | Status::Connected)
-                    && idle()
-                {
+                while self.stopped(root) && Instant::now() < until {
+                    let Some(latest) = self.profile(&agent, until).await? else {
+                        break;
+                    };
+                    if latest.status == Status::Disconnected {
+                        sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    if !matches!(latest.status, Status::Connecting | Status::Connected)
+                        || !self.stopped(root)
+                    {
+                        break;
+                    }
                     let _ = timeout_at(
                         until,
                         agent
@@ -277,6 +550,7 @@ impl Intent {
                             .map_err(io::Error::other)?,
                     )
                     .await;
+                    break;
                 }
                 return Ok(());
             }
@@ -284,7 +558,7 @@ impl Intent {
                 return Err(io::ErrorKind::TimedOut.into());
             };
             if !matches!(
-                result,
+                result.map_err(io::Error::other)?,
                 VpnManagementErrorStatus::Ok | VpnManagementErrorStatus::AlreadyConnected
             ) {
                 return Err(io::Error::other("Windows VPN recovery request failed"));
@@ -293,51 +567,163 @@ impl Intent {
         }
         Ok(())
     }
+
+    fn stopped(&self, root: &Path) -> bool {
+        matches!(Stamp::read(root), Ok(Some(current))
+            if current.profile == self.stamp.profile && current.phase == Phase::Stopped)
+    }
 }
 
-impl Drop for Marker {
-    fn drop(&mut self) {
-        if self.live() {
-            let _ = fs::remove_file(&self.active);
-        }
-    }
+fn available(configuration: &WindowsProfileConfiguration) -> bool {
+    let Ok(adapter) = NetworkInformation::GetInternetConnectionProfile()
+        .and_then(|p| p.NetworkAdapter())
+        .and_then(|a| a.NetworkAdapterId())
+    else {
+        return false;
+    };
+    let Ok(routes) = windows_network::snapshot(None) else {
+        return false;
+    };
+    routes.iter().any(|route| {
+        eligible_default(configuration, adapter, route)
+            && windows_network::check_route(route, route.gateway.unwrap_or(route.address)).is_ok()
+    })
+}
+
+fn eligible_default(
+    configuration: &WindowsProfileConfiguration,
+    adapter: GUID,
+    route: &Route,
+) -> bool {
+    route.prefix == 0
+        && (configuration.ipv6_enabled() || route.address.is_ipv4())
+        && GUID::try_from(route.interface.as_str()).ok() == Some(adapter)
+        && route.address != configuration.network_settings().ipv4_address()
+        && route.address != configuration.network_settings().ipv6_address()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn recovery_intent_is_single_use_and_user_stop_revokes_only_its_profile() {
-        let folder = tempfile::tempdir().unwrap();
-        let root = folder.path();
-        session_directory(root, true).unwrap();
-        let token = format!("vole-session-v2:{}", "0".repeat(64));
-        let data = serde_json::json!({
-            "nonce": "first", "profile": "Test",
-            "configuration": {
-                "version": 4, "snapshotToken": token, "ipv6": true,
-                "networkSettings": {
-                    "ipv4Address": "192.0.2.1", "ipv6Address": "fd00::1",
-                    "dnsIpv4Address": "192.0.2.2", "dnsIpv6Address": "fd00::2"
-                },
-                "policy": {"alwaysOn": false, "allowLocalNetwork": true, "excludedCidrs": []}
-            }
+    fn configuration(ipv6: bool) -> WindowsProfileConfiguration {
+        let value = serde_json::json!({
+            "version": 4,
+            "snapshotToken": format!("vole-session-v2:{}", "0".repeat(64)),
+            "ipv6": ipv6,
+            "networkSettings": {
+                "ipv4Address": "192.0.2.1", "ipv6Address": "fd00::1",
+                "dnsIpv4Address": "192.0.2.2", "dnsIpv6Address": "fd00::2"
+            },
+            "policy": {"alwaysOn":false, "allowLocalNetwork":true, "excludedCidrs":[]}
         });
-        fs::write(root.join(PENDING), data.to_string()).unwrap();
-        assert!(Marker::claim(root, "other").is_none());
-        let lease = Marker::claim(root, &token).unwrap();
-        assert!(Marker::claim(root, &token).is_none());
-        revoke(root, Some("Different"));
-        assert!(lease.live());
-        revoke(root, Some("Test"));
-        assert!(!lease.live());
+        WindowsProfileConfiguration::parse(&value.to_string()).unwrap()
+    }
 
-        let mut next = data;
-        next["nonce"] = "next".into();
-        fs::write(root.join(PENDING), next.to_string()).unwrap();
-        let replacement = Marker::claim(root, &token).unwrap();
-        drop(lease);
-        assert!(replacement.live());
+    fn activate(root: &Path, previous: Option<&Stamp>, name: &str, probe: bool) -> Option<Stamp> {
+        Guard::acquire(root)
+            .unwrap()
+            .activate(previous, name, probe.then(|| configuration(true)).as_ref())
+            .unwrap()
+    }
+
+    #[test]
+    fn recovery_needs_a_default_on_the_selected_physical_adapter() {
+        let settings = configuration(true);
+        let adapter = GUID::from_u128(42);
+        let mut route = Route {
+            interface: format!("{adapter:?}"),
+            index: 3,
+            address: "198.51.100.1".parse().unwrap(),
+            prefix: 0,
+            gateway: None,
+            metric: 10,
+        };
+        assert!(eligible_default(&settings, adapter, &route));
+        assert!(!eligible_default(&settings, GUID::from_u128(43), &route));
+        route.prefix = 24;
+        assert!(!eligible_default(&settings, adapter, &route));
+        route.prefix = 0;
+        route.address = settings.network_settings().ipv4_address().into();
+        assert!(!eligible_default(&settings, adapter, &route));
+        route.address = "2001:db8::1".parse().unwrap();
+        assert!(eligible_default(&settings, adapter, &route));
+        assert!(!eligible_default(&configuration(false), adapter, &route));
+        route.address = settings.network_settings().ipv6_address().into();
+        assert!(!eligible_default(&settings, adapter, &route));
+    }
+
+    #[test]
+    fn every_authenticated_session_gets_a_fresh_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        session_directory(root, true).unwrap();
+        let first = activate(root, None, "Test", false).unwrap();
+        let second = activate(root, Some(&first), "Test", false).unwrap();
+        assert!(!first.live(root));
+        assert!(activate(root, Some(&first), "Test", false).is_none());
+        let third = activate(root, Some(&second), "Test", false).unwrap();
+        assert!(!second.live(root));
+        cancel(root, "Other").unwrap();
+        assert!(third.live(root));
+        cancel(root, "Test").unwrap();
+        assert!(!third.live(root));
+        assert!(activate(root, Some(&third), "Test", false).is_none());
+    }
+
+    #[test]
+    fn explicit_start_probe_is_single_use_and_stop_wins_during_activation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        session_directory(root, true).unwrap();
+        assert!(activate(root, None, "Test", true).is_none());
+        prepare(root, "Test", &configuration(false), true).unwrap();
+        let mismatch = Stamp::read(root).unwrap().unwrap();
+        assert!(activate(root, Some(&mismatch), "Test", true).is_none());
+        prepare(root, "Test", &configuration(true), true).unwrap();
+        let pending = Stamp::read(root).unwrap().unwrap();
+        assert!(activate(root, Some(&pending), "Other", true).is_none());
+        let current = activate(root, Some(&pending), "Test", true).unwrap();
+        assert!(activate(root, Some(&current), "Test", true).is_none());
+        prepare(root, "Test", &configuration(true), true).unwrap();
+        let next = Stamp::read(root).unwrap().unwrap();
+        assert!(!current.live(root));
+        cancel(root, "Test").unwrap();
+        assert!(activate(root, Some(&next), "Test", false).is_none());
+    }
+
+    #[test]
+    fn stop_during_reconnect_cannot_be_rearmed_by_late_provider_activation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        session_directory(root, true).unwrap();
+        let owner = activate(root, None, "Test", false).unwrap();
+        let flight = reserve_activation(root).unwrap();
+        assert!(reserve_activation(root).is_err());
+        cancel(root, "Test").unwrap();
+        let stopped = Stamp::read(root).unwrap().unwrap();
+        assert_eq!(stopped.phase, Phase::Stopped);
+        assert!(!owner.live(root));
+        assert!(activate(root, Some(&stopped), "Test", false).is_none());
+        drop(flight);
+        assert!(activate(root, Some(&stopped), "Test", false).is_some());
+    }
+
+    #[test]
+    fn fixed_or_always_on_replacement_revokes_a_disconnected_waiter() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        session_directory(root, true).unwrap();
+        let first = activate(root, None, "Test", false).unwrap();
+        prepare(root, "Other", &configuration(true), false).unwrap();
+        assert!(!first.live(root));
+        assert!(Stamp::read(root).unwrap().is_none());
+        let second = activate(root, None, "Test", false).unwrap();
+        let mut profile = serde_json::to_value(configuration(true)).unwrap();
+        profile["policy"]["alwaysOn"] = serde_json::Value::Bool(true);
+        let always_on = WindowsProfileConfiguration::parse(&profile.to_string()).unwrap();
+        prepare(root, "Test", &always_on, true).unwrap();
+        assert!(!second.live(root));
+        assert!(Stamp::read(root).unwrap().is_none());
     }
 }

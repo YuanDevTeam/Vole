@@ -25,6 +25,22 @@ mod server_tcp;
 #[cfg(all(target_os = "linux", feature = "sing-mux"))]
 #[path = "dialer_tcp_control.rs"]
 pub(crate) mod tcp_control;
+#[cfg(all(
+    windows,
+    any(
+        all(test, feature = "windows-wintun"),
+        all(any(test, feature = "interop-test"), feature = "windows-uwp")
+    )
+))]
+mod windows_binding;
+#[cfg(all(windows, feature = "windows-uwp", feature = "interop-test"))]
+pub(crate) mod windows_binding_probe;
+#[cfg(all(
+    test,
+    windows,
+    any(feature = "windows-uwp", feature = "windows-wintun")
+))]
+mod windows_binding_tests;
 #[cfg(all(windows, any(feature = "windows-uwp", feature = "windows-wintun")))]
 #[path = "dialer_windows.rs"]
 pub(crate) mod windows_egress;

@@ -39,7 +39,6 @@ use crate::{
     platform::validate_packet_channel_config,
 };
 
-#[cfg(feature = "interop-test")]
 pub(super) mod recovery;
 
 const BRIDGE_VERSION: u32 = 3;
@@ -266,6 +265,8 @@ fn start_vpn(payload: StartPayload) -> Result<Value, String> {
             network_settings.dns_ipv6_address(),
         )
         .map_err(str::to_owned)?;
+    super::vpn::validate_route_policy(&config.tun, config.ipv6, &network_settings, &policy)
+        .map_err(display_error)?;
     #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
     if let Some(witness) = &hy2_hop_witness {
         let egress = policy
@@ -392,8 +393,7 @@ fn start_vpn(payload: StartPayload) -> Result<Value, String> {
     require_management_ok(status, "save Windows VPN profile")?;
     _ = snapshot.prune(&environment.local_folder, previous.as_ref());
 
-    #[cfg(feature = "interop-test")]
-    let _pending = recovery::prepare(
+    recovery::prepare(
         &environment.local_folder,
         &profile_name.0,
         &profile_configuration,
@@ -414,14 +414,17 @@ fn start_vpn(payload: StartPayload) -> Result<Value, String> {
 
 fn stop_vpn(payload: ProfilePayload) -> Result<Value, String> {
     let environment = package_environment()?;
-    #[cfg(feature = "interop-test")]
-    recovery::cancel(&environment.local_folder, Some(&payload.profile_name.0));
+    // Always submit the system disconnect, even if a package-storage error
+    // prevented us from recording cancellation of an outstanding activation.
+    let cancellation = recovery::cancel(&environment.local_folder, &payload.profile_name.0);
     let agent = VpnManagementAgent::new().map_err(display_error)?;
     let Some(profile) = find_profile(&agent, &environment.family_name, &payload.profile_name.0)?
     else {
+        cancellation?;
         return Ok(json!({"status": "disconnected", "snapshotToken": null}));
     };
     if profile.status == VpnManagementConnectionStatus::Disconnected {
+        cancellation?;
         return profile_status_data(Some(&profile));
     }
     let status = agent
@@ -440,6 +443,7 @@ fn stop_vpn(payload: ProfilePayload) -> Result<Value, String> {
             status.0
         ));
     }
+    cancellation?;
     Ok(json!({
         "status": if status == VpnManagementErrorStatus::AlreadyDisconnecting {
             "disconnecting"

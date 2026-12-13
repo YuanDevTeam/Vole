@@ -6,7 +6,7 @@ use std::{
     num::{NonZeroU32, NonZeroU64},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -66,6 +66,7 @@ pub(super) struct Proposal {
     pub(super) transport: Endpoint,
     pub(super) candidates: Vec<Endpoint>,
     pub(super) wake_confirmed: bool,
+    pub(super) wake_failed: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -75,28 +76,49 @@ pub(super) struct Approval {
     pub(super) approved: Vec<Endpoint>,
 }
 
-/// A health proof belongs to a single live wake transport. Lifetime traffic
-/// counters cannot establish that either direction works after a disruption.
+pub(super) const WAKE_CHALLENGE: u8 = 0x56;
+
+/// Even generations await a fresh challenge. An echo received during withdrawal
+/// cannot grant access to the next generation of the same adapter.
 #[derive(Default)]
 pub(super) struct WakeProof {
-    directions: AtomicU8,
+    generation: AtomicU64,
+    failed: AtomicBool,
+    pub(super) probe: Notify,
     pub(super) changed: Notify,
 }
 
 impl WakeProof {
-    pub(super) fn sent(&self) {
-        self.note(1);
-    }
-    pub(super) fn received(&self) {
-        self.note(2);
+    pub(super) fn pending(&self) -> Option<u64> {
+        let generation = self.generation.load(Ordering::Acquire);
+        (generation & 1 == 0).then_some(generation)
     }
 
-    fn note(&self, direction: u8) {
-        if self.directions.load(Ordering::Relaxed) != 3
-            && self.directions.fetch_or(direction, Ordering::AcqRel) == (3 ^ direction)
+    fn invalidate(&self) {
+        self.generation
+            .update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n | 1).wrapping_add(1)
+            });
+    }
+
+    pub(super) fn echoed(&self, generation: u64) {
+        if self
+            .generation
+            .compare_exchange(
+                generation,
+                generation | 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
         {
             self.changed.notify_one();
         }
+    }
+
+    pub(super) fn failed(&self) {
+        self.failed.store(true, Ordering::Release);
+        self.changed.notify_one();
     }
 }
 
@@ -125,6 +147,7 @@ impl Selection {
                 transport,
                 candidates: Vec::new(),
                 wake_confirmed: false,
+                wake_failed: false,
             },
             approved: Vec::new(),
             routes: Vec::new(),
@@ -145,7 +168,7 @@ impl Selection {
     }
 
     fn withdraw(&mut self) {
-        self.wake.directions.store(0, Ordering::Release);
+        self.wake.invalidate();
         self.proposal.wake_confirmed = false;
         self.approved.clear();
     }
@@ -156,27 +179,23 @@ impl Selection {
         }
         self.advance();
         self.routes = routes;
+        // Keep the alternatives in the proposal even when the wake adapter
+        // disappeared. Only approved endpoints enter the business dialer.
         let mut candidates = Vec::new();
-        if self
-            .routes
-            .iter()
-            .any(|r| self.proposal.transport.matches(r))
-        {
-            for route in &self.routes {
-                if let Some(index) = NonZeroU32::new(route.index) {
-                    candidates.push(Endpoint {
-                        adapter_id: route.interface.to_ascii_uppercase(),
-                        index,
-                        address: route.address,
-                    });
-                }
+        for route in &self.routes {
+            if let Some(index) = NonZeroU32::new(route.index) {
+                candidates.push(Endpoint {
+                    adapter_id: route.interface.to_ascii_uppercase(),
+                    index,
+                    address: route.address,
+                });
             }
-            candidates.sort_unstable();
-            candidates.dedup();
         }
+        candidates.sort_unstable();
+        candidates.dedup();
         if deleted.contains(&0)
             || deleted.contains(&self.proposal.transport.index.get())
-            || candidates.is_empty()
+            || !candidates.contains(&self.proposal.transport)
             || self.proposal.candidates.is_empty()
         {
             self.withdraw();
@@ -204,9 +223,15 @@ impl Selection {
     }
 
     fn propose(&mut self) -> Option<Proposal> {
-        if !self.proposal.wake_confirmed
-            && !self.proposal.candidates.is_empty()
-            && self.wake.directions.load(Ordering::Acquire) == 3
+        if !self.proposal.wake_failed && self.wake.failed.load(Ordering::Acquire) {
+            self.advance();
+            self.proposal.wake_failed = true;
+            self.withdraw();
+            self.publish(&[]);
+        } else if !self.proposal.wake_confirmed
+            && !self.proposal.wake_failed
+            && self.approved.contains(&self.proposal.transport)
+            && self.wake.pending().is_none()
         {
             self.advance();
             self.proposal.wake_confirmed = true;
@@ -220,9 +245,7 @@ impl Selection {
     }
 
     fn ready(&self) -> bool {
-        self.pending.is_none()
-            && self.last_proposed == self.proposal.revision.sequence.get()
-            && self.approved.contains(&self.proposal.transport)
+        self.approved.contains(&self.proposal.transport)
     }
 
     // Returns true if the same topology needs a bounded recheck.
@@ -235,11 +258,12 @@ impl Selection {
         if approval.revision.sequence < current.sequence {
             return Ok(false);
         }
-        if !approval
-            .approved
-            .iter()
-            .all(|ep| self.proposal.candidates.contains(ep))
-        {
+        if !approval.approved.iter().all(|ep| {
+            self.proposal.candidates.contains(ep)
+                && !self.proposal.wake_failed
+                && (self.proposal.wake_confirmed
+                    || ep.adapter_id == self.proposal.transport.adapter_id)
+        }) {
             return Err(io::ErrorKind::InvalidData.into());
         }
         if !approval.approved.contains(&self.proposal.transport) {
@@ -247,7 +271,7 @@ impl Selection {
             self.publish(&[]);
             // The Windows profile may become usable again without another
             // IP Helper notification. Never reuse the failed revision.
-            if self.retries == 6 {
+            if self.retries == 12 {
                 return Err(io::ErrorKind::NetworkUnreachable.into());
             }
             self.retries += 1;
@@ -255,6 +279,15 @@ impl Selection {
             return Ok(true);
         }
         self.approved = approval.approved;
+        if !self.proposal.wake_confirmed
+            && self
+                .proposal
+                .candidates
+                .iter()
+                .any(|ep| ep.adapter_id != self.proposal.transport.adapter_id)
+        {
+            self.wake.probe.notify_one();
+        }
         self.retries = 0;
         self.publish(&[]);
         Ok(false)
@@ -349,7 +382,13 @@ mod tests {
         let proposal = selection.propose().unwrap();
         Approval {
             revision: proposal.revision,
-            approved: proposal.candidates,
+            approved: proposal
+                .candidates
+                .into_iter()
+                .filter(|ep| {
+                    proposal.wake_confirmed || ep.adapter_id == proposal.transport.adapter_id
+                })
+                .collect(),
         }
     }
 
@@ -366,6 +405,10 @@ mod tests {
         let original = session.manager.select(target).unwrap();
 
         session.observe(vec![a.clone(), b.clone()], &[]);
+        let initial = approved(&mut session);
+        session.confirm(initial).unwrap();
+        assert!(session.manager.select(target).unwrap().same(&original));
+        session.wake.echoed(session.wake.pending().unwrap());
         let late = approved(&mut session);
         assert!(session.manager.select(target).unwrap().same(&original));
         session.observe(vec![a.clone()], &[]);
@@ -388,6 +431,50 @@ mod tests {
     }
 
     #[test]
+    fn both_cards_online_follow_priority_and_a_lost_wake_revokes_both() {
+        let mut session = session();
+        let target = IpAddr::from([203, 0, 113, 9]);
+        session.observe(vec![route(1, 5), route(2, 20)], &[]);
+        let first = approved(&mut session);
+        session.confirm(first).unwrap();
+        let a = session.manager.select(target).unwrap();
+        assert_eq!(a.route().index, 1);
+        session.wake.echoed(session.wake.pending().unwrap());
+        let grant = approved(&mut session);
+        session.confirm(grant).unwrap();
+        session.observe(vec![route(1, 30), route(2, 20)], &[]);
+        let b = session.manager.select(target).unwrap();
+        assert_eq!(b.route().index, 2);
+        assert!(!a.revoked().is_cancelled());
+        session.observe(vec![route(1, 5), route(2, 20)], &[]);
+        let new_a = session.manager.select(target).unwrap();
+        assert_eq!(new_a.route().index, 1);
+        assert!(!b.revoked().is_cancelled());
+        session.wake.failed();
+        let lost = session.propose().unwrap();
+        assert!(lost.wake_failed && !lost.wake_confirmed);
+        assert!(!session.ready());
+        assert!(session.manager.select(target).is_err());
+        assert!(new_a.revoked().is_cancelled() && b.revoked().is_cancelled());
+    }
+
+    #[test]
+    fn grant_cannot_bypass_the_initial_wake_proof() {
+        let mut session = session();
+        session.observe(vec![route(1, 10), route(2, 5)], &[]);
+        let proposal = session.propose().unwrap();
+        assert!(
+            session
+                .confirm(Approval {
+                    revision: proposal.revision,
+                    approved: proposal.candidates
+                })
+                .is_err()
+        );
+        assert!(!session.ready());
+    }
+
+    #[test]
     fn stale_initial_grant_cannot_publish_ready_and_a_denied_anchor_needs_a_new_wake() {
         let mut session = session();
         let routes = vec![route(1, 10)];
@@ -400,8 +487,8 @@ mod tests {
         let initial = approved(&mut session);
         session.confirm(initial).unwrap();
         assert!(session.ready());
-        session.wake.sent();
-        session.wake.received();
+        let old = session.wake.pending().unwrap();
+        session.wake.echoed(old);
         let proof = session.propose().unwrap();
         assert!(proof.wake_confirmed);
         assert!(
@@ -426,9 +513,9 @@ mod tests {
             })
             .unwrap();
         assert!(session.ready());
-        session.wake.received();
+        session.wake.echoed(old);
         assert!(session.propose().is_none());
-        session.wake.sent();
+        session.wake.echoed(session.wake.pending().unwrap());
         assert!(session.propose().unwrap().wake_confirmed);
     }
 

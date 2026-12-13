@@ -36,7 +36,7 @@ use windows::{
 };
 
 use super::{
-    egress::{BusinessEgress, WakeProof},
+    egress::{BusinessEgress, WAKE_CHALLENGE, WakeProof},
     log,
     managed_processes::ManagedProcessSet,
     packet_channel::{
@@ -132,16 +132,9 @@ fn run_initialized() -> io::Result<()> {
         .enable_io()
         .enable_time()
         .build()?;
-    #[cfg(feature = "interop-test")]
     let mut recover = None;
-    let result = runtime.block_on(run_async(
-        &local_folder,
-        &installed_folder,
-        #[cfg(feature = "interop-test")]
-        &mut recover,
-    ));
+    let result = runtime.block_on(run_async(&local_folder, &installed_folder, &mut recover));
     drop(runtime);
-    #[cfg(feature = "interop-test")]
     if result.is_ok()
         && let Some(intent) = recover
     {
@@ -150,7 +143,7 @@ fn run_initialized() -> io::Result<()> {
         log::append(
             &local_folder,
             "session",
-            "validating one Windows network recovery",
+            "Windows network recovery requested after session cleanup",
         );
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -187,7 +180,7 @@ fn log_startup_failure() {
 async fn run_async(
     local_folder: &Path,
     installed_folder: &Path,
-    #[cfg(feature = "interop-test")] recover: &mut Option<super::host::recovery::Intent>,
+    recover: &mut Option<super::host::recovery::Intent>,
 ) -> io::Result<()> {
     let rendezvous = wait_for_rendezvous(local_folder).await?;
     let token = rendezvous.snapshot_token.clone();
@@ -207,13 +200,11 @@ async fn run_async(
     )
     .await??;
 
-    #[cfg(feature = "interop-test")]
     let mut intent = None;
     let started = async {
         let mapping = async {
             let handle = timeout_at(deadline, data.read_u64_le()).await??;
             let provider = open_provider(provider_pid, session_id, installed_folder)?;
-            #[cfg(feature = "interop-test")]
             if dynamic_channel.is_some() {
                 intent = super::host::recovery::Intent::claim(local_folder, &token, provider_pid);
             }
@@ -232,31 +223,36 @@ async fn run_async(
         let business = if let Some(id) = dynamic_channel {
             let egress = BusinessEgress::start(id, &binding)?;
             timeout_at(deadline, async {
-                // The first snapshot arrives synchronously when the monitor
-                // registers. The Provider must approve it before Core starts.
-                let proposal = egress
-                    .propose()?
-                    .filter(|p| !p.candidates.is_empty())
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::NetworkUnreachable,
-                            "Windows VPN transport has no active physical interface",
-                        )
-                    })?;
-                write_control_async(
-                    &mut control_write,
-                    &ControlMessage::EgressProposal {
-                        version: PROTOCOL_VERSION,
-                        proposal,
-                    },
-                )
-                .await?;
-                match read_control_async(&mut control_read).await? {
-                    ControlMessage::EgressApproval { approval, .. } => {
-                        egress.confirm(approval)?;
-                        egress.ready_manager().map(drop)
+                loop {
+                    // The first snapshot arrives synchronously when the monitor
+                    // registers. The Provider must approve it before Core starts.
+                    let proposal = egress
+                        .propose()?
+                        .filter(|p| !p.candidates.is_empty())
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::NetworkUnreachable,
+                                "Windows VPN transport has no active physical interface",
+                            )
+                        })?;
+                    write_control_async(
+                        &mut control_write,
+                        &ControlMessage::EgressProposal {
+                            version: PROTOCOL_VERSION,
+                            proposal,
+                        },
+                    )
+                    .await?;
+                    match read_control_async(&mut control_read).await? {
+                        ControlMessage::EgressApproval { approval, .. } => {
+                            if egress.confirm(approval)? {
+                                sleep(Duration::from_millis(250)).await;
+                            } else if egress.ready_manager().is_ok() {
+                                break Ok::<(), io::Error>(());
+                            }
+                        }
+                        _ => return Err(invalid_data("invalid initial Provider egress approval")),
                     }
-                    _ => Err(invalid_data("invalid initial Provider egress approval")),
                 }
             })
             .await??;
@@ -330,8 +326,7 @@ async fn run_async(
         .run_until_shutdown(async {
             tokio::select! {
                 message = read_session_control(&mut control_read, &mut control_write, online, business.as_ref(),
-                    #[cfg(feature = "interop-test")]
-                    intent.as_ref(),
+                    intent.as_mut(),
                 ) => {
                     stopped_counters = message?;
                     Ok(())
@@ -386,7 +381,6 @@ async fn run_async(
             counters.egress_queue_waits,
         ),
     );
-    #[cfg(feature = "interop-test")]
     let backend_healthy = intent.is_some()
         && managed_processes
             .as_ref()
@@ -417,7 +411,6 @@ async fn run_async(
             if result.is_ok() {
                 super::hy2_hop_witness::emit(local_folder);
             }
-            #[cfg(feature = "interop-test")]
             if result.is_ok() && stop.network_rebuild && backend_healthy {
                 *recover = intent;
             }
@@ -467,7 +460,6 @@ async fn complete_session_handshake(
 
 struct StopReceipt {
     packet_counters: PacketCounters,
-    #[cfg(feature = "interop-test")]
     network_rebuild: bool,
 }
 
@@ -476,9 +468,8 @@ async fn read_session_control(
     writer: &mut (impl AsyncWrite + Unpin),
     online: oneshot::Sender<Option<NonZeroU16>>,
     business: Option<&BusinessEgress>,
-    #[cfg(feature = "interop-test")] intent: Option<&super::host::recovery::Intent>,
+    mut intent: Option<&mut super::host::recovery::Intent>,
 ) -> io::Result<Option<StopReceipt>> {
-    #[cfg(feature = "interop-test")]
     let mut recovery_armed = false;
     let mut online = Some(online);
     let mut awaiting = false;
@@ -535,20 +526,17 @@ async fn read_session_control(
                 online.send(replacement_port).map_err(|_| {
                     io::Error::other("Windows wake transport closed before startup")
                 })?;
-                #[cfg(feature = "interop-test")]
-                if let Some(intent) = intent {
+                if let Some(intent) = intent.take() {
                     recovery_armed = intent.active_profile_matches().await;
                 }
             }
             Ok(ControlMessage::Stop {
                 packet_counters,
-                #[cfg(feature = "interop-test")]
                 network_rebuild,
                 ..
             }) => {
                 return Ok(Some(StopReceipt {
                     packet_counters,
-                    #[cfg(feature = "interop-test")]
                     network_rebuild: network_rebuild && recovery_armed && business.is_some(),
                 }));
             }
@@ -638,7 +626,25 @@ async fn run_wake_transport(
         }
         super::probe::verify_wake(&socket, port).await?;
     }
-    let mut received = [0; 2];
+    let result = pump_wake(&socket, progress, &counters, proof.as_deref()).await;
+    if let (Some(proof), Err(_)) = (&proof, &result) {
+        // A bound UDP socket can fail before WinRT reports link loss. Keep
+        // the control pipe alive so the Provider can independently confirm
+        // the change and order a clean stop. A wake error alone never restarts.
+        proof.failed();
+        sleep(Duration::from_secs(8)).await;
+    }
+    result
+}
+
+async fn pump_wake(
+    socket: &PhysicalDatagram,
+    progress: WakeProgress,
+    counters: &WakeCounters,
+    proof: Option<&WakeProof>,
+) -> io::Result<()> {
+    let mut received = [0; 18];
+    let mut challenge: Option<([u8; 17], u64, Instant, u8)> = None;
     let mut schedule = WakeSchedule::default();
     loop {
         let (consumed, unread, ready) = progress.state();
@@ -660,9 +666,6 @@ async fn run_wake_transport(
                     counters.fallback_wakes.fetch_add(1, Ordering::Relaxed);
                 }
                 counters.wake_sent.fetch_add(1, Ordering::Relaxed);
-                if let Some(proof) = &proof {
-                    proof.sent();
-                }
                 counters
                     .wake_elapsed_us
                     .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -671,6 +674,36 @@ async fn run_wake_transport(
             WakeAction::Wait(deadline) => deadline,
         };
         tokio::select! {
+            _ = async {
+                if let Some((_, _, deadline, _)) = &challenge {
+                    sleep_until(*deadline).await;
+                } else if let Some(proof) = proof {
+                    proof.probe.notified().await;
+                }
+            }, if proof.is_some() => {
+                let Some(generation) = proof.and_then(WakeProof::pending) else {
+                    challenge = None;
+                    continue;
+                };
+                // A withdrawn grant needs a new request from the control loop.
+                if challenge.as_ref().is_some_and(|(_, seq, _, _)| *seq != generation) {
+                    challenge = None;
+                    continue;
+                }
+                let attempts = challenge.as_ref().map_or(0, |(_, _, _, n)| *n);
+                if attempts >= 3 {
+                    // Without the extra proof only the original adapter is
+                    // usable. A later proposal may request another round.
+                    challenge = None;
+                    continue;
+                }
+                let mut value = [WAKE_CHALLENGE; 17];
+                value[1..].copy_from_slice(&windows::core::GUID::new().map_err(io::Error::other)?.to_u128().to_le_bytes());
+                if timeout(WAKE_WRITE_TIMEOUT, socket.send(&value)).await?? != value.len() {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                challenge = Some((value, generation, Instant::now()+Duration::from_secs(1),attempts+1));
+            }
             _ = progress.changed() => {}
             _ = async {
                 if let Some(deadline) = deadline {
@@ -680,9 +713,14 @@ async fn run_wake_transport(
                 }
             } => {}
             result = socket.recv(&mut received) => {
-                if result? == 1 && received[0] == TRANSPORT_ACTIVITY_MARKER {
+                let count = result?;
+                if count == 1 && received[0] == TRANSPORT_ACTIVITY_MARKER {
                     counters.activity_received.fetch_add(1, Ordering::Relaxed);
-                    if let Some(proof) = &proof { proof.received(); }
+                } else if let Some((expected, generation, _, _)) = challenge
+                    && received[..count] == expected
+                    && let Some(proof) = proof {
+                    challenge = None;
+                    proof.echoed(generation);
                 }
             }
         }
@@ -873,6 +911,13 @@ async fn start_vole(
     };
     if let Some(monitor) = &route_monitor {
         dialer = dialer.with_windows_route_epoch(monitor.epoch());
+    }
+    #[cfg(feature = "interop-test")]
+    if crate::dialer::windows_binding_probe::enabled() {
+        tasks.spawn(crate::dialer::windows_binding_probe::observe(
+            dialer.clone(),
+            local_folder.to_owned(),
+        ));
     }
     let running = prepared
         .with_tun_tcp_receive_buffer(TUN_TCP_RECEIVE_BUFFER)

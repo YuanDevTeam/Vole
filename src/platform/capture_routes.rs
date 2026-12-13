@@ -6,7 +6,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
-const MAX_ROUTES: usize = 4096;
+pub(crate) const MAX_ROUTES: usize = 4096;
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,

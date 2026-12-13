@@ -41,9 +41,9 @@ use super::{
 };
 use crate::platform::{TunIo, WindowsPacketAdapter};
 
-pub(crate) const PROTOCOL_VERSION: u32 = 5;
-pub(crate) const CONTROL_LEAF: &str = "Vole.Vpn.Control.v5";
-pub(crate) const DATA_LEAF: &str = "Vole.Vpn.Data.v5";
+pub(crate) const PROTOCOL_VERSION: u32 = 6;
+pub(crate) const CONTROL_LEAF: &str = "Vole.Vpn.Control.v6";
+pub(crate) const DATA_LEAF: &str = "Vole.Vpn.Data.v6";
 pub(super) const TRANSPORT_ACTIVITY_MARKER: u8 = 0x56;
 pub(crate) const RENDEZVOUS_FILE: &str = "vole/windows/rendezvous.json";
 const MAX_CONTROL_BYTES: usize = 16 * 1024;
@@ -191,7 +191,6 @@ pub(super) enum ControlMessage {
     Stop {
         version: u32,
         packet_counters: PacketCounters,
-        #[cfg(feature = "interop-test")]
         network_rebuild: bool,
     },
     Stopped {
@@ -547,8 +546,9 @@ async fn send_approval(
     control: &mut (impl AsyncWrite + Unpin),
     policy: &mut ChannelPolicy,
     proposal: Proposal,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let approval = policy.approve(proposal)?;
+    let granted = !approval.approved.is_empty();
     timeout(
         SESSION_STOP_TIMEOUT,
         write_control_async(
@@ -559,7 +559,8 @@ async fn send_approval(
             },
         ),
     )
-    .await?
+    .await??;
+    Ok(granted)
 }
 
 async fn provider_control(
@@ -586,7 +587,6 @@ async fn provider_control(
                             write_control_async(control_write, &ControlMessage::Stop {
                                 version: PROTOCOL_VERSION,
                                 packet_counters,
-                                #[cfg(feature = "interop-test")]
                                 network_rebuild: active && policy.network_rebuild(),
                             }).await?;
                             message.await
@@ -611,7 +611,9 @@ async fn provider_control(
             }
         };
         match proposal {
-            Ok(proposal) => send_approval(control_write, policy, proposal).await?,
+            Ok(proposal) => {
+                send_approval(control_write, policy, proposal).await?;
+            }
             Err((packet_counters, response)) => {
                 // The Host can have one outstanding proposal. Stop wins and
                 // the pending revision must never be acknowledged.
@@ -670,20 +672,27 @@ async fn complete_provider_handshake(
         },
     )
     .await?;
-    if policy.channel_id().is_some() {
-        let ControlMessage::EgressProposal { proposal, .. } =
-            read_control_async(control_read).await?
-        else {
-            return Err(invalid_data("missing Session Host egress proposal"));
-        };
-        send_approval(control_write, policy, proposal).await?;
-    }
-    match read_control_async(control_read).await? {
-        ControlMessage::RuntimeReady { back_port, .. } if back_port != front_port => Ok(back_port),
-        ControlMessage::RuntimeFailed { .. } => {
-            Err(io::Error::other("Session Host runtime failed to start"))
+    // The initial grant may race an interface notification. Allow a fresh
+    // proposal under the same startup deadline, never reuse a stale revision.
+    let dynamic = policy.channel_id().is_some();
+    let mut granted = !dynamic;
+    loop {
+        match read_control_async(control_read).await? {
+            ControlMessage::EgressProposal { proposal, .. }
+                if dynamic && !proposal.wake_confirmed && !proposal.wake_failed =>
+            {
+                granted = send_approval(control_write, policy, proposal).await?;
+            }
+            ControlMessage::RuntimeReady { back_port, .. }
+                if granted && back_port != front_port =>
+            {
+                return Ok(back_port);
+            }
+            ControlMessage::RuntimeFailed { .. } => {
+                return Err(io::Error::other("Session Host runtime failed to start"));
+            }
+            _ => return Err(invalid_data("invalid Session Host startup response")),
         }
-        _ => Err(invalid_data("invalid Session Host startup response")),
     }
 }
 
@@ -948,10 +957,10 @@ mod tests {
     #[tokio::test]
     async fn control_messages_reject_unknown_fields_and_versions() {
         for payload in [
-            br#"{"type":"providerOnline","version":5,"extra":true}"#.as_slice(),
-            br#"{"type":"providerOnline","version":2}"#.as_slice(),
-            br#"{"type":"runtimeReady","version":5,"back_port":0}"#.as_slice(),
-            br#"{"type":"runtimeReady","version":5}"#.as_slice(),
+            br#"{"type":"providerOnline","version":6,"extra":true}"#.as_slice(),
+            br#"{"type":"providerOnline","version":5}"#.as_slice(),
+            br#"{"type":"runtimeReady","version":6,"back_port":0}"#.as_slice(),
+            br#"{"type":"runtimeReady","version":6}"#.as_slice(),
         ] {
             let mut wire = Vec::with_capacity(payload.len() + 4);
             wire.extend_from_slice(&(payload.len() as u32).to_be_bytes());
@@ -1016,6 +1025,7 @@ mod tests {
                         transport: super::super::egress::Endpoint::transport(&binding()).unwrap(),
                         candidates: Vec::new(),
                         wake_confirmed: false,
+                        wake_failed: false,
                     },
                 },
             )

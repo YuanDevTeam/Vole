@@ -32,6 +32,15 @@ cargo test --locked --features tun --lib -- egress::tests:: resources::carrier::
 cargo test --locked --features cli --lib platform::linux_network::
 ```
 
+Windows 两种构建分别运行离线用例。UWP 的模拟切换覆盖双卡在线、主传输失效、过期批准、用户停止与连续恢复。离线测试不证明 Windows 实际转发或重新激活。
+
+```sh
+cargo test --locked --no-default-features --features ffi,windows-uwp --lib -- egress::tests:: windows::vpn:: windows::packet_channel:: windows::host::recovery:: windows::session:: platform::capture_routes::
+cargo test --locked --no-default-features --features cli,windows-wintun --lib -- egress::tests:: windows_network:: platform::windows_wintun_plan:: platform::capture_routes::
+```
+
+Windows 另提供默认跳过的 `dialer::windows_binding_tests`。通过 `VOLE_WINDOWS_IF_A`、`VOLE_WINDOWS_IF_B` 指定两个真实的 IPv4 接口索引。`dual_interface_no_send` 只在私有快照里改变优先级。`real_interface_no_send` 监听实际系统变化，按 `VOLE_WINDOWS_STEPS=ABABABA` 等待切换。`wintun_interface_no_send` 还需要管理员权限及测试程序旁的官方 Wintun DLL，创建独立设备并管理测试目标 `10.253.0.5/32` 的路由。各用例只核对绑定，不发送业务流量。
+
 真实切网只在隔离的 benchmark 环境运行。OpenWrt 使用 `matrix --platform openwrt-25 --check-egress`，核对新连接的物理接口、来源、mark、旧流排空、恢复与退出。Windows 分别验证桌面 Wintun 和签名 UWP 包，边界见 [Windows VPN](../docs/windows-vpn.md)。
 
 ### 配置、规则和生命周期
