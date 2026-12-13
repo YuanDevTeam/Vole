@@ -258,13 +258,13 @@ pub(crate) fn task<F: Future>(future: F) -> impl Future<Output = F::Output> {
 pub struct ObservedIo<T> {
     inner: T,
     _guard: Guard,
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
     path: Option<crate::egress::Lease>,
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
     waiters: [Option<Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>>; 2],
 }
 impl<T> ObservedIo<T> {
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
     pub(crate) fn track_path(mut self, path: Option<crate::egress::Lease>) -> io::Result<Self> {
         if let Some(lease) = &path {
             lease.check()?;
@@ -274,32 +274,57 @@ impl<T> ObservedIo<T> {
         Ok(self)
     }
 
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     pub(crate) fn path(&self) -> Option<&crate::egress::Lease> {
         self.path.as_ref()
     }
 
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
-    fn check_path(&mut self, cx: &mut Context<'_>, writing: bool) -> io::Result<()> {
-        if let Some(path) = &self.path {
-            // A split stream may have two independent sleeping tasks. Pending
-            // UDP reads have their own readiness loop and allocate no waiters.
+    // Do not poll the shared cancellation token for every successful IO.
+    // A retired source may still drain. Only a revoked source aborts IO.
+    #[inline]
+    fn poll_bound<R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        writing: bool,
+        op: impl FnOnce(Pin<&mut T>, &mut Context<'_>) -> Poll<io::Result<R>>,
+    ) -> Poll<io::Result<R>>
+    where
+        T: Unpin,
+    {
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+        if self
+            .path
+            .as_ref()
+            .is_some_and(|path| !path.is_current() && path.revoked().is_cancelled())
+        {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+        }
+        let result = op(Pin::new(&mut self.inner), cx);
+        // Register after Pending. The initial poll also observes revocation
+        // during the IO itself. Split streams need independent wakers.
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+        if result.is_pending()
+            && let Some(path) = &self.path
+        {
             let wait = self.waiters[usize::from(writing)]
                 .get_or_insert_with(|| Box::pin(path.revoked().clone().cancelled_owned()));
-            if path.revoked().is_cancelled() || wait.as_mut().poll(cx).is_ready() {
-                return Err(io::ErrorKind::ConnectionAborted.into());
+            if wait.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
             }
         }
-        Ok(())
+        #[cfg(not(all(feature = "tun", any(target_os = "linux", windows, test))))]
+        let _ = writing;
+        result
     }
 
     pub(crate) fn with_guard(inner: T, guard: Guard) -> Self {
         Self {
             inner,
             _guard: guard,
-            #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+            #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
             path: None,
-            #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+            #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
             waiters: [None, None],
         }
     }
@@ -319,9 +344,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for ObservedIo<T> {
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
-        self.check_path(cx, false)?;
-        Pin::new(&mut self.inner).poll_read(cx, buffer)
+        self.poll_bound(cx, false, |io, cx| io.poll_read(cx, buffer))
     }
 }
 impl<T: AsyncWrite + Unpin> AsyncWrite for ObservedIo<T> {
@@ -330,14 +353,10 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ObservedIo<T> {
         cx: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
-        self.check_path(cx, true)?;
-        Pin::new(&mut self.inner).poll_write(cx, buffer)
+        self.poll_bound(cx, true, |io, cx| io.poll_write(cx, buffer))
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
-        self.check_path(cx, true)?;
-        Pin::new(&mut self.inner).poll_flush(cx)
+        self.poll_bound(cx, true, |io, cx| io.poll_flush(cx))
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
@@ -350,8 +369,43 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ObservedIo<T> {
         cx: &mut Context<'_>,
         buffers: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
-        self.check_path(cx, true)?;
-        Pin::new(&mut self.inner).poll_write_vectored(cx, buffers)
+        self.poll_bound(cx, true, |io, cx| io.poll_write_vectored(cx, buffers))
     }
+}
+
+#[cfg(all(test, feature = "tun"))]
+#[tokio::test]
+async fn active_io_drains_until_revocation_wakes_both_halves() {
+    use crate::egress::{EgressManager, Route};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let manager = EgressManager::default();
+    let route = |index: u32| Route {
+        interface: format!("lan{index}"),
+        index,
+        address: std::net::Ipv4Addr::new(192, 0, 2, index as u8).into(),
+        prefix: 0,
+        gateway: None,
+        metric: index.into(),
+    };
+    manager.publish(vec![route(2)]);
+    let lease = manager.select("203.0.113.7".parse().unwrap()).unwrap();
+    let (client, mut peer) = tokio::io::duplex(1);
+    let mut io = ObservedIo::new(client, ResourceKind::Socket)
+        .track_path(Some(lease))
+        .unwrap();
+    manager.publish(vec![route(1), route(2)]);
+    io.write_u8(1).await.unwrap();
+    assert_eq!(peer.read_u8().await.unwrap(), 1);
+    io.write_u8(2).await.unwrap();
+    let (mut read, mut write) = tokio::io::split(io);
+    let task = tokio::spawn(async move { tokio::join!(read.read_u8(), write.write_u8(3)) });
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished());
+    manager.publish(vec![route(1)]);
+    let (r, w) = tokio::time::timeout(std::time::Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+    assert_eq!(w.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
 }
