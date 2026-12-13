@@ -206,10 +206,17 @@ async fn observe_steps(
     // Both monitors take their initial snapshot before returning.
     changes.mark_changed();
     let mut previous = None;
+    // Allow time for physical unplug/replug and DHCP. Automated metric
+    // sweeps still have a short, separate deadline.
+    let step_timeout = if std::env::var("VOLE_WINDOWS_MANUAL").as_deref() == Ok("1") {
+        Duration::from_secs(150)
+    } else {
+        Duration::from_secs(45)
+    };
     for (i, &(role, index)) in steps.iter().enumerate() {
         let step = i + 1;
         let (revision, bound, old) = timeout(
-            Duration::from_secs(45),
+            step_timeout,
             wait_binding(dialer, manager, &mut changes, dst, index, previous.as_ref()),
         )
         .await
