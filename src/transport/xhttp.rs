@@ -1102,7 +1102,7 @@ impl XHttpClient {
     #[cfg(all(feature = "outbound-vless", feature = "inbound-http", feature = "tun"))]
     pub(crate) fn permits_bound_h3_http_reuse(&self) -> bool {
         self.http_version == crate::config::XHttpVersion::Http3
-            && (cfg!(windows) || self.mode == XHttpMode::PacketUp)
+            && (cfg!(any(windows, target_os = "linux")) || self.mode == XHttpMode::PacketUp)
             && self.reuse.is_none()
             && !self.shared_packet_up
             && self.packet_up_policy.is_none()
