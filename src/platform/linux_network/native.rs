@@ -7,6 +7,7 @@ use crate::{
     dialer::Dialer,
     platform::TunIo,
 };
+use arc_swap::ArcSwapOption;
 use std::{
     ffi::CString,
     io,
@@ -27,7 +28,8 @@ struct Interfaces {
 pub(crate) struct SocketPolicy {
     detect: bool,
     mark: bool,
-    interfaces: Mutex<Option<Interfaces>>,
+    interfaces: ArcSwapOption<Interfaces>,
+    refresh: Mutex<()>,
 }
 impl SocketPolicy {
     // A kernel-created subflow can replace its inherited bound interface with
@@ -50,18 +52,46 @@ impl SocketPolicy {
         Self {
             detect,
             mark,
-            interfaces: Mutex::new(None),
+            interfaces: ArcSwapOption::empty(),
+            refresh: Mutex::new(()),
         }
     }
-    // Planning a request must not block a runtime worker on a route dump.
-    // A miss uses the regular dial path, which refreshes both families.
+
+    // Planning and validating a shared route must see the same live snapshot
+    // even when an unrelated socket is being bound on another worker.
+    fn cached_interfaces(&self) -> Option<Arc<Interfaces>> {
+        self.interfaces
+            .load_full()
+            .filter(|state| state.refreshed.elapsed() < INTERFACE_TTL)
+    }
+
+    // Only the blocking socket initializer may refresh the netlink snapshot.
+    fn current_interfaces(&self) -> io::Result<Arc<Interfaces>> {
+        if let Some(state) = self.cached_interfaces() {
+            return Ok(state);
+        }
+        let _refresh = self
+            .refresh
+            .lock()
+            .map_err(|_| io::Error::other("Linux egress state unavailable"))?;
+        if let Some(state) = self.cached_interfaces() {
+            return Ok(state);
+        }
+        let state = Arc::new(Interfaces {
+            ipv4: netlink::default_interface(false)?,
+            ipv6: netlink::default_interface(true)?,
+            refreshed: Instant::now(),
+        });
+        self.interfaces.store(Some(state.clone()));
+        Ok(state)
+    }
+
     #[cfg(feature = "inbound-http")]
     pub(crate) fn cached_http_interface(&self) -> Option<u32> {
-        let guard = self.interfaces.try_lock().ok()?;
-        let state = guard.as_ref()?;
-        if !self.detect || state.refreshed.elapsed() >= INTERFACE_TTL {
+        if !self.detect {
             return None;
         }
+        let state = self.cached_interfaces()?;
         let (name, index) = state.ipv4.as_ref()?;
         let name = CString::new(name.as_str()).ok()?;
         // SAFETY: name is NUL terminated and live for the lookup.
@@ -122,21 +152,7 @@ impl SocketPolicy {
         if !self.detect || destination.ip().is_loopback() {
             return Ok(());
         }
-        let mut state = self
-            .interfaces
-            .lock()
-            .map_err(|_| io::Error::other("Linux egress state unavailable"))?;
-        if state
-            .as_ref()
-            .is_none_or(|state| state.refreshed.elapsed() >= INTERFACE_TTL)
-        {
-            *state = Some(Interfaces {
-                ipv4: netlink::default_interface(false)?,
-                ipv6: netlink::default_interface(true)?,
-                refreshed: Instant::now(),
-            });
-        }
-        let state = state.as_ref().unwrap();
+        let state = self.current_interfaces()?;
         let interface = if destination.is_ipv6() {
             &state.ipv6
         } else {
