@@ -1470,8 +1470,20 @@ impl Dialer {
                 crate::config::IpVersion::Ipv6Prefer => Some(true),
                 _ => None,
             };
-            return race_connections(&addresses, preferred, |address| self.connect_one(address))
-                .await;
+            // A successful fallback can still lose to the preferred family.
+            // Only the returned socket belongs to the caller's carrier.
+            let race = race_connections(&addresses, preferred, |address| self.connect_one(address));
+            #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+            {
+                let winner = crate::resources::CarrierPaths::independent(race).await?;
+                if let Some(path) = winner.path() {
+                    path.check()?;
+                    crate::resources::CarrierPaths::record(path);
+                }
+                return Ok(winner);
+            }
+            #[cfg(not(all(feature = "tun", any(target_os = "linux", windows))))]
+            return race.await;
         }
         let mut last_error = None;
         for address in addresses {

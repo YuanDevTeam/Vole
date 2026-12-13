@@ -1242,8 +1242,7 @@ impl VlessOutbound {
             ))]
             let upstream = bound.as_ref().map_or(upstream, |(path, _)| path);
             let (tls, server_name) = leg.security.quic_config_with_context(context).await?;
-            let server = upstream.datagram_server(&leg.server, context).await?;
-            let peer = context.resolve_ip(&server).await?;
+            let peer = upstream.quic_peer(&leg.server, context).await?;
             #[cfg(windows)]
             let winrt_send_batch = leg.server == crate::session::Destination::Ip(peer)
                 && leg

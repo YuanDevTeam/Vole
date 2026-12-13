@@ -315,6 +315,8 @@ pub(crate) async fn attach_quinn(
         .map_err(dispatch_error)?
     {
         let shared = Arc::new(Shared::default());
+        #[cfg(feature = "tun")]
+        let revoked = lease.socket.path().map(|path| path.revoked().clone());
         let physical = match physical::Socket::new(lease, peer, budget, shared.clone()) {
             Ok(Some(socket)) => socket,
             // Optional receive-ECN metadata is unavailable. Retain this same
@@ -339,8 +341,25 @@ pub(crate) async fn attach_quinn(
         let task = crate::resources::observation::spawn(async move {
             // The native endpoint directly polls the same protected socket;
             // no packet queue, auxiliary receive pump, or keepalive is added.
-            task_cancel.cancelled().await;
-            task_shared.finish(None);
+            // QUIC reads the native UDP socket directly. Wake the endpoint
+            // on source loss, while still allowing a retired route to drain.
+            #[cfg(feature = "tun")]
+            let error = match revoked {
+                Some(token) => tokio::select! {
+                    () = task_cancel.cancelled() => None,
+                    () = token.cancelled() => Some(io::ErrorKind::ConnectionAborted),
+                },
+                None => {
+                    task_cancel.cancelled().await;
+                    None
+                }
+            };
+            #[cfg(not(feature = "tun"))]
+            let error = {
+                task_cancel.cancelled().await;
+                None
+            };
+            task_shared.finish(error);
             task_retirement.retire();
             let result = tokio::time::timeout(CLOSE_TIMEOUT, transport.close()).await;
             drop(transport);

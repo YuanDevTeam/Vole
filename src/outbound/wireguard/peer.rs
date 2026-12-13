@@ -246,6 +246,9 @@ impl Driver {
             .into_iter()
             .next()
             .ok_or(DispatchError::HostUnreachable)?;
+        if matches!(server, Destination::Domain { .. }) {
+            path.capture_datagram_peer(endpoint, context)?;
+        }
         Ok((endpoint, path))
     }
     async fn transport(

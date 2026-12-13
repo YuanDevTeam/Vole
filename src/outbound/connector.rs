@@ -1309,7 +1309,14 @@ impl UpstreamPath {
         }
     }
 
-    #[cfg(any(feature = "outbound-hysteria2", feature = "outbound-tuic"))]
+    #[cfg(any(
+        feature = "outbound-hysteria2",
+        feature = "outbound-tuic",
+        feature = "outbound-vless",
+        feature = "outbound-trusttunnel",
+        feature = "outbound-masque",
+        feature = "outbound-wireguard"
+    ))]
     pub(crate) fn capture_datagram_peer(
         &self,
         peer: SocketAddr,
@@ -1344,6 +1351,27 @@ impl UpstreamPath {
         context: &EstablishContext,
     ) -> Result<Destination, DispatchError> {
         self.resolve_datagram_server(server, context, false).await
+    }
+
+    /// A named DIRECT hop can defer binding until the QUIC driver sends.
+    /// Let that connector capture the resolved peer before the driver spawns.
+    #[cfg(any(
+        feature = "outbound-vless",
+        feature = "outbound-trusttunnel",
+        feature = "outbound-masque",
+        feature = "outbound-tuic"
+    ))]
+    pub(crate) async fn quic_peer(
+        &self,
+        server: &Destination,
+        context: &EstablishContext,
+    ) -> Result<SocketAddr, DispatchError> {
+        let server = self.datagram_server(server, context).await?;
+        let peer = context.resolve_ip(&server).await?;
+        if matches!(server, Destination::Domain { .. }) {
+            self.capture_datagram_peer(peer, context)?;
+        }
+        Ok(peer)
     }
 
     /// Only SS2022/WireGuard use IP4P when resolving their native UDP server.

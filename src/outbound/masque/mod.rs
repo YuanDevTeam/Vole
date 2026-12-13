@@ -131,13 +131,9 @@ impl ConnectionFactory {
         fixed_peer: bool,
     ) -> io::Result<h3_connect::QuicTransport> {
         let tls = self.tls.quiche_config(self.server_name.clone())?;
-        let server = self
+        let peer = self
             .upstream
-            .datagram_server(&self.server, context)
-            .await
-            .map_err(io::Error::other)?;
-        let peer = context
-            .resolve_ip(&server)
+            .quic_peer(&self.server, context)
             .await
             .map_err(io::Error::other)?;
         #[cfg(all(feature = "inbound-http", feature = "tun"))]

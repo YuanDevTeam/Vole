@@ -536,11 +536,7 @@ async fn drive(
         // DIRECT selects its physical leg while resolving the peer. A proxy
         // chain may not create or admit its carrier until open_datagram.
         let carrier = async {
-            let destination = upstream.datagram_server(&server, &context).await?;
-            let peer = context.resolve_ip(&destination).await?;
-            if matches!(destination, Destination::Domain { .. }) {
-                upstream.capture_datagram_peer(peer, &context)?;
-            }
+            let peer = upstream.quic_peer(&server, &context).await?;
             let direct_tun = direct_literal_tun_datagrams(&datagram, &upstream, &server, peer);
             let wider_uni_scope = cfg!(target_vendor = "apple") || direct_tun;
             #[cfg(windows)]
