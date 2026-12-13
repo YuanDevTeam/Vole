@@ -172,6 +172,13 @@ impl Drop for WinRtGuard {
     }
 }
 
+// Libtest workers can exit between WinRT calls. Use the same process MTA
+// lifetime as the host so cached factories stay valid across test threads.
+#[cfg(test)]
+pub(super) fn enter_test_winrt() -> impl Drop {
+    WinRtGuard::enter().expect("initialize WinRT for Windows VPN test")
+}
+
 /// Executes a packaged Windows host request. The returned string must be
 /// released with `VoleFree` from the same DLL.
 ///

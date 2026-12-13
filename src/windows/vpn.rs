@@ -2056,6 +2056,7 @@ fn log(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::windows::host::enter_test_winrt;
 
     #[test]
     fn only_missing_or_explicitly_down_interfaces_get_short_confirmation() {
@@ -2169,18 +2170,17 @@ mod tests {
         assert!(!activity.claim(TRANSPORT_ACTIVITY_INTERVAL_MS));
     }
 
-    struct WinRtGuard;
-
-    impl WinRtGuard {
-        fn enter() -> Self {
-            unsafe { RoInitialize(RO_INIT_MULTITHREADED).unwrap() };
-            Self
-        }
-    }
-
-    impl Drop for WinRtGuard {
-        fn drop(&mut self) {
-            unsafe { RoUninitialize() };
+    #[test]
+    fn winrt_factories_survive_separate_provider_threads() {
+        // Leave no test thread holding the MTA between these factory calls.
+        for _ in 0..2 {
+            thread::spawn(|| {
+                let _winrt = enter_test_winrt();
+                let name = HostName::CreateHostName(&"192.0.2.1".into()).unwrap();
+                assert_eq!(name.DisplayName().unwrap(), "192.0.2.1");
+            })
+            .join()
+            .unwrap();
         }
     }
 
@@ -2401,7 +2401,7 @@ mod tests {
     #[cfg(feature = "interop-test")]
     #[test]
     fn provider_routes_include_only_exact_test_ipv4_destinations() {
-        let _winrt = WinRtGuard::enter();
+        let _winrt = enter_test_winrt();
         let policy: WindowsVpnPolicy = serde_json::from_str(
             r#"{"alwaysOn":false,"allowLocalNetwork":false,"excludedCidrs":[]}"#,
         )
@@ -2451,7 +2451,7 @@ mod tests {
     #[cfg(feature = "interop-test")]
     #[test]
     fn provider_scoped_test_routes_omit_split_default_and_system_dns() {
-        let _winrt = WinRtGuard::enter();
+        let _winrt = enter_test_winrt();
         let digest = "0123456789abcdef".repeat(4);
         let profile = WindowsProfileConfiguration::parse(&format!(
             r#"{{"version":4,"snapshotToken":"vole-session-v2:{digest}","ipv6":false,"networkSettings":{{"ipv4Address":"198.19.42.1","ipv6Address":"fd00:8::2","dnsIpv4Address":"198.19.42.53","dnsIpv6Address":"fd00:8::53"}},"policy":{{"alwaysOn":false,"allowLocalNetwork":false,"excludedCidrs":[],"testIpv4Egress":{{"adapterId":"c2afe445-9ed9-423d-8c29-6b2cd49691d2","destinations":["10.200.0.10","10.200.0.11","10.200.0.12"],"captureOnlyDestinations":true}}}}}}"#
@@ -2560,7 +2560,7 @@ mod tests {
 
     #[test]
     fn provider_assignments_use_profile_addresses() {
-        let _winrt = WinRtGuard::enter();
+        let _winrt = enter_test_winrt();
         let digest = "0123456789abcdef".repeat(4);
         let profile = WindowsProfileConfiguration::parse(&format!(
             r#"{{"version":4,"snapshotToken":"vole-session-v2:{digest}","ipv6":true,"networkSettings":{{"ipv4Address":"192.168.8.1","ipv6Address":"fd00:8::2","dnsIpv4Address":"223.5.5.5","dnsIpv6Address":"2400:3200::1"}},"policy":{{"alwaysOn":false,"allowLocalNetwork":true,"excludedCidrs":[]}}}}"#
@@ -2600,7 +2600,7 @@ mod tests {
 
     #[test]
     fn provider_routes_apply_narrow_auto_routes_and_retain_host_exclusions() {
-        let _winrt = WinRtGuard::enter();
+        let _winrt = enter_test_winrt();
         let digest = "0123456789abcdef".repeat(4);
         let profile = WindowsProfileConfiguration::parse(&format!(
             r#"{{"version":4,"snapshotToken":"vole-session-v2:{digest}","ipv6":false,"networkSettings":{{"ipv4Address":"198.18.0.2","ipv6Address":"fd00::2","dnsIpv4Address":"198.18.0.1","dnsIpv6Address":"fd00::1"}},"policy":{{"alwaysOn":false,"allowLocalNetwork":true,"excludedCidrs":["203.0.113.64/26"]}}}}"#
@@ -2638,7 +2638,7 @@ mod tests {
 
     #[test]
     fn provider_routes_apply_global_vpn_policy() {
-        let _winrt = WinRtGuard::enter();
+        let _winrt = enter_test_winrt();
         let digest = "0123456789abcdef".repeat(4);
         let profile = WindowsProfileConfiguration::parse(&format!(
             r#"{{"version":4,"snapshotToken":"vole-session-v2:{digest}","ipv6":true,"networkSettings":{{"ipv4Address":"192.168.8.1","ipv6Address":"fd00:8::2","dnsIpv4Address":"223.5.5.5","dnsIpv6Address":"2400:3200::1"}},"policy":{{"alwaysOn":true,"allowLocalNetwork":false,"excludedCidrs":["192.0.2.0/24","2001:db8::/64"]}}}}"#
@@ -2711,7 +2711,7 @@ mod tests {
 
     #[test]
     fn provider_routes_cover_every_physical_subnet() {
-        let _winrt = WinRtGuard::enter();
+        let _winrt = enter_test_winrt();
         let digest = "0123456789abcdef".repeat(4);
         let profile = WindowsProfileConfiguration::parse(&format!(
             r#"{{"version":4,"snapshotToken":"vole-session-v2:{digest}","ipv6":true,"networkSettings":{{"ipv4Address":"192.168.8.1","ipv6Address":"fd00:8::2","dnsIpv4Address":"223.5.5.5","dnsIpv6Address":"2400:3200::1"}},"policy":{{"alwaysOn":false,"allowLocalNetwork":false,"excludedCidrs":[]}}}}"#
@@ -2777,7 +2777,7 @@ mod tests {
 
     #[test]
     fn provider_local_routes_subtract_explicit_exclusions() {
-        let _winrt = WinRtGuard::enter();
+        let _winrt = enter_test_winrt();
         let digest = "0123456789abcdef".repeat(4);
         let profile = WindowsProfileConfiguration::parse(&format!(
             r#"{{"version":4,"snapshotToken":"vole-session-v2:{digest}","ipv6":true,"networkSettings":{{"ipv4Address":"192.168.8.1","ipv6Address":"fd00:8::2","dnsIpv4Address":"223.5.5.5","dnsIpv6Address":"2400:3200::1"}},"policy":{{"alwaysOn":false,"allowLocalNetwork":false,"excludedCidrs":["198.51.100.0/25","198.51.100.192/26","2001:db8:1::/65","2001:db8:1:0:c000::/66"]}}}}"#
@@ -2831,7 +2831,7 @@ mod tests {
 
     #[test]
     fn provider_omits_ipv6_assignments_when_disabled() {
-        let _winrt = WinRtGuard::enter();
+        let _winrt = enter_test_winrt();
         let digest = "0123456789abcdef".repeat(4);
         let profile = WindowsProfileConfiguration::parse(&format!(
             r#"{{"version":4,"snapshotToken":"vole-session-v2:{digest}","ipv6":false,"networkSettings":{{"ipv4Address":"192.168.8.1","ipv6Address":"fd00:8::2","dnsIpv4Address":"223.5.5.5","dnsIpv6Address":"2400:3200::1"}},"policy":{{"alwaysOn":false,"allowLocalNetwork":true,"excludedCidrs":[]}}}}"#
@@ -2870,6 +2870,8 @@ mod tests {
 
     #[test]
     fn panic_is_contained_at_the_com_boundary() {
+        // The panic handler logs through ApplicationData::Current.
+        let _winrt = enter_test_winrt();
         let error = com_boundary(|| -> Result<()> { panic!("test panic") }).unwrap_err();
         assert_eq!(error.code(), E_FAIL);
     }
