@@ -154,6 +154,7 @@ impl EgressManager {
         self.revision.subscribe()
     }
 
+    #[cfg(any(test, windows))]
     pub(crate) fn publish(&self, routes: Vec<Route>) {
         self.reset(routes, &[]);
     }

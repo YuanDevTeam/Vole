@@ -36,6 +36,8 @@ mod windows_tun_io;
 #[cfg(all(feature = "tun", any(test, all(windows, feature = "windows-wintun"))))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod windows_wintun_io;
+#[cfg(all(feature = "tun", any(test, all(windows, feature = "windows-wintun"))))]
+pub(crate) mod windows_wintun_plan;
 
 /// Ready packets processed per turn; never wait to fill this batch.
 #[cfg(feature = "tun")]

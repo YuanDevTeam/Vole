@@ -44,6 +44,15 @@ impl ProviderTemplate {
 }
 
 pub(crate) fn startup_compatible(current: &Config, next: &Config) -> bool {
+    // The adapter lease owns the system resolver until stop. Reloading a
+    // graph cannot remove an old resolver or install a newly requested one.
+    #[cfg(all(windows, feature = "windows-wintun"))]
+    if current.tun.enable && current.tun.auto_route {
+        use crate::platform::windows_wintun_plan::resolver;
+        if resolver(&current.tun, &current.dns) != resolver(&next.tun, &next.dns) {
+            return false;
+        }
+    }
     current.tls == next.tls
         && current.ipv6 == next.ipv6
         && current.external_controller == next.external_controller

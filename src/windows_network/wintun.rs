@@ -1,30 +1,33 @@
 //! Wintun owns capture, not the physical devices discovered by IP Helper.
-use super::{Monitor, adapter, check, check_route, snapshot, sockaddr};
+use super::{Monitor, Table, adapter, check, check_route, ip, snapshot, sockaddr};
 use crate::{
     config::{DnsConfig, IpCidr, TunConfig},
     dialer::{Dialer, windows_egress::interface_index},
     egress::EgressManager,
-    platform::{WindowsWintunIo, capture_routes},
+    platform::{WindowsWintunIo, capture_routes, windows_wintun_plan},
 };
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
 };
 use windows::{
     Win32::{
+        Foundation::ERROR_OBJECT_ALREADY_EXISTS,
         NetworkManagement::{
             IpHelper::{
                 CreateIpForwardEntry2, CreateUnicastIpAddressEntry, DNS_INTERFACE_SETTINGS,
                 DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_NAMESERVER, DeleteIpForwardEntry2,
                 DeleteUnicastIpAddressEntry, FreeInterfaceDnsSettings, GetInterfaceDnsSettings,
-                InitializeIpForwardEntry, InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2,
-                MIB_UNICASTIPADDRESS_ROW, SetInterfaceDnsSettings,
+                GetIpForwardEntry2, GetUnicastIpAddressTable, InitializeIpForwardEntry,
+                InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2, MIB_UNICASTIPADDRESS_ROW,
+                MIB_UNICASTIPADDRESS_TABLE, SetInterfaceDnsSettings,
             },
             Ndis::NET_LUID_LH,
         },
         Networking::WinSock::{
-            IpDadStatePreferred, IpPrefixOriginManual, IpSuffixOriginManual, MIB_IPPROTO_NETMGMT,
+            AF_UNSPEC, IpDadStatePreferred, IpPrefixOriginManual, IpSuffixOriginManual,
+            MIB_IPPROTO_LOCAL, MIB_IPPROTO_NETMGMT,
         },
     },
     core::{GUID, PWSTR},
@@ -96,26 +99,8 @@ pub(crate) fn open(
             return Err(io::ErrorKind::NotConnected.into());
         }
         let routes = capture_routes::select(config, ipv6, true)?;
-        let v4 = dns
-            .fake_ip
-            .range
-            .map(|range| range.interface_address)
-            .unwrap_or(Ipv4Addr::new(198, 18, 0, 1).into());
-        let IpAddr::V4(address) = v4 else {
-            return Err(io::ErrorKind::InvalidInput.into());
-        };
-        if paths.iter().any(|p| {
-            p.address == v4
-                || (ipv6
-                    && config
-                        .network
-                        .inet6_address
-                        .iter()
-                        .any(|v| p.address == v.address))
-        }) {
-            return Err(io::ErrorKind::AddrInUse.into());
-        }
-        lease.address(card.InterfaceLuid, v4, 30)?;
+        let local = windows_wintun_plan::check_addresses(config, dns, ipv6, occupied(index)?)?;
+        lease.address(card.InterfaceLuid, local.into(), 30)?;
         if ipv6 {
             for address in &config.network.inet6_address {
                 lease.address(
@@ -128,12 +113,7 @@ pub(crate) fn open(
         for range in routes {
             lease.route(card.InterfaceLuid, range)?;
         }
-        let resolver = Ipv4Addr::from(
-            u32::from(address)
-                .checked_add(1)
-                .ok_or(io::ErrorKind::InvalidInput)?,
-        );
-        if dns.enable && config.hijacks_dns(SocketAddr::new(resolver.into(), 53)) {
+        if let Some(resolver) = windows_wintun_plan::resolver(config, dns) {
             let original = dns_servers(guid)?;
             let mut servers = resolver
                 .to_string()
@@ -146,6 +126,27 @@ pub(crate) fn open(
     }
     device.network = Some(lease);
     Ok((device, dialer.with_windows_egress(manager)))
+}
+
+// Egress filters out virtual adapters and SkipAsSource addresses. They can
+// still own a local address and intercept packets before a capture route.
+fn occupied(exclude: u32) -> io::Result<Vec<IpAddr>> {
+    let mut raw: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+    // SAFETY: the IP Helper allocation contains NumEntries adapter addresses
+    // and is held by the guard until every address has been copied.
+    unsafe {
+        check(GetUnicastIpAddressTable(AF_UNSPEC, &mut raw))?;
+        let _guard = Table(raw);
+        let rows = std::slice::from_raw_parts(
+            std::ptr::addr_of!((*raw).Table).cast::<MIB_UNICASTIPADDRESS_ROW>(),
+            (*raw).NumEntries as usize,
+        );
+        Ok(rows
+            .iter()
+            .filter(|r| r.InterfaceIndex != exclude && r.ValidLifetime != 0)
+            .filter_map(|r| ip(&r.Address))
+            .collect())
+    }
 }
 
 enum Change {
@@ -199,7 +200,21 @@ impl NetworkLease {
                 Ipv6Addr::UNSPECIFIED.into()
             });
             row.Metric = 0;
-            check(CreateIpForwardEntry2(&row))?;
+            let status = CreateIpForwardEntry2(&row);
+            if status == ERROR_OBJECT_ALREADY_EXISTS {
+                // Assigning the private address can already create the exact
+                // on-link route. Never own or delete that system row.
+                let mut existing = row;
+                check(GetIpForwardEntry2(&mut existing))?;
+                if existing.Protocol == MIB_IPPROTO_LOCAL
+                    && existing.InterfaceLuid.Value == luid.Value
+                    && existing.ValidLifetime != 0
+                    && ip(&existing.NextHop).is_some_and(|next| next.is_unspecified())
+                {
+                    return Ok(());
+                }
+            }
+            check(status)?;
         }
         self.changes.push(Change::Route(row));
         Ok(())

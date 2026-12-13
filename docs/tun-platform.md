@@ -241,13 +241,13 @@ YAML 不提供 DLL 路径。两个网络选项在 Wintun 上默认关闭。
 | 开 | 开 | Core 配置捕获范围、地址和按需 DNS，显式出站接口优先于自动选择 |
 
 自动路由要求有权限创建独立适配器并存在可绑定的物理默认出口。已有同名接口会阻止启动。
-Core 验证新接口的 GUID 后再配置 MTU、IPv4（`dns.fake-ip-range` 原始地址，默认
+Core 验证新接口的 GUID 后再配置 MTU、IPv4（`dns.fake-ip-range` 规范网段的首个可用地址，默认
 `198.18.0.1/30`）和启用的 `inet6-address`。每个启用的地址族独立处理
 `route-address`，先减去 `route-exclude-address`。完整默认捕获拆为两条 /1，
 保留原物理默认路由，更具体的系统路由继续按 Windows 路由表生效。
 Linux 的策略表、UID、入接口和端口筛选不应用到 Wintun。
 当 `dns.enable` 为真且 `dns-hijack` 匹配接口 IPv4 下一地址的 53 端口，
-Core 将该地址配置为本次 Wintun 接口的 DNS。启动中途失败和正常停止均只清理本次成功添加的设置。
+Core 将该地址配置为本次 Wintun 接口的 DNS。接口和 DNS 使用 Fake-IP 池保留的前两个主机地址，不能与物理地址冲突。改变系统 DNS 指向需要重启隧道。启动中途失败和正常停止均只清理本次成功添加的设置。
 
 Wintun 使用配置的 MTU，共享原始包校验、IPv6 政策、局部队列预算和同步停止屏障。
 UWP 的 1400 MTU 上限只适用于该安装包路径；超过上限明确拒绝，不静默截断。
