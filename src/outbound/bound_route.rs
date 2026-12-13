@@ -1,4 +1,4 @@
-//! Shared interface-bound HTTP TCP reuse lease across Apple (`IP_BOUND_IF`)
+//! HTTP TCP reuse leases on Linux (`SO_BINDTODEVICE`), Apple (`IP_BOUND_IF`)
 //! and Windows UWP (`WindowsRouteEpoch`). Targets without interface-bound route
 //! leases compile to a zero-cost stub whose acquisition always returns `None`.
 
@@ -15,11 +15,15 @@ use crate::{
 
 #[derive(Clone)]
 pub(crate) struct BoundRouteLease {
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     binding: (SocketAddr, u32),
     #[cfg(all(windows, feature = "windows-uwp"))]
     route: crate::windows::route_epoch::WindowsRouteLease,
-    #[cfg(not(any(target_vendor = "apple", all(windows, feature = "windows-uwp"))))]
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        all(windows, feature = "windows-uwp")
+    )))]
     _unavailable: (),
 }
 
@@ -27,6 +31,7 @@ impl BoundRouteLease {
     pub(crate) const fn is_bound_http_platform() -> bool {
         cfg!(any(
             target_vendor = "apple",
+            target_os = "linux",
             all(windows, feature = "windows-uwp")
         ))
     }
@@ -37,14 +42,15 @@ impl BoundRouteLease {
     }
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
 #[allow(dead_code)]
 impl BoundRouteLease {
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn apple_binding(&self) -> (SocketAddr, u32) {
         self.binding
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_vendor = "apple"))]
     pub(crate) fn from_apple(binding: (SocketAddr, u32)) -> Self {
         Self { binding }
     }
@@ -180,7 +186,11 @@ impl BoundRouteLease {
     }
 }
 
-#[cfg(not(any(target_vendor = "apple", all(windows, feature = "windows-uwp"))))]
+#[cfg(not(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    all(windows, feature = "windows-uwp")
+)))]
 #[allow(dead_code)]
 impl BoundRouteLease {
     pub(crate) fn matches_peer(&self, _peer: SocketAddr) -> bool {
@@ -226,6 +236,22 @@ impl BoundRouteLease {
 }
 
 impl UpstreamPath {
+    // This proof covers a new exclusive TCP stream, never the network
+    // registration or lifetime of a separately shared datagram carrier.
+    #[allow(dead_code)]
+    pub(crate) fn acquire_exclusive_http_route(
+        &self,
+        server: &Destination,
+    ) -> Option<(Self, BoundRouteLease)> {
+        #[cfg(target_os = "linux")]
+        {
+            let (path, binding) = self.bind_for_http_reuse(server)?;
+            Some((path, BoundRouteLease { binding }))
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.acquire_bound_http_route(server)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn acquire_bound_http_route(
         &self,
@@ -260,7 +286,7 @@ impl Dialer {
         &self,
         peer: SocketAddr,
     ) -> Option<(Self, BoundRouteLease)> {
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
         {
             let (dialer, index) = self.prepare_bound_http_direct(peer)?;
             Some((
@@ -275,7 +301,11 @@ impl Dialer {
             let route = self.windows_route_lease(peer)?;
             Some((self.clone(), BoundRouteLease { route }))
         }
-        #[cfg(not(any(target_vendor = "apple", all(windows, feature = "windows-uwp"))))]
+        #[cfg(not(any(
+            target_vendor = "apple",
+            target_os = "linux",
+            all(windows, feature = "windows-uwp")
+        )))]
         {
             let _ = peer;
             None

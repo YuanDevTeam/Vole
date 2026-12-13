@@ -17,10 +17,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+const INTERFACE_TTL: Duration = Duration::from_secs(1);
+
 struct Interfaces {
     refreshed: Instant,
-    ipv4: Option<String>,
-    ipv6: Option<String>,
+    ipv4: Option<(String, u32)>,
+    ipv6: Option<(String, u32)>,
 }
 pub(crate) struct SocketPolicy {
     detect: bool,
@@ -51,20 +53,28 @@ impl SocketPolicy {
             interfaces: Mutex::new(None),
         }
     }
+    // Planning a request must not block a runtime worker on a route dump.
+    // A miss uses the regular dial path, which refreshes both families.
+    #[cfg(feature = "inbound-http")]
+    pub(crate) fn cached_http_interface(&self) -> Option<u32> {
+        let guard = self.interfaces.try_lock().ok()?;
+        let state = guard.as_ref()?;
+        if !self.detect || state.refreshed.elapsed() >= INTERFACE_TTL {
+            return None;
+        }
+        let (name, index) = state.ipv4.as_ref()?;
+        let name = CString::new(name.as_str()).ok()?;
+        // SAFETY: name is NUL terminated and live for the lookup.
+        (unsafe { libc::if_nametoindex(name.as_ptr()) } == *index).then_some(*index)
+    }
+
     pub(crate) fn apply(
         &self,
         socket: &impl AsRawFd,
         destination: SocketAddr,
         configured_mark: u32,
-    ) -> io::Result<()> {
-        self.apply_with_interface(socket, destination, configured_mark, None)
-    }
-    pub(crate) fn apply_with_interface(
-        &self,
-        socket: &impl AsRawFd,
-        destination: SocketAddr,
-        configured_mark: u32,
         interface: Option<&str>,
+        expected_index: Option<u32>,
     ) -> io::Result<()> {
         if let Some(value) = self.default_mark(configured_mark) {
             // SAFETY: socket is live and the option points to a u32 mark.
@@ -118,7 +128,7 @@ impl SocketPolicy {
             .map_err(|_| io::Error::other("Linux egress state unavailable"))?;
         if state
             .as_ref()
-            .is_none_or(|state| state.refreshed.elapsed() >= Duration::from_secs(1))
+            .is_none_or(|state| state.refreshed.elapsed() >= INTERFACE_TTL)
         {
             *state = Some(Interfaces {
                 ipv4: netlink::default_interface(false)?,
@@ -132,18 +142,20 @@ impl SocketPolicy {
         } else {
             &state.ipv4
         };
-        let name = CString::new(
-            interface
-                .as_ref()
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NetworkUnreachable,
-                        "no physical default interface for address family",
-                    )
-                })?
-                .as_str(),
-        )
-        .map_err(|_| io::Error::other("invalid Linux interface"))?;
+        let (interface, index) = interface.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NetworkUnreachable,
+                "no physical default interface for address family",
+            )
+        })?;
+        let name = CString::new(interface.as_str())
+            .map_err(|_| io::Error::other("invalid Linux interface"))?;
+        if expected_index.is_some_and(|expected| expected != *index) {
+            return Err(io::Error::new(
+                io::ErrorKind::NetworkUnreachable,
+                "physical HTTP interface changed",
+            ));
+        }
         // SAFETY: name is NUL terminated and socket is still owned by its initializer.
         if unsafe {
             libc::setsockopt(
@@ -156,6 +168,14 @@ impl SocketPolicy {
         } < 0
         {
             return Err(io::Error::last_os_error());
+        }
+        // Bind by name as usual, then check that the name still belongs
+        // to the interface selected when the HTTP plan was created.
+        if let Some(expected) = expected_index {
+            // SAFETY: name is NUL terminated and live for the lookup.
+            if unsafe { libc::if_nametoindex(name.as_ptr()) } != expected {
+                return Err(io::ErrorKind::NetworkUnreachable.into());
+            }
         }
         Ok(())
     }

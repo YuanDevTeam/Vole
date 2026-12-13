@@ -113,7 +113,11 @@ fn winrt_h2_security(config: &crate::config::SecurityConfig) -> bool {
 impl VlessTransportLeg {
     #[cfg(all(feature = "inbound-http", feature = "tun"))]
     fn bind_for_http_reuse(&self, exclusive_http_h3: bool) -> Option<(Self, BoundRouteLease)> {
-        let (upstream, route) = self.upstream.acquire_bound_http_route(&self.server)?;
+        let (upstream, route) = if exclusive_http_h3 {
+            self.upstream.acquire_bound_http_route(&self.server)?
+        } else {
+            self.upstream.acquire_exclusive_http_route(&self.server)?
+        };
         Some((
             Self {
                 server: self.server.clone(),

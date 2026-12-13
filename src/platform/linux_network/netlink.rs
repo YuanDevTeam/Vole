@@ -207,7 +207,7 @@ fn dump(kind: u16, ipv6: bool) -> io::Result<Vec<Vec<u8>>> {
     exchange(kind, DUMP, &header)
 }
 
-pub(super) fn default_interface(ipv6: bool) -> io::Result<Option<String>> {
+pub(super) fn default_interface(ipv6: bool) -> io::Result<Option<(String, u32)>> {
     let mut selected: Option<(u32, u32)> = None;
     for route in dump(GET_ROUTE, ipv6)? {
         if route.len() < 12 {
@@ -230,9 +230,10 @@ pub(super) fn default_interface(ipv6: bool) -> io::Result<Option<String>> {
             if unsafe { libc::if_indextoname(index, name.as_mut_ptr()) }.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            Ok(unsafe { CStr::from_ptr(name.as_ptr()) }
+            let name = unsafe { CStr::from_ptr(name.as_ptr()) }
                 .to_string_lossy()
-                .into_owned())
+                .into_owned();
+            Ok((name, index))
         })
         .transpose()
 }

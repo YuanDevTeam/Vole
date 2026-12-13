@@ -530,7 +530,11 @@ pub struct Dialer {
     #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
     bind_proxy_sockets: bool,
     source_binding: Option<SourceBinding>,
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(
+        any(target_vendor = "apple", target_os = "linux"),
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
     http_bound_interface: Option<u32>,
     #[cfg(all(windows, feature = "windows-uwp"))]
     interface_binding: Option<InterfaceBinding>,
@@ -584,7 +588,11 @@ impl Default for Dialer {
             #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
             bind_proxy_sockets: false,
             source_binding: None,
-            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+            #[cfg(all(
+                any(target_vendor = "apple", target_os = "linux"),
+                feature = "inbound-http",
+                feature = "tun"
+            ))]
             http_bound_interface: None,
             #[cfg(all(windows, feature = "windows-uwp"))]
             interface_binding: None,
@@ -681,6 +689,28 @@ impl Dialer {
         let key = crate::dispatch::HttpTcpReuseKey::new(handle)
             .with_generation(self.initialization.clone());
         Some((key, revoked.clone()))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "inbound-http", feature = "tun"))]
+    pub(crate) fn prepare_bound_http_direct(&self, address: SocketAddr) -> Option<(Self, u32)> {
+        if !address.is_ipv4()
+            || address.ip().is_loopback()
+            || self.protector.is_some()
+            || self.egress.interface.is_some()
+            || self.egress.routing_mark != 0
+            || self.connections.dialer_ip4p_convert
+            || self.mptcp
+            || self.dns_binding.is_some()
+            || self.source_binding.is_some()
+            || self.ip_version != crate::config::IpVersion::Dual
+            || self.http_reuse_cancelled()
+        {
+            return None;
+        }
+        let index = self.linux_policy.as_ref()?.cached_http_interface()?;
+        let mut dialer = self.clone();
+        dialer.http_bound_interface = Some(index);
+        Some((dialer, index))
     }
 
     #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
@@ -949,7 +979,11 @@ impl Dialer {
         destination: SocketAddr,
     ) -> io::Result<()> {
         self.validate_egress()?;
-        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+        #[cfg(all(
+            any(target_vendor = "apple", target_os = "linux"),
+            feature = "inbound-http",
+            feature = "tun"
+        ))]
         if self.http_bound_interface.is_some()
             && (!destination.is_ipv4() || destination.ip().is_loopback())
         {
@@ -960,7 +994,7 @@ impl Dialer {
             // interface is selected. Keep native TUN's private isolation.
             #[cfg(all(target_os = "linux", feature = "tun"))]
             if let Some(policy) = &self.linux_policy {
-                return policy.apply(socket, destination, 0);
+                return policy.apply(socket, destination, 0, None, None);
             }
             return Ok(());
         }
@@ -993,7 +1027,17 @@ impl Dialer {
         let Some(binding) = binding else {
             #[cfg(all(target_os = "linux", feature = "tun"))]
             if let Some(policy) = &self.linux_policy {
-                return policy.apply(socket, destination, self.egress.routing_mark);
+                #[cfg(feature = "inbound-http")]
+                let expected = self.http_bound_interface;
+                #[cfg(not(feature = "inbound-http"))]
+                let expected = None;
+                return policy.apply(
+                    socket,
+                    destination,
+                    self.egress.routing_mark,
+                    None,
+                    expected,
+                );
             }
             return Ok(());
         };
@@ -1030,11 +1074,12 @@ impl Dialer {
         }
         #[cfg(all(target_os = "linux", feature = "tun"))]
         if let Some(policy) = &self.linux_policy {
-            return policy.apply_with_interface(
+            return policy.apply(
                 socket,
                 destination,
                 self.egress.routing_mark,
                 Some(binding.interface.as_ref()),
+                None,
             );
         }
         #[cfg(target_os = "linux")]

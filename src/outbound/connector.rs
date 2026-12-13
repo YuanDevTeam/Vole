@@ -981,7 +981,11 @@ impl UpstreamPath {
     /// Prepare a literal peer and freeze its interface for an owned socket.
     /// The path retains its existing resolution behavior and validates the
     /// interface on TCP and UDP socket creation.
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(
+        any(target_vendor = "apple", target_os = "linux"),
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
     pub(crate) fn bind_for_http_reuse(
         &self,
         server: &Destination,
@@ -1014,7 +1018,7 @@ impl UpstreamPath {
         F: FnOnce(Self) -> Fut + Send + 'static,
         Fut: Future<Output = Result<BoxStream, DispatchError>> + Send + 'static,
     {
-        let (path, route) = self.acquire_bound_http_route(server)?;
+        let (path, route) = self.acquire_exclusive_http_route(server)?;
         Some(Box::new(BoundHttpTcpPlan::new(
             route.http_reuse_key(),
             move || async move { route.connect_http(connect(path)).await },
