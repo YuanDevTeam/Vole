@@ -486,6 +486,8 @@ fn literal_server(dns: &RuntimeDns) -> ResolvedNameserver {
         physical: None,
         source_generation: 0,
         source_binding: None,
+        #[cfg(feature = "tun")]
+        path: Default::default(),
     }
 }
 

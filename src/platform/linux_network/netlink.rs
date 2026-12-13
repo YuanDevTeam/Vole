@@ -4,10 +4,14 @@ use super::{
     plan::{Action, Selector},
 };
 use std::{
-    ffi::CStr,
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
 };
+
+mod monitor;
+mod snapshot;
+pub(super) use monitor::{Monitor, Removed};
+pub(super) use snapshot::routes;
 pub(super) const MARK: u32 = 0x564f4c45;
 const REQUEST: u16 = 1;
 const ACK: u16 = 4;
@@ -57,7 +61,7 @@ fn property(bytes: &[u8], kind: u16, default: u32) -> io::Result<u32> {
     attribute(bytes, kind)?.map_or(Ok(default), u32_at)
 }
 
-fn exchange(kind: u16, flags: u16, payload: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+fn socket() -> io::Result<OwnedFd> {
     // SAFETY: successful socket returns a fresh owned descriptor.
     let raw = unsafe {
         libc::socket(
@@ -69,7 +73,64 @@ fn exchange(kind: u16, flags: u16, payload: &[u8]) -> io::Result<Vec<Vec<u8>>> {
     if raw < 0 {
         return Err(io::Error::last_os_error());
     }
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: raw is a newly created fd and has no other owner.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn receive<'a>(fd: &OwnedFd, buffer: &'a mut [u8], groups: u32) -> io::Result<&'a [u8]> {
+    // SAFETY: all-zero sockaddr_nl is valid storage for recvfrom.
+    let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of_val(&address) as libc::socklen_t;
+    let flags = libc::MSG_TRUNC | if groups == 0 { 0 } else { libc::MSG_DONTWAIT };
+    // SAFETY: buffers are writable for the lengths passed. MSG_TRUNC reports oversized packets.
+    let received = unsafe {
+        libc::recvfrom(
+            fd.as_raw_fd(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            flags,
+            (&raw mut address).cast(),
+            &mut size,
+        )
+    };
+    if received < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if received == 0
+        || received as usize > buffer.len()
+        || size as usize != std::mem::size_of_val(&address)
+        || address.nl_family != libc::AF_NETLINK as u16
+        || address.nl_pid != 0
+        || address.nl_groups & !groups != 0
+    {
+        return Err(invalid());
+    }
+    Ok(&buffer[..received as usize])
+}
+
+fn take_message<'a>(bytes: &mut &'a [u8]) -> io::Result<(u16, u32, &'a [u8])> {
+    let header = bytes.get(..16).ok_or_else(invalid)?;
+    let length = u32_at(&header[..4])? as usize;
+    let aligned = length.checked_add(3).ok_or_else(invalid)? & !3;
+    if length < 16 || aligned > bytes.len() {
+        return Err(invalid());
+    }
+    let kind = u16::from_ne_bytes([header[4], header[5]]);
+    let flags = u16::from_ne_bytes([header[6], header[7]]);
+    if i32::from(kind) == libc::NLMSG_OVERRUN || i32::from(flags) & libc::NLM_F_DUMP_INTR != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Linux route data changed or lost",
+        ));
+    }
+    let seq = u32_at(&header[8..12])?;
+    let payload = &bytes[16..length];
+    *bytes = &bytes[aligned..];
+    Ok((kind, seq, payload))
+}
+
+fn exchange(kind: u16, flags: u16, payload: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+    let fd = socket()?;
     let limit = libc::timeval {
         tv_sec: 1,
         tv_usec: 0,
@@ -126,51 +187,15 @@ fn exchange(kind: u16, flags: u16, payload: &[u8]) -> io::Result<Vec<Vec<u8>>> {
             ));
         }
         let mut buffer = [0u8; 65536];
-        let mut size = std::mem::size_of_val(&address) as libc::socklen_t;
-        // SAFETY: buffers are writable for the lengths passed; MSG_TRUNC detects oversized datagrams.
-        let received = unsafe {
-            libc::recvfrom(
-                fd.as_raw_fd(),
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                libc::MSG_TRUNC,
-                (&raw mut address).cast(),
-                &mut size,
-            )
-        };
-        if received < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if received == 0
-            || received as usize > buffer.len()
-            || address.nl_pid != 0
-            || address.nl_groups != 0
-            || size as usize != std::mem::size_of_val(&address)
-        {
-            return Err(invalid());
-        }
-        total += received as usize;
+        let mut bytes = receive(&fd, &mut buffer, 0)?;
+        total += bytes.len();
         if total > 4 * 1024 * 1024 {
             return Err(invalid());
         }
-        let mut bytes = &buffer[..received as usize];
         while !bytes.is_empty() {
-            if bytes.len() < 16 {
+            let (kind, seq, payload) = take_message(&mut bytes)?;
+            if seq != 1 {
                 return Err(invalid());
-            }
-            let len = u32_at(&bytes[..4])? as usize;
-            let aligned = (len + 3) & !3;
-            if len < 16 || aligned > bytes.len() || u32_at(&bytes[8..12])? != 1 {
-                return Err(invalid());
-            }
-            let kind = u16::from_ne_bytes([bytes[4], bytes[5]]);
-            let flags = u16::from_ne_bytes([bytes[6], bytes[7]]);
-            let payload = &bytes[16..len];
-            if flags & 0x10 != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "Linux route dump changed",
-                ));
             }
             match kind {
                 2 => {
@@ -197,7 +222,6 @@ fn exchange(kind: u16, flags: u16, payload: &[u8]) -> io::Result<Vec<Vec<u8>>> {
                 }
                 _ => messages.push(payload.to_vec()),
             }
-            bytes = &bytes[aligned..];
         }
     }
 }
@@ -207,36 +231,6 @@ fn dump(kind: u16, ipv6: bool) -> io::Result<Vec<Vec<u8>>> {
     exchange(kind, DUMP, &header)
 }
 
-pub(super) fn default_interface(ipv6: bool) -> io::Result<Option<(String, u32)>> {
-    let mut selected: Option<(u32, u32)> = None;
-    for route in dump(GET_ROUTE, ipv6)? {
-        if route.len() < 12 {
-            return Err(invalid());
-        }
-        if route[1] != 0 || route[7] != 1 || property(&route[12..], 15, u32::from(route[4]))? != 254
-        {
-            continue;
-        }
-        let index = property(&route[12..], 4, 0)?;
-        let metric = property(&route[12..], 6, 0)?;
-        if index > 0 && selected.is_none_or(|(previous, _)| metric < previous) {
-            selected = Some((metric, index));
-        }
-    }
-    selected
-        .map(|(_, index)| {
-            let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
-            // SAFETY: name has IF_NAMESIZE writable bytes; successful output is NUL terminated.
-            if unsafe { libc::if_indextoname(index, name.as_mut_ptr()) }.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            let name = unsafe { CStr::from_ptr(name.as_ptr()) }
-                .to_string_lossy()
-                .into_owned();
-            Ok((name, index))
-        })
-        .transpose()
-}
 pub(super) fn ensure_available(ipv6: bool, table: u32, priority: u32) -> io::Result<()> {
     for route in dump(GET_ROUTE, ipv6)? {
         if route.len() < 12 {

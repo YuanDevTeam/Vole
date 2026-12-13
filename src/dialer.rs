@@ -17,6 +17,9 @@ mod mptcp_gate;
 #[cfg(target_os = "linux")]
 #[path = "dialer_native.rs"]
 mod native;
+#[cfg(feature = "tun")]
+#[path = "dialer_egress.rs"]
+mod physical;
 #[path = "dialer_server_tcp.rs"]
 mod server_tcp;
 #[cfg(all(target_os = "linux", feature = "sing-mux"))]
@@ -24,7 +27,7 @@ mod server_tcp;
 pub(crate) mod tcp_control;
 #[cfg(all(windows, any(feature = "windows-uwp", feature = "windows-wintun")))]
 #[path = "dialer_windows.rs"]
-mod windows_egress;
+pub(crate) mod windows_egress;
 pub(crate) use connections::race_connections;
 use std::{
     io,
@@ -518,6 +521,10 @@ pub struct Dialer {
     physical_adapter: Option<Arc<str>>,
     #[cfg(all(target_os = "linux", feature = "tun"))]
     linux_policy: Option<Arc<crate::platform::linux_network::SocketPolicy>>,
+    #[cfg(all(windows, any(feature = "windows-uwp", feature = "windows-wintun")))]
+    windows_egress: Option<Arc<crate::egress::EgressManager>>,
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    pub(crate) bound_path: Option<crate::egress::Lease>,
     ip_version: crate::config::IpVersion,
     connections: crate::config::ConnectionSettings,
     initialization: Arc<SocketInitialization>,
@@ -530,11 +537,7 @@ pub struct Dialer {
     #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
     bind_proxy_sockets: bool,
     source_binding: Option<SourceBinding>,
-    #[cfg(all(
-        any(target_vendor = "apple", target_os = "linux"),
-        feature = "inbound-http",
-        feature = "tun"
-    ))]
+    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
     http_bound_interface: Option<u32>,
     #[cfg(all(windows, feature = "windows-uwp"))]
     interface_binding: Option<InterfaceBinding>,
@@ -577,6 +580,10 @@ impl Default for Dialer {
             physical_adapter: None,
             #[cfg(all(target_os = "linux", feature = "tun"))]
             linux_policy: None,
+            #[cfg(all(windows, any(feature = "windows-uwp", feature = "windows-wintun")))]
+            windows_egress: None,
+            #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+            bound_path: None,
             ip_version: crate::config::IpVersion::Dual,
             connections: crate::config::ConnectionSettings::default(),
             initialization: Arc::new(SocketInitialization::default()),
@@ -588,11 +595,7 @@ impl Default for Dialer {
             #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
             bind_proxy_sockets: false,
             source_binding: None,
-            #[cfg(all(
-                any(target_vendor = "apple", target_os = "linux"),
-                feature = "inbound-http",
-                feature = "tun"
-            ))]
+            #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
             http_bound_interface: None,
             #[cfg(all(windows, feature = "windows-uwp"))]
             interface_binding: None,
@@ -659,6 +662,8 @@ impl Dialer {
                 .linux_policy
                 .as_ref()
                 .is_some_and(|policy| policy.detects_interface());
+        #[cfg(all(windows, any(feature = "windows-uwp", feature = "windows-wintun")))]
+        let allowed = allowed && self.windows_egress.is_none();
         allowed
     }
 
@@ -691,14 +696,16 @@ impl Dialer {
         Some((key, revoked.clone()))
     }
 
-    #[cfg(all(target_os = "linux", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(
+        any(target_os = "linux", windows),
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
     pub(crate) fn prepare_bound_http_direct(&self, address: SocketAddr) -> Option<(Self, u32)> {
-        if !address.is_ipv4()
-            || address.ip().is_loopback()
+        if address.ip().is_loopback()
             || self.protector.is_some()
-            || self.egress.interface.is_some()
-            || self.egress.routing_mark != 0
             || self.connections.dialer_ip4p_convert
+            || self.tfo
             || self.mptcp
             || self.dns_binding.is_some()
             || self.source_binding.is_some()
@@ -707,9 +714,8 @@ impl Dialer {
         {
             return None;
         }
-        let index = self.linux_policy.as_ref()?.cached_http_interface()?;
-        let mut dialer = self.clone();
-        dialer.http_bound_interface = Some(index);
+        let dialer = self.pin_egress(address).ok()?;
+        let index = dialer.bound_path.as_ref()?.route().index;
         Some((dialer, index))
     }
 
@@ -801,8 +807,9 @@ impl Dialer {
         endpoint: SocketAddr,
     ) -> io::Result<Self> {
         #[cfg(all(windows, feature = "windows-uwp"))]
-        if self.physical_adapter.as_deref() != Some(binding.interface.as_ref())
-            || self.interface_binding.is_none()
+        if self.windows_egress.is_none()
+            && (self.physical_adapter.as_deref() != Some(binding.interface.as_ref())
+                || self.interface_binding.is_none())
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -810,7 +817,8 @@ impl Dialer {
             ));
         }
         #[cfg(all(windows, feature = "windows-uwp"))]
-        if let SocketAddr::V6(endpoint) = endpoint
+        if self.windows_egress.is_none()
+            && let SocketAddr::V6(endpoint) = endpoint
             && endpoint.scope_id() != 0
             && self
                 .interface_binding
@@ -822,15 +830,28 @@ impl Dialer {
                 "DNS source scope does not match its binding",
             ));
         }
+        #[cfg(all(windows, feature = "windows-wintun"))]
+        if self.windows_egress.is_none() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let _ = endpoint;
-        #[cfg(any(target_os = "android", all(windows, not(feature = "windows-uwp"))))]
+        #[cfg(any(
+            target_os = "android",
+            all(windows, not(any(feature = "windows-uwp", feature = "windows-wintun")))
+        ))]
         let _ = binding;
-        #[cfg(any(target_os = "android", all(windows, not(feature = "windows-uwp"))))]
+        #[cfg(any(
+            target_os = "android",
+            all(windows, not(any(feature = "windows-uwp", feature = "windows-wintun")))
+        ))]
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "exact physical DNS interface binding is unavailable",
         ));
-        #[cfg(not(any(target_os = "android", all(windows, not(feature = "windows-uwp")))))]
+        #[cfg(not(any(
+            target_os = "android",
+            all(windows, not(any(feature = "windows-uwp", feature = "windows-wintun")))
+        )))]
         {
             let mut dialer = self.clone();
             dialer.dns_binding = Some(binding);
@@ -895,6 +916,9 @@ impl Dialer {
 
     #[cfg(all(windows, feature = "windows-uwp"))]
     pub(crate) fn has_windows_route_epoch(&self) -> bool {
+        if self.windows_egress.is_some() {
+            return false;
+        }
         if self.tfo
             || self.mptcp
             || self.protector.is_some()
@@ -920,6 +944,9 @@ impl Dialer {
         &self,
         peer: SocketAddr,
     ) -> Option<crate::windows::route_epoch::WindowsRouteLease> {
+        if self.windows_egress.is_some() {
+            return None;
+        }
         let SocketAddr::V4(ipv4) = peer else {
             return None;
         };
@@ -960,11 +987,28 @@ impl Dialer {
             .lease(ipv4, source, index.get())
     }
 
-    #[cfg(all(windows, feature = "windows-uwp"))]
+    #[cfg(all(windows, any(feature = "windows-wintun", feature = "windows-uwp")))]
     pub(crate) fn physical_dns_adapter(&self) -> Option<Arc<str>> {
-        self.physical_adapter.clone()
+        if let Some(manager) = &self.windows_egress {
+            let index = self
+                .egress
+                .interface
+                .as_deref()
+                .map(windows_egress::interface_index)
+                .transpose()
+                .ok()?
+                .map(NonZeroU32::get);
+            return manager.default_interface(index);
+        }
+        #[cfg(feature = "windows-uwp")]
+        return self.physical_adapter.clone();
+        #[cfg(not(feature = "windows-uwp"))]
+        None
     }
-    #[cfg(any(target_os = "linux", all(windows, feature = "windows-uwp")))]
+    #[cfg(any(
+        target_os = "linux",
+        all(windows, any(feature = "windows-uwp", feature = "windows-wintun"))
+    ))]
     pub(crate) async fn run_dns_discovery<T, F>(&self, operation: F) -> io::Result<T>
     where
         T: Send + 'static,
@@ -979,11 +1023,7 @@ impl Dialer {
         destination: SocketAddr,
     ) -> io::Result<()> {
         self.validate_egress()?;
-        #[cfg(all(
-            any(target_vendor = "apple", target_os = "linux"),
-            feature = "inbound-http",
-            feature = "tun"
-        ))]
+        #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
         if self.http_bound_interface.is_some()
             && (!destination.is_ipv4() || destination.ip().is_loopback())
         {
@@ -1027,16 +1067,12 @@ impl Dialer {
         let Some(binding) = binding else {
             #[cfg(all(target_os = "linux", feature = "tun"))]
             if let Some(policy) = &self.linux_policy {
-                #[cfg(feature = "inbound-http")]
-                let expected = self.http_bound_interface;
-                #[cfg(not(feature = "inbound-http"))]
-                let expected = None;
                 return policy.apply(
                     socket,
                     destination,
                     self.egress.routing_mark,
                     None,
-                    expected,
+                    self.bound_path.as_ref(),
                 );
             }
             return Ok(());
@@ -1079,7 +1115,7 @@ impl Dialer {
                 destination,
                 self.egress.routing_mark,
                 Some(binding.interface.as_ref()),
-                None,
+                self.bound_path.as_ref(),
             );
         }
         #[cfg(target_os = "linux")]
@@ -1464,14 +1500,6 @@ impl Dialer {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn permits_dns_udp_reuse(&self) -> bool {
-        #[cfg(all(target_os = "linux", feature = "tun"))]
-        if self
-            .linux_policy
-            .as_ref()
-            .is_some_and(|policy| policy.detects_interface())
-        {
-            return false;
-        }
         #[cfg(target_os = "linux")]
         let stable_egress = self.protector.is_none();
         // A revoked registration still belongs to its old pool. The stopped
@@ -1530,6 +1558,30 @@ impl Dialer {
     }
 
     async fn bind_udp(
+        &self,
+        destination: SocketAddr,
+        options: UdpSocketOptions,
+        #[cfg(target_os = "android")] bind_registered_dns_network: bool,
+    ) -> io::Result<PhysicalDatagram> {
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+        {
+            let pinned = self.pin_egress(destination)?;
+            let socket = pinned
+                .guard_setup(pinned.bind_udp_socket(destination, options))
+                .await?;
+            socket.track_path(pinned.bound_path)
+        }
+        #[cfg(not(all(feature = "tun", any(target_os = "linux", windows))))]
+        self.bind_udp_socket(
+            destination,
+            options,
+            #[cfg(target_os = "android")]
+            bind_registered_dns_network,
+        )
+        .await
+    }
+
+    async fn bind_udp_socket(
         &self,
         destination: SocketAddr,
         options: UdpSocketOptions,
@@ -1610,10 +1662,9 @@ impl Dialer {
         if options.receive_buffer.is_none()
             && let Some(minimum) = options.min_receive_buffer
             && let Ok(before) = socket.recv_buffer_size()
+            && before < minimum
         {
-            if before < minimum {
-                let _ = socket.set_recv_buffer_size(minimum);
-            }
+            let _ = socket.set_recv_buffer_size(minimum);
         }
         socket.set_nonblocking(true)?;
         check()?;
@@ -1644,6 +1695,11 @@ impl Dialer {
         #[cfg(all(windows, feature = "windows-uwp"))]
         if self.interface_binding.is_some() && destination.ip().is_loopback() {
             return Ok(Some(loopback_address(destination.is_ipv6())));
+        }
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+        if let Some(path) = &self.bound_path {
+            path.check()?;
+            return Ok(Some(SocketAddr::new(path.route().address, 0)));
         }
         self.source_address(destination.is_ipv6())
     }
@@ -1734,13 +1790,22 @@ impl Dialer {
         deadline: tokio::time::Instant,
     ) -> io::Result<(ObservedIo<fast_open::PendingFastOpen>, SocketAddr)> {
         let deadline = deadline.min(tokio::time::Instant::now() + self.connect_timeout);
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+        let pinned = self.pin_egress(self.connected_address(address)?)?;
+        #[cfg(not(all(feature = "tun", any(target_os = "linux", windows))))]
+        let pinned = self;
         let operation = async {
-            let (socket, guard, address) = self.prepare_tcp_socket(address).await?;
+            let (socket, guard, address) = pinned.prepare_tcp_socket(address).await?;
             let stream = tokio_tfo::TfoStream::connect_with_socket(socket, address).await?;
             stream.set_nodelay(true)?;
             let stream = fast_open::PendingFastOpen::new(stream, deadline, &self.initialization)?;
-            Ok((ObservedIo::with_guard(stream, guard), address))
+            let stream = ObservedIo::with_guard(stream, guard);
+            #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+            let stream = stream.track_path(pinned.bound_path.clone())?;
+            Ok((stream, address))
         };
+        #[cfg(feature = "tun")]
+        let operation = pinned.guard_setup(operation);
         tokio::select! {
             biased;
             () = self.initialization.cancellation.cancelled() => Err(socket_initialization_cancelled()),
@@ -1751,15 +1816,22 @@ impl Dialer {
     }
 
     async fn connect_one(&self, address: SocketAddr) -> io::Result<PhysicalStream> {
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+        let pinned = self.pin_egress(self.connected_address(address)?)?;
+        #[cfg(not(all(feature = "tun", any(target_os = "linux", windows))))]
+        let pinned = self;
         let operation = async {
-            let (socket, guard, address) = self.prepare_tcp_socket(address).await?;
+            let (socket, guard, address) = pinned.prepare_tcp_socket(address).await?;
             let stream = timeout(self.connect_timeout, socket.connect(address))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
             // WinRT VPN egress already applies TCP_NODELAY before connecting.
             #[cfg(not(all(windows, feature = "windows-uwp")))]
             stream.set_nodelay(true)?;
-            Ok(ObservedIo::with_guard(stream, guard))
+            let stream = ObservedIo::with_guard(stream, guard);
+            #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+            let stream = stream.track_path(pinned.bound_path.clone())?;
+            Ok(stream)
         };
         #[cfg(target_os = "android")]
         if let Some((_, revoked)) = self.bound_android_network() {
@@ -1775,6 +1847,8 @@ impl Dialer {
                 },
             };
         }
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+        let operation = pinned.guard_setup(operation);
         operation.await
     }
 

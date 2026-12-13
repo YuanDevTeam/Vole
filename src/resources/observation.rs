@@ -258,12 +258,49 @@ pub(crate) fn task<F: Future>(future: F) -> impl Future<Output = F::Output> {
 pub struct ObservedIo<T> {
     inner: T,
     _guard: Guard,
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    path: Option<crate::egress::Lease>,
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    waiters: [Option<Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>>; 2],
 }
 impl<T> ObservedIo<T> {
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    pub(crate) fn track_path(mut self, path: Option<crate::egress::Lease>) -> io::Result<Self> {
+        if let Some(lease) = &path {
+            lease.check()?;
+            crate::resources::CarrierPaths::record(lease);
+        }
+        self.path = path;
+        Ok(self)
+    }
+
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    pub(crate) fn path(&self) -> Option<&crate::egress::Lease> {
+        self.path.as_ref()
+    }
+
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    fn check_path(&mut self, cx: &mut Context<'_>, writing: bool) -> io::Result<()> {
+        if let Some(path) = &self.path {
+            // A split stream may have two independent sleeping tasks. Pending
+            // UDP reads have their own readiness loop and allocate no waiters.
+            let wait = self.waiters[usize::from(writing)]
+                .get_or_insert_with(|| Box::pin(path.revoked().clone().cancelled_owned()));
+            if path.revoked().is_cancelled() || wait.as_mut().poll(cx).is_ready() {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn with_guard(inner: T, guard: Guard) -> Self {
         Self {
             inner,
             _guard: guard,
+            #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+            path: None,
+            #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+            waiters: [None, None],
         }
     }
     pub(crate) fn new(inner: T, kind: ResourceKind) -> Self {
@@ -282,6 +319,8 @@ impl<T: AsyncRead + Unpin> AsyncRead for ObservedIo<T> {
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+        self.check_path(cx, false)?;
         Pin::new(&mut self.inner).poll_read(cx, buffer)
     }
 }
@@ -291,9 +330,13 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ObservedIo<T> {
         cx: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+        self.check_path(cx, true)?;
         Pin::new(&mut self.inner).poll_write(cx, buffer)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+        self.check_path(cx, true)?;
         Pin::new(&mut self.inner).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -307,6 +350,8 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ObservedIo<T> {
         cx: &mut Context<'_>,
         buffers: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+        self.check_path(cx, true)?;
         Pin::new(&mut self.inner).poll_write_vectored(cx, buffers)
     }
 }

@@ -2,6 +2,11 @@
 pub(crate) mod apple_logging;
 #[cfg(all(feature = "invoke", target_vendor = "apple"))]
 pub(crate) mod apple_runtime_qos;
+#[cfg(all(
+    feature = "tun",
+    any(target_os = "linux", test, all(windows, feature = "windows-wintun"))
+))]
+pub(crate) mod capture_routes;
 #[cfg(all(feature = "tun", any(target_os = "linux", test)))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod linux_network;

@@ -1,3 +1,7 @@
+#[allow(dead_code)]
+mod carrier;
+#[allow(unused_imports)]
+pub(crate) use carrier::CarrierPaths;
 pub mod observation;
 
 use std::sync::{

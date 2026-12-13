@@ -16,6 +16,7 @@ use tokio::io::unix::AsyncFd;
 
 pub(crate) struct PhysicalPing {
     socket: AsyncFd<Socket>,
+    path: Option<crate::egress::Lease>,
     _guard: Guard,
     pub(crate) identifier: u16,
 }
@@ -53,12 +54,13 @@ impl Dialer {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let endpoint = SocketAddr::new(destination, 0);
-        let mut bind = self
+        let dialer = self.pin_egress(endpoint)?;
+        let path = dialer.bound_path.clone();
+        let mut bind = dialer
             .source_address_for(endpoint)?
             .unwrap_or_else(|| super::wildcard_address(destination.is_ipv6()));
         // Linux ping sockets use sin_port as the kernel-visible ICMP identifier.
         bind.set_port(identifier);
-        let dialer = self.clone();
         let (socket, guard) = self
             .initialization
             .run(move |check| {
@@ -94,7 +96,11 @@ impl Dialer {
                 Ok((socket, guard))
             })
             .await?;
+        if let Some(path) = &path {
+            path.check()?;
+        }
         Ok(PhysicalPing {
+            path,
             // SAFETY: Socket owns this descriptor and keeps it open and
             // unchanged until AsyncFd releases the socket.
             socket: unsafe { AsyncFd::register(socket) }?,
@@ -127,6 +133,9 @@ fn enable_packet_info(fd: libc::c_int, ipv6: bool) -> io::Result<()> {
 }
 impl PhysicalPing {
     pub(crate) async fn send(&self, destination: IpAddr, bytes: &[u8]) -> io::Result<()> {
+        if let Some(path) = &self.path {
+            path.check()?;
+        }
         let address = SocketAddr::new(destination, 0).into();
         loop {
             let mut ready = self.socket.writable().await?;

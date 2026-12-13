@@ -14,7 +14,7 @@ use crate::{config::DnsSource, dialer::Dialer};
 
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(all(windows, feature = "windows-uwp"))]
+#[cfg(all(windows, any(feature = "windows-uwp", feature = "windows-wintun")))]
 pub(crate) mod windows;
 
 pub(crate) const MAX_METADATA_BYTES: usize = 64 * 1024;
@@ -170,6 +170,13 @@ impl SourceExclusions {
 struct Discovery {
     refreshed: Instant,
     endpoints: Arc<[SourceEndpoint]>,
+    revision: Option<u64>,
+}
+
+#[cfg(feature = "tun")]
+struct Egress {
+    changes: tokio::sync::watch::Receiver<u64>,
+    applied: std::sync::atomic::AtomicU64,
 }
 #[derive(Default)]
 struct SourceState {
@@ -185,6 +192,8 @@ pub(crate) struct NetworkSources {
     state: StdMutex<SourceState>,
     roots: StdMutex<Vec<Weak<super::runtime::RuntimeDns>>>,
     discovery: Mutex<()>,
+    #[cfg(feature = "tun")]
+    egress: arc_swap::ArcSwapOption<Egress>,
 }
 impl Default for NetworkSources {
     fn default() -> Self {
@@ -193,6 +202,8 @@ impl Default for NetworkSources {
             state: StdMutex::new(SourceState::default()),
             roots: StdMutex::new(Vec::new()),
             discovery: Mutex::new(()),
+            #[cfg(feature = "tun")]
+            egress: Default::default(),
         }
     }
 }
@@ -205,6 +216,60 @@ impl std::fmt::Debug for NetworkSources {
 impl NetworkSources {
     pub(crate) fn epoch(&self) -> Arc<RwLock<u64>> {
         self.epoch.clone()
+    }
+
+    #[cfg(feature = "tun")]
+    pub(super) fn observe(&self, changes: tokio::sync::watch::Receiver<u64>) {
+        if self
+            .egress
+            .load()
+            .as_ref()
+            .is_some_and(|e| e.changes.same_channel(&changes))
+        {
+            return;
+        }
+        // A new Core may reuse the host's DNS snapshot, but not OS discovery
+        // from the previous session, even when both start at revision zero.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .discovery
+            .clear();
+        let revision = *changes.borrow();
+        self.egress.store(Some(Arc::new(Egress {
+            changes,
+            applied: revision.into(),
+        })));
+    }
+
+    pub(super) fn revision(&self) -> Option<u64> {
+        #[cfg(feature = "tun")]
+        if let Some(egress) = self.egress.load().as_ref() {
+            return Some(*egress.changes.borrow());
+        }
+        None
+    }
+
+    /// The watcher eagerly retires idle transports. Queries use this same
+    /// barrier so they cannot join an old flight while the watcher is queued.
+    #[cfg(feature = "tun")]
+    pub(super) async fn synchronize(&self) {
+        use std::sync::atomic::Ordering;
+        let Some(egress) = self.egress.load_full() else {
+            return;
+        };
+        if egress.applied.load(Ordering::Acquire) == *egress.changes.borrow() {
+            return;
+        }
+        let mut epoch = self.epoch.write().await;
+        let revision = *egress.changes.borrow();
+        if egress.applied.load(Ordering::Acquire) != revision {
+            *epoch = epoch.wrapping_add(1);
+            self.clear_roots().await;
+            // Mark applied only after the whole tree is clear. A cancelled
+            // writer leaves the revision pending for the next reader.
+            egress.applied.store(revision, Ordering::Release);
+        }
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(super) fn generation(&self) -> u64 {
@@ -279,6 +344,7 @@ impl NetworkSources {
         // Serialize only lazy metadata refreshes, never DNS I/O. The guard is
         // cancelled with its query; a host replacement does not wait on it.
         let _discovery = self.discovery.lock().await;
+        let revision = self.revision();
         let observed = {
             let _epoch = self.epoch.read().await;
             let state = self
@@ -290,6 +356,7 @@ impl NetworkSources {
             }
             if let Some(cached) = state.discovery.get(source)
                 && cached.refreshed.elapsed() < DISCOVERY_TTL
+                && cached.revision == revision
             {
                 return selection(state.generation, cached.endpoints.clone(), exclusions);
             }
@@ -312,6 +379,9 @@ impl NetworkSources {
                 return select_host(host, source, state.generation, exclusions);
             }
             if state.generation != observed {
+                return Err(unavailable());
+            }
+            if self.revision() != revision {
                 return Err(unavailable());
             }
             let changed = state
@@ -343,6 +413,7 @@ impl NetworkSources {
                 Discovery {
                     refreshed: Instant::now(),
                     endpoints: endpoints.into(),
+                    revision,
                 },
             );
             (state.generation, changed)
@@ -376,8 +447,10 @@ impl NetworkSources {
                 .run_dns_discovery(move |check| linux::discover(&source, &exclusions, check))
                 .await
         }
-        #[cfg(all(windows, feature = "windows-uwp"))]
+        #[cfg(all(windows, any(feature = "windows-uwp", feature = "windows-wintun")))]
         {
+            // GetAdaptersAddresses reports the effective DNS list, not proof
+            // that those servers were supplied in DHCP option 6.
             if !matches!(source, DnsSource::System) {
                 return Err(unavailable());
             }
@@ -390,7 +463,10 @@ impl NetworkSources {
                 .endpoints
                 .to_vec())
         }
-        #[cfg(not(any(target_os = "linux", all(windows, feature = "windows-uwp"))))]
+        #[cfg(not(any(
+            target_os = "linux",
+            all(windows, any(feature = "windows-uwp", feature = "windows-wintun"))
+        )))]
         {
             let _ = (source, dialer, exclusions);
             Err(unavailable())

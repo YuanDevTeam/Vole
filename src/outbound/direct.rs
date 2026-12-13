@@ -166,6 +166,12 @@ impl Dispatcher for DirectOutbound {
 
 #[async_trait]
 impl OutboundConnector for DirectOutbound {
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    fn capture_datagram_peer(&self, peer: std::net::SocketAddr) -> Result<(), DispatchError> {
+        self.dialer.capture_datagram_peer(peer)?;
+        Ok(())
+    }
+
     async fn connect_stream(
         &self,
         session: StreamSession,
@@ -201,7 +207,7 @@ impl OutboundConnector for DirectOutbound {
 
 struct DirectDatagramTransport {
     dialer: Dialer,
-    sockets: Vec<(UdpSocketClass, Arc<UdpSocket>)>,
+    sockets: Vec<SocketEntry>,
     max_response_payload_size: usize,
     socket_options: crate::dialer::UdpSocketOptions,
     receive_buffer: Vec<u8>,
@@ -223,6 +229,26 @@ struct UdpSocketClass {
     loopback: bool,
     #[cfg(all(windows, feature = "windows-uwp", feature = "interop-test"))]
     test_ipv4_egress: bool,
+}
+
+struct SocketEntry {
+    class: UdpSocketClass,
+    socket: Arc<UdpSocket>,
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    revoked: Option<std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>>,
+}
+
+impl SocketEntry {
+    fn new(class: UdpSocketClass, socket: Arc<UdpSocket>) -> Self {
+        Self {
+            class,
+            #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+            revoked: socket
+                .path()
+                .map(|p| Box::pin(p.revoked().clone().cancelled_owned())),
+            socket,
+        }
+    }
 }
 
 impl DirectDatagramTransport {
@@ -259,22 +285,46 @@ impl DirectDatagramTransport {
         }
     }
 
+    fn same_path(&self, socket: &UdpSocket, address: SocketAddr) -> bool {
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+        if let Some(path) = socket.path() {
+            return path.permits_scope(address)
+                && self
+                    .dialer
+                    .egress_manager()
+                    .is_some_and(|manager| manager.permits_datagram(path, address.ip()));
+        }
+        let _ = (address, socket);
+        true
+    }
+
     async fn socket_for(&mut self, address: SocketAddr) -> Result<&UdpSocket, DispatchError> {
         let class = self.socket_class(address);
-        if let Some(index) = self.sockets.iter().position(|(key, _)| *key == class) {
-            return Ok(&self.sockets[index].1);
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+        self.sockets.retain(|entry| {
+            entry
+                .socket
+                .path()
+                .is_none_or(crate::egress::Lease::is_current)
+        });
+        if let Some(index) = self
+            .sockets
+            .iter()
+            .position(|entry| entry.class == class && self.same_path(&entry.socket, address))
+        {
+            return Ok(&self.sockets[index].socket);
         }
         let socket = self
             .dialer
             .bind_udp_for_with_options(address, self.socket_options)
             .await
             .map_err(DispatchError::from)?;
-        self.sockets.push((class, Arc::new(socket)));
+        self.sockets.push(SocketEntry::new(class, Arc::new(socket)));
         Ok(&self
             .sockets
             .last()
             .expect("direct UDP socket was inserted")
-            .1)
+            .socket)
     }
 
     async fn send_on(
@@ -310,8 +360,13 @@ impl DirectDatagramTransport {
         Ok(())
     }
 
+    // The dynamic egress implementation removes revoked entries here.
+    #[cfg_attr(
+        not(all(feature = "tun", any(target_os = "linux", windows))),
+        allow(clippy::ptr_arg)
+    )]
     fn poll_sockets(
-        sockets: &[(UdpSocketClass, Arc<UdpSocket>)],
+        sockets: &mut Vec<SocketEntry>,
         max_payload: usize,
         cursor: &mut usize,
         context: &mut Context<'_>,
@@ -322,11 +377,23 @@ impl DirectDatagramTransport {
                 "direct UDP receive requested before the first datagram".to_owned(),
             )));
         }
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+        {
+            sockets.retain_mut(|entry| {
+                entry
+                    .revoked
+                    .as_mut()
+                    .is_none_or(|wait| wait.as_mut().poll(context).is_pending())
+            });
+            if sockets.is_empty() {
+                return Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionAborted).into()));
+            }
+        }
         for _ in 0..crate::limits::IO_POLL_BUDGET {
             let mut retry = false;
             for offset in 0..sockets.len() {
                 let index = (*cursor + offset) % sockets.len();
-                let socket = &sockets[index].1;
+                let socket = &sockets[index].socket;
                 match socket.poll_recv_ready(context) {
                     Poll::Pending => continue,
                     Poll::Ready(Err(error)) => return Poll::Ready(Err(error.into())),
@@ -395,7 +462,7 @@ impl DatagramTransport for DirectDatagramTransport {
         }
         self.socket_for(peer).await?;
         Ok(Some(crate::transport::quic::PhysicalQuicLease {
-            socket: self.sockets[0].1.clone(),
+            socket: self.sockets[0].socket.clone(),
             settings: self.dialer.connections().quic,
         }))
     }
@@ -437,7 +504,11 @@ impl DatagramTransport for DirectDatagramTransport {
             }));
         }
         let class = self.socket_class(address);
-        let Some((_, socket)) = self.sockets.iter().find(|(key, _)| *key == class) else {
+        let Some(SocketEntry { socket, .. }) = self
+            .sockets
+            .iter()
+            .find(|entry| entry.class == class && self.same_path(&entry.socket, address))
+        else {
             // The first ordinary send owns protected initialization.
             return Err(datagram);
         };
@@ -474,7 +545,11 @@ impl DatagramTransport for DirectDatagramTransport {
             return send_batch::send_connected_owned(socket, peer, datagrams);
         }
         let class = self.socket_class(peer);
-        let Some((_, socket)) = self.sockets.iter().find(|(key, _)| *key == class) else {
+        let Some(SocketEntry { socket, .. }) = self
+            .sockets
+            .iter()
+            .find(|entry| entry.class == class && self.same_path(&entry.socket, peer))
+        else {
             // Only the existing ordinary first send may initialize protected IO.
             return Err(datagrams);
         };
@@ -517,7 +592,7 @@ impl DatagramTransport for DirectDatagramTransport {
                 // Retain the original recv_from path and its source/oversize
                 // checks on this exact connected, protected socket.
                 self.sockets
-                    .push((self.socket_class(address), socket.clone()));
+                    .push(SocketEntry::new(self.socket_class(address), socket.clone()));
             }
             return Self::send_connected(&socket, &datagram.payload).await;
         }
@@ -535,7 +610,7 @@ impl DatagramTransport for DirectDatagramTransport {
         scratch: &mut Vec<u8>,
     ) -> Poll<Result<Datagram, DispatchError>> {
         Self::poll_sockets(
-            &self.sockets,
+            &mut self.sockets,
             self.max_response_payload_size,
             &mut self.receive_cursor,
             context,
@@ -546,7 +621,7 @@ impl DatagramTransport for DirectDatagramTransport {
     async fn receive(&mut self) -> Result<Datagram, DispatchError> {
         std::future::poll_fn(|context| {
             Self::poll_sockets(
-                &self.sockets,
+                &mut self.sockets,
                 self.max_response_payload_size,
                 &mut self.receive_cursor,
                 context,

@@ -189,7 +189,7 @@ impl ResolutionContext {
             );
             tokio::select! { biased;
                 () = state.cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),
-                result = timeout_at(deadline, ACTIVE.scope(active, dns.query_proxy_ech(&name, deadline))) => {
+                result = timeout_at(deadline, crate::resources::CarrierPaths::independent(ACTIVE.scope(active, dns.query_proxy_ech(&name, deadline)))) => {
                     if Instant::now() >= deadline {
                         Err(io::ErrorKind::TimedOut.into())
                     } else {
@@ -448,7 +448,7 @@ impl ResolutionContext {
             tokio::select! {
                 biased;
                 _ = async { if let Some(inner)=inner { inner.cancel.cancelled().await } else { std::future::pending::<()>().await } } => Err(DispatchError::NotAllowed),
-                result = timeout_at(deadline, decision.scope(ACTIVE.scope(active, lookup))) => result.unwrap_or(Err(DispatchError::TimedOut)),
+                result = timeout_at(deadline, crate::resources::CarrierPaths::independent(decision.scope(ACTIVE.scope(active, lookup)))) => result.unwrap_or(Err(DispatchError::TimedOut)),
             }
         })
     }

@@ -28,6 +28,8 @@ trait PacketDevice: Send + Sync + 'static {
 }
 
 pub(crate) struct WindowsWintunIo {
+    #[cfg(all(windows, feature = "windows-wintun"))]
+    pub(crate) network: Option<crate::windows_network::NetworkLease>,
     device: Arc<dyn PacketDevice>,
     ingress: WindowsTunIo,
     mtu: usize,
@@ -45,7 +47,11 @@ impl fmt::Debug for WindowsWintunIo {
 
 impl WindowsWintunIo {
     #[cfg(all(windows, feature = "windows-wintun"))]
-    pub(crate) fn open(device_name: &str, mtu: u16) -> io::Result<Self> {
+    pub(crate) fn open(
+        device_name: &str,
+        mtu: u16,
+        owner: Option<windows::core::GUID>,
+    ) -> io::Result<(Self, u32)> {
         if mtu == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -74,22 +80,32 @@ impl WindowsWintunIo {
         })?;
         let interrupt = tun_rs::InterruptEvent::new()
             .map_err(|error| device_error("create reader interrupt", &error))?;
-        // Addresses, DNS, routes and physical egress remain host-owned. Neither
-        // IPv4/IPv6 addresses nor route/metric settings are passed to the builder.
-        let device = tun_rs::DeviceBuilder::new()
-            .name(if device_name.is_empty() {
-                "Vole"
-            } else {
-                device_name
-            })
-            .mtu(mtu)
+        let mut builder = tun_rs::DeviceBuilder::new()
+            .name(device_name)
             .wintun_file(dll.to_owned())
             .ring_capacity(0x20_0000)
             .wintun_log(false)
-            .delete_driver(false)
+            .delete_driver(false);
+        if let Some(guid) = owner {
+            builder = builder.device_guid(guid.to_u128());
+        }
+        let device = builder
             .build_sync()
             .map_err(|error| device_error("create adapter", &error))?;
-        Self::from_device(Arc::new(NativeDevice { device, interrupt }), mtu)
+        let index = device.if_index()?;
+        // tun-rs may open an existing adapter. Auto-route must own a newly
+        // created adapter before making any changes, including its MTU.
+        if let Some(guid) = owner
+            && crate::windows_network::adapter(index)?.InterfaceGuid != guid
+        {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        device.set_mtu(mtu)?;
+        device.set_mtu_v6(mtu)?;
+        Ok((
+            Self::from_device(Arc::new(NativeDevice { device, interrupt }), mtu)?,
+            index,
+        ))
     }
 
     fn from_device(device: Arc<dyn PacketDevice>, mtu: u16) -> io::Result<Self> {
@@ -116,6 +132,8 @@ impl WindowsWintunIo {
             });
         match reader {
             Ok(reader) => Ok(Self {
+                #[cfg(all(windows, feature = "windows-wintun"))]
+                network: None,
                 device,
                 ingress,
                 mtu: usize::from(mtu),
@@ -189,6 +207,8 @@ impl WindowsWintunIo {
 
 impl Drop for WindowsWintunIo {
     fn drop(&mut self) {
+        #[cfg(all(windows, feature = "windows-wintun"))]
+        drop(self.network.take());
         self.stopping.store(true, Ordering::Release);
         _ = self.device.shutdown();
         if let Some(reader) = self.reader.take() {

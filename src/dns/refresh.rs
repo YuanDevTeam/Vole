@@ -33,7 +33,7 @@ impl Owner {
         self.budget.clone().try_acquire_owned().ok()
     }
 
-    pub(super) fn spawn<F>(&self, permit: OwnedSemaphorePermit, future: F)
+    pub(super) fn spawn<F>(&self, future: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -47,7 +47,6 @@ impl Owner {
         let cancel = self.cancel.clone();
         self.tasks
             .spawn(crate::resources::observation::task(async move {
-                let _permit = permit;
                 tokio::select! { biased; () = cancel.cancelled() => {}, () = future => {} }
             }));
     }

@@ -597,7 +597,13 @@ impl PreparedCore {
         let config = self.tun_config().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "TUN configuration is missing")
         })?;
-        let device = crate::platform::WindowsWintunIo::open(&config.device, config.mtu)?;
+        let (device, dialer) = crate::windows_network::open(
+            config,
+            &self.config.dns,
+            self.config.ipv6,
+            dialer,
+            self.config.egress.interface.as_deref(),
+        )?;
         self.start_tun(TunIo::from_wintun(device), dialer).await
     }
 

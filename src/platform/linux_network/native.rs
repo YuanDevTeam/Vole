@@ -2,12 +2,12 @@ use super::{
     Backend, Change, Lease, NetworkLease, netlink,
     plan::{Plan, Route},
 };
+use crate::egress::{EgressManager, Lease as PathLease};
 use crate::{
     config::{DnsConfig, TunConfig},
     dialer::Dialer,
     platform::TunIo,
 };
-use arc_swap::ArcSwapOption;
 use std::{
     ffi::CString,
     io,
@@ -18,29 +18,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-const INTERFACE_TTL: Duration = Duration::from_secs(1);
-
-struct Interfaces {
-    refreshed: Instant,
-    ipv4: Option<(String, u32)>,
-    ipv6: Option<(String, u32)>,
-}
 pub(crate) struct SocketPolicy {
-    detect: bool,
     mark: bool,
-    interfaces: ArcSwapOption<Interfaces>,
-    refresh: Mutex<()>,
+    _monitor: Option<netlink::Monitor>,
+    pub(crate) egress: Option<Arc<EgressManager>>,
 }
 impl SocketPolicy {
     // A kernel-created subflow can replace its inherited bound interface with
     // the path manager's endpoint. SO_MARK is inherited; interface discovery
     // requires ordinary TCP until all subflows can be constrained as well.
     pub(crate) fn permits_mptcp(&self) -> bool {
-        !self.detect
+        self.egress.is_none()
     }
 
     pub(crate) fn detects_interface(&self) -> bool {
-        self.detect
+        self.egress.is_some()
     }
 
     fn default_mark(&self, configured_mark: u32) -> Option<u32> {
@@ -48,54 +40,43 @@ impl SocketPolicy {
         // already bypasses this lease and must retain its own RPDB meaning.
         (self.mark && configured_mark == 0).then_some(netlink::MARK)
     }
-    fn new(detect: bool, mark: bool) -> Self {
-        Self {
-            detect,
+    fn new(detect: bool, mark: bool, excluded: String) -> io::Result<Self> {
+        if !detect {
+            return Ok(Self {
+                mark,
+                _monitor: None,
+                egress: None,
+            });
+        }
+        let egress = Arc::new(EgressManager::default());
+        // Register before capturing the initial state. Serialize both with
+        // subsequent dumps so a slow first read cannot undo a notification.
+        let refresh = {
+            let manager = Arc::clone(&egress);
+            let lock = Arc::new(Mutex::new(()));
+            move |removed: &netlink::Removed| {
+                let _guard = lock
+                    .lock()
+                    .map_err(|_| io::Error::other("egress refresh failed"))?;
+                match netlink::routes(&excluded) {
+                    Ok(routes) => {
+                        manager.refresh(routes, &removed.links, &removed.addresses);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        manager.reset(Vec::new(), &[0]);
+                        Err(error)
+                    }
+                }
+            }
+        };
+        let monitor = netlink::Monitor::start(refresh.clone())?;
+        refresh(&netlink::Removed::default())?;
+        Ok(Self {
             mark,
-            interfaces: ArcSwapOption::empty(),
-            refresh: Mutex::new(()),
-        }
-    }
-
-    // Planning and validating a shared route must see the same live snapshot
-    // even when an unrelated socket is being bound on another worker.
-    fn cached_interfaces(&self) -> Option<Arc<Interfaces>> {
-        self.interfaces
-            .load_full()
-            .filter(|state| state.refreshed.elapsed() < INTERFACE_TTL)
-    }
-
-    // Only the blocking socket initializer may refresh the netlink snapshot.
-    fn current_interfaces(&self) -> io::Result<Arc<Interfaces>> {
-        if let Some(state) = self.cached_interfaces() {
-            return Ok(state);
-        }
-        let _refresh = self
-            .refresh
-            .lock()
-            .map_err(|_| io::Error::other("Linux egress state unavailable"))?;
-        if let Some(state) = self.cached_interfaces() {
-            return Ok(state);
-        }
-        let state = Arc::new(Interfaces {
-            ipv4: netlink::default_interface(false)?,
-            ipv6: netlink::default_interface(true)?,
-            refreshed: Instant::now(),
-        });
-        self.interfaces.store(Some(state.clone()));
-        Ok(state)
-    }
-
-    #[cfg(feature = "inbound-http")]
-    pub(crate) fn cached_http_interface(&self) -> Option<u32> {
-        if !self.detect {
-            return None;
-        }
-        let state = self.cached_interfaces()?;
-        let (name, index) = state.ipv4.as_ref()?;
-        let name = CString::new(name.as_str()).ok()?;
-        // SAFETY: name is NUL terminated and live for the lookup.
-        (unsafe { libc::if_nametoindex(name.as_ptr()) } == *index).then_some(*index)
+            _monitor: Some(monitor),
+            egress: Some(egress),
+        })
     }
 
     pub(crate) fn apply(
@@ -104,7 +85,7 @@ impl SocketPolicy {
         destination: SocketAddr,
         configured_mark: u32,
         interface: Option<&str>,
-        expected_index: Option<u32>,
+        path: Option<&PathLease>,
     ) -> io::Result<()> {
         if let Some(value) = self.default_mark(configured_mark) {
             // SAFETY: socket is live and the option points to a u32 mark.
@@ -121,6 +102,19 @@ impl SocketPolicy {
                 return Err(io::Error::last_os_error());
             }
         }
+        let interface = match (interface, path) {
+            (explicit, Some(path)) => {
+                path.check()?;
+                if explicit.is_some_and(|name| name != path.route().interface) {
+                    return Err(io::ErrorKind::NetworkUnreachable.into());
+                }
+                Some(path.route().interface.as_str())
+            }
+            (None, None) if self.detects_interface() && !destination.ip().is_loopback() => {
+                return Err(io::ErrorKind::NetworkUnreachable.into());
+            }
+            (explicit, None) => explicit,
+        };
         if let Some(interface) = interface {
             let name = CString::new(interface).map_err(|_| io::ErrorKind::InvalidInput)?;
             // SAFETY: live socket, terminated interface name and a u32 index.
@@ -147,50 +141,11 @@ impl SocketPolicy {
             {
                 return Err(io::Error::last_os_error());
             }
-            return Ok(());
-        }
-        if !self.detect || destination.ip().is_loopback() {
-            return Ok(());
-        }
-        let state = self.current_interfaces()?;
-        let interface = if destination.is_ipv6() {
-            &state.ipv6
-        } else {
-            &state.ipv4
-        };
-        let (interface, index) = interface.as_ref().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NetworkUnreachable,
-                "no physical default interface for address family",
-            )
-        })?;
-        let name = CString::new(interface.as_str())
-            .map_err(|_| io::Error::other("invalid Linux interface"))?;
-        if expected_index.is_some_and(|expected| expected != *index) {
-            return Err(io::Error::new(
-                io::ErrorKind::NetworkUnreachable,
-                "physical HTTP interface changed",
-            ));
-        }
-        // SAFETY: name is NUL terminated and socket is still owned by its initializer.
-        if unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_BINDTODEVICE,
-                name.as_ptr().cast(),
-                name.as_bytes_with_nul().len() as libc::socklen_t,
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        // Bind by name as usual, then check that the name still belongs
-        // to the interface selected when the HTTP plan was created.
-        if let Some(expected) = expected_index {
-            // SAFETY: name is NUL terminated and live for the lookup.
-            if unsafe { libc::if_nametoindex(name.as_ptr()) } != expected {
-                return Err(io::ErrorKind::NetworkUnreachable.into());
+            if let Some(path) = path {
+                if path.route().index != index {
+                    return Err(io::ErrorKind::NetworkUnreachable.into());
+                }
+                path.check()?;
             }
         }
         Ok(())
@@ -288,23 +243,18 @@ pub(crate) fn open(
     ipv6: bool,
     dialer: Dialer,
 ) -> io::Result<(TunIo, Dialer, Option<NetworkLease>)> {
-    if !config.auto_route && !config.auto_detect_interface {
-        return Ok((
-            TunIo::open(&config.device, config.mtu).map_err(io::Error::other)?,
-            dialer,
-            None,
-        ));
-    }
-    let dialer = dialer.with_linux_policy(Arc::new(SocketPolicy::new(
-        config.auto_detect_interface,
-        config.auto_route,
-    )));
     if !config.auto_route {
-        return Ok((
-            TunIo::open(&config.device, config.mtu).map_err(io::Error::other)?,
-            dialer,
-            None,
-        ));
+        let tun = TunIo::open(&config.device, config.mtu).map_err(io::Error::other)?;
+        let dialer = if config.auto_detect_interface {
+            dialer.with_linux_policy(Arc::new(SocketPolicy::new(
+                true,
+                false,
+                tun.linux_device().name()?,
+            )?))
+        } else {
+            dialer
+        };
+        return Ok((tun, dialer, None));
     }
     // Plan and collision checks precede creating any interface or network object.
     let plan = Plan::new(config, ipv6)?;
@@ -375,6 +325,11 @@ pub(crate) fn open(
         lease.apply(Change::DnsDomains)?;
         lease.apply(Change::DnsDefaultRoute)?;
     }
+    let dialer = dialer.with_linux_policy(Arc::new(SocketPolicy::new(
+        config.auto_detect_interface,
+        true,
+        lease.backend.name.clone(),
+    )?));
     Ok((tun, dialer, Some(lease)))
 }
 
@@ -384,13 +339,13 @@ mod tests {
 
     #[test]
     fn auto_route_injects_only_a_default_mark_and_preserves_public_marks() {
-        for detect in [false, true] {
-            let protected = SocketPolicy::new(detect, true);
+        {
+            let protected = SocketPolicy::new(false, true, String::new()).unwrap();
             assert_eq!(protected.default_mark(0), Some(netlink::MARK));
             for mark in [1, 7, 42, netlink::MARK, u32::MAX] {
                 assert_eq!(protected.default_mark(mark), None);
             }
-            let unmanaged = SocketPolicy::new(detect, false);
+            let unmanaged = SocketPolicy::new(false, false, String::new()).unwrap();
             for mark in [0, 1, netlink::MARK, u32::MAX] {
                 assert_eq!(unmanaged.default_mark(mark), None);
             }

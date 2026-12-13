@@ -80,6 +80,13 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static> Pool<K> {
         self.cancel.is_cancelled()
     }
 
+    #[cfg(feature = "tun")]
+    pub(super) fn retain(&self, current: impl Fn(&K) -> bool) {
+        let mut state = self.state.lock().unwrap();
+        state.initialization.retain(|key, _| current(key));
+        state.connections.retain(|(key, _)| current(key));
+    }
+
     pub(super) fn has(&self, key: &K) -> bool {
         if self.is_closed() {
             return false;

@@ -43,7 +43,7 @@ impl Route {
     }
 }
 
-#[derive(Copy, Clone, Hash, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 struct Target {
     ip: IpAddr,
     interface: Option<u32>,
@@ -68,6 +68,7 @@ impl Target {
 
 #[derive(Debug)]
 struct Path {
+    target: Target,
     route: Route,
     retired: AtomicBool,
     revoked: CancellationToken,
@@ -76,7 +77,31 @@ struct Path {
 #[derive(Clone, Debug)]
 pub(crate) struct Lease(Arc<Path>);
 
+impl PartialEq for Lease {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for Lease {}
+impl std::hash::Hash for Lease {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_usize(self.id());
+    }
+}
+
 impl Lease {
+    pub(crate) fn id(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    pub(crate) fn permits_scope(&self, addr: std::net::SocketAddr) -> bool {
+        !matches!(addr, std::net::SocketAddr::V6(v6) if v6.scope_id()!=0 && self.route().index!=v6.scope_id())
+    }
+
+    pub(crate) fn for_destination(&self, ip: IpAddr) -> bool {
+        self.0.target.ip == ip
+    }
+
     pub(crate) fn route(&self) -> &Route {
         &self.0.route
     }
@@ -135,14 +160,28 @@ impl EgressManager {
 
     /// The monitor serializes capture and publication. An observed link
     /// deletion invalidates even a replacement with an identical index.
-    pub(crate) fn reset(&self, mut routes: Vec<Route>, deleted: &[u32]) {
+    pub(crate) fn reset(&self, routes: Vec<Route>, deleted: &[u32]) {
+        self.refresh(routes, deleted, &[]);
+    }
+
+    pub(crate) fn refresh(
+        &self,
+        mut routes: Vec<Route>,
+        deleted: &[u32],
+        addresses: &[(u32, IpAddr)],
+    ) {
+        let removed = |r: &Route| {
+            deleted.contains(&0)
+                || deleted.contains(&r.index)
+                || addresses.contains(&(r.index, r.address))
+        };
         routes.sort_unstable();
         routes.dedup();
         let mut state = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if deleted.is_empty() && state.routes == routes {
+        if state.routes == routes && !deleted.contains(&0) && !state.routes.iter().any(removed) {
             return;
         }
         let State {
@@ -154,8 +193,7 @@ impl EgressManager {
                 return false;
             };
             let old = &path.route;
-            if !deleted.contains(&0)
-                && !deleted.contains(&old.index)
+            if !removed(old)
                 && target.best(&routes).is_some_and(|new| {
                     old.same_source(new) && old.gateway == new.gateway && old.prefix == new.prefix
                 })
@@ -170,9 +208,10 @@ impl EgressManager {
             let Some(path) = entry.upgrade() else {
                 return false;
             };
-            if deleted.contains(&0)
-                || deleted.contains(&path.route.index)
-                || !routes.iter().any(|new| path.route.same_source(new))
+            if removed(&path.route)
+                || !routes
+                    .iter()
+                    .any(|new| path.route.same_source(new) && new.matches(path.target.ip))
             {
                 revoke.push(path);
                 return false;
@@ -186,6 +225,43 @@ impl EgressManager {
         }
         self.revision
             .send_modify(|value| *value = value.wrapping_add(1));
+    }
+
+    #[cfg(all(windows, any(feature = "windows-wintun", feature = "windows-uwp")))]
+    pub(crate) fn default_interface(&self, index: Option<u32>) -> Option<Arc<str>> {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .routes
+            .iter()
+            .filter(|r| r.prefix == 0 && index.is_none_or(|i| r.index == i))
+            .min_by_key(|r| (r.address.is_ipv6(), r.metric, r.index, r.address))
+            .map(|r| Arc::from(r.interface.as_str()))
+    }
+
+    // A connectionless socket can serve multiple destinations on exactly
+    // the same path. Never perform interface name lookups on the send path.
+    pub(crate) fn permits_datagram(&self, lease: &Lease, ip: IpAddr) -> bool {
+        if !lease.is_current() {
+            return false;
+        }
+        if lease.for_destination(ip) {
+            return true;
+        }
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Target {
+            ip,
+            interface: lease.0.target.interface,
+        }
+        .best(&state.routes)
+        .is_some_and(|route| {
+            lease.route().same_source(route) && lease.route().gateway == route.gateway
+        })
     }
 
     pub(crate) fn select(&self, ip: IpAddr) -> io::Result<Lease> {
@@ -225,11 +301,12 @@ impl EgressManager {
             .ok_or(io::ErrorKind::NetworkUnreachable)?
             .clone();
         state.misses += 1;
-        if state.misses >= state.active.len().max(256) {
+        if state.misses >= (state.active.len() / 2).max(256) {
             state.active.retain(|_, path| path.strong_count() != 0);
             state.misses = 0;
         }
         let path = Arc::new(Path {
+            target,
             route,
             retired: AtomicBool::new(false),
             revoked: CancellationToken::new(),
@@ -293,6 +370,32 @@ mod tests {
         drop(m);
         assert!(current.check().is_err());
         assert!(first.revoked().is_cancelled() && current.revoked().is_cancelled());
+    }
+
+    #[test]
+    fn losing_a_gateway_revokes_remote_connections_only() {
+        let m = EgressManager::default();
+        let local = route(1, "10.0.0.2", 24, 1);
+        m.publish(vec![local.clone(), route(1, "10.0.0.2", 0, 1)]);
+        let lan = m.select("10.0.0.4".parse().unwrap()).unwrap();
+        let wan = m.select("198.51.100.3".parse().unwrap()).unwrap();
+        m.publish(vec![local]);
+        assert!(lan.is_current());
+        assert!(wan.revoked().is_cancelled());
+    }
+
+    #[test]
+    fn a_stable_network_does_not_retain_every_past_destination() {
+        let m = EgressManager::default();
+        m.publish(vec![route(1, "10.0.0.2", 0, 1)]);
+        let kept = (1..=8u32)
+            .map(|ip| m.select(std::net::Ipv4Addr::from(ip).into()).unwrap())
+            .collect::<Vec<_>>();
+        for ip in 100..8100u32 {
+            drop(m.select(std::net::Ipv4Addr::from(ip).into()).unwrap());
+        }
+        assert!(m.state.read().unwrap().active.len() < 512);
+        assert!(kept.iter().all(Lease::is_current));
     }
 
     #[test]

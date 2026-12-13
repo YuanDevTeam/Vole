@@ -96,7 +96,8 @@ proxy-providers:
 
     #[test]
     fn egress_provider_overrides_materialize_before_node_and_global_inheritance() {
-        let config = Config::parse_yaml(br#"
+        let config = Config::parse_yaml(
+            br#"
 interface-name: global-if
 routing-mark: 42
 proxy-providers:
@@ -104,11 +105,13 @@ proxy-providers:
     type: inline
     override: {interface-name: 'Ethernet 2', routing-mark: 7}
     payload:
-      - {name: edge, type: socks5, server: 192.0.2.1, port: 1080, interface-name: old, routing-mark: 3}
+      - {name: edge, type: direct, interface-name: old, routing-mark: 3}
 proxy-groups:
   - {name: select, type: select, use: [nodes]}
 rules: ['MATCH,select']
-"#).unwrap();
+"#,
+        )
+        .unwrap();
         assert_eq!(config.egress.interface.as_deref(), Some("global-if"));
         let node = &config.proxies[0].egress;
         assert_eq!(node.interface.as_deref(), Some("Ethernet 2"));
