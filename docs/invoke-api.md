@@ -339,7 +339,7 @@ PI/VNET header，并验证实际 MTU 与 `tun.mtu` 相同；跨网络命名空�
 TUN；移动平台仍需要宿主描述符。Linux 自建 TUN 的 IPv6 地址、CIDR 捕获/排除、
 UID/端口范围、路由索引和 strict-route 从同一配置读取；借用 fd 与 App 管理的平台
 由宿主应用，运行期变更需要重配/重连。Linux 自建 TUN 支持 `auto-route`、
-`auto-detect-interface` 与 systemd-resolved 接管；其他平台和借用 fd 的系统网络由宿主配置。
+`auto-detect-interface` 与 systemd-resolved 接管。借用 fd 的系统网络仍由宿主配置。
 `tun.mtu` 省略或为 0 使用 9000；字段契约及借用 fd 边界见
 [配置参考](config.yaml)与 [TUN 平台层](tun-platform.md)。
 
@@ -350,8 +350,8 @@ Windows 编译时选择互斥的 `windows-wintun` 或 `windows-uwp`：
 
 - Wintun 构建中，业务 `start(configYaml)` 在 `tun.enable: true` 时自动打开或创建
   Wintun。设备名取 `tun.device`，空值使用 `Vole`；MTU 使用 `tun.mtu`。仅加载进程
-  可执行文件所在目录的外置 `wintun.dll`，宿主提供匹配架构的官方 DLL，并负责系统网络
-  配置与物理出口防环。该入口不要求包身份，且不下载或打包 DLL。
+  可执行文件所在目录的外置 `wintun.dll`，宿主提供匹配架构的官方 DLL。网络默认由宿主管理。
+  可用 `auto-route` 和 `auto-detect-interface` 启用系统配置及物理出口绑定。该入口不要求包身份，且不下载或打包 DLL。
 - UWP 构建的系统 VPN 通过独立安装包桥接与 Session Host 启动，保留物理绑定和网络监控。
   其配置 MTU 必须在 1280–1400 范围内；默认 9000 不适用，需要显式配置。普通业务
   `start` 不替代 Provider 的 packet channel。两种构建都不接受 Windows 文件描述符。
