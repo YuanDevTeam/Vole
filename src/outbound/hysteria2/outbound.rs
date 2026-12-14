@@ -321,7 +321,12 @@ impl Hysteria2Outbound {
     fn bound_http_path(&self, inbound: InboundKind) -> Option<(UpstreamPath, BoundRouteLease)> {
         if self.cancel.is_cancelled()
             || inbound != InboundKind::Tun
+            || self.config.realm.is_some()
             || !self.tls.permits_static_http_reuse()
+            || !cfg!(any(
+                target_vendor = "apple",
+                all(windows, feature = "windows-uwp")
+            ))
             || (cfg!(target_vendor = "apple") && !apple_bound_http_profile(&self.config))
         {
             return None;
@@ -1054,9 +1059,42 @@ mod bound_http_memory_tests {
         .unwrap();
         assert!(gecko.supports_bound_http_tcp());
         assert!(realm.supports_bound_http_tcp());
+        assert!(realm.bound_http_path(InboundKind::Tun).is_none());
         revoke.cancel();
         assert!(!gecko.supports_bound_http_tcp());
         assert!(!realm.supports_bound_http_tcp());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_bound_http_path_never_pins_realm_placeholder_server() {
+        use crate::{
+            dialer::Dialer,
+            egress::{EgressManager, Route},
+            platform::linux_network::SocketPolicy,
+        };
+        let manager = Arc::new(EgressManager::default());
+        manager.publish(vec![Route {
+            interface: "eth0".into(),
+            index: 2,
+            address: "192.0.2.2".parse().unwrap(),
+            prefix: 0,
+            gateway: Some("192.0.2.1".parse().unwrap()),
+            metric: 1,
+        }]);
+        let dialer =
+            Dialer::default().with_linux_policy(Arc::new(SocketPolicy::for_routes(manager)));
+        let direct = UpstreamPath::LazyDirect { dialer };
+        let realm = Hysteria2Outbound::new_with_path(
+            &config(
+                "203.0.113.250",
+                "    realm-opts: {enable: true, server-url: 'https://192.0.2.30:36002', realm-id: synthetic, stun-servers: ['192.0.2.30:36003']}\n",
+            ),
+            direct,
+        )
+        .unwrap();
+        assert!(!realm.supports_bound_http_tcp());
+        assert!(realm.bound_http_path(InboundKind::Tun).is_none());
     }
 }
 
