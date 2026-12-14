@@ -586,15 +586,7 @@ async fn next_ip_output(
     packets: &mut PacketStream,
     udp: &mut mpsc::Receiver<Packet>,
 ) -> Option<Packet> {
-    next_ip_output_with(packets, udp, cfg!(windows)).await
-}
-
-async fn next_ip_output_with(
-    packets: &mut PacketStream,
-    udp: &mut mpsc::Receiver<Packet>,
-    udp_first: bool,
-) -> Option<Packet> {
-    if udp_first {
+    if cfg!(windows) {
         tokio::select! {
             biased;
             packet = udp.recv() => packet,
@@ -788,7 +780,6 @@ async fn pump_output<D: IpPacketSender>(
     } else {
         1
     };
-    const UDP_FIRST: bool = cfg!(any(windows, target_os = "linux"));
     if cfg!(any(windows, target_os = "linux")) {
         packets.defer_receive_notifications();
     }
@@ -801,10 +792,10 @@ async fn pump_output<D: IpPacketSender>(
         let maximum = datagrams.packet_budget();
         while taken < BATCH {
             let next = if taken == 0 {
-                Some(next_ip_output_with(&mut packets, &mut udp, UDP_FIRST).await)
+                Some(next_ip_output(&mut packets, &mut udp).await)
             } else {
                 // Never wait for another packet just to fill a batch.
-                next_ip_output_with(&mut packets, &mut udp, UDP_FIRST).now_or_never()
+                next_ip_output(&mut packets, &mut udp).now_or_never()
             };
             let Some(next) = next else { break };
             let Some(packet) = next else {

@@ -458,8 +458,7 @@ impl Driver {
                             }
                         }
                         let (n, at) = pending.unwrap();
-                        if pacing_delay_needed(at, std::time::Instant::now(), self.options.datagrams)
-                        {
+                        if pacing_delay_needed(at, std::time::Instant::now()) {
                             break;
                         }
                         send_batch.extend_from_slice(&output[..n]);
@@ -552,13 +551,7 @@ impl Driver {
                 }))
                 .chain(
                     pending
-                        .filter(|(_, at)| {
-                            pacing_delay_needed(
-                                *at,
-                                std::time::Instant::now(),
-                                self.options.datagrams,
-                            )
-                        })
+                        .filter(|(_, at)| pacing_delay_needed(*at, std::time::Instant::now()))
                         .map(|(_, at)| tokio::time::Instant::from_std(at)),
                 )
                 .min();
@@ -689,7 +682,7 @@ impl Driver {
                 received = recv => { received?; },
                 () = notify => {},
                 result = poll_fn(|cx| self.socket.poll_transmitted(cx, queued)), if closing.is_some() && !close_sent && pending.is_none() && ready_send.is_empty() && transmitted < queued => { result?; },
-                result = poll_fn(|cx| writable.as_mut().poll_writable(cx)), if send_blocked || pending.is_some_and(|(_, at)| !pacing_delay_needed(at, std::time::Instant::now(), self.options.datagrams)) => { result?; },
+                result = poll_fn(|cx| writable.as_mut().poll_writable(cx)), if send_blocked || pending.is_some_and(|(_, at)| !pacing_delay_needed(at, std::time::Instant::now())) => { result?; },
                 () = async { match deadline { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => {
                     let mut state = self.shared.state.lock().unwrap();
                     if state.connection.as_mut().unwrap().timeout().is_some_and(|delay| delay.is_zero()) { state.connection.as_mut().unwrap().on_timeout(); }
@@ -699,10 +692,10 @@ impl Driver {
         Ok(())
     }
 }
-// Tokio timers quantize sub-millisecond sleep_until calls to 1ms ticks. Let
+// Windows timers quantize sub-millisecond sleep_until calls to 1-2ms. Let
 // quiche's pacer accumulate send time up to one millisecond before sleeping.
-fn pacing_delay_needed(at: std::time::Instant, now: std::time::Instant, datagrams: bool) -> bool {
-    if cfg!(windows) || (cfg!(target_os = "linux") && datagrams) {
+fn pacing_delay_needed(at: std::time::Instant, now: std::time::Instant) -> bool {
+    if cfg!(windows) {
         at.saturating_duration_since(now) >= Duration::from_millis(1)
     } else {
         at > now
