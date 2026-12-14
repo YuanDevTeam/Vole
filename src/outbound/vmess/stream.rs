@@ -219,6 +219,8 @@ pub struct VmessStream {
     read: BodyCodec,
     write: BodyCodec,
     stage: ReadStage,
+    header: [u8; 18],
+    header_len: u8,
     input: BytesMut,
     plain: Bytes,
     output: Bytes,
@@ -250,6 +252,8 @@ impl VmessStream {
             ),
             handshake: Some(handshake),
             stage: ReadStage::ResponseLength,
+            header: [0; 18],
+            header_len: 0,
             input: BytesMut::new(),
             plain: Bytes::new(),
             output: Bytes::new(),
@@ -274,21 +278,53 @@ impl VmessStream {
     fn fail<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
         if result.is_err() {
             self.io.take();
+            self.header_len = 0;
             self.input = BytesMut::new();
         }
         result
     }
-    fn fill(
+    fn fill_header(
         &mut self,
         cx: &mut Context<'_>,
         length: usize,
         eof_allowed: bool,
     ) -> Poll<io::Result<bool>> {
-        if self.input.len() < length {
-            self.input.reserve(length - self.input.len());
+        debug_assert!(length <= self.header.len());
+        while usize::from(self.header_len) < length {
+            let start = usize::from(self.header_len);
+            let mut buf = ReadBuf::new(&mut self.header[start..length]);
+            match Pin::new(self.io.as_mut().ok_or(io::ErrorKind::BrokenPipe)?)
+                .poll_read(cx, &mut buf)
+            {
+                Poll::Pending => {
+                    if self.header_len == 0 && self.input.capacity() > 0 {
+                        self.input = BytesMut::new();
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(result) => result?,
+            }
+            let filled = buf.filled().len();
+            if filled == 0 {
+                return Poll::Ready(if eof_allowed && self.header_len == 0 {
+                    self.input = BytesMut::new();
+                    Ok(false)
+                } else {
+                    Err(io::ErrorKind::UnexpectedEof.into())
+                });
+            }
+            self.header_len = (start + filled) as u8;
         }
+        Poll::Ready(Ok(true))
+    }
+    fn fill_into(
+        &mut self,
+        cx: &mut Context<'_>,
+        length: usize,
+        eof_allowed: bool,
+        storage: &mut [MaybeUninit<u8>],
+    ) -> Poll<io::Result<bool>> {
         while self.input.len() < length {
-            let mut storage = [MaybeUninit::<u8>::uninit(); MAX_BODY_WIRE];
             let amount = (length - self.input.len()).min(storage.len());
             let mut buf = ReadBuf::uninit(&mut storage[..amount]);
             match Pin::new(self.io.as_mut().ok_or(io::ErrorKind::BrokenPipe)?)
@@ -302,7 +338,8 @@ impl VmessStream {
                 }
                 Poll::Ready(result) => result?,
             }
-            if buf.filled().is_empty() {
+            let filled = buf.filled();
+            if filled.is_empty() {
                 return Poll::Ready(if eof_allowed && self.input.is_empty() {
                     self.input = BytesMut::new();
                     Ok(false)
@@ -310,9 +347,26 @@ impl VmessStream {
                     Err(io::ErrorKind::UnexpectedEof.into())
                 });
             }
-            self.input.extend_from_slice(buf.filled());
+            if self.input.capacity() < length {
+                self.input.reserve(length - self.input.len());
+            }
+            self.input.extend_from_slice(filled);
         }
         Poll::Ready(Ok(true))
+    }
+    fn fill(
+        &mut self,
+        cx: &mut Context<'_>,
+        length: usize,
+        eof_allowed: bool,
+    ) -> Poll<io::Result<bool>> {
+        if length <= 2048 {
+            let mut storage = [MaybeUninit::<u8>::uninit(); 2048];
+            self.fill_into(cx, length, eof_allowed, &mut storage)
+        } else {
+            let mut storage = [MaybeUninit::<u8>::uninit(); MAX_BODY_WIRE];
+            self.fill_into(cx, length, eof_allowed, &mut storage)
+        }
     }
     fn poll_packet_inner(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Bytes>>> {
         self.reader.register(cx.waker());
@@ -323,13 +377,13 @@ impl VmessStream {
         loop {
             match self.stage {
                 ReadStage::ResponseLength => {
-                    ready!(self.fill(cx, 18, false))?;
+                    ready!(self.fill_header(cx, 18, false))?;
                     let length = self
                         .handshake
                         .as_ref()
                         .unwrap()
-                        .response_length(self.input[..].try_into().unwrap())?;
-                    self.input.clear();
+                        .response_length(&self.header)?;
+                    self.header_len = 0;
                     self.stage = ReadStage::Response(length);
                 }
                 ReadStage::Response(length) => {
@@ -356,12 +410,12 @@ impl VmessStream {
                     let length = self.read.length_size();
                     // Native peers may close at a frame boundary without an EOF
                     // frame; partial lengths/bodies still fail as truncation.
-                    if !ready!(self.fill(cx, length, true))? {
+                    if !ready!(self.fill_header(cx, length, true))? {
                         self.stage = ReadStage::Eof;
                         return Poll::Ready(Ok(None));
                     }
-                    let (length, padding) = self.read.decode_length(&mut self.input)?;
-                    self.input.clear();
+                    let (length, padding) = self.read.decode_length(&mut self.header[..length])?;
+                    self.header_len = 0;
                     self.stage = ReadStage::Body { length, padding };
                 }
                 ReadStage::Body { length, padding } => {
@@ -392,13 +446,13 @@ impl VmessStream {
         loop {
             match self.stage {
                 ReadStage::ResponseLength => {
-                    ready!(self.fill(cx, 18, false))?;
+                    ready!(self.fill_header(cx, 18, false))?;
                     let length = self
                         .handshake
                         .as_ref()
                         .unwrap()
-                        .response_length(self.input[..].try_into().unwrap())?;
-                    self.input.clear();
+                        .response_length(&self.header)?;
+                    self.header_len = 0;
                     self.stage = ReadStage::Response(length);
                 }
                 ReadStage::Response(length) => {
@@ -424,12 +478,12 @@ impl VmessStream {
                 }
                 ReadStage::Length => {
                     let length = self.read.length_size();
-                    if !ready!(self.fill(cx, length, true))? {
+                    if !ready!(self.fill_header(cx, length, true))? {
                         self.stage = ReadStage::Eof;
                         return Poll::Ready(Ok(()));
                     }
-                    let (length, padding) = self.read.decode_length(&mut self.input)?;
-                    self.input.clear();
+                    let (length, padding) = self.read.decode_length(&mut self.header[..length])?;
+                    self.header_len = 0;
                     self.stage = ReadStage::Body { length, padding };
                 }
                 ReadStage::Body { length, padding } => {
@@ -488,7 +542,9 @@ impl VmessStream {
         }
         use tokio::io::AsyncWriteExt;
         // A datagram owner poisons its association when this future is cancelled.
-        self.flush().await?;
+        if !self.output.is_empty() {
+            self.flush().await?;
+        }
         self.output = self.write.encode(payload)?;
         self.flush().await
     }
@@ -552,6 +608,7 @@ impl AsyncWrite for VmessStream {
             self.io.take();
             self.handshake.take();
             self.plain = Bytes::new();
+            self.header_len = 0;
             self.input = BytesMut::new();
             self.reader.wake();
             return Poll::Ready(Ok(()));
@@ -905,6 +962,13 @@ mod tests {
         // Next read sees Pending on an empty frame boundary and releases input capacity.
         let mut idle_buf = ReadBuf::new(&mut buf);
         let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+        assert!(
+            Pin::new(&mut stream)
+                .poll_read(&mut cx, &mut idle_buf)
+                .is_pending()
+        );
+        assert_eq!(stream.input.capacity(), 0);
+        // Repeated Pending polls must not allocate input storage before data arrives.
         assert!(
             Pin::new(&mut stream)
                 .poll_read(&mut cx, &mut idle_buf)
