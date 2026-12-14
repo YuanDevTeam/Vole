@@ -260,7 +260,7 @@ impl Driver {
         let size = self.config.mtu + 32;
         // The physical WireGuard socket multiplexes every inner TCP and UDP flow.
         // Give a TUN peer the same burst headroom as routed Android UDP.
-        let receive_buffer = if cfg!(windows)
+        let receive_buffer = if cfg!(any(windows, target_os = "linux"))
             || (cfg!(target_os = "android")
                 && self.session.inbound == crate::session::InboundKind::Tun
                 && matches!(
@@ -557,7 +557,7 @@ async fn handle_peer_datagram(
     network: &mut [u8],
     datagram: Datagram,
 ) -> Result<(), DispatchError> {
-    #[cfg(any(target_vendor = "apple", windows))]
+    #[cfg(any(target_vendor = "apple", windows, target_os = "linux"))]
     if driver.cancel.is_cancelled() {
         return Err(DispatchError::ConnectionRefused);
     }
@@ -615,7 +615,7 @@ async fn handle_peer_datagram(
     Ok(())
 }
 
-#[cfg(any(target_vendor = "apple", windows))]
+#[cfg(any(target_vendor = "apple", windows, target_os = "linux"))]
 async fn poll_ready_datagram(
     transport: &mut Box<dyn DatagramTransport>,
     recv_scratch: &mut Vec<u8>,
@@ -632,7 +632,7 @@ async fn poll_ready_datagram(
     std::future::poll_fn(|context| std::task::Poll::Ready(receive.as_mut().poll(context))).await
 }
 
-#[cfg(any(target_vendor = "apple", windows))]
+#[cfg(any(target_vendor = "apple", windows, target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 async fn drain_ready_datagrams(
     driver: &Driver,
@@ -645,7 +645,11 @@ async fn drain_ready_datagrams(
     network: &mut [u8],
     recv_scratch: &mut Vec<u8>,
 ) -> Result<(), DispatchError> {
-    let extra = if cfg!(windows) { 31 } else { 3 };
+    let extra = if cfg!(any(windows, target_os = "linux")) {
+        31
+    } else {
+        3
+    };
     // The selected packet was already processed. Every complete extra outer
     // datagram, including invalid input and keepalives, consumes one slot.
     for _ in 0..extra {
@@ -726,14 +730,14 @@ async fn run_peer(
         };
         match event {
             Event::Datagram(datagram) => {
-                #[cfg(any(target_vendor = "apple", windows))]
+                #[cfg(any(target_vendor = "apple", windows, target_os = "linux"))]
                 let was_established = state.established;
                 handle_peer_datagram(
                     driver, tunn, endpoint, transport, &mut state, deadline, scratch, network,
                     datagram?,
                 )
                 .await?;
-                #[cfg(any(target_vendor = "apple", windows))]
+                #[cfg(any(target_vendor = "apple", windows, target_os = "linux"))]
                 if was_established {
                     drain_ready_datagrams(
                         driver,

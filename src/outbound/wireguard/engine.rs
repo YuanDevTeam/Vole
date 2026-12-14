@@ -56,14 +56,22 @@ impl Engine {
         cancel: CancellationToken,
         security: crate::security::SecurityContext,
     ) -> Result<Arc<Self>, DispatchError> {
-        let windows = cfg!(windows);
+        let high_throughput = cfg!(any(windows, target_os = "linux"));
         let netstack_config = NetStackConfig {
             mtu: usize::from(config.mtu),
-            packet_queue: if windows { 256 } else { 32 },
-            tcp_recv_buffer: if windows { 512 * 1024 } else { 128 * 1024 },
+            packet_queue: if high_throughput { 256 } else { 32 },
+            tcp_recv_buffer: if high_throughput {
+                512 * 1024
+            } else {
+                128 * 1024
+            },
             map_tcp_recv_buffer: cfg!(target_vendor = "apple"),
-            tcp_send_buffer: if windows { 256 * 1024 } else { 64 * 1024 },
-            tcp_ack_delay: windows.then_some(std::time::Duration::from_millis(2)),
+            tcp_send_buffer: if high_throughput {
+                256 * 1024
+            } else {
+                64 * 1024
+            },
+            tcp_ack_delay: high_throughput.then_some(std::time::Duration::from_millis(2)),
             ..Default::default()
         };
         let addresses = ClientAddresses {
@@ -76,7 +84,7 @@ impl Engine {
             tcp_connector,
             control,
             ..
-        } = if windows {
+        } = if high_throughput {
             NetStack::start_client_with_fair_egress(netstack_config, addresses)
         } else {
             NetStack::start_client(netstack_config, addresses)
@@ -246,15 +254,15 @@ async fn pump_output(
     routes: Arc<Routes>,
     cancel: CancellationToken,
 ) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     packets.defer_receive_notifications();
     loop {
         let packet = tokio::select! {biased;()=cancel.cancelled()=>break,packet=packets.recv()=>match packet{Some(p)=>p,None=>break}};
         let mut next = Some(packet);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let mut batch = 0usize;
         while let Some(packet) = next.take() {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             {
                 batch += 1;
             }
@@ -275,7 +283,7 @@ async fn pump_output(
                     }
                 };
                 if let Some((channel, packet)) = pending {
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     packets.flush_receive_notification();
                     // Keep only this Full packet and its original peer generation.
                     // One peer can wait for space; multiple peers get one cooperative
@@ -304,12 +312,12 @@ async fn pump_output(
                     break;
                 }
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if batch < 32 && !cancel.is_cancelled() {
                 next = packets.try_recv().ok();
             }
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         packets.flush_receive_notification();
     }
     cancel.cancel();

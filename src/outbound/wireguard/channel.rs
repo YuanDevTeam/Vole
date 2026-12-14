@@ -100,7 +100,11 @@ impl Channel {
         registry: Arc<Registry>,
         routes: Arc<Routes>,
     ) -> Arc<Self> {
-        let (tx, rx) = mpsc::channel(if cfg!(windows) { 256 } else { 32 });
+        let (tx, rx) = mpsc::channel(if cfg!(any(windows, target_os = "linux")) {
+            256
+        } else {
+            32
+        });
         let (ready, state) = watch::channel(Ready::Waiting);
         let (commands, requests) = mpsc::channel(1);
         let updated = Arc::new(Mutex::new(Instant::now()));
