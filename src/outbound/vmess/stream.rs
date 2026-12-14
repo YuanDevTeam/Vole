@@ -1,6 +1,8 @@
+#[cfg(test)]
+use super::crypto::seal;
 use super::{
     BodyCipher, BodyOptions, ClientHandshake, Command,
-    crypto::{aead_key, error, kdf, open, random, seal},
+    crypto::{aead_key, error, kdf, open, random, seal_separate_tag},
 };
 use crate::dispatch::BoxStream;
 use bytes::{Buf, Bytes, BytesMut};
@@ -8,15 +10,17 @@ use ring::aead;
 use shake::{ExtendableOutput, Shake128, Update, XofReader};
 use std::{
     io,
+    mem::MaybeUninit,
     pin::Pin,
     task::{Context, Poll, ready},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub const MAX_BODY_WIRE: usize = 16 * 1024;
-// Keep TCP chunks within the native Mihomo listener's initial copy buffer.
-// Larger first chunks leave a cache tail which sing's switch to an MTU-sized
-// ReadBuffer can skip. This shapes only our wire, never third-party source.
+// Keep the first TCP chunk within the native Mihomo listener's initial copy
+// buffer. Larger first chunks leave a cache tail which older sing switches to
+// an MTU-sized ReadBuffer can skip. Steady-state chunks scale up within
+// MAX_BODY_WIRE so each VMess record fits in one 16 KiB transport frame.
 pub const WRITE_CHUNK: usize = 4 * 1024;
 /// One intact UDP body; native Mihomo's writer chunks at 15,000 bytes.
 /// TCP uses smaller pieces, but splitting a UDP body would change its meaning.
@@ -24,6 +28,7 @@ pub const MAX_PACKET_BYTES: usize = 15_000;
 
 struct BodyCodec {
     options: BodyOptions,
+    command: Command,
     iv: [u8; 16],
     length_iv: [u8; 16],
     body: aead::LessSafeKey,
@@ -31,7 +36,7 @@ struct BodyCodec {
     mask: shake::Shake128Reader,
     counter: u16,
     framed: bool,
-    write_limit: usize,
+    first_written: bool,
 }
 
 impl BodyCodec {
@@ -53,6 +58,7 @@ impl BodyCodec {
         });
         Self {
             options,
+            command,
             iv,
             length_iv: request_iv,
             body: aead_key(options.cipher, key),
@@ -60,12 +66,21 @@ impl BodyCodec {
             mask: mask.finalize_xof(),
             counter: 0,
             framed: options.cipher != BodyCipher::None || command == Command::Udp,
-            write_limit: if command == Command::Udp {
-                MAX_PACKET_BYTES
-            } else {
-                WRITE_CHUNK
-            },
+            first_written: false,
         }
+    }
+    fn current_write_limit(&self) -> usize {
+        if self.command == Command::Udp {
+            return MAX_PACKET_BYTES;
+        }
+        if !self.first_written {
+            return WRITE_CHUNK;
+        }
+        if !self.framed {
+            return MAX_BODY_WIRE;
+        }
+        let max_padding = if self.options.padding { 63 } else { 0 };
+        MAX_BODY_WIRE - self.length_size() - self.overhead() - max_padding
     }
     fn overhead(&self) -> usize {
         if self.options.cipher == BodyCipher::None {
@@ -101,36 +116,50 @@ impl BodyCodec {
         }
     }
     fn encode(&mut self, plain: &[u8]) -> io::Result<Bytes> {
-        if plain.len() > self.write_limit {
+        if plain.len() > self.current_write_limit() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "VMess chunk exceeds limit",
             ));
         }
         if !self.framed {
+            self.first_written = true;
             return Ok(Bytes::copy_from_slice(plain));
         }
+        let overhead = self.overhead();
         let padding = self.padding();
-        let mut body = plain.to_vec();
-        if self.overhead() != 0 {
-            seal(&self.body, self.nonce(&self.iv), &[], &mut body)?;
-        }
-        let mut length = (body.len() + padding) as u16;
-        let mut wire = if let Some(key) = self.length.as_deref() {
-            let mut encoded = (length - 16).to_be_bytes().to_vec();
-            seal(key, self.nonce(&self.length_iv), &[], &mut encoded)?;
-            encoded
+        let wire_body_len = plain.len() + overhead + padding;
+        let mut wire = Vec::with_capacity(self.length_size() + wire_body_len);
+        if let Some(key) = self.length.as_deref() {
+            let mut encoded_len = ((wire_body_len - 16) as u16).to_be_bytes();
+            let tag = seal_separate_tag(key, self.nonce(&self.length_iv), &[], &mut encoded_len)?;
+            wire.extend_from_slice(&encoded_len);
+            wire.extend_from_slice(tag.as_ref());
         } else {
+            let mut length = wire_body_len as u16;
             if self.options.cipher != BodyCipher::None {
                 length ^= self.next_mask();
             }
-            length.to_be_bytes().to_vec()
-        };
-        wire.extend_from_slice(&body);
-        let start = wire.len();
-        wire.resize(start + padding, 0);
-        random(&mut wire[start..])?;
+            wire.extend_from_slice(&length.to_be_bytes());
+        }
+        let body_start = wire.len();
+        wire.extend_from_slice(plain);
+        if overhead != 0 {
+            let tag = seal_separate_tag(
+                &self.body,
+                self.nonce(&self.iv),
+                &[],
+                &mut wire[body_start..],
+            )?;
+            wire.extend_from_slice(tag.as_ref());
+        }
+        if padding != 0 {
+            let start = wire.len();
+            wire.resize(start + padding, 0);
+            random(&mut wire[start..])?;
+        }
         self.counter = self.counter.wrapping_add(1);
+        self.first_written = true;
         Ok(wire.into())
     }
     fn decode_length(&mut self, wire: &mut [u8]) -> io::Result<(usize, usize)> {
@@ -150,13 +179,20 @@ impl BodyCodec {
         }
         Ok((length, padding))
     }
-    fn decode_body(&mut self, mut wire: BytesMut, padding: usize) -> io::Result<Bytes> {
+    fn decode_body_in_place(&mut self, wire: &mut BytesMut, padding: usize) -> io::Result<usize> {
         wire.truncate(wire.len().checked_sub(padding).ok_or_else(error)?);
-        if self.overhead() != 0 {
-            let length = open(&self.body, self.nonce(&self.iv), &[], &mut wire)?.len();
+        let length = if self.overhead() != 0 {
+            let length = open(&self.body, self.nonce(&self.iv), &[], wire)?.len();
             wire.truncate(length);
-        }
+            length
+        } else {
+            wire.len()
+        };
         self.counter = self.counter.wrapping_add(1);
+        Ok(length)
+    }
+    fn decode_body(&mut self, mut wire: BytesMut, padding: usize) -> io::Result<Bytes> {
+        self.decode_body_in_place(&mut wire, padding)?;
         Ok(wire.freeze())
     }
 }
@@ -234,6 +270,7 @@ impl VmessStream {
     fn fail<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
         if result.is_err() {
             self.io.take();
+            self.input = BytesMut::new();
         }
         result
     }
@@ -243,16 +280,27 @@ impl VmessStream {
         length: usize,
         eof_allowed: bool,
     ) -> Poll<io::Result<bool>> {
+        if self.input.len() < length {
+            self.input.reserve(length - self.input.len());
+        }
         while self.input.len() < length {
-            let mut storage = [0; 2048];
+            let mut storage = [MaybeUninit::<u8>::uninit(); MAX_BODY_WIRE];
             let amount = (length - self.input.len()).min(storage.len());
-            let mut buf = ReadBuf::new(&mut storage[..amount]);
-            ready!(
-                Pin::new(self.io.as_mut().ok_or(io::ErrorKind::BrokenPipe)?)
-                    .poll_read(cx, &mut buf)
-            )?;
+            let mut buf = ReadBuf::uninit(&mut storage[..amount]);
+            match Pin::new(self.io.as_mut().ok_or(io::ErrorKind::BrokenPipe)?)
+                .poll_read(cx, &mut buf)
+            {
+                Poll::Pending => {
+                    if self.input.is_empty() && self.input.capacity() > 0 {
+                        self.input = BytesMut::new();
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(result) => result?,
+            }
             if buf.filled().is_empty() {
                 return Poll::Ready(if eof_allowed && self.input.is_empty() {
+                    self.input = BytesMut::new();
                     Ok(false)
                 } else {
                     Err(io::ErrorKind::UnexpectedEof.into())
@@ -291,8 +339,8 @@ impl VmessStream {
                     self.stage = ReadStage::Length;
                 }
                 ReadStage::Length if !self.read.framed => {
-                    let mut data = [0; WRITE_CHUNK];
-                    let mut buf = ReadBuf::new(&mut data);
+                    let mut data = [MaybeUninit::<u8>::uninit(); MAX_BODY_WIRE];
+                    let mut buf = ReadBuf::uninit(&mut data);
                     ready!(Pin::new(self.io.as_mut().unwrap()).poll_read(cx, &mut buf))?;
                     if buf.filled().is_empty() {
                         self.stage = ReadStage::Eof;
@@ -316,6 +364,7 @@ impl VmessStream {
                     ready!(self.fill(cx, length, false))?;
                     let data = self.read.decode_body(self.input.split(), padding)?;
                     self.stage = if data.is_empty() {
+                        self.input = BytesMut::new();
                         ReadStage::Eof
                     } else {
                         ReadStage::Length
@@ -323,6 +372,84 @@ impl VmessStream {
                     return Poll::Ready(Ok(if data.is_empty() { None } else { Some(data) }));
                 }
                 ReadStage::Eof => return Poll::Ready(Ok(None)),
+            }
+        }
+    }
+    fn poll_read_inner(
+        &mut self,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.reader.register(cx.waker());
+        if self.closed {
+            return Poll::Ready(Ok(()));
+        }
+        self.check()?;
+        loop {
+            match self.stage {
+                ReadStage::ResponseLength => {
+                    ready!(self.fill(cx, 18, false))?;
+                    let length = self
+                        .handshake
+                        .as_ref()
+                        .unwrap()
+                        .response_length(self.input[..].try_into().unwrap())?;
+                    self.input.clear();
+                    self.stage = ReadStage::Response(length);
+                }
+                ReadStage::Response(length) => {
+                    ready!(self.fill(cx, length, false))?;
+                    self.handshake
+                        .as_ref()
+                        .unwrap()
+                        .authenticate_response(&mut self.input)?;
+                    self.handshake.take();
+                    self.input.clear();
+                    self.stage = ReadStage::Length;
+                }
+                ReadStage::Length if !self.read.framed => {
+                    if self.input.capacity() > 0 {
+                        self.input = BytesMut::new();
+                    }
+                    let before = output.filled().len();
+                    ready!(Pin::new(self.io.as_mut().unwrap()).poll_read(cx, output))?;
+                    if output.filled().len() == before {
+                        self.stage = ReadStage::Eof;
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                ReadStage::Length => {
+                    let length = self.read.length_size();
+                    if !ready!(self.fill(cx, length, true))? {
+                        self.stage = ReadStage::Eof;
+                        return Poll::Ready(Ok(()));
+                    }
+                    let (length, padding) = self.read.decode_length(&mut self.input)?;
+                    self.input.clear();
+                    self.stage = ReadStage::Body { length, padding };
+                }
+                ReadStage::Body { length, padding } => {
+                    ready!(self.fill(cx, length, false))?;
+                    let plain_len = self.read.decode_body_in_place(&mut self.input, padding)?;
+                    if plain_len == 0 {
+                        self.input = BytesMut::new();
+                        self.stage = ReadStage::Eof;
+                        return Poll::Ready(Ok(()));
+                    }
+                    self.stage = ReadStage::Length;
+                    let take = plain_len.min(output.remaining());
+                    output.put_slice(&self.input[..take]);
+                    if take == plain_len {
+                        // Reuse the backing buffer across active streaming chunks;
+                        // idle Pending in fill() releases it so idle streams hold 0 B.
+                        self.input.clear();
+                    } else {
+                        self.input.advance(take);
+                        self.plain = self.input.split().freeze();
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                ReadStage::Eof => return Poll::Ready(Ok(())),
             }
         }
     }
@@ -352,7 +479,7 @@ impl VmessStream {
         if self.shutdown {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        if payload.is_empty() || payload.len() > self.write.write_limit {
+        if payload.is_empty() || payload.len() > self.write.current_write_limit() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         use tokio::io::AsyncWriteExt;
@@ -372,15 +499,16 @@ impl AsyncRead for VmessStream {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        if self.plain.is_empty() {
-            self.plain = match ready!(self.poll_packet(cx))? {
-                Some(data) => data,
-                None => return Poll::Ready(Ok(())),
-            };
+        if !self.plain.is_empty() {
+            let length = self.plain.len().min(buf.remaining());
+            buf.put_slice(&self.plain.split_to(length));
+            if self.plain.is_empty() {
+                self.plain = Bytes::new();
+            }
+            return Poll::Ready(Ok(()));
         }
-        let length = self.plain.len().min(buf.remaining());
-        buf.put_slice(&self.plain.split_to(length));
-        Poll::Ready(Ok(()))
+        let result = ready!(self.poll_read_inner(cx, buf));
+        Poll::Ready(self.fail(result))
     }
 }
 
@@ -398,7 +526,7 @@ impl AsyncWrite for VmessStream {
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let length = data.len().min(WRITE_CHUNK);
+        let length = data.len().min(self.write.current_write_limit());
         let encoded = self.write.encode(&data[..length]);
         self.output = self.fail(encoded)?;
         Poll::Ready(Ok(length))
@@ -420,7 +548,7 @@ impl AsyncWrite for VmessStream {
             self.io.take();
             self.handshake.take();
             self.plain = Bytes::new();
-            self.input.clear();
+            self.input = BytesMut::new();
             self.reader.wake();
             return Poll::Ready(Ok(()));
         }
@@ -671,6 +799,114 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn tcp_chunks_scale_after_first_record_within_max_body_wire() {
+        for cipher in [
+            BodyCipher::None,
+            BodyCipher::Aes128Gcm,
+            BodyCipher::Chacha20Poly1305,
+        ] {
+            let combos: &[(bool, bool)] = if cipher == BodyCipher::None {
+                &[(false, false)]
+            } else {
+                &[(false, false), (true, false), (false, true), (true, true)]
+            };
+            for &(padding, authenticated_length) in combos {
+                let mut tx = codec(cipher, padding, authenticated_length);
+                let mut rx = codec(cipher, padding, authenticated_length);
+                assert_eq!(tx.current_write_limit(), WRITE_CHUNK);
+                assert!(tx.encode(&vec![0x11; WRITE_CHUNK + 1]).is_err());
+
+                let first = vec![0x22; WRITE_CHUNK];
+                let first_wire = tx.encode(&first).unwrap();
+                assert!(first_wire.len() <= MAX_BODY_WIRE);
+                if tx.framed {
+                    let mut wire = BytesMut::from(first_wire.as_ref());
+                    let mut header = wire.split_to(rx.length_size());
+                    let (len, pad) = rx.decode_length(&mut header).unwrap();
+                    assert_eq!(wire.len(), len);
+                    assert_eq!(rx.decode_body(wire, pad).unwrap(), first);
+                }
+
+                let steady = tx.current_write_limit();
+                assert!(steady > WRITE_CHUNK);
+                assert!(tx.encode(&vec![0x33; steady + 1]).is_err());
+
+                // Verify steady-state sizing persists even after the 16-bit counter wraps to 0.
+                tx.counter = u16::MAX;
+                rx.counter = u16::MAX;
+                for fill in [0x44u8, 0x55u8] {
+                    assert_eq!(tx.current_write_limit(), steady);
+                    let payload = vec![fill; steady];
+                    let encoded = tx.encode(&payload).unwrap();
+                    assert!(
+                        encoded.len() <= MAX_BODY_WIRE,
+                        "encoded length {} exceeds MAX_BODY_WIRE",
+                        encoded.len()
+                    );
+                    if tx.framed {
+                        let mut wire = BytesMut::from(encoded.as_ref());
+                        let mut header = wire.split_to(rx.length_size());
+                        let (len, pad) = rx.decode_length(&mut header).unwrap();
+                        assert_eq!(wire.len(), len);
+                        assert_eq!(rx.decode_body(wire, pad).unwrap(), payload);
+                    } else {
+                        assert_eq!(encoded.as_ref(), payload.as_slice());
+                    }
+                }
+                assert_eq!(tx.counter, if tx.framed { 1 } else { u16::MAX });
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_read_reuses_and_releases_input_buffer_when_idle() {
+        use super::super::VmessIdentity;
+        use crate::session::Destination;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let handshake = ClientHandshake::new(
+            &VmessIdentity::new(uuid::Uuid::from_bytes([7; 16])),
+            Command::Tcp,
+            &Destination::Ip("192.0.2.1:443".parse().unwrap()),
+            BodyOptions::new(BodyCipher::Aes128Gcm, false, false).unwrap(),
+        )
+        .unwrap();
+        let (raw, mut peer) = tokio::io::duplex(64 * 1024);
+        let mut stream = VmessStream::new(Box::new(raw), handshake);
+        stream.read = codec(BodyCipher::Aes128Gcm, false, false);
+        stream.stage = ReadStage::Length;
+        stream.handshake = None;
+
+        let mut encoder = codec(BodyCipher::Aes128Gcm, false, false);
+        let first = vec![0x61; WRITE_CHUNK];
+        peer.write_all(&encoder.encode(&first).unwrap())
+            .await
+            .unwrap();
+        let steady = encoder.current_write_limit();
+        let second = vec![0x62; steady];
+        peer.write_all(&encoder.encode(&second).unwrap())
+            .await
+            .unwrap();
+
+        let mut buf = vec![0u8; MAX_BODY_WIRE];
+        let n1 = stream.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n1], first.as_slice());
+        let n2 = stream.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n2], second.as_slice());
+        assert!(stream.input.capacity() >= steady);
+
+        // Next read sees Pending on an empty frame boundary and releases input capacity.
+        let mut idle_buf = ReadBuf::new(&mut buf);
+        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+        assert!(
+            Pin::new(&mut stream)
+                .poll_read(&mut cx, &mut idle_buf)
+                .is_pending()
+        );
+        assert_eq!(stream.input.capacity(), 0);
     }
 
     #[test]
