@@ -17,10 +17,14 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub const MAX_BODY_WIRE: usize = 16 * 1024;
+// Reserve 8 bytes for a gRPC Gun header (5B prefix + 1B tag + 2B varint for
+// lengths < 16384) so each steady-state VMess wire record fits inside one
+// 16 KiB H2 DATA frame and send buffer without splitting a tiny tail frame.
+const STEADY_WIRE_LIMIT: usize = MAX_BODY_WIRE - 8;
 // Keep the first TCP chunk within the native Mihomo listener's initial copy
 // buffer. Larger first chunks leave a cache tail which older sing switches to
 // an MTU-sized ReadBuffer can skip. Steady-state chunks scale up within
-// MAX_BODY_WIRE so each VMess record fits in one 16 KiB transport frame.
+// STEADY_WIRE_LIMIT so each VMess record fits in one 16 KiB transport frame.
 pub const WRITE_CHUNK: usize = 4 * 1024;
 /// One intact UDP body; native Mihomo's writer chunks at 15,000 bytes.
 /// TCP uses smaller pieces, but splitting a UDP body would change its meaning.
@@ -77,10 +81,10 @@ impl BodyCodec {
             return WRITE_CHUNK;
         }
         if !self.framed {
-            return MAX_BODY_WIRE;
+            return STEADY_WIRE_LIMIT;
         }
         let max_padding = if self.options.padding { 63 } else { 0 };
-        MAX_BODY_WIRE - self.length_size() - self.overhead() - max_padding
+        STEADY_WIRE_LIMIT - self.length_size() - self.overhead() - max_padding
     }
     fn overhead(&self) -> usize {
         if self.options.cipher == BodyCipher::None {
@@ -842,8 +846,8 @@ mod tests {
                     let payload = vec![fill; steady];
                     let encoded = tx.encode(&payload).unwrap();
                     assert!(
-                        encoded.len() <= MAX_BODY_WIRE,
-                        "encoded length {} exceeds MAX_BODY_WIRE",
+                        encoded.len() <= STEADY_WIRE_LIMIT,
+                        "encoded length {} exceeds STEADY_WIRE_LIMIT",
                         encoded.len()
                     );
                     if tx.framed {
