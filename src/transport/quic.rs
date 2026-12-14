@@ -480,6 +480,27 @@ pub(crate) fn attach_windows_h3_datagrams(
     )
 }
 
+#[cfg(all(target_os = "linux", feature = "quiche-h3-transport"))]
+pub(crate) fn attach_linux_h3_datagrams(
+    transport: Box<dyn DatagramTransport>,
+    peer: SocketAddr,
+    budget: DatagramBudget,
+) -> io::Result<(Arc<DatagramSocket>, DatagramDriver)> {
+    // Keep RX deep (128) to absorb downlink bursts while keeping TX compact (16)
+    // so QUIC pacing and congestion control react promptly without queue bloat.
+    attach_mapped_inner(
+        transport,
+        peer,
+        peer,
+        budget,
+        AttachOptions {
+            incoming_limit: 128,
+            outgoing_limit: 16,
+            network_revoked: None,
+        },
+    )
+}
+
 #[cfg(all(windows, feature = "outbound-hysteria2"))]
 pub(crate) fn attach_mapped_windows_udp_batch(
     transport: Box<dyn DatagramTransport>,

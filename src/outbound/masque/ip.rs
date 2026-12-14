@@ -84,10 +84,12 @@ impl Engine {
         .validate(mtu)
         .map_err(|_| DispatchError::Other("invalid MASQUE IP stack".into()))?;
         let windows = cfg!(windows);
+        let linux_quic = cfg!(target_os = "linux") && config.network == MasqueNetwork::Quic;
+        let tuned = windows || linux_quic;
         let netstack_config = NetStackConfig {
             mtu,
-            packet_queue: if windows { 256 } else { 32 },
-            tcp_recv_buffer: if windows {
+            packet_queue: if tuned { 256 } else { 32 },
+            tcp_recv_buffer: if tuned {
                 512 * 1024
             } else if config.network == MasqueNetwork::H2 {
                 96 * 1024
@@ -102,6 +104,8 @@ impl Engine {
                 } else {
                     32 * 1024
                 }
+            } else if linux_quic {
+                32 * 1024
             } else if config.network == MasqueNetwork::H2
                 || (cfg!(target_os = "android") && config.network == MasqueNetwork::Quic)
             {
@@ -109,9 +113,9 @@ impl Engine {
             } else {
                 NetStackConfig::default().tcp_send_buffer
             },
-            tcp_min_rto: (windows && config.network == MasqueNetwork::Quic)
+            tcp_min_rto: (tuned && config.network == MasqueNetwork::Quic)
                 .then_some(std::time::Duration::from_millis(15)),
-            tcp_ack_delay: windows.then_some(std::time::Duration::from_millis(2)),
+            tcp_ack_delay: tuned.then_some(std::time::Duration::from_millis(2)),
             ..Default::default()
         };
         let ClientNetStackParts {
@@ -120,13 +124,13 @@ impl Engine {
             tcp_connector,
             control,
             ..
-        } = if windows {
+        } = if tuned {
             NetStack::start_client_with_fair_egress(netstack_config, client)
         } else {
             NetStack::start_client(netstack_config, client)
         }
         .map_err(|_| DispatchError::Other("MASQUE IP stack initialization failed".into()))?;
-        let (tx, output) = mpsc::channel(if windows { 512 } else { 32 });
+        let (tx, output) = mpsc::channel(if tuned { 512 } else { 32 });
         let (ready_sender, ready) = watch::channel(Ready::Pending);
         let registry = Arc::new(Registry::default());
         let engine = Arc::new(Self {
@@ -499,7 +503,7 @@ async fn run(
             }
         }
         Tunnel::H3(tunnel) => {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             {
                 let datagrams = Arc::new(tunnel.datagrams);
                 let tx_datagrams = Arc::clone(&datagrams);
@@ -520,7 +524,7 @@ async fn run(
                 )
                 .await?;
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux")))]
             {
                 tokio::select! {biased;
                     () = cancel.cancelled() => return Err(closed()),
@@ -539,7 +543,7 @@ async fn run(
     Err(closed())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 async fn run_full_duplex<Tx, TxFut, RxFut>(
     cancel: &CancellationToken,
     paths: &CarrierPaths,
@@ -582,7 +586,15 @@ async fn next_ip_output(
     packets: &mut PacketStream,
     udp: &mut mpsc::Receiver<Packet>,
 ) -> Option<Packet> {
-    if cfg!(windows) {
+    next_ip_output_with(packets, udp, cfg!(windows)).await
+}
+
+async fn next_ip_output_with(
+    packets: &mut PacketStream,
+    udp: &mut mpsc::Receiver<Packet>,
+    udp_first: bool,
+) -> Option<Packet> {
+    if udp_first {
         tokio::select! {
             biased;
             packet = udp.recv() => packet,
@@ -771,8 +783,13 @@ async fn pump_output<D: IpPacketSender>(
 ) -> io::Result<()> {
     use futures_util::FutureExt;
 
-    const BATCH: usize = if cfg!(windows) { 16 } else { 1 };
-    if cfg!(windows) {
+    const BATCH: usize = if cfg!(any(windows, target_os = "linux")) {
+        16
+    } else {
+        1
+    };
+    const UDP_FIRST: bool = cfg!(any(windows, target_os = "linux"));
+    if cfg!(any(windows, target_os = "linux")) {
         packets.defer_receive_notifications();
     }
     let mut batch = Vec::with_capacity(BATCH);
@@ -784,10 +801,10 @@ async fn pump_output<D: IpPacketSender>(
         let maximum = datagrams.packet_budget();
         while taken < BATCH {
             let next = if taken == 0 {
-                Some(next_ip_output(&mut packets, &mut udp).await)
+                Some(next_ip_output_with(&mut packets, &mut udp, UDP_FIRST).await)
             } else {
                 // Never wait for another packet just to fill a batch.
-                next_ip_output(&mut packets, &mut udp).now_or_never()
+                next_ip_output_with(&mut packets, &mut udp, UDP_FIRST).now_or_never()
             };
             let Some(next) = next else { break };
             let Some(packet) = next else {
@@ -855,9 +872,10 @@ async fn pump_input(
 ) -> io::Result<()> {
     // Take only frames already available on this CONNECT-IP flow. Release the
     // connection lock before any delivery to a possibly backpressured sink.
-    let batch = if cfg!(windows) { 64 } else { 8 };
+    let high_throughput = cfg!(any(windows, target_os = "linux"));
+    let batch = if high_throughput { 64 } else { 8 };
     let mut frames = vec![Bytes::new(); batch];
-    let mut tcp_packets = Vec::with_capacity(if cfg!(windows) { batch } else { 0 });
+    let mut tcp_packets = Vec::with_capacity(if high_throughput { batch } else { 0 });
     loop {
         let count = datagrams.receive(&mut frames).await?;
         for frame in &mut frames[..count] {
@@ -865,7 +883,7 @@ async fn pump_input(
                 return Err(closed());
             }
             let bytes = std::mem::take(frame);
-            if cfg!(windows) {
+            if high_throughput {
                 if !packet::incoming(&bytes, client) {
                     continue;
                 }

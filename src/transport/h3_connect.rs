@@ -677,7 +677,7 @@ async fn drive<F, Fut>(
             },
             ..Default::default()
         };
-        if cfg!(windows) && flavor.is_masque() {
+        if (cfg!(windows) && flavor.is_masque()) || (cfg!(target_os = "linux") && flavor.ip()) {
             options.connection_window = 2 * 1024 * 1024;
             options.stream_window = 256 * 1024;
         }

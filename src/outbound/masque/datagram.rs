@@ -18,7 +18,11 @@ use tokio::{sync::mpsc, time::Instant};
 use vole_netstack::{Packet, UdpDatagram, encode_udp_packet_into};
 
 const FIRST_PORT: u16 = 1024;
-const RESPONSE_QUEUE: usize = if cfg!(windows) { 256 } else { 64 };
+const RESPONSE_QUEUE: usize = if cfg!(any(windows, target_os = "linux")) {
+    256
+} else {
+    64
+};
 
 struct Entry {
     id: u64,

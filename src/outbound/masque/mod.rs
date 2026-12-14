@@ -298,6 +298,8 @@ impl MasqueOutbound {
                         MasqueNetwork::Quic | MasqueNetwork::H3L4Proxy
                     )
                     .then_some(2 * 1024 * 1024)
+                } else if cfg!(target_os = "linux") {
+                    (config.network == MasqueNetwork::Quic).then_some(2 * 1024 * 1024)
                 } else {
                     (config.network == MasqueNetwork::Quic).then_some(512 * 1024)
                 },
@@ -781,7 +783,14 @@ mod tests {
     }
     #[tokio::test]
     async fn masque_memory_physical_receive_hint_reaches_the_selected_quic_carrier() {
-        let platform_hint = if cfg!(windows) {
+        let quic_hint = if cfg!(any(windows, target_os = "linux")) {
+            Some(2 * 1024 * 1024)
+        } else if cfg!(target_os = "android") {
+            Some(crate::limits::H3_CONNECT_ANDROID_UDP_RECEIVE_BUFFER)
+        } else {
+            Some(512 * 1024)
+        };
+        let l4_hint = if cfg!(windows) {
             Some(2 * 1024 * 1024)
         } else if cfg!(target_os = "android") {
             Some(crate::limits::H3_CONNECT_ANDROID_UDP_RECEIVE_BUFFER)
@@ -789,8 +798,8 @@ mod tests {
             None
         };
         for (network, hint) in [
-            (MasqueNetwork::Quic, platform_hint.or(Some(512 * 1024))),
-            (MasqueNetwork::H3L4Proxy, platform_hint),
+            (MasqueNetwork::Quic, quic_hint),
+            (MasqueNetwork::H3L4Proxy, l4_hint),
             (MasqueNetwork::H2, None),
         ] {
             let upstream = Arc::new(PendingUpstream {
