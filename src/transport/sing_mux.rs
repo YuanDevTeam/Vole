@@ -29,7 +29,13 @@ pub(crate) mod datagram;
 mod h2_driver;
 mod padding;
 mod smux_driver;
-#[cfg(any(all(target_os = "android", feature = "outbound-vless"), test))]
+#[cfg(any(
+    all(
+        any(target_os = "android", target_os = "linux"),
+        feature = "outbound-vless"
+    ),
+    test
+))]
 mod udp_upload;
 mod yamux_driver;
 use datagram::WriteMode;
@@ -41,7 +47,10 @@ pub(crate) struct SuppliedStream {
     pub h3_udp: Option<Weak<super::xhttp::UdpAssociationControl>>,
     #[cfg(all(
         any(
-            all(target_vendor = "apple", feature = "outbound-vless"),
+            all(
+                any(target_vendor = "apple", target_os = "linux"),
+                feature = "outbound-vless"
+            ),
             all(windows, feature = "windows-uwp")
         ),
         feature = "inbound-http",
@@ -73,6 +82,7 @@ struct State {
     connections: Vec<Connection>,
 }
 struct Connection {
+    paths: crate::resources::CarrierPaths,
     sender: Sender,
     active: Arc<AtomicUsize>,
     issued: AtomicUsize,
@@ -82,7 +92,10 @@ struct Connection {
     h3_udp: Option<Weak<super::xhttp::UdpAssociationControl>>,
     #[cfg(all(
         any(
-            all(target_vendor = "apple", feature = "outbound-vless"),
+            all(
+                any(target_vendor = "apple", target_os = "linux"),
+                feature = "outbound-vless"
+            ),
             all(windows, feature = "windows-uwp")
         ),
         feature = "inbound-http",
@@ -99,7 +112,10 @@ struct Reservation {
 
 #[cfg(all(
     any(
-        all(target_vendor = "apple", feature = "outbound-vless"),
+        all(
+            any(target_vendor = "apple", target_os = "linux"),
+            feature = "outbound-vless"
+        ),
         all(windows, feature = "windows-uwp")
     ),
     feature = "inbound-http",
@@ -109,10 +125,10 @@ mod bound_http {
     use super::*;
 
     pub(crate) enum BoundMuxPath {
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
         H3Smux(Weak<super::super::xhttp::BoundH3Path>),
         // The H2 driver owns one immutable TCP socket after the bound dial.
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
         NativeH2Mux((std::net::SocketAddr, u32)),
         #[cfg(windows)]
         Key(crate::dispatch::HttpTcpReuseKey),
@@ -120,8 +136,8 @@ mod bound_http {
 
     #[derive(Clone)]
     pub(crate) enum CarrierProof {
-        #[cfg(target_vendor = "apple")]
-        Apple((std::net::SocketAddr, u32)),
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        Interface((std::net::SocketAddr, u32)),
         #[cfg(all(windows, feature = "outbound-vless"))]
         WinrtH3 {
             peer: (std::net::SocketAddr, u32),
@@ -137,8 +153,8 @@ mod bound_http {
     impl PartialEq for CarrierProof {
         fn eq(&self, other: &Self) -> bool {
             match (self, other) {
-                #[cfg(target_vendor = "apple")]
-                (Self::Apple(a), Self::Apple(b)) => a == b,
+                #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+                (Self::Interface(a), Self::Interface(b)) => a == b,
                 #[cfg(all(windows, feature = "outbound-vless"))]
                 (Self::WinrtH3 { peer: a, .. }, Self::WinrtH3 { peer: b, .. }) => a == b,
                 #[cfg(windows)]
@@ -169,7 +185,10 @@ mod bound_http {
 
 #[cfg(all(
     any(
-        all(target_vendor = "apple", feature = "outbound-vless"),
+        all(
+            any(target_vendor = "apple", target_os = "linux"),
+            feature = "outbound-vless"
+        ),
         all(windows, feature = "windows-uwp")
     ),
     feature = "inbound-http",
@@ -250,7 +269,7 @@ impl Pool {
     }
 
     #[cfg(all(
-        target_vendor = "apple",
+        any(target_vendor = "apple", target_os = "linux"),
         feature = "inbound-http",
         feature = "tun",
         feature = "outbound-vless"
@@ -268,7 +287,7 @@ impl Pool {
     }
 
     #[cfg(all(
-        target_vendor = "apple",
+        any(target_vendor = "apple", target_os = "linux"),
         feature = "inbound-http",
         feature = "tun",
         feature = "outbound-vless"
@@ -282,7 +301,7 @@ impl Pool {
             .unwrap()
             .bound_http(peer)
             .map(|connection| WarmHttpCarrier {
-                proof: CarrierProof::Apple(peer),
+                proof: CarrierProof::Interface(peer),
                 generation: connection.active.clone(),
             })
     }
@@ -303,7 +322,10 @@ impl Pool {
 
     #[cfg(all(
         any(
-            all(target_vendor = "apple", feature = "outbound-vless"),
+            all(
+                any(target_vendor = "apple", target_os = "linux"),
+                feature = "outbound-vless"
+            ),
             all(windows, feature = "windows-uwp")
         ),
         feature = "inbound-http",
@@ -375,12 +397,15 @@ impl Pool {
                         if state.closed {
                             return Err(io::ErrorKind::ConnectionAborted.into());
                         }
-                        let existing = state
-                            .select(&self.options)
-                            .map(|c| c.reserve(lane_state, self.drained.as_ref()));
+                        let existing = if let Some(c) = state.select(&self.options) {
+                            c.paths.admit()?;
+                            Some(c.reserve(lane_state, self.drained.as_ref()))
+                        } else {
+                            None
+                        };
                         let retiring = self.options.brutal.is_some()
                             && existing.is_none()
-                            && !state.connections.is_empty();
+                            && state.connections.iter().any(|c| c.paths.current());
                         (existing, retiring)
                     };
                     if let Some(pair) = existing {
@@ -390,7 +415,11 @@ impl Pool {
                         notified.expect("Brutal retirement notification").await;
                         continue;
                     }
-                    let supplied = connect.take().expect("one physical creation")().await?;
+                    let (supplied, paths) = crate::resources::CarrierPaths::capture(connect
+                        .take()
+                        .expect("one physical creation")(
+                    ))
+                    .await?;
                     let mut raw = supplied.io;
                     let protocol = match self.options.protocol {
                         SingMuxProtocol::Smux => 0,
@@ -434,13 +463,17 @@ impl Pool {
                         credit
                     };
                     let mut connection = self.establish(raw, lane_state, credit).await?;
+                    connection.paths = paths;
                     #[cfg(feature = "outbound-vless")]
                     {
                         connection.h3_udp = supplied.h3_udp;
                     }
                     #[cfg(all(
                         any(
-                            all(target_vendor = "apple", feature = "outbound-vless"),
+                            all(
+                                any(target_vendor = "apple", target_os = "linux"),
+                                feature = "outbound-vless"
+                            ),
                             all(windows, feature = "windows-uwp")
                         ),
                         feature = "inbound-http",
@@ -471,6 +504,7 @@ impl Pool {
                     if state.closed {
                         return Err(io::ErrorKind::ConnectionAborted.into());
                     }
+                    connection.paths.admit()?;
                     let pair = connection.reserve(lane_state, self.drained.as_ref());
                     state.connections.push(connection);
                     break pair;
@@ -543,23 +577,31 @@ impl Pool {
         #[cfg(all(target_os = "android", feature = "outbound-vless"))]
         let (stream, buffers) =
             if h3_udp.is_some() && self.autonomous_writes && self.captures_h3_udp() {
-                // Stop closes this same state before waiting for all stream owners.
-                let state = self.state.lock().unwrap();
-                if state.closed {
-                    return Err(io::ErrorKind::ConnectionAborted.into());
-                }
-                (
-                    udp_upload::wrap(stream, &self.cancel, &self.tasks),
-                    datagram::DatagramBuffers {
-                        write_mode: WriteMode::Batched,
-                        ..buffers
-                    },
-                )
+                self.batch_udp_upload(stream, buffers)?
             } else {
                 (stream, buffers)
             };
         Ok((stream, buffers))
     }
+
+    #[cfg(all(
+        feature = "outbound-vless",
+        any(target_os = "linux", target_os = "android")
+    ))]
+    pub(crate) fn batch_udp_upload(
+        &self,
+        stream: BoxStream,
+        mut buffers: datagram::DatagramBuffers,
+    ) -> io::Result<(BoxStream, datagram::DatagramBuffers)> {
+        // Stop closes this same state before waiting for all stream owners.
+        let state = self.state.lock().unwrap();
+        if state.closed {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        buffers.write_mode = WriteMode::Batched;
+        Ok((udp_upload::wrap(stream, &self.cancel, &self.tasks), buffers))
+    }
+
     fn default_datagram_buffers(
         &self,
         #[cfg_attr(not(windows), allow(unused_variables))] udp: bool,
@@ -629,6 +671,7 @@ impl Pool {
             }
         }));
         Ok(Connection {
+            paths: Default::default(),
             sender,
             active: Arc::default(),
             issued: AtomicUsize::new(0),
@@ -638,7 +681,10 @@ impl Pool {
             h3_udp: None,
             #[cfg(all(
                 any(
-                    all(target_vendor = "apple", feature = "outbound-vless"),
+                    all(
+                        any(target_vendor = "apple", target_os = "linux"),
+                        feature = "outbound-vless"
+                    ),
                     all(windows, feature = "windows-uwp")
                 ),
                 feature = "inbound-http",
@@ -667,20 +713,28 @@ impl Pool {
 
 #[cfg(all(
     any(
-        all(target_vendor = "apple", feature = "outbound-vless"),
+        all(
+            any(target_vendor = "apple", target_os = "linux"),
+            feature = "outbound-vless"
+        ),
         all(windows, feature = "windows-uwp")
     ),
     feature = "inbound-http",
     feature = "tun"
 ))]
 impl State {
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     fn bound_http(&self, peer: (std::net::SocketAddr, u32)) -> Option<&Connection> {
         if self.closed {
             return None;
         }
         self.connections.iter().find(|connection| {
+            #[cfg(target_os = "linux")]
+            if !connection.paths.bound_to(peer) {
+                return false;
+            }
             !connection.cancel.is_cancelled()
+                && connection.paths.current()
                 && match (&connection.sender, &connection.bound_http) {
                     (Sender::Smux(_), Some(BoundMuxPath::H3Smux(path))) => {
                         path.upgrade().is_some_and(|path| path.is_open_on(peer))
@@ -696,10 +750,10 @@ impl State {
         options: &SingMuxConfig,
         carrier: &WarmHttpCarrier,
     ) -> Option<&Connection> {
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
         {
             let _ = options;
-            let &CarrierProof::Apple(peer) = &carrier.proof;
+            let &CarrierProof::Interface(peer) = &carrier.proof;
             self.bound_http(peer)
                 .filter(|connection| Arc::ptr_eq(&connection.active, &carrier.generation))
         }
@@ -717,11 +771,13 @@ impl State {
         if self.closed {
             return None;
         }
-        self.connections
-            .retain(|connection| !connection.cancel.is_cancelled());
+        self.connections.retain(|connection| {
+            !connection.cancel.is_cancelled()
+                && (connection.paths.current() || connection.active.load(Ordering::Acquire) > 0)
+        });
         self.connections
             .iter()
-            .filter(|c| c.can_admit())
+            .filter(|c| c.paths.current() && c.can_admit())
             .min_by_key(|c| c.active.load(Ordering::Acquire))
             .filter(|c| {
                 let active = c.active.load(Ordering::Acquire);
@@ -849,6 +905,9 @@ impl Drop for Lease {
                 }
                 if c.active.load(Ordering::Acquire) > 0 {
                     return true;
+                }
+                if !c.paths.current() {
+                    return false;
                 }
                 if matches!(c.sender, Sender::Yamux(_))
                     && c.issued.load(Ordering::Acquire) >= yamux_driver::STREAMS
@@ -1366,7 +1425,7 @@ rules: ['MATCH,DIRECT']
                         h3_udp: None,
                         #[cfg(any(
                             all(
-                                target_vendor = "apple",
+                                any(target_vendor = "apple", target_os = "linux"),
                                 feature = "inbound-http",
                                 feature = "tun",
                                 feature = "outbound-vless"

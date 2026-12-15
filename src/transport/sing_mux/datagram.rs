@@ -19,7 +19,10 @@ pub(crate) enum WriteMode {
     #[default]
     Default,
     ReuseTunFrame,
-    #[cfg(all(feature = "outbound-vless", any(target_os = "android", test)))]
+    #[cfg(all(
+        feature = "outbound-vless",
+        any(target_os = "android", target_os = "linux", test)
+    ))]
     Batched,
 }
 
@@ -45,6 +48,14 @@ struct PendingWrite {
     wire: Vec<u8>,
     offset: usize,
 }
+impl DatagramBuffers {
+    #[cfg(all(target_os = "linux", feature = "outbound-vless"))]
+    pub(crate) fn can_batch_h3_udp(&self) -> bool {
+        // Only the selected H2Mux H3 carrier grants this mode on Linux.
+        self.write_mode == WriteMode::ReuseTunFrame
+    }
+}
+
 impl DatagramIo {
     pub(crate) fn new(
         io: BoxStream,
@@ -154,9 +165,10 @@ impl DatagramIo {
             .pending_write
             .as_mut()
             .expect("completed sing-mux frame");
-        if self.buffers.write_mode == WriteMode::ReuseTunFrame
-            && pending.wire.capacity() <= DEFAULT_TUN_MTU
-        {
+        let reuse = self.buffers.write_mode == WriteMode::ReuseTunFrame;
+        #[cfg(all(target_os = "linux", feature = "outbound-vless"))]
+        let reuse = reuse || self.buffers.write_mode == WriteMode::Batched;
+        if reuse && pending.wire.capacity() <= DEFAULT_TUN_MTU {
             pending.wire.clear();
             pending.offset = 0;
         } else {
@@ -311,7 +323,10 @@ impl DatagramTransport for DatagramIo {
     }
     async fn close(&mut self) -> Result<(), DispatchError> {
         let stream = self.take_stream();
-        #[cfg(all(feature = "outbound-vless", any(target_os = "android", test)))]
+        #[cfg(all(
+            feature = "outbound-vless",
+            any(target_os = "android", target_os = "linux", test)
+        ))]
         if self.buffers.write_mode == WriteMode::Batched
             && let Some(mut io) = stream
         {
@@ -322,7 +337,10 @@ impl DatagramTransport for DatagramIo {
                 }
             }
         }
-        #[cfg(not(all(feature = "outbound-vless", any(target_os = "android", test))))]
+        #[cfg(not(all(
+            feature = "outbound-vless",
+            any(target_os = "android", target_os = "linux", test)
+        )))]
         drop(stream);
         Ok(())
     }

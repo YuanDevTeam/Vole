@@ -40,6 +40,10 @@ use windows::{
         NetworkManagement::IpHelper::{
             GET_ADAPTERS_ADDRESSES_FLAGS, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
         },
+        NetworkManagement::Ndis::{
+            IF_OPER_STATUS, IfOperStatusDown, IfOperStatusLowerLayerDown, IfOperStatusNotPresent,
+            IfOperStatusUp,
+        },
         Networking::WinSock::{
             AF_INET, AF_INET6, AF_UNSPEC, IpDadStatePreferred, SOCKADDR_IN, SOCKADDR_IN6,
             SOCKET_ADDRESS,
@@ -58,6 +62,7 @@ use windows_collections::IVectorView;
 use windows_core::{AgileReference, IUnknownImpl as _};
 
 use super::{
+    egress::{Approval, Endpoint, Proposal, WAKE_CHALLENGE},
     log,
     packet_channel::{
         AddressBindingV4, AddressBindingV6, PacketCounters, PhysicalBinding, ProviderPacketSession,
@@ -75,15 +80,23 @@ use crate::{
     platform::{TunIo, WindowsPacketAdapter, WindowsPacketStats, validate_packet_channel_config},
 };
 
+mod routes;
+use routes::RoutePlan;
+pub(super) use routes::validate_route_policy;
+
 const CLASS_NAME: &str = "Vole.VpnBackgroundTask";
 const INGRESS_QUEUE_CAPACITY: usize = 1024;
 const EGRESS_QUEUE_CAPACITY: usize = 512;
 const CALLBACK_DRAIN_BATCH: usize = 32;
 const TRANSPORT_ACTIVITY_INTERVAL_MS: u64 = 30_000;
+const NO_REQUEST: u8 = 0;
+const ANCHOR_LOST: u8 = 1;
+const SESSION_FAILURE: u8 = 2;
 const FAIL_CLOSED_IDLE: u8 = 0;
 const FAIL_CLOSED_STOPPING: u8 = 1;
 const FAIL_CLOSED_CANCELLED: u8 = 2;
 const NETWORK_CHANGE_DEBOUNCE: Duration = Duration::from_secs(2);
+const CONFIRM_LINK_LOSS: Duration = Duration::from_millis(250);
 static VPN_RUNNING: AtomicBool = AtomicBool::new(false);
 static EXIT_AFTER_RUN: AtomicBool = AtomicBool::new(false);
 
@@ -94,13 +107,19 @@ struct FailClosedHandle {
 
 struct FailClosedSignal {
     armed: AtomicBool,
-    requested: AtomicBool,
+    requested: AtomicU8,
     network_generation: AtomicU64,
     phase: AtomicU8,
     worker: OnceLock<thread::Thread>,
 }
 
 impl FailClosedSignal {
+    fn checking(&self, generation: u64) -> bool {
+        self.phase.load(Ordering::Acquire) == FAIL_CLOSED_IDLE
+            && self.requested.load(Ordering::Acquire) == NO_REQUEST
+            && self.network_generation.load(Ordering::Acquire) == generation
+    }
+
     fn wake(&self) {
         if let Some(worker) = self.worker.get() {
             worker.unpark();
@@ -108,10 +127,13 @@ impl FailClosedSignal {
     }
 
     fn request(&self, reason: &'static str) {
-        if self.phase.load(Ordering::Acquire) != FAIL_CLOSED_IDLE {
-            return;
-        }
-        if !self.requested.swap(true, Ordering::AcqRel) {
+        self.request_stop(SESSION_FAILURE, reason);
+    }
+
+    fn request_stop(&self, cause: u8, reason: &'static str) {
+        // A crash, protocol error or packet failure cancels any outstanding
+        // permission to recover from an otherwise routine network event.
+        if self.requested.fetch_max(cause, Ordering::AcqRel) == NO_REQUEST {
             log(&format!("fail-closed stop requested: {reason}"));
         }
         self.wake();
@@ -145,12 +167,53 @@ struct FailClosedStop {
     thread: Option<JoinHandle<()>>,
 }
 
+// Only the same usable physical default can complete a short confirmation.
+// An unrelated notification must not restart the entire grace period.
+#[derive(Default)]
+struct LinkLoss {
+    pending: Option<(crate::egress::Route, Instant)>,
+}
+
+impl LinkLoss {
+    fn definite(status: Option<IF_OPER_STATUS>) -> bool {
+        status.is_none_or(|state| {
+            [
+                IfOperStatusDown,
+                IfOperStatusLowerLayerDown,
+                IfOperStatusNotPresent,
+            ]
+            .contains(&state)
+        })
+    }
+
+    fn observe(&mut self, now: Instant, backup: Option<crate::egress::Route>) -> Option<Instant> {
+        let Some(backup) = backup else {
+            self.pending = None;
+            return None;
+        };
+        if let Some((route, until)) = &self.pending
+            && *route == backup
+        {
+            return Some(*until);
+        }
+        let until = now + CONFIRM_LINK_LOSS;
+        self.pending = Some((backup, until));
+        Some(until)
+    }
+}
+
 impl FailClosedStop {
-    fn start(channel: &VpnChannel, physical: PhysicalNetwork) -> Result<(Self, FailClosedHandle)> {
+    fn start(
+        channel: &VpnChannel,
+        physical: PhysicalNetwork,
+        anchor_only: bool,
+        route_plan: Arc<RoutePlan>,
+        recovery: Option<WindowsProfileConfiguration>,
+    ) -> Result<(Self, FailClosedHandle)> {
         let channel = AgileReference::new(channel)?;
         let signal = Arc::new(FailClosedSignal {
             armed: AtomicBool::new(false),
-            requested: AtomicBool::new(false),
+            requested: AtomicU8::new(NO_REQUEST),
             network_generation: AtomicU64::new(0),
             phase: AtomicU8::new(FAIL_CLOSED_IDLE),
             worker: OnceLock::new(),
@@ -170,12 +233,13 @@ impl FailClosedStop {
                     }
                 }
                 let mut checked_network_generation = 0;
+                let mut loss = LinkLoss::default();
                 loop {
                     if worker_signal.phase.load(Ordering::Acquire) == FAIL_CLOSED_CANCELLED {
                         break;
                     }
                     if worker_signal.armed.load(Ordering::Acquire)
-                        && worker_signal.requested.load(Ordering::Acquire)
+                        && worker_signal.requested.load(Ordering::Acquire) != NO_REQUEST
                         && worker_signal
                             .phase
                             .compare_exchange(
@@ -199,29 +263,47 @@ impl FailClosedStop {
                         && network_generation != checked_network_generation
                     {
                         let deadline = Instant::now() + NETWORK_CHANGE_DEBOUNCE;
-                        while Instant::now() < deadline
-                            && worker_signal.phase.load(Ordering::Acquire) == FAIL_CLOSED_IDLE
-                            && !worker_signal.requested.load(Ordering::Acquire)
-                            && worker_signal.network_generation.load(Ordering::Acquire)
-                                == network_generation
+                        while worker_signal.checking(network_generation)
+                            && Instant::now() < deadline
                         {
-                            thread::park_timeout(
-                                deadline.saturating_duration_since(Instant::now()),
-                            );
+                            let backup = recovery
+                                .as_ref()
+                                .and_then(|config| physical.backup_after_loss(config));
+                            let now = Instant::now();
+                            let confirmation = loss.observe(now, backup);
+                            if confirmation.is_some_and(|at| now >= at) {
+                                if worker_signal.checking(network_generation) {
+                                    worker_signal.request_stop(
+                                        ANCHOR_LOST,
+                                        "physical network is no longer available",
+                                    );
+                                }
+                                break;
+                            }
+                            let wake = confirmation.map_or(deadline, |at| at.min(deadline));
+                            thread::park_timeout(wake.saturating_duration_since(now));
                         }
-                        if worker_signal.network_generation.load(Ordering::Acquire)
-                            != network_generation
-                            || worker_signal.phase.load(Ordering::Acquire) != FAIL_CLOSED_IDLE
-                            || worker_signal.requested.load(Ordering::Acquire)
-                        {
+                        if !worker_signal.checking(network_generation) {
                             continue;
                         }
+                        loss = LinkLoss::default();
                         checked_network_generation = network_generation;
-                        match physical.is_available() {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                worker_signal.request("physical network is no longer available")
+                        let current = physical.is_available(anchor_only).and_then(|available| {
+                            if available {
+                                route_plan.is_current()
+                            } else {
+                                Ok(false)
                             }
+                        });
+                        if !worker_signal.checking(network_generation) {
+                            continue;
+                        }
+                        match current {
+                            Ok(true) => {}
+                            Ok(false) => worker_signal.request_stop(
+                                ANCHOR_LOST,
+                                "physical network is no longer available",
+                            ),
                             Err(_) => worker_signal.request("physical network validation failed"),
                         }
                         continue;
@@ -299,8 +381,7 @@ struct InterfaceIndices {
 struct AdapterProperties {
     indices: InterfaceIndices,
     addresses: AdapterAddresses,
-    #[cfg(feature = "interop-test")]
-    is_up: bool,
+    status: IF_OPER_STATUS,
 }
 
 fn adapter_name_matches(name: &str, adapter_id: GUID) -> bool {
@@ -341,6 +422,21 @@ fn socket_address_ip(address: SOCKET_ADDRESS) -> Option<IpAddr> {
 }
 
 fn adapter_properties(adapter_id: GUID) -> Result<AdapterProperties> {
+    find_adapter_properties(adapter_id)?.ok_or_else(|| {
+        Error::new(
+            E_FAIL,
+            "physical network adapter was not returned by GetAdaptersAddresses",
+        )
+    })
+}
+
+fn find_adapter_properties(adapter_id: GUID) -> Result<Option<AdapterProperties>> {
+    Ok(read_adapters(|name, _| adapter_name_matches(name, adapter_id))?.pop())
+}
+
+fn read_adapters(
+    include: impl Fn(&str, &IP_ADAPTER_ADDRESSES_LH) -> bool,
+) -> Result<Vec<AdapterProperties>> {
     let mut storage = vec![0_usize; (15 * 1024_usize).div_ceil(size_of::<usize>())];
     for _ in 0..3 {
         let mut byte_count = u32::try_from(storage.len() * size_of::<usize>())
@@ -371,6 +467,7 @@ fn adapter_properties(adapter_id: GUID) -> Result<AdapterProperties> {
             ));
         }
 
+        let mut selected = Vec::new();
         let mut current = storage.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
         while !current.is_null() {
             // SAFETY: successful `GetAdaptersAddresses` linked these entries inside `storage`.
@@ -379,7 +476,7 @@ fn adapter_properties(adapter_id: GUID) -> Result<AdapterProperties> {
                 // SAFETY: `AdapterName` is a null-terminated string owned by `storage`.
                 let name = unsafe { adapter.AdapterName.to_string() }
                     .map_err(|_| Error::new(E_FAIL, "network adapter name is not UTF-8"))?;
-                if adapter_name_matches(&name, adapter_id) {
+                if include(&name, adapter) {
                     let mut addresses = AdapterAddresses::default();
                     let mut current = adapter.FirstUnicastAddress;
                     while !current.is_null() {
@@ -395,24 +492,19 @@ fn adapter_properties(adapter_id: GUID) -> Result<AdapterProperties> {
                     addresses.normalize();
                     // SAFETY: `Anonymous` is the documented Length/IfIndex view of this union.
                     let ipv4 = NonZeroU32::new(unsafe { adapter.Anonymous1.Anonymous.IfIndex });
-                    return Ok(AdapterProperties {
+                    selected.push(AdapterProperties {
                         indices: InterfaceIndices {
                             ipv4,
                             ipv6: NonZeroU32::new(adapter.Ipv6IfIndex),
                         },
                         addresses,
-                        #[cfg(feature = "interop-test")]
-                        is_up: adapter.OperStatus
-                            == windows::Win32::NetworkManagement::Ndis::IfOperStatusUp,
+                        status: adapter.OperStatus,
                     });
                 }
             }
             current = adapter.Next;
         }
-        return Err(Error::new(
-            E_FAIL,
-            "physical network adapter was not returned by GetAdaptersAddresses",
-        ));
+        return Ok(selected);
     }
     Err(Error::new(
         E_FAIL,
@@ -524,7 +616,7 @@ impl TestIpv4Network {
         let index = properties
             .indices
             .ipv4
-            .filter(|_| properties.is_up)
+            .filter(|_| properties.status == IfOperStatusUp)
             .ok_or_else(|| Error::new(E_FAIL, "Windows test IPv4 egress adapter is unavailable"))?;
         if properties
             .addresses
@@ -593,7 +685,9 @@ impl PhysicalNetwork {
         let identity = network_identity(&profile)?;
         let properties = adapter_properties(adapter_id)?;
         let addresses = properties.addresses;
-        if addresses.ipv4.is_empty() && addresses.ipv6.is_empty() {
+        if properties.status != IfOperStatusUp
+            || (addresses.ipv4.is_empty() && addresses.ipv6.is_empty())
+        {
             return Err(Error::new(
                 E_FAIL,
                 "physical network has no usable IP address",
@@ -710,8 +804,30 @@ impl PhysicalNetwork {
         }
     }
 
-    fn is_available(&self) -> Result<bool> {
-        let properties = adapter_properties(self.adapter_id)?;
+    fn backup_after_loss(
+        &self,
+        config: &WindowsProfileConfiguration,
+    ) -> Option<crate::egress::Route> {
+        // A failed enumeration, an ambiguous state or just a changed address
+        // must take the normal validation path. No proposal can force a restart.
+        let status = find_adapter_properties(self.adapter_id)
+            .ok()?
+            .map(|a| a.status);
+        if !LinkLoss::definite(status) {
+            return None;
+        }
+        super::host::recovery::physical_default(config, |id| id != self.adapter_id)
+    }
+
+    fn is_available(&self, anchor_only: bool) -> Result<bool> {
+        // An absent adapter is a confirmed network change. An enumeration
+        // error is not evidence of one and must never authorize a restart.
+        let Some(properties) = find_adapter_properties(self.adapter_id)? else {
+            return Ok(false);
+        };
+        if properties.status != IfOperStatusUp {
+            return Ok(false);
+        }
         let addresses = properties.addresses;
         let ipv4_found = self
             .ipv4
@@ -721,12 +837,17 @@ impl PhysicalNetwork {
             .ipv6
             .zip(self.ipv6_prefix)
             .is_none_or(|expected| addresses.ipv6.contains(&expected));
+        // The wake socket uses IPv4 when available. A secondary-family
+        // renumber must not stop a healthy anchor unless assignments pin it.
+        let needs_v6 = !anchor_only || self.ipv4.is_none();
         if !ipv4_found
-            || !ipv6_found
             || (self.ipv4.is_some() && properties.indices.ipv4 != self.ipv4_index)
-            || (self.ipv6.is_some() && properties.indices.ipv6 != self.ipv6_index)
-            || addresses.ipv4_subnets != self.ipv4_subnets
-            || addresses.ipv6_subnets != self.ipv6_subnets
+            || (needs_v6
+                && (!ipv6_found
+                    || (self.ipv6.is_some() && properties.indices.ipv6 != self.ipv6_index)))
+            || (!anchor_only
+                && (addresses.ipv4_subnets != self.ipv4_subnets
+                    || addresses.ipv6_subnets != self.ipv6_subnets))
         {
             return Ok(false);
         }
@@ -753,6 +874,172 @@ impl PhysicalNetwork {
     }
 }
 
+// No destination, proxy or route selection reaches the AppContainer. The
+// Provider only checks whether a source can coexist with its system channel.
+pub(super) struct ChannelPolicy {
+    pub(super) binding: PhysicalBinding,
+    dynamic: Option<DynamicPolicy>,
+    acknowledged: u64,
+    checking_anchor: bool,
+}
+
+struct DynamicPolicy {
+    channel_id: [u8; 16],
+    physical: PhysicalNetwork,
+    packets: Arc<ProviderPackets>,
+    routes: Arc<RoutePlan>,
+    settings: WindowsNetworkSettings,
+}
+
+impl ChannelPolicy {
+    fn new(
+        physical: PhysicalNetwork,
+        packets: Arc<ProviderPackets>,
+        auto_detect: bool,
+        profile: &WindowsProfileConfiguration,
+        routes: Arc<RoutePlan>,
+    ) -> Result<Self> {
+        let mut channel = Self::fixed(physical.packet_binding());
+        if auto_detect {
+            channel.dynamic = Some(DynamicPolicy {
+                channel_id: GUID::new()?.to_u128().to_le_bytes(),
+                physical,
+                packets,
+                routes,
+                settings: profile.network_settings().clone(),
+            });
+        }
+        Ok(channel)
+    }
+
+    pub(super) fn fixed(binding: PhysicalBinding) -> Self {
+        Self {
+            binding,
+            dynamic: None,
+            acknowledged: 0,
+            checking_anchor: false,
+        }
+    }
+
+    pub(super) fn channel_id(&self) -> Option<[u8; 16]> {
+        self.dynamic.as_ref().map(|d| d.channel_id)
+    }
+
+    pub(super) fn network_rebuild(&self) -> bool {
+        self.dynamic.as_ref().is_some_and(|policy| {
+            let signal = &policy.packets.fail_closed.signal;
+            signal.phase.load(Ordering::Acquire) == FAIL_CLOSED_STOPPING
+                && signal.requested.load(Ordering::Acquire) == ANCHOR_LOST
+        })
+    }
+
+    pub(super) fn approve(&mut self, proposal: Proposal) -> io::Result<Approval> {
+        let Some(DynamicPolicy {
+            channel_id,
+            physical,
+            packets,
+            routes,
+            settings,
+        }) = &self.dynamic
+        else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        let sequence = proposal.revision.sequence.get();
+        if proposal.revision.channel_id != *channel_id
+            || sequence <= self.acknowledged
+            || proposal.transport != Endpoint::transport(&self.binding)?
+            || (self.acknowledged == 0 && (proposal.wake_confirmed || proposal.wake_failed))
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let _winrt = super::session::WinRtGuard::enter()?;
+        if proposal.wake_failed
+            || !proposal.candidates.contains(&proposal.transport)
+            || !physical
+                .is_available(routes.independent())
+                .map_err(io::Error::other)?
+            || !routes.is_current().map_err(io::Error::other)?
+        {
+            // Withdraw immediately. The independent network worker decides
+            // whether the anchor loss is stable enough to stop the channel.
+            if !self.checking_anchor {
+                self.checking_anchor = true;
+                packets.fail_closed.network_changed();
+            }
+            self.acknowledged = sequence;
+            return Ok(Approval {
+                revision: proposal.revision,
+                approved: Vec::new(),
+            });
+        }
+        self.checking_anchor = false;
+        let allow_other = packets.proof.acknowledge(proposal.wake_confirmed)?;
+        let mut approved = Vec::new();
+        for candidate in proposal.candidates {
+            let Ok(adapter) = GUID::try_from(candidate.adapter_id.as_str()) else {
+                return Err(io::ErrorKind::InvalidData.into());
+            };
+            if adapter != physical.adapter_id && !allow_other {
+                continue;
+            }
+            let Ok(properties) = adapter_properties(adapter) else {
+                continue;
+            };
+            if properties.status != IfOperStatusUp || !routes.permits(&properties.addresses) {
+                continue;
+            }
+            if properties
+                .addresses
+                .ipv4
+                .iter()
+                .any(|&(ip, _)| ip == settings.ipv4_address())
+                || properties
+                    .addresses
+                    .ipv6
+                    .iter()
+                    .any(|&(ip, _)| ip == settings.ipv6_address())
+            {
+                // Exclude the entire VPN adapter, including secondary addresses.
+                continue;
+            }
+            let valid = match candidate.address {
+                IpAddr::V4(ip) => {
+                    properties.indices.ipv4 == Some(candidate.index)
+                        && properties.addresses.ipv4.iter().any(|&(a, _)| a == ip)
+                }
+                IpAddr::V6(ip) => {
+                    properties.indices.ipv6 == Some(candidate.index)
+                        && properties.addresses.ipv6.iter().any(|&(a, _)| a == ip)
+                }
+            };
+            if valid {
+                approved.push(candidate);
+            }
+        }
+        if !approved.contains(&proposal.transport) {
+            approved.clear();
+            packets.fail_closed.network_changed();
+        }
+        #[cfg(feature = "interop-test")]
+        if crate::dialer::windows_binding_probe::enabled() {
+            let indices: Vec<_> = approved
+                .iter()
+                .filter(|ep| ep.address.is_ipv4())
+                .map(|ep| ep.index.get())
+                .collect();
+            log(&format!(
+                "binding approval anchor={} verified={allow_other} revision={sequence} interfaces={indices:?}",
+                proposal.transport.index
+            ));
+        }
+        self.acknowledged = sequence;
+        Ok(Approval {
+            revision: proposal.revision,
+            approved,
+        })
+    }
+}
+
 struct ProviderState {
     transport: Option<DatagramSocket>,
     packets: Option<Arc<ProviderPackets>>,
@@ -774,6 +1061,7 @@ impl ProviderState {
 }
 
 struct ProviderPackets {
+    proof: TransportProof,
     adapter: WindowsPacketAdapter,
     wake: Arc<ProviderWake>,
     fail_closed: FailClosedHandle,
@@ -783,6 +1071,50 @@ struct ProviderPackets {
     decapsulation_empty_calls: AtomicU64,
     decapsulation_elapsed_us: AtomicU64,
     activity: TransportActivity,
+}
+
+// The first successful round trip must be independent of application traffic.
+// Avoid reading the WinRT control buffer in the steady-state callback.
+struct TransportProof(AtomicU8);
+
+impl TransportProof {
+    const WAITING: u8 = 0;
+    const ECHOED: u8 = 1;
+    const VERIFIED: u8 = 2;
+
+    fn new(dynamic: bool) -> Self {
+        Self(AtomicU8::new(if dynamic {
+            Self::WAITING
+        } else {
+            Self::VERIFIED
+        }))
+    }
+
+    fn echoed(&self) {
+        let _ = self.0.compare_exchange(
+            Self::WAITING,
+            Self::ECHOED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    fn acknowledge(&self, confirmed: bool) -> io::Result<bool> {
+        if !confirmed {
+            let _ = self.0.compare_exchange(
+                Self::VERIFIED,
+                Self::WAITING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            return Ok(false);
+        }
+        if self.0.load(Ordering::Acquire) == Self::WAITING {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.0.store(Self::VERIFIED, Ordering::Release);
+        Ok(true)
+    }
 }
 
 struct TransportActivity {
@@ -880,6 +1212,12 @@ impl VpnProvider {
         let snapshot = SessionReference::parse(&token)?.read(&local_folder, &installed_folder)?;
         let config = Config::parse_yaml(snapshot.config_yaml().as_bytes())
             .map_err(|_| Error::new(E_FAIL, "invalid Vole configuration"))?;
+        if config.ipv6 != profile.ipv6_enabled() {
+            return Err(Error::new(
+                E_FAIL,
+                "Windows VPN address family does not match snapshot",
+            ));
+        }
         let mtu = validate_packet_channel_config(&config.tun).map_err(windows_error)?;
         let physical = PhysicalNetwork::current()?;
         #[cfg(feature = "interop-test")]
@@ -888,6 +1226,8 @@ impl VpnProvider {
             profile.network_settings(),
         )?;
 
+        let route_plan = Arc::new(RoutePlan::current(&config.tun, &profile, &physical)?);
+        let routes = route_plan.assignment(&physical)?;
         let binding = physical.packet_binding();
         let transport_address = binding
             .transport_address()
@@ -907,14 +1247,24 @@ impl VpnProvider {
             .map_err(|_| Error::new(E_FAIL, "invalid Windows VPN wake transport port"))?;
 
         let ipv6 = profile.ipv6_enabled();
-        let routes = vpn_routes(ipv6, profile.policy(), &physical)?;
         let (assigned_ipv4, assigned_ipv6) =
             vpn_client_addresses(profile.network_settings(), ipv6)?;
-        let dns = vpn_dns_assignment(
-            profile.network_settings(),
-            ipv6,
-            profile.policy().captures_only_test_destinations(),
-        )?;
+        let no_system_dns = profile.policy().captures_only_test_destinations();
+        #[cfg(feature = "interop-test")]
+        let no_system_dns = if crate::dialer::windows_binding_probe::enabled() {
+            if !crate::dialer::windows_binding_probe::isolated(&config, &profile)
+                || Package::Current()?.Id()?.Name()? != "Vole.BindingProbe.Dev"
+            {
+                return Err(Error::new(
+                    E_FAIL,
+                    "binding probe requires an isolated test package",
+                ));
+            }
+            true
+        } else {
+            no_system_dns
+        };
+        let dns = vpn_dns_assignment(profile.network_settings(), ipv6, no_system_dns)?;
 
         let wake = Arc::new(ProviderWake::default());
         let wake_signal = Arc::clone(&wake.notification);
@@ -928,12 +1278,23 @@ impl VpnProvider {
             },
         )
         .map_err(windows_error)?;
-        let (fail_closed, fail_closed_handle) = FailClosedStop::start(channel, physical.clone())?;
+        let auto_detect = config.tun.auto_detect_interface;
+        #[cfg(feature = "interop-test")]
+        let auto_detect = auto_detect && binding.test_ipv4_egress.is_none();
+        let anchor_only = auto_detect && route_plan.independent();
+        let (fail_closed, fail_closed_handle) = FailClosedStop::start(
+            channel,
+            physical.clone(),
+            anchor_only,
+            route_plan.clone(),
+            (auto_detect && !profile.policy().always_on()).then(|| profile.clone()),
+        )?;
 
         {
             let mut state = self.lock_state()?;
             state.transport = Some(transport.clone());
             state.packets = Some(Arc::new(ProviderPackets {
+                proof: TransportProof::new(auto_detect),
                 adapter: packets,
                 wake: Arc::clone(&wake),
                 fail_closed: fail_closed_handle.clone(),
@@ -958,7 +1319,7 @@ impl VpnProvider {
         });
         let network_status_token = NetworkInformation::NetworkStatusChanged(&handler)?;
         self.lock_state()?.network_status_token = Some(network_status_token);
-        if !physical.is_available()? {
+        if !physical.is_available(anchor_only)? || !route_plan.is_current()? {
             return Err(Error::new(
                 E_FAIL,
                 "physical network changed during VPN startup",
@@ -969,10 +1330,20 @@ impl VpnProvider {
         launch_session_host()?;
 
         let unexpected_stop = fail_closed_handle.clone();
+        let policy = ChannelPolicy::new(
+            physical.clone(),
+            self.lock_state()?
+                .packets
+                .clone()
+                .ok_or_else(|| Error::new(E_FAIL, "missing VPN packet channel"))?,
+            auto_detect,
+            &profile,
+            route_plan.clone(),
+        )?;
         let (session, back_port) = ProviderPacketSession::start(
             local_folder,
             token,
-            binding,
+            policy,
             front_port,
             tun,
             wake,
@@ -981,6 +1352,12 @@ impl VpnProvider {
         .map_err(windows_error)?;
 
         self.lock_state()?.session = Some(session);
+        if !physical.is_available(anchor_only)? || !route_plan.is_current()? {
+            return Err(Error::new(
+                E_FAIL,
+                "Windows VPN anchor changed before activation",
+            ));
+        }
 
         transport
             .ConnectAsync(&transport_host, &back_port.to_string().into())?
@@ -996,14 +1373,35 @@ impl VpnProvider {
             false,
             &transport,
         )?;
-        let online = self.lock_state().and_then(|mut state| {
+        let online = (|| {
+            #[cfg(feature = "interop-test")]
+            let replacement = if auto_detect && super::probe::replace_enabled() {
+                if !physical.is_available(anchor_only)? {
+                    return Err(Error::new(
+                        E_FAIL,
+                        "Windows VPN transport changed during validation",
+                    ));
+                }
+                // Only exercise a same-address replacement. The route and DNS
+                // assignment and the Host's authenticated wake endpoint stay put.
+                let (next, port) = super::probe::replace(channel, &transport_host, back_port)?;
+                self.lock_state()?.transport = Some(next);
+                transport.Close()?;
+                Some(port)
+            } else {
+                None
+            };
+            #[cfg(not(feature = "interop-test"))]
+            let replacement = None;
+            let mut state = self.lock_state()?;
+
             state
                 .session
                 .as_mut()
                 .ok_or_else(|| Error::new(E_FAIL, "Windows packet session is missing"))?
-                .mark_online()
+                .mark_online(replacement)
                 .map_err(windows_error)
-        });
+        })();
         if let Err(error) = online {
             if let Err(stop_error) = channel.Stop() {
                 log(&format!(
@@ -1141,6 +1539,11 @@ impl IVpnPlugIn_Impl for VpnProvider_Impl {
             let session_result = self.stop_session();
             let transport = session_result.as_ref().copied().unwrap_or_default();
             let channel_result = channel.Stop();
+            let wake = self
+                .lock_state()?
+                .packets
+                .as_ref()
+                .map(|p| Arc::clone(&p.wake));
             let stats = self.reset_state()?;
             log(&format!(
                 "disconnect: encapsulated={} decapsulated={} ingress_queue_dropped={} ingress_closed={} \
@@ -1161,10 +1564,14 @@ impl IVpnPlugIn_Impl for VpnProvider_Impl {
                 stats.decapsulation_empty_calls,
                 stats.decapsulation_elapsed_us,
             ));
+            channel_result?;
+            session_result?;
+            if let Some(wake) = wake {
+                wake.confirm_disconnect();
+            }
             VPN_RUNNING.store(false, Ordering::Release);
             EXIT_AFTER_RUN.store(true, Ordering::Release);
-            channel_result?;
-            session_result.map(|_| ())
+            Ok(())
         });
         if result.is_err() {
             VPN_RUNNING.store(false, Ordering::Release);
@@ -1233,12 +1640,35 @@ impl IVpnPlugIn_Impl for VpnProvider_Impl {
     ) -> Result<()> {
         com_boundary(|| {
             let channel = channel.ok()?;
-            _ = buffer.ok()?;
+            let _buffer = buffer.ok()?;
             let packets = packets.ok()?;
             let control = control.ok()?;
             let Some(active) = self.lock_state()?.packets.clone() else {
                 return Ok(());
             };
+            if active.proof.0.load(Ordering::Acquire) != TransportProof::VERIFIED {
+                let buffer = _buffer.Buffer()?;
+                if buffer.Length()? == 17 {
+                    let challenge = read_buffer(&buffer)?;
+                    if challenge.first() == Some(&WAKE_CHALLENGE) {
+                        append_filled_packet(
+                            channel.GetVpnSendPacketBuffer()?,
+                            control,
+                            &challenge,
+                        )?;
+                        active.proof.echoed();
+                        return Ok(());
+                    }
+                }
+            }
+            #[cfg(feature = "interop-test")]
+            if super::probe::replace_enabled() {
+                let bytes = read_buffer(&_buffer.Buffer()?)?;
+                if super::probe::is_challenge(&bytes) {
+                    append_filled_packet(channel.GetVpnSendPacketBuffer()?, control, &bytes)?;
+                    return Ok(());
+                }
+            }
             let started = Instant::now();
             let mut batch = Vec::with_capacity(CALLBACK_DRAIN_BATCH);
             let mut processed = 0;
@@ -1370,50 +1800,63 @@ fn subtract_exclusion(
     route: WindowsVpnCidr,
     exclusion: &WindowsVpnCidr,
     remaining: &mut Vec<WindowsVpnCidr>,
-) {
+) -> Result<()> {
     if !route.overlaps(exclusion) {
+        routes::check_budget(remaining.len() + 1)?;
         remaining.push(route);
     } else if !exclusion.contains_cidr(&route)
         && let Some(children) = route.children()
     {
         for child in children {
-            subtract_exclusion(child, exclusion, remaining);
+            subtract_exclusion(child, exclusion, remaining)?;
         }
     }
+    Ok(())
 }
 
 fn local_inclusion_routes(
     ipv6: bool,
     policy: &WindowsVpnPolicy,
     physical: &PhysicalNetwork,
-) -> Vec<WindowsVpnCidr> {
+) -> Result<Vec<WindowsVpnCidr>> {
+    local_routes(ipv6, policy, &physical.ipv4_subnets, &physical.ipv6_subnets)
+}
+
+fn local_routes(
+    ipv6: bool,
+    policy: &WindowsVpnPolicy,
+    v4: &[WindowsVpnCidr],
+    v6: &[WindowsVpnCidr],
+) -> Result<Vec<WindowsVpnCidr>> {
     let mut routes = Vec::new();
-    for subnet in physical
-        .ipv4_subnets
-        .iter()
-        .chain(physical.ipv6_subnets.iter().filter(|_| ipv6))
-    {
+    if policy.allow_local_network() || policy.captures_only_test_destinations() {
+        return Ok(routes);
+    }
+    for subnet in v4.iter().chain(v6.iter().filter(|_| ipv6)) {
+        if subnet.prefix_len() == 0 {
+            return Err(Error::new(E_FAIL, "invalid Windows VPN on-link prefix"));
+        }
         if let Some(children) = subnet.children() {
+            routes::check_budget(routes.len() + 2)?;
             routes.extend(children);
         }
     }
     for exclusion in policy.excluded_cidrs() {
         let mut remaining = Vec::new();
         for route in routes.drain(..) {
-            subtract_exclusion(route, exclusion, &mut remaining);
+            subtract_exclusion(route, exclusion, &mut remaining)?;
         }
         routes = remaining;
     }
     routes.sort_unstable();
     routes.dedup();
-    routes
+    Ok(routes)
 }
 
-fn vpn_routes(
-    ipv6: bool,
-    policy: &WindowsVpnPolicy,
-    physical: &PhysicalNetwork,
-) -> Result<VpnRouteAssignment> {
+fn assign_routes(plan: &RoutePlan, physical: &PhysicalNetwork) -> Result<VpnRouteAssignment> {
+    let policy = &plan.policy;
+    #[cfg(not(feature = "interop-test"))]
+    let _ = physical;
     let routes = VpnRouteAssignment::new()?;
     routes.SetExcludeLocalSubnets(policy.allow_local_network())?;
     #[cfg(feature = "interop-test")]
@@ -1424,7 +1867,7 @@ fn vpn_routes(
         let test = physical
             .test_ipv4_egress
             .as_ref()
-            .filter(|_| !ipv6)
+            .filter(|_| !plan.ipv6)
             .ok_or_else(|| {
                 Error::new(E_FAIL, "scoped Windows test VPN requires an IPv4 binding")
             })?;
@@ -1466,34 +1909,14 @@ fn vpn_routes(
         }
         return Ok(routes);
     }
-    for network in ["0.0.0.0", "128.0.0.0"] {
-        routes
-            .Ipv4InclusionRoutes()?
-            .Append(&VpnRoute::CreateVpnRoute(
-                &HostName::CreateHostName(&network.into())?,
-                1,
-            )?)?;
-    }
-    if ipv6 {
-        for network in ["::", "8000::"] {
-            routes
-                .Ipv6InclusionRoutes()?
-                .Append(&VpnRoute::CreateVpnRoute(
-                    &HostName::CreateHostName(&network.into())?,
-                    1,
-                )?)?;
-        }
-    }
-    if !policy.allow_local_network() {
-        for cidr in local_inclusion_routes(ipv6, policy, physical) {
-            let route = VpnRoute::CreateVpnRoute(
-                &HostName::CreateHostName(&cidr.network().to_string().into())?,
-                cidr.prefix_len(),
-            )?;
-            match cidr.network() {
-                IpAddr::V4(_) => routes.Ipv4InclusionRoutes()?.Append(&route)?,
-                IpAddr::V6(_) => routes.Ipv6InclusionRoutes()?.Append(&route)?,
-            }
+    for cidr in plan.capture.iter().chain(&plan.local) {
+        let route = VpnRoute::CreateVpnRoute(
+            &HostName::CreateHostName(&cidr.network().to_string().into())?,
+            cidr.prefix_len(),
+        )?;
+        match cidr.network() {
+            IpAddr::V4(_) => routes.Ipv4InclusionRoutes()?.Append(&route)?,
+            IpAddr::V6(_) => routes.Ipv6InclusionRoutes()?.Append(&route)?,
         }
     }
     #[cfg(feature = "interop-test")]
@@ -1633,6 +2056,105 @@ fn log(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::windows::host::enter_test_winrt;
+
+    #[test]
+    fn only_missing_or_explicitly_down_interfaces_get_short_confirmation() {
+        use windows::Win32::NetworkManagement::Ndis::{
+            IfOperStatusDormant, IfOperStatusTesting, IfOperStatusUnknown,
+        };
+        for status in [
+            IfOperStatusUp,
+            IfOperStatusUnknown,
+            IfOperStatusDormant,
+            IfOperStatusTesting,
+        ] {
+            assert!(!LinkLoss::definite(Some(status)));
+        }
+        assert!(LinkLoss::definite(None));
+        for status in [
+            IfOperStatusDown,
+            IfOperStatusNotPresent,
+            IfOperStatusLowerLayerDown,
+        ] {
+            assert!(LinkLoss::definite(Some(status)));
+        }
+    }
+
+    #[test]
+    fn link_confirmation_yields_to_a_new_generation_stop_or_failure() {
+        let signal = FailClosedSignal {
+            armed: AtomicBool::new(true),
+            requested: AtomicU8::new(NO_REQUEST),
+            network_generation: AtomicU64::new(3),
+            phase: AtomicU8::new(FAIL_CLOSED_IDLE),
+            worker: OnceLock::new(),
+        };
+        assert!(!signal.checking(2));
+        assert!(signal.checking(3));
+        signal.phase.store(FAIL_CLOSED_CANCELLED, Ordering::Release);
+        assert!(!signal.checking(3));
+        signal.phase.store(FAIL_CLOSED_IDLE, Ordering::Release);
+        signal.requested.store(SESSION_FAILURE, Ordering::Release);
+        assert!(!signal.checking(3));
+    }
+
+    #[test]
+    fn link_loss_needs_the_same_backup_across_the_confirmation_interval() {
+        let mut loss = LinkLoss::default();
+        let route = crate::egress::Route {
+            interface: format!("{:?}", GUID::from_u128(3)),
+            index: 3,
+            address: "192.0.2.3".parse().unwrap(),
+            prefix: 0,
+            gateway: None,
+            metric: 20,
+        };
+        let start = Instant::now();
+        let end = start + CONFIRM_LINK_LOSS;
+        assert_eq!(loss.observe(start, None), None);
+        assert_eq!(loss.observe(start, Some(route.clone())), Some(end));
+        let midway = start + CONFIRM_LINK_LOSS / 2;
+        assert_eq!(loss.observe(midway, Some(route.clone())), Some(end));
+        assert_eq!(loss.observe(end, Some(route.clone())), Some(end));
+
+        let replacement = crate::egress::Route {
+            index: 4,
+            ..route.clone()
+        };
+        assert!(loss.observe(end, Some(replacement)).unwrap() > end);
+        assert_eq!(loss.observe(end, None), None);
+        assert!(loss.observe(end, Some(route)).unwrap() > end);
+    }
+
+    #[test]
+    fn cross_adapter_approval_needs_a_round_trip_after_each_withdrawal() {
+        let proof = TransportProof::new(true);
+        assert!(!proof.acknowledge(false).unwrap());
+        assert!(proof.acknowledge(true).is_err());
+        proof.echoed();
+        assert!(!proof.acknowledge(false).unwrap());
+        assert!(proof.acknowledge(true).unwrap());
+        assert!(proof.acknowledge(true).unwrap());
+        assert!(!proof.acknowledge(false).unwrap());
+        assert!(proof.acknowledge(true).is_err());
+        proof.echoed();
+        assert!(proof.acknowledge(true).unwrap());
+    }
+
+    fn vpn_routes(
+        ipv6: bool,
+        policy: &WindowsVpnPolicy,
+        physical: &PhysicalNetwork,
+    ) -> Result<VpnRouteAssignment> {
+        let settings = serde_json::from_str(
+            r#"{"ipv4Address":"198.18.0.2","ipv6Address":"fd00::2","dnsIpv4Address":"198.18.0.1","dnsIpv6Address":"fd00::1"}"#,
+        )
+        .unwrap();
+        let mut plan = RoutePlan::configured(&Default::default(), ipv6, policy, &settings)?;
+        plan.set_local(local_inclusion_routes(ipv6, policy, physical)?)?;
+        plan.assignment(physical)
+    }
 
     #[test]
     fn transport_activity_is_rate_limited_per_session() {
@@ -1648,18 +2170,17 @@ mod tests {
         assert!(!activity.claim(TRANSPORT_ACTIVITY_INTERVAL_MS));
     }
 
-    struct WinRtGuard;
-
-    impl WinRtGuard {
-        fn enter() -> Self {
-            unsafe { RoInitialize(RO_INIT_MULTITHREADED).unwrap() };
-            Self
-        }
-    }
-
-    impl Drop for WinRtGuard {
-        fn drop(&mut self) {
-            unsafe { RoUninitialize() };
+    #[test]
+    fn winrt_factories_survive_separate_provider_threads() {
+        // Leave no test thread holding the MTA between these factory calls.
+        for _ in 0..2 {
+            thread::spawn(|| {
+                let _winrt = enter_test_winrt();
+                let name = HostName::CreateHostName(&"192.0.2.1".into()).unwrap();
+                assert_eq!(name.DisplayName().unwrap(), "192.0.2.1");
+            })
+            .join()
+            .unwrap();
         }
     }
 
@@ -1847,7 +2368,7 @@ mod tests {
                 ipv4: vec![(source, 20)],
                 ..Default::default()
             },
-            is_up: true,
+            status: IfOperStatusUp,
         };
         let destinations = [
             Ipv4Addr::new(172, 30, 194, 2),
@@ -1873,14 +2394,14 @@ mod tests {
             .push((Ipv4Addr::new(172, 30, 192, 9), 20));
         assert!(TestIpv4Network::source_binding(&properties, &destinations).is_err());
         properties.addresses.ipv4.pop();
-        properties.is_up = false;
+        properties.status = IfOperStatusDown;
         assert!(TestIpv4Network::source_binding(&properties, &destinations).is_err());
     }
 
     #[cfg(feature = "interop-test")]
     #[test]
     fn provider_routes_include_only_exact_test_ipv4_destinations() {
-        let _winrt = WinRtGuard::enter();
+        let _winrt = enter_test_winrt();
         let policy: WindowsVpnPolicy = serde_json::from_str(
             r#"{"alwaysOn":false,"allowLocalNetwork":false,"excludedCidrs":[]}"#,
         )
@@ -1914,12 +2435,23 @@ mod tests {
             assert_eq!(route.PrefixSize().unwrap(), 32);
         }
         assert_eq!(routes.Ipv4ExclusionRoutes().unwrap().Size().unwrap(), 0);
+
+        // Fill the budget with two split defaults and two LAN routes per
+        // subnet. The additional fixed test destinations must also fit.
+        let subnets = crate::platform::capture_routes::MAX_ROUTES / 2 - 1;
+        physical.ipv4_subnets = (0..subnets)
+            .map(|n| {
+                let address = Ipv4Addr::from(0x0a00_0000 + (n as u32) * 256);
+                WindowsVpnCidr::from_address(address.into(), 24).unwrap()
+            })
+            .collect();
+        assert!(vpn_routes(false, &policy, &physical).is_err());
     }
 
     #[cfg(feature = "interop-test")]
     #[test]
     fn provider_scoped_test_routes_omit_split_default_and_system_dns() {
-        let _winrt = WinRtGuard::enter();
+        let _winrt = enter_test_winrt();
         let digest = "0123456789abcdef".repeat(4);
         let profile = WindowsProfileConfiguration::parse(&format!(
             r#"{{"version":4,"snapshotToken":"vole-session-v2:{digest}","ipv6":false,"networkSettings":{{"ipv4Address":"198.19.42.1","ipv6Address":"fd00:8::2","dnsIpv4Address":"198.19.42.53","dnsIpv6Address":"fd00:8::53"}},"policy":{{"alwaysOn":false,"allowLocalNetwork":false,"excludedCidrs":[],"testIpv4Egress":{{"adapterId":"c2afe445-9ed9-423d-8c29-6b2cd49691d2","destinations":["10.200.0.10","10.200.0.11","10.200.0.12"],"captureOnlyDestinations":true}}}}}}"#
@@ -1947,7 +2479,15 @@ mod tests {
             scoped_dns_address: Some(dns),
         });
 
-        let routes = vpn_routes(false, profile.policy(), &physical).unwrap();
+        let tun = Config::parse_yaml(
+            b"tun:\n  enable: true\n  mtu: 1400\n  auto-route: true\n  route-address: [192.0.2.0/24]\n",
+        )
+        .unwrap()
+        .tun;
+        let routes = RoutePlan::current(&tun, &profile, &physical)
+            .unwrap()
+            .assignment(&physical)
+            .unwrap();
         let ipv4 = routes.Ipv4InclusionRoutes().unwrap();
         assert_eq!(ipv4.Size().unwrap(), 4);
         for (index, address) in destinations.iter().copied().chain([dns]).enumerate() {
@@ -2020,7 +2560,7 @@ mod tests {
 
     #[test]
     fn provider_assignments_use_profile_addresses() {
-        let _winrt = WinRtGuard::enter();
+        let _winrt = enter_test_winrt();
         let digest = "0123456789abcdef".repeat(4);
         let profile = WindowsProfileConfiguration::parse(&format!(
             r#"{{"version":4,"snapshotToken":"vole-session-v2:{digest}","ipv6":true,"networkSettings":{{"ipv4Address":"192.168.8.1","ipv6Address":"fd00:8::2","dnsIpv4Address":"223.5.5.5","dnsIpv6Address":"2400:3200::1"}},"policy":{{"alwaysOn":false,"allowLocalNetwork":true,"excludedCidrs":[]}}}}"#
@@ -2059,8 +2599,46 @@ mod tests {
     }
 
     #[test]
+    fn provider_routes_apply_narrow_auto_routes_and_retain_host_exclusions() {
+        let _winrt = enter_test_winrt();
+        let digest = "0123456789abcdef".repeat(4);
+        let profile = WindowsProfileConfiguration::parse(&format!(
+            r#"{{"version":4,"snapshotToken":"vole-session-v2:{digest}","ipv6":false,"networkSettings":{{"ipv4Address":"198.18.0.2","ipv6Address":"fd00::2","dnsIpv4Address":"198.18.0.1","dnsIpv6Address":"fd00::1"}},"policy":{{"alwaysOn":false,"allowLocalNetwork":true,"excludedCidrs":["203.0.113.64/26"]}}}}"#
+        ))
+        .unwrap();
+        let config = Config::parse_yaml(
+            b"tun:\n  enable: true\n  mtu: 1400\n  auto-route: true\n  route-address: [203.0.113.0/24]\n  route-exclude-address: [203.0.113.128/25]\n",
+        )
+        .unwrap();
+        let physical = physical_network(None, None);
+        let plan = RoutePlan::current(&config.tun, &profile, &physical).unwrap();
+        let routes = plan.assignment(&physical).unwrap();
+        assert!(routes.ExcludeLocalSubnets().unwrap());
+        assert_eq!(routes.Ipv6InclusionRoutes().unwrap().Size().unwrap(), 0);
+        let ipv4 = routes.Ipv4InclusionRoutes().unwrap();
+        assert_eq!(ipv4.Size().unwrap(), 2);
+        let capture = ipv4.GetAt(0).unwrap();
+        assert_eq!(
+            capture.Address().unwrap().DisplayName().unwrap(),
+            "203.0.113.0"
+        );
+        assert_eq!(capture.PrefixSize().unwrap(), 26);
+        let dns = ipv4.GetAt(1).unwrap();
+        assert_eq!(dns.Address().unwrap().DisplayName().unwrap(), "198.18.0.1");
+        assert_eq!(dns.PrefixSize().unwrap(), 32);
+        let bypass = routes.Ipv4ExclusionRoutes().unwrap();
+        assert_eq!(bypass.Size().unwrap(), 1);
+        let host = bypass.GetAt(0).unwrap();
+        assert_eq!(
+            host.Address().unwrap().DisplayName().unwrap(),
+            "203.0.113.64"
+        );
+        assert_eq!(host.PrefixSize().unwrap(), 26);
+    }
+
+    #[test]
     fn provider_routes_apply_global_vpn_policy() {
-        let _winrt = WinRtGuard::enter();
+        let _winrt = enter_test_winrt();
         let digest = "0123456789abcdef".repeat(4);
         let profile = WindowsProfileConfiguration::parse(&format!(
             r#"{{"version":4,"snapshotToken":"vole-session-v2:{digest}","ipv6":true,"networkSettings":{{"ipv4Address":"192.168.8.1","ipv6Address":"fd00:8::2","dnsIpv4Address":"223.5.5.5","dnsIpv6Address":"2400:3200::1"}},"policy":{{"alwaysOn":true,"allowLocalNetwork":false,"excludedCidrs":["192.0.2.0/24","2001:db8::/64"]}}}}"#
@@ -2133,7 +2711,7 @@ mod tests {
 
     #[test]
     fn provider_routes_cover_every_physical_subnet() {
-        let _winrt = WinRtGuard::enter();
+        let _winrt = enter_test_winrt();
         let digest = "0123456789abcdef".repeat(4);
         let profile = WindowsProfileConfiguration::parse(&format!(
             r#"{{"version":4,"snapshotToken":"vole-session-v2:{digest}","ipv6":true,"networkSettings":{{"ipv4Address":"192.168.8.1","ipv6Address":"fd00:8::2","dnsIpv4Address":"223.5.5.5","dnsIpv6Address":"2400:3200::1"}},"policy":{{"alwaysOn":false,"allowLocalNetwork":false,"excludedCidrs":[]}}}}"#
@@ -2199,7 +2777,7 @@ mod tests {
 
     #[test]
     fn provider_local_routes_subtract_explicit_exclusions() {
-        let _winrt = WinRtGuard::enter();
+        let _winrt = enter_test_winrt();
         let digest = "0123456789abcdef".repeat(4);
         let profile = WindowsProfileConfiguration::parse(&format!(
             r#"{{"version":4,"snapshotToken":"vole-session-v2:{digest}","ipv6":true,"networkSettings":{{"ipv4Address":"192.168.8.1","ipv6Address":"fd00:8::2","dnsIpv4Address":"223.5.5.5","dnsIpv6Address":"2400:3200::1"}},"policy":{{"alwaysOn":false,"allowLocalNetwork":false,"excludedCidrs":["198.51.100.0/25","198.51.100.192/26","2001:db8:1::/65","2001:db8:1:0:c000::/66"]}}}}"#
@@ -2210,7 +2788,8 @@ mod tests {
             Some(("2001:db8:1::2".parse().unwrap(), 64)),
         );
 
-        let local = local_inclusion_routes(profile.ipv6_enabled(), profile.policy(), &physical);
+        let local =
+            local_inclusion_routes(profile.ipv6_enabled(), profile.policy(), &physical).unwrap();
         assert_eq!(
             local.iter().map(ToString::to_string).collect::<Vec<_>>(),
             ["198.51.100.128/26", "2001:db8:1:0:8000::/66"]
@@ -2252,7 +2831,7 @@ mod tests {
 
     #[test]
     fn provider_omits_ipv6_assignments_when_disabled() {
-        let _winrt = WinRtGuard::enter();
+        let _winrt = enter_test_winrt();
         let digest = "0123456789abcdef".repeat(4);
         let profile = WindowsProfileConfiguration::parse(&format!(
             r#"{{"version":4,"snapshotToken":"vole-session-v2:{digest}","ipv6":false,"networkSettings":{{"ipv4Address":"192.168.8.1","ipv6Address":"fd00:8::2","dnsIpv4Address":"223.5.5.5","dnsIpv6Address":"2400:3200::1"}},"policy":{{"alwaysOn":false,"allowLocalNetwork":true,"excludedCidrs":[]}}}}"#
@@ -2291,6 +2870,8 @@ mod tests {
 
     #[test]
     fn panic_is_contained_at_the_com_boundary() {
+        // The panic handler logs through ApplicationData::Current.
+        let _winrt = enter_test_winrt();
         let error = com_boundary(|| -> Result<()> { panic!("test panic") }).unwrap_err();
         assert_eq!(error.code(), E_FAIL);
     }

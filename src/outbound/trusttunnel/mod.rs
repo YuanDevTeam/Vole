@@ -67,13 +67,9 @@ impl ConnectionFactory {
     ) -> io::Result<h3::QuicTransport> {
         let tls = self.tls.quiche_config_with_context(context).await?;
         let server_name = tls.server_name().to_owned();
-        let server = self
+        let peer = self
             .upstream
-            .datagram_server(&self.server, context)
-            .await
-            .map_err(io::Error::other)?;
-        let peer = context
-            .resolve_ip(&server)
+            .quic_peer(&self.server, context)
             .await
             .map_err(io::Error::other)?;
         let budget = DatagramBudget::new(1400, 1400);

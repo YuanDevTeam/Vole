@@ -6,6 +6,7 @@ use crate::{
     config::Hysteria2Realm,
     dispatch::{DatagramBudget, DatagramTransport, DispatchError},
     outbound::{DatagramRequest, EstablishContext, UpstreamPath},
+    resources::CarrierPaths,
     security::StandardTlsClient,
     session::{Datagram, DatagramSession, Destination},
 };
@@ -18,6 +19,7 @@ pub(super) fn fail() -> io::Error {
 }
 struct Candidate {
     transport: Box<dyn DatagramTransport>,
+    paths: CarrierPaths,
     ipv6: bool,
     mapped: Vec<SocketAddr>,
 }
@@ -44,6 +46,38 @@ impl Pending {
         context: &EstablishContext,
         budget: DatagramBudget,
     ) -> Result<(Box<dyn DatagramTransport>, SocketAddr), DispatchError> {
+        // STUN, the HTTP control channel and losing probes do not carry QUIC.
+        // Preserve each nested proxy's own legs until a single peer wins.
+        let (index, peer) = CarrierPaths::independent(
+            self.discover_peer(options, tls, upstream, datagram, context, budget),
+        )
+        .await?;
+        upstream.capture_datagram_peer(peer, context)?;
+        // Leave the winner in Pending until every await is complete. Even a
+        // cancellation during loser cleanup retains all resources for Stop.
+        for (other, entry) in self.candidates.iter_mut().enumerate() {
+            if other == index {
+                continue;
+            }
+            if let Some(candidate) = entry.as_mut() {
+                let _ = timeout(Duration::from_secs(1), candidate.transport.close()).await;
+            }
+            entry.take();
+        }
+        self.candidates[index].as_ref().unwrap().paths.admit()?;
+        let candidate = self.candidates[index].take().unwrap();
+        self.candidates.clear();
+        Ok((candidate.transport, peer))
+    }
+    async fn discover_peer(
+        &mut self,
+        options: &Hysteria2Realm,
+        tls: Option<&StandardTlsClient>,
+        upstream: &UpstreamPath,
+        datagram: &DatagramSession,
+        context: &EstablishContext,
+        budget: DatagramBudget,
+    ) -> Result<(usize, SocketAddr), DispatchError> {
         let mut servers = Vec::new();
         for server in &options.stun_servers {
             let resolved = upstream
@@ -59,16 +93,18 @@ impl Pending {
             if !servers.iter().any(|server| server.is_ipv6() == ipv6) {
                 continue;
             }
-            let raw = upstream
-                .open_datagram(
+            let (raw, paths) = CarrierPaths::capture(
+                upstream.open_datagram(
                     DatagramRequest::new(datagram.clone())
                         .with_budget(budget)
                         .with_udp_receive_buffer_size(2 * 1024 * 1024),
                     context,
-                )
-                .await?;
+                ),
+            )
+            .await?;
             self.candidates.push(Some(Candidate {
                 transport: raw,
+                paths,
                 ipv6,
                 mapped: Vec::new(),
             }));
@@ -121,29 +157,12 @@ impl Pending {
                 )
             });
         }
-        let mut winner = None;
         while let Some((index, result)) = futures.next().await {
             if let Ok(peer) = result {
-                winner = Some((index, peer));
-                break;
+                return Ok((index, peer));
             }
         }
-        drop(futures);
-        let (index, peer) = winner.ok_or_else(fail)?;
-        // Leave the winner in Pending until every await is complete. Even a
-        // cancellation during loser cleanup retains all resources for Stop.
-        for (other, entry) in self.candidates.iter_mut().enumerate() {
-            if other == index {
-                continue;
-            }
-            if let Some(candidate) = entry.as_mut() {
-                let _ = timeout(Duration::from_secs(1), candidate.transport.close()).await;
-            }
-            entry.take();
-        }
-        let candidate = self.candidates[index].take().unwrap();
-        self.candidates.clear();
-        Ok((candidate.transport, peer))
+        Err(fail().into())
     }
 }
 struct Request {
@@ -372,6 +391,7 @@ mod cancellation_tests {
         for ipv6 in [false, true] {
             pending.candidates.push(Some(Candidate {
                 transport: Box::new(Waiting(closed.clone())),
+                paths: CarrierPaths::default(),
                 ipv6,
                 mapped: Vec::new(),
             }));

@@ -189,7 +189,7 @@ impl ResolutionContext {
             );
             tokio::select! { biased;
                 () = state.cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),
-                result = timeout_at(deadline, ACTIVE.scope(active, dns.query_proxy_ech(&name, deadline))) => {
+                result = timeout_at(deadline, crate::resources::CarrierPaths::independent(ACTIVE.scope(active, dns.query_proxy_ech(&name, deadline)))) => {
                     if Instant::now() >= deadline {
                         Err(io::ErrorKind::TimedOut.into())
                     } else {
@@ -321,6 +321,32 @@ impl ResolutionContext {
             .await
     }
 
+    pub(crate) fn resolve_literal_ip(
+        &self,
+        address: SocketAddr,
+        deadline: Instant,
+    ) -> Result<SocketAddr, DispatchError> {
+        let deadline = inherited_deadline(deadline);
+        if deadline <= Instant::now() {
+            return Err(DispatchError::TimedOut);
+        }
+        if self
+            .inner
+            .as_ref()
+            .is_some_and(|inner| inner.cancel.is_cancelled())
+        {
+            return Err(DispatchError::NotAllowed);
+        }
+        let address = self.physical_address(address, true)?;
+        if !self.ip_version.permits(address.ip())
+            || address.port() == 0
+            || (address.is_ipv6() && self.inner.as_ref().is_some_and(|inner| !inner.ipv6))
+        {
+            return Err(DispatchError::HostUnreachable);
+        }
+        Ok(address)
+    }
+
     fn resolve_addresses_via<'a>(
         &'a self,
         target: &'a Destination,
@@ -333,6 +359,9 @@ impl ResolutionContext {
         // Erase this future at the resolver boundary: DNS transports may resolve
         // their own endpoints through the same context.
         Box::pin(async move {
+            if let Destination::Ip(address) = target {
+                return Ok(vec![self.resolve_literal_ip(*address, deadline)?]);
+            }
             let deadline = inherited_deadline(deadline);
             if deadline <= Instant::now() {
                 return Err(DispatchError::TimedOut);
@@ -343,16 +372,6 @@ impl ResolutionContext {
                 .is_some_and(|inner| inner.cancel.is_cancelled())
             {
                 return Err(DispatchError::NotAllowed);
-            }
-            if let Destination::Ip(address) = target {
-                let address = self.physical_address(*address, true)?;
-                if !self.ip_version.permits(address.ip())
-                    || address.port() == 0
-                    || (address.is_ipv6() && self.inner.as_ref().is_some_and(|inner| !inner.ipv6))
-                {
-                    return Err(DispatchError::HostUnreachable);
-                }
-                return Ok(vec![address]);
             }
             let Destination::Domain { host, port } = target else {
                 unreachable!()
@@ -448,7 +467,7 @@ impl ResolutionContext {
             tokio::select! {
                 biased;
                 _ = async { if let Some(inner)=inner { inner.cancel.cancelled().await } else { std::future::pending::<()>().await } } => Err(DispatchError::NotAllowed),
-                result = timeout_at(deadline, decision.scope(ACTIVE.scope(active, lookup))) => result.unwrap_or(Err(DispatchError::TimedOut)),
+                result = timeout_at(deadline, crate::resources::CarrierPaths::independent(decision.scope(ACTIVE.scope(active, lookup)))) => result.unwrap_or(Err(DispatchError::TimedOut)),
             }
         })
     }

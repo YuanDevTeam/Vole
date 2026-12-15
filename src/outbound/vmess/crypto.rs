@@ -75,6 +75,20 @@ pub(super) fn seal(
     .map_err(|_| error())
 }
 
+pub(super) fn seal_separate_tag(
+    key: &aead::LessSafeKey,
+    nonce: [u8; 12],
+    aad: &[u8],
+    data: &mut [u8],
+) -> io::Result<aead::Tag> {
+    key.seal_in_place_separate_tag(
+        aead::Nonce::assume_unique_for_key(nonce),
+        aead::Aad::from(aad),
+        data,
+    )
+    .map_err(|_| error())
+}
+
 pub(super) fn open<'a>(
     key: &aead::LessSafeKey,
     nonce: [u8; 12],

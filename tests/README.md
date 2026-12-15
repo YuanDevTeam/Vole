@@ -22,6 +22,33 @@ Windows 编译和测试显式选择 UWP 或 Wintun。CI 的测试范围及构建
 
 按改动选择以下命令。Cargo 过滤器匹配测试名称，核对结果中实际执行的用例数。各组使用合成输入、内存传输或本机临时文件。
 
+### 出口切换和连接复用
+
+以下用例用合成路由和内存连接覆盖换卡、同卡换址、断网、停止与旧池排空。Linux 另执行 Netlink 消息解析用例。
+
+```sh
+cargo test --locked --no-default-features --lib egress::tests::
+cargo test --locked --features tun --lib -- egress::tests:: resources::carrier::tests:: native_tun_plan_ dns_egress_change mieru_old_route_drains wireguard_same_endpoint_rebinds masque_ip_route_change_rejects
+cargo test --locked --features cli --lib platform::linux_network::
+```
+
+Windows 两种构建分别运行离线用例。UWP 的模拟切换覆盖双卡在线、主传输失效、过期批准、用户停止与连续恢复。离线测试不证明 Windows 实际转发或重新激活。
+
+```sh
+cargo test --locked --no-default-features --features ffi,windows-uwp --lib -- egress::tests:: windows::vpn:: windows::packet_channel:: windows::host::recovery:: windows::session:: platform::capture_routes::
+cargo test --locked --no-default-features --features cli,windows-wintun --lib -- egress::tests:: windows_network:: platform::windows_wintun_plan:: platform::capture_routes::
+```
+
+单独验证 UWP Provider 的 WinRT 生命周期时，只选择下面的用例，避免同一进程中的其他测试提前保留 MTA。该用例依次启动并退出两个线程，两次使用同一个 WinRT 工厂，不启动 VPN。
+
+```sh
+cargo test --locked --no-default-features --features ffi,windows-uwp --lib -- --exact windows::vpn::tests::winrt_factories_survive_separate_provider_threads
+```
+
+Windows 另提供默认跳过的 `dialer::windows_binding_tests`。通过 `VOLE_WINDOWS_IF_A`、`VOLE_WINDOWS_IF_B` 指定两个真实的 IPv4 接口索引。`dual_interface_no_send` 只在私有快照里改变优先级。`real_interface_no_send` 监听实际系统变化，按 `VOLE_WINDOWS_STEPS=ABABABA` 等待切换。`wintun_interface_no_send` 还需要管理员权限及测试程序旁的官方 Wintun DLL，创建独立设备并管理测试目标 `10.253.0.5/32` 的路由。各用例只核对绑定，不发送业务流量。
+
+真实切网只在隔离的 benchmark 环境运行。OpenWrt 使用 `matrix --platform openwrt-25 --check-egress`，核对新连接的物理接口、来源、mark、旧流排空、恢复与退出。Windows 分别验证桌面 Wintun 和签名 UWP 包，边界见 [Windows VPN](../docs/windows-vpn.md)。
+
 ### 配置、规则和生命周期
 
 ```sh

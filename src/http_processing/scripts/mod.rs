@@ -650,7 +650,7 @@ fn no_engine(
 #[derive(Clone, Copy)]
 enum OwnerBackend {
     Jsc,
-    #[cfg_attr(not(any(test, feature = "http-diagnostics")), allow(dead_code))]
+    #[cfg(feature = "http-diagnostics")]
     Plan,
 }
 
@@ -711,6 +711,7 @@ fn run_on_script_thread<T: Send>(
     let started = &started;
     let name = match owner {
         OwnerBackend::Jsc => "vole-http-js",
+        #[cfg(feature = "http-diagnostics")]
         OwnerBackend::Plan => "vole-http-plan",
     };
     run_on_scoped_thread_named(name, move || {

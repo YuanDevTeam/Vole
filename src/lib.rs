@@ -14,6 +14,9 @@ pub mod data_dir;
 pub mod dialer;
 pub mod dispatch;
 pub mod dns;
+#[cfg(any(test, feature = "tun"))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+mod egress;
 pub mod error;
 #[cfg(feature = "ffi")]
 pub mod ffi;
@@ -127,3 +130,6 @@ pub const BUILD_IDENTITY: &str =
 
 mod connections;
 mod memory;
+
+#[cfg(all(windows, any(feature = "windows-wintun", feature = "windows-uwp")))]
+mod windows_network;

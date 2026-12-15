@@ -16,6 +16,8 @@ pub(crate) struct OwnedStream {
     cancellation: CancellationToken,
     cancelled: Pin<Box<dyn Future<Output = ()> + Send>>,
     _observation: observation::Guard,
+    #[cfg(feature = "outbound-masque")]
+    _lease: Option<tokio_util::task::task_tracker::TaskTrackerToken>,
 }
 
 impl OwnedStream {
@@ -25,7 +27,17 @@ impl OwnedStream {
             cancelled: Box::pin(cancellation.clone().cancelled_owned()),
             cancellation,
             _observation: observation::track(ResourceKind::Session),
+            #[cfg(feature = "outbound-masque")]
+            _lease: None,
         }
+    }
+    #[cfg(feature = "outbound-masque")]
+    pub(crate) fn with_lease(
+        mut self,
+        lease: tokio_util::task::task_tracker::TaskTrackerToken,
+    ) -> Self {
+        self._lease = Some(lease);
+        self
     }
     fn open(&mut self, cx: &mut Context<'_>) -> io::Result<&mut BoxStream> {
         if self.cancelled.as_mut().poll(cx).is_ready() {

@@ -867,15 +867,10 @@ mod tests {
         assert_eq!(adapter.pop_egress().as_deref(), Some(IPV4));
         assert_eq!(adapter.pop_egress().as_deref(), Some(IPV6));
         assert!(adapter.pop_egress().is_none());
-        assert_eq!(
-            adapter.stats(),
-            WindowsPacketStats {
-                ingress_queue_dropped: 1,
-                ingress_closed: 0,
-                egress_queue_dropped: 0,
-                egress_queue_waits: 0,
-            }
-        );
+        let stats = adapter.stats();
+        assert_eq!(stats.ingress_queue_dropped, 1);
+        assert_eq!(stats.ingress_closed, 0);
+        assert_eq!(stats.egress_queue_waits, 0);
 
         io.write_packets(&[IPV4], &mut Vec::new()).await.unwrap();
         assert_eq!(wakes.load(Ordering::Relaxed), 2);
@@ -893,23 +888,42 @@ mod tests {
             Ok(())
         });
         let mut read = Vec::new();
-        let mut batch = [IPV4.to_vec(), IPV6.to_vec(), IPV4.to_vec()];
-        let write = io.write_ordered_packet_batch(&mut batch);
-        tokio::pin!(write);
-        assert!(std::future::poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx).is_pending())).await);
-        assert_eq!(wakes.load(Ordering::Relaxed), 1);
-        adapter.drain_egress(&mut read, 8).unwrap();
-        assert_eq!(read, [IPV4, IPV6]);
-        write.await.unwrap();
+        let mut tail = IPV4.to_vec();
+        tail[19] = 2;
+        let mut batch = [IPV4.to_vec(), IPV6.to_vec(), tail.clone()];
+        {
+            let write = io.write_ordered_packet_batch(&mut batch);
+            tokio::pin!(write);
+            assert!(futures_util::poll!(write.as_mut()).is_pending());
+            assert_eq!(wakes.load(Ordering::Relaxed), 1);
+            adapter.drain_egress(&mut read, 8).unwrap();
+            assert_eq!(read, [IPV4, IPV6]);
+            write.await.unwrap();
+        }
+        assert!(batch.iter().all(Vec::is_empty));
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
         read.clear();
         adapter.drain_egress(&mut read, 8).unwrap();
-        assert_eq!(read, [IPV4]);
+        assert_eq!(read, [tail]);
         read.clear();
         adapter.drain_egress(&mut read, 8).unwrap();
         assert!(read.is_empty());
-        assert_eq!(adapter.stats().egress_queue_dropped, 0);
         assert_eq!(adapter.stats().egress_queue_waits, 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_blocked_provider_batch_leaves_only_the_unsent_suffix_with_the_caller() {
+        let (io, adapter) = memory_io(1, || Ok(()));
+        let mut batch = [IPV4.to_vec(), IPV6.to_vec()];
+        {
+            let write = io.write_ordered_packet_batch(&mut batch);
+            tokio::pin!(write);
+            assert!(futures_util::poll!(write.as_mut()).is_pending());
+        }
+        assert!(batch[0].is_empty());
+        assert_eq!(batch[1], IPV6);
+        assert_eq!(adapter.pop_egress().as_deref(), Some(IPV4));
+        assert!(adapter.pop_egress().is_none());
     }
 
     #[tokio::test]

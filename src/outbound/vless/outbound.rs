@@ -113,7 +113,8 @@ fn winrt_h2_security(config: &crate::config::SecurityConfig) -> bool {
 impl VlessTransportLeg {
     #[cfg(all(feature = "inbound-http", feature = "tun"))]
     fn bind_for_http_reuse(&self, exclusive_http_h3: bool) -> Option<(Self, BoundRouteLease)> {
-        let (upstream, route) = self.upstream.acquire_bound_http_route(&self.server)?;
+        // Bound H3 legs open a dedicated QUIC connection, never a pooled carrier.
+        let (upstream, route) = self.upstream.acquire_exclusive_http_route(&self.server)?;
         Some((
             Self {
                 server: self.server.clone(),
@@ -350,7 +351,14 @@ pub struct VlessOutbound {
     download: Option<VlessDownloadLeg>,
     #[cfg(windows)]
     windows_h2: Option<(usize, std::sync::Mutex<Option<Arc<WindowsH2Carrier>>>)>,
-    #[cfg(all(any(target_vendor = "apple", windows), feature = "tun"))]
+    #[cfg(all(
+        any(
+            target_vendor = "apple",
+            windows,
+            all(target_os = "linux", feature = "inbound-http", feature = "sing-mux")
+        ),
+        feature = "tun"
+    ))]
     sing_mux_enabled: bool,
     encoding: VlessPacketEncoding,
     transport: StreamTransport,
@@ -502,7 +510,14 @@ impl VlessOutbound {
         &mut self,
         smux: Option<&crate::config::SingMuxConfig>,
     ) {
-        #[cfg(all(any(target_vendor = "apple", windows), feature = "tun"))]
+        #[cfg(all(
+            any(
+                target_vendor = "apple",
+                windows,
+                all(target_os = "linux", feature = "inbound-http", feature = "sing-mux")
+            ),
+            feature = "tun"
+        ))]
         {
             self.sing_mux_enabled = smux.is_some_and(|options| options.enabled);
         }
@@ -872,7 +887,14 @@ impl VlessOutbound {
             download,
             #[cfg(windows)]
             windows_h2,
-            #[cfg(all(any(target_vendor = "apple", windows), feature = "tun"))]
+            #[cfg(all(
+                any(
+                    target_vendor = "apple",
+                    windows,
+                    all(target_os = "linux", feature = "inbound-http", feature = "sing-mux")
+                ),
+                feature = "tun"
+            ))]
             sing_mux_enabled: false,
             encoding: config.packet_encoding,
             cancellation: CancellationToken::new(),
@@ -1197,8 +1219,9 @@ impl VlessOutbound {
                     .await
                     .map(TransportIo::Stream);
             }
+            let upstream = &leg.upstream;
             #[cfg(all(
-                target_vendor = "apple",
+                any(target_vendor = "apple", target_os = "linux"),
                 feature = "inbound-http",
                 feature = "tun",
                 feature = "sing-mux"
@@ -1207,19 +1230,19 @@ impl VlessOutbound {
                 .h3_udp_capture()
                 .and_then(|capture| capture.bound_smux_peer())
                 .and_then(|expected| {
-                    leg.bind_for_http_reuse(false)
-                        .filter(|(_, route)| route.apple_binding() == expected)
+                    upstream
+                        .bind_for_http_reuse(&leg.server)
+                        .filter(|(_, binding)| *binding == expected)
                 });
             #[cfg(all(
-                target_vendor = "apple",
+                any(target_vendor = "apple", target_os = "linux"),
                 feature = "inbound-http",
                 feature = "tun",
                 feature = "sing-mux"
             ))]
-            let leg = bound.as_ref().map_or(leg, |(bound_leg, _)| bound_leg);
+            let upstream = bound.as_ref().map_or(upstream, |(path, _)| path);
             let (tls, server_name) = leg.security.quic_config_with_context(context).await?;
-            let server = leg.upstream.datagram_server(&leg.server, context).await?;
-            let peer = context.resolve_ip(&server).await?;
+            let peer = upstream.quic_peer(&leg.server, context).await?;
             #[cfg(windows)]
             let winrt_send_batch = leg.server == crate::session::Destination::Ip(peer)
                 && leg
@@ -1248,7 +1271,7 @@ impl VlessOutbound {
             } else {
                 None
             };
-            let transport = leg.upstream.open_datagram(request, context).await?;
+            let transport = upstream.open_datagram(request, context).await?;
             Ok(TransportIo::Quic(Box::new(QuicTransport {
                 transport,
                 peer,
@@ -1269,12 +1292,14 @@ impl VlessOutbound {
                         .is_ok()
                 }),
                 #[cfg(all(
-                    target_vendor = "apple",
+                    any(target_vendor = "apple", target_os = "linux"),
                     feature = "inbound-http",
                     feature = "tun",
                     feature = "sing-mux"
                 ))]
-                bound_smux_peer: bound.map(|(_, route)| route.apple_binding()),
+                bound_smux_peer: bound
+                    .map(|(_, binding)| binding)
+                    .filter(|binding| binding.0 == peer),
             })))
         })
     }
@@ -1535,7 +1560,33 @@ impl VlessOutbound {
             return Ok(None);
         };
         if let Some(previous) = cache.as_ref() {
-            if previous.matches_route(upload, download) {
+            // Selection acquired fresh proofs for both legs under this lock.
+            // Later establishment and stream checks still need a new lookup.
+            #[cfg(feature = "windows-uwp")]
+            let reusable = match (&previous.route, &route) {
+                (
+                    WindowsH2Route::Winrt {
+                        route: cached,
+                        download: cached_download,
+                    },
+                    WindowsH2Route::Winrt {
+                        route: current,
+                        download: current_download,
+                    },
+                ) => {
+                    !previous.scope.is_cancelled()
+                        && cached.same(current)
+                        && match (cached_download, current_download) {
+                            (None, None) => true,
+                            (Some(a), Some(b)) => a.same(b),
+                            _ => false,
+                        }
+                }
+                _ => previous.matches_route(upload, download),
+            };
+            #[cfg(not(feature = "windows-uwp"))]
+            let reusable = previous.matches_route(upload, download);
+            if reusable {
                 return Ok(Some(previous.clone()));
             }
             previous.scope.cancel();
@@ -1678,7 +1729,7 @@ impl OutboundConnector for VlessOutbound {
     }
 
     #[cfg(all(
-        target_vendor = "apple",
+        any(target_vendor = "apple", target_os = "linux"),
         feature = "inbound-http",
         feature = "tun",
         feature = "sing-mux"

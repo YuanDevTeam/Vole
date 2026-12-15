@@ -1,11 +1,7 @@
 //! Pure route/rule plan. No sockets, interfaces or process state are inspected.
 use crate::config::{IpCidr, PortRange, TunConfig, UidRange};
-use std::{
-    io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-};
+use std::io;
 
-pub(super) const MAX_ROUTES: usize = 4096;
 pub(super) const RULE_SPAN: u32 = 8;
 const MAX_RULES: usize = 2 * (2 * 256 + 16);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,36 +51,7 @@ impl Plan {
     pub(super) fn new(config: &TunConfig, ipv6: bool) -> io::Result<Self> {
         let options = &config.network;
         let ipv6 = ipv6 && !options.inet6_address.is_empty();
-        let mut routes = Vec::new();
-        for family in [false, true].into_iter().take(if ipv6 { 2 } else { 1 }) {
-            let mut include: Vec<_> = options
-                .route_address
-                .iter()
-                .filter(|p| p.network.is_ipv6() == family)
-                .copied()
-                .collect();
-            if include.is_empty() {
-                include.push(IpCidr {
-                    network: if family {
-                        Ipv6Addr::UNSPECIFIED.into()
-                    } else {
-                        Ipv4Addr::UNSPECIFIED.into()
-                    },
-                    prefix_len: 0,
-                });
-            }
-            let exclude: Vec<_> = options
-                .route_exclude_address
-                .iter()
-                .filter(|p| p.network.is_ipv6() == family)
-                .copied()
-                .collect();
-            let selected = route_ranges(include, exclude)?;
-            if routes.len() + selected.len() > MAX_ROUTES {
-                return Err(invalid());
-            }
-            routes.extend(selected);
-        }
+        let routes = crate::platform::capture_routes::select(config, ipv6, false)?;
         let excluded = excluded_uids(&options.include_uid, &options.exclude_uid);
         let mut rules = Vec::new();
         let base = options.rule_index;
@@ -185,78 +152,6 @@ fn ingress(name: &str) -> io::Result<Selector> {
     Ok(Selector::Ingress(bytes))
 }
 
-fn key(prefix: IpCidr) -> (bool, u8, u128) {
-    (
-        prefix.network.is_ipv6(),
-        prefix.prefix_len,
-        match prefix.network {
-            IpAddr::V4(ip) => u128::from(u32::from(ip)),
-            IpAddr::V6(ip) => u128::from(ip),
-        },
-    )
-}
-fn canonical(mut prefixes: Vec<IpCidr>) -> Vec<IpCidr> {
-    prefixes.sort_unstable_by_key(|prefix| key(*prefix));
-    let mut output: Vec<IpCidr> = Vec::new();
-    for prefix in prefixes {
-        if !output.iter().any(|old| old.contains(prefix.network)) {
-            output.push(prefix);
-        }
-    }
-    output
-}
-fn split(prefix: IpCidr) -> (IpCidr, IpCidr) {
-    let length = prefix.prefix_len + 1;
-    let second = match prefix.network {
-        IpAddr::V4(ip) => IpAddr::V4(Ipv4Addr::from(u32::from(ip) | (1u32 << (32 - length)))),
-        IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from(u128::from(ip) | (1u128 << (128 - length)))),
-    };
-    (
-        IpCidr {
-            network: prefix.network,
-            prefix_len: length,
-        },
-        IpCidr {
-            network: second,
-            prefix_len: length,
-        },
-    )
-}
-fn route_ranges(include: Vec<IpCidr>, exclude: Vec<IpCidr>) -> io::Result<Vec<IpCidr>> {
-    let mut result = canonical(include);
-    for excluded in canonical(exclude) {
-        let mut next = Vec::new();
-        for mut prefix in result {
-            if excluded.contains(prefix.network) && excluded.prefix_len <= prefix.prefix_len {
-                continue;
-            }
-            if !prefix.contains(excluded.network)
-                || prefix.network.is_ipv6() != excluded.network.is_ipv6()
-            {
-                next.push(prefix);
-                continue;
-            }
-            while prefix.prefix_len < excluded.prefix_len {
-                let (left, right) = split(prefix);
-                let (keep, descend) = if left.contains(excluded.network) {
-                    (right, left)
-                } else {
-                    (left, right)
-                };
-                if next.len() >= MAX_ROUTES {
-                    return Err(invalid());
-                }
-                next.push(keep);
-                prefix = descend;
-            }
-        }
-        if next.len() > MAX_ROUTES {
-            return Err(invalid());
-        }
-        result = next;
-    }
-    Ok(result)
-}
 fn merge(mut ranges: Vec<UidRange>) -> Vec<UidRange> {
     ranges.sort_unstable_by_key(|r| (r.start, r.end));
     let mut output: Vec<UidRange> = Vec::new();
@@ -298,43 +193,6 @@ fn excluded_uids(include: &[UidRange], exclude: &[UidRange]) -> Vec<UidRange> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn cidr(value: &str) -> IpCidr {
-        let (ip, bits) = value.split_once('/').unwrap();
-        IpCidr {
-            network: ip.parse().unwrap(),
-            prefix_len: bits.parse().unwrap(),
-        }
-    }
-    #[test]
-    fn native_tun_plan_cidr_exclusions_override_more_specific_capture_routes() {
-        let output = route_ranges(
-            vec![
-                cidr("10.0.0.0/8"),
-                cidr("10.0.1.0/24"),
-                cidr("2001:db8::/32"),
-            ],
-            vec![cidr("10.0.0.0/16"), cidr("2001:db8:1::/48")],
-        )
-        .unwrap();
-        for (ip, expected) in [
-            ("10.0.1.4", false),
-            ("10.1.1.4", true),
-            ("11.1.1.4", false),
-            ("2001:db8:1::4", false),
-            ("2001:db8:2::4", true),
-        ] {
-            assert_eq!(
-                output.iter().any(|r| r.contains(ip.parse().unwrap())),
-                expected
-            );
-        }
-        assert!(output.len() < 128);
-        assert!(
-            route_ranges(vec![cidr("0.0.0.0/0")], vec![cidr("0.0.0.0/0")])
-                .unwrap()
-                .is_empty()
-        );
-    }
     #[test]
     fn native_tun_plan_uid_port_and_strict_family_match_only_local_apps() {
         let mut config = TunConfig::default();

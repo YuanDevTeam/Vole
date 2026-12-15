@@ -8,7 +8,7 @@
 #
 # 库宿主先通过 Invoke API 调用 initialize({dataDir})，再通过 configYaml 内联
 # 传入配置；CLI 使用 -f 指定文件，-d 指定数据目录，省略时读取数据目录下的 config.yaml。
-# GeoSite/DAT/ASN 由 Vole 管理在 dataDir/geodata 中；国家 MMDB 位于 dataDir 根目录。
+# GeoSite、GeoIP DAT、国家 MMDB 与 ASN 按类型和完整 URL 摘要独立缓存在 dataDir/geodata。
 # CLI 的 -t 只校验，不创建目录或联网。
 # certificate/private-key 可为成对 PEM 或文件路径；相对路径从 dataDir 解析，校验时读取并验证。
 # 所有平台均不设 GeoData 条数上限，不按数量截断，也不设总内存预算；
@@ -55,7 +55,7 @@ disable-keep-alive: false
 # Android 显式接口绑定尚不可用，保留原 protect；非零 mark 仅 Linux 可用。
 # Linux 自建 TUN auto-route 仅捕获未标记流量；物理首跳保留有效的非零公开 mark，
 # 未配置 mark 时注入私有防环值。全局/节点与动态 Provider 使用同一继承与 socket 策略。
-# UWP 仅允许选择 Provider 当前物理适配器，不改变其源地址/接口索引；Wintun 不继承该绑定。
+# UWP 出口受 Provider 批准的物理绑定约束。Wintun 独立选择物理接口。
 interface-name: ""
 routing-mark: 0
 profile:
@@ -67,7 +67,7 @@ profile:
 # URL 缺省 MetaCubeX meta-rules-dat latest DAT / 国家 MMDB / ASN MMDB。
 # URL 以域名为主机、无 fragment，生产构建使用 HTTPS；userinfo 用于 HTTP Basic。
 # HTTP 资源自动流式解压 gzip，状态只保存来源摘要与脱敏 origin。
-# 自动更新默认 false；启动后仍获取缺失的必需资产。周期单位小时，默认 24，0 关闭周期检查。
+# 自动更新默认 false。启动与在线应用后都获取缺失的必需资产。周期单位小时，默认 24，0 关闭周期检查。
 global-ua: "Vole/0.1.0"
 etag-support: true
 geodata-mode: true
@@ -140,11 +140,11 @@ external-controller-cors:
   allow-private-network: true
 secret: "vole-runtime-secret"
 
-# TUN 使用 Mihomo 同名字段；auto-route/auto-detect-interface 仅供 Linux 自建 TUN。
+# Linux 自建 TUN 和 Windows Wintun 分别支持自动捕获和动态选卡。
 # Linux 缺省均为 true，其他平台缺省 false；借用 fd 的网络配置始终由宿主负责。
 # Linux 自建 auto-route 消费 inet6-address、route-address/route-exclude-address、
 # iproute2-table-index/iproute2-rule-index、strict-route、输入接口和 UID/端口排除。
-# 借用 fd、Apple/Android/Windows 仍由宿主应用这些网络设置；改动需要宿主重配/重连。
+# 借用 fd、Apple 和 Android 由宿主管理网络。UWP 的系统路由、DNS 由 Provider 配置。
 # auto-redirect、stack、offload 等字段会忽略。
 # file-descriptor 为正数时优先借用当前进程已有 fd，借用失败时启动返回错误。
 # Linux / macOS 缺省或 0 时由 core 打开本机 TUN；Android / iOS / tvOS 要求宿主提供 fd。
@@ -155,7 +155,7 @@ secret: "vole-runtime-secret"
 # 借用 Linux fd 的真实 MTU 必须匹配；其他宿主也须保持接口 MTU 与配置一致。
 # Windows windows-wintun / windows-uwp feature 互斥；普通 Invoke 按编译后端启动。
 # Wintun 仅加载进程可执行文件同目录的外置 wintun.dll，不下载或随包发布；
-# 接口地址、DNS、路由与物理出口隔离由宿主配置。
+# Wintun 默认由宿主管理网络。启用自动路由时，需要自动选卡或显式全局 interface-name。
 # UWP 上限 1400，须显式配置可支持 MTU，不把默认 9000 静默截断。
 # dns-hijack 缺省 [0.0.0.0:53]；[] 关闭。只在 dns.enable:true 的 TUN TCP/UDP 上生效。
 # 精确 IP:port 匹配指定目标；any/未指定地址匹配任何地址族的 53 端口。
@@ -170,8 +170,8 @@ secret: "vole-runtime-secret"
 tun:
   # icmp-timeout: 10 # 仅 Linux；0 同缺省，其他平台不要填写
   # disable-icmp-forwarding: false # 仅 Linux；true 保留本地合成回应
-  # auto-route: true # Linux：自动路由；DNS 启用且劫持网关时接管 systemd-resolved
-  # auto-detect-interface: true # Linux：出站自动绑定物理接口
+  # auto-route: true # Linux、Wintun 自动路由。UWP 按下方 CIDR 捕获，始终保留 VPN 必需路由和 DNS
+  # auto-detect-interface: true # Linux、Wintun 和 UWP 动态选卡，UWP 默认固定绑定
   # inet6-address: ["fdfe:dcba:9876::1/126"] # 顶层 ipv6 关闭时不添加；[] 关闭 IPv6 捕获
   # route-address: [] # 各地址族省略时捕获其默认网段
   # route-exclude-address: ["192.168.0.0/16", "fc00::/7"]

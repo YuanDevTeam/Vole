@@ -1,4 +1,4 @@
-//! Session-Host discovery for the Provider's immutable physical adapter GUID.
+//! Physical adapter DNS discovery shared by Wintun and the UWP Session Host.
 use super::{DnsNetworkUpdate, MAX_METADATA_BYTES, SystemDnsServer, unavailable};
 use std::{
     io,

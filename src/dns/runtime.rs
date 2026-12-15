@@ -190,6 +190,28 @@ enum DnsEgressKey {
     Route(RouteTargetId),
 }
 
+#[cfg(feature = "tun")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+enum DnsPath {
+    #[default]
+    Stable,
+    Direct(crate::egress::Lease),
+    // A proxy's physical first hop is not the DNS server. Never use the
+    // server's route as an approximation for the path inside a dispatcher.
+    Dispatched(u64),
+}
+
+#[cfg(feature = "tun")]
+impl DnsPath {
+    fn current(&self, revision: Option<u64>) -> bool {
+        match self {
+            Self::Stable => true,
+            Self::Direct(path) => path.is_current(),
+            Self::Dispatched(request) => Some(*request) == revision,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TcpPoolKey {
     upstream: DnsNameserver,
@@ -197,6 +219,8 @@ struct TcpPoolKey {
     egress: DnsEgressKey,
     source_generation: u64,
     source_binding: Option<super::source::DnsBinding>,
+    #[cfg(feature = "tun")]
+    path: DnsPath,
 }
 
 struct TcpConnectionPool {
@@ -334,13 +358,7 @@ impl TcpConnectionPool {
                     return Err(error);
                 }
             };
-            let key = TcpPoolKey {
-                upstream: nameserver.config.clone(),
-                endpoint: nameserver.endpoint(),
-                egress: egress_key,
-                source_generation: nameserver.source_generation,
-                source_binding: nameserver.source_binding.clone(),
-            };
+            let key = nameserver.pool_key(egress_key);
             let index = state
                 .idle
                 .iter()
@@ -486,6 +504,10 @@ impl TcpConnectionPool {
             return;
         };
         lease.busy.take();
+        #[cfg(feature = "tun")]
+        if matches!(&lease.key.path, DnsPath::Direct(path) if !path.is_current()) {
+            return;
+        }
         if self.http2.is_closed() || self.max_idle == 0 || dot_reuse_disabled(&lease.key.upstream) {
             drop(connection);
             return;
@@ -977,6 +999,11 @@ impl fmt::Debug for RuntimeDns {
 }
 
 impl RuntimeDns {
+    async fn read_epoch(&self) -> tokio::sync::RwLockReadGuard<'_, u64> {
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+        self.sources.synchronize().await;
+        self.cache_epoch.read().await
+    }
     /// A TUN reader can skip coalescing during a DNS network update.
     #[cfg(any(target_os = "android", all(unix, test)))]
     #[cfg(feature = "tun")]
@@ -993,6 +1020,10 @@ impl RuntimeDns {
         exclusions: super::source::SourceExclusions,
     ) -> Self {
         self.sources = dialer.dns_sources();
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+        if let Some(changes) = dialer.egress_changes() {
+            self.sources.observe(changes);
+        }
         self.source_dialer = Some(dialer);
         self.source_exclusions = exclusions;
         self.share_cache_epoch(self.sources.epoch());
@@ -1105,6 +1136,36 @@ impl RuntimeDns {
             .and_then(|dns| dns.refresh.get())
             .map(|binding| binding.owner.budget.clone());
         let owner = refresh::Owner::new(budget);
+        // A private node resolves through its dispatcher. Share the change
+        // signal, never the host's DNS metadata or an unprotected dialer.
+        // These leaves have no idle pools, so no separate watcher is needed.
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+        if self.source_dialer.is_none()
+            && let Some(changes) = parent
+                .as_ref()
+                .and_then(|dns| dns.source_dialer.as_ref())
+                .and_then(crate::dialer::Dialer::egress_changes)
+        {
+            self.sources.observe(changes);
+            self.sources.register(self);
+        }
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+        if self.node_bootstrap.is_none()
+            && let Some(mut changes) = self
+                .source_dialer
+                .as_ref()
+                .and_then(crate::dialer::Dialer::egress_changes)
+        {
+            let sources = Arc::downgrade(&self.sources);
+            owner.spawn(async move {
+                while changes.changed().await.is_ok() {
+                    let Some(sources) = sources.upgrade() else {
+                        break;
+                    };
+                    sources.synchronize().await;
+                }
+            });
+        }
         let mut pending = vec![self.clone()];
         let mut seen = HashSet::new();
         while let Some(resolver) = pending.pop() {
@@ -1159,7 +1220,8 @@ impl RuntimeDns {
         let resolver = binding.resolver.clone();
         let query = query.to_vec();
         let classified = classified.clone();
-        binding.owner.spawn(permit, async move {
+        binding.owner.spawn(async move {
+            let _refresh_permit = permit;
             let Some(resolver) = resolver.upgrade() else {
                 return;
             };
@@ -1186,7 +1248,7 @@ impl RuntimeDns {
                     })
                 })
                 .map(Arc::<[u8]>::from);
-            let current = resolver.cache_epoch.read().await;
+            let current = resolver.read_epoch().await;
             if *current == epoch {
                 resolver.cache.lock().await.finish_refresh(
                     &classified,
@@ -1279,6 +1341,56 @@ impl RuntimeDns {
         }
     }
 
+    /// Only a tree of literal DIRECT servers can prove its physical paths
+    /// before a query. Include every fallback, policy and bootstrap endpoint.
+    /// System discovery, proxy routing and hostname resolution always require
+    /// invalidation. The answer family says nothing about the resolver path.
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+    pub(super) fn direct_paths(&self) -> Option<Vec<crate::egress::Lease>> {
+        let dialer = self.source_dialer.as_ref()?;
+        dialer.egress_manager()?;
+        if !matches!(self.egress, DnsEgress::Routed { .. }) || self.ech_system_resolver.is_some() {
+            return None;
+        }
+        let mut servers = HashMap::new();
+        for resolver in [
+            Some(self),
+            self.bootstrap.as_deref(),
+            self.proxy_resolver.as_deref(),
+            self.direct_resolver.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for server in resolver
+                .nameservers
+                .iter()
+                .chain(resolver.fallback.nameservers.iter())
+                .chain(
+                    resolver
+                        .nameserver_policies
+                        .iter()
+                        .flat_map(|p| p.nameservers.iter()),
+                )
+            {
+                let DnsAddress::Ip(ip) = server.address else {
+                    return None;
+                };
+                if server.route != DnsRoute::Direct || server.options.interface.is_some() {
+                    return None;
+                }
+                if let std::collections::hash_map::Entry::Vacant(slot) = servers.entry(ip) {
+                    slot.insert(
+                        dialer
+                            .egress_lease(SocketAddr::new(ip, server.port))
+                            .ok()??,
+                    );
+                }
+            }
+        }
+        (!servers.is_empty()).then(|| servers.into_values().collect())
+    }
+
     pub(super) async fn clear_cache_tree(&self) {
         let mut pending = vec![self];
         let mut seen = HashSet::new();
@@ -1287,6 +1399,8 @@ impl RuntimeDns {
                 continue;
             }
             resolver.cache.lock().await.clear();
+            #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+            resolver.retire_obsolete_paths().await;
             if let Some(hints) = &resolver.hints {
                 hints
                     .lock()
@@ -1304,6 +1418,31 @@ impl RuntimeDns {
                 .flatten(),
             );
         }
+    }
+
+    /// Active streams hold their own references and can drain. Remove the
+    /// pool's references, including initialization gates, for changed paths.
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+    async fn retire_obsolete_paths(&self) {
+        let revision = self.sources.revision();
+        let current = |key: &TcpPoolKey| key.path.current(revision);
+        let pool = &self.tcp_pool;
+        {
+            let mut state = pool.state.lock().await;
+            state.idle.retain(|entry| current(&entry.key));
+            pool.record_idle_locked(&state);
+        }
+        pool.http2.retain(current);
+        #[cfg(feature = "dns-quic")]
+        {
+            pool.quic.retain(current);
+            pool.http_tcp_choices
+                .lock()
+                .unwrap()
+                .retain(|(key, _)| current(key));
+        }
+        #[cfg(target_os = "linux")]
+        self.udp_pool.retire_changed().await;
     }
 
     /// Retires multiplexed transports before outbound shutdown begins.
@@ -1438,7 +1577,7 @@ impl RuntimeDns {
             Arc::new(EmptyGeoMatcher),
             config.cache_max_size,
             0,
-            Arc::new(RwLock::new(0)),
+            Arc::new(super::source::NetworkSources::default()),
             security,
         );
         resolver.node_bootstrap = Some(bootstrap);
@@ -1482,7 +1621,9 @@ impl RuntimeDns {
         }
         let resolver = Arc::new(resolver);
         resolver.enable_refresh(None);
-        resolver.sources.register(&resolver);
+        if resolver.source_dialer.is_some() {
+            resolver.sources.register(&resolver);
+        }
         resolver
     }
 
@@ -1604,7 +1745,6 @@ impl RuntimeDns {
         security: crate::security::SecurityContext,
     ) -> Self {
         let sources = Arc::new(super::source::NetworkSources::default());
-        let cache_epoch = sources.epoch();
         let mut bootstrap_config = config.clone();
         bootstrap_config.enable = true;
         bootstrap_config.fallback = crate::config::DnsFallbackConfig::default();
@@ -1616,7 +1756,7 @@ impl RuntimeDns {
             geo.clone(),
             cache,
             0,
-            cache_epoch.clone(),
+            sources.clone(),
             security.clone(),
         ));
         let mut root = Self::assemble_leaf(
@@ -1625,7 +1765,7 @@ impl RuntimeDns {
             geo.clone(),
             cache,
             hints,
-            cache_epoch.clone(),
+            sources.clone(),
             security.clone(),
         );
         root.bootstrap = Some(bootstrap.clone());
@@ -1646,7 +1786,7 @@ impl RuntimeDns {
                 geo.clone(),
                 cache,
                 0,
-                cache_epoch.clone(),
+                sources.clone(),
                 security.clone(),
             );
             resolver.bootstrap = Some(bootstrap.clone());
@@ -1662,9 +1802,10 @@ impl RuntimeDns {
                 Arc::new(EmptyGeoMatcher),
                 64,
                 0,
-                cache_epoch.clone(),
+                sources.clone(),
                 security.clone(),
             );
+            system.bootstrap = Some(bootstrap.clone());
             let pool = Arc::get_mut(&mut system.tcp_pool).expect("fresh system ECH pool");
             pool.max_idle = 0;
             pool.max_idle_per_key = 0;
@@ -1689,9 +1830,6 @@ impl RuntimeDns {
                 },
             ));
         }
-        drop(bootstrap);
-        root.sources = sources;
-        root.share_cache_epoch(cache_epoch);
         root
     }
 
@@ -1701,7 +1839,7 @@ impl RuntimeDns {
         geo_matcher: Arc<dyn GeoMatcher>,
         address_cache_entries: usize,
         redir_host_entries: usize,
-        cache_epoch: Arc<RwLock<u64>>,
+        sources: Arc<super::source::NetworkSources>,
         security: crate::security::SecurityContext,
     ) -> Self {
         let resource_stats = RuntimeResourceStats::new("runtime_dns");
@@ -1734,8 +1872,8 @@ impl RuntimeDns {
                 address_cache_entries,
                 config.cache_algorithm,
             )),
-            cache_epoch,
-            sources: Arc::new(super::source::NetworkSources::default()),
+            cache_epoch: sources.epoch(),
+            sources,
             source_dialer: None,
             source_exclusions: super::source::SourceExclusions::default(),
             hints: (redir_host_entries != 0).then(|| {
@@ -2101,7 +2239,7 @@ impl RuntimeDns {
                     routing_mark: 0,
                 });
             dialer.validate_egress().map_err(AttemptError::Io)?;
-            Some(Arc::new(crate::outbound::DirectOutbound::new(dialer)) as Arc<dyn Dispatcher>)
+            Some(dialer)
         } else {
             None
         };
@@ -2139,12 +2277,47 @@ impl RuntimeDns {
                 }
             }
         };
-        Ok(ResolvedNameserver {
-            config: nameserver.clone(),
-            endpoint: SocketAddr::new(address, nameserver.port),
+        self.resolved_server(
+            nameserver.clone(),
+            SocketAddr::new(address, nameserver.port),
             physical,
-            source_generation: 0,
-            source_binding: None,
+            0,
+            None,
+        )
+    }
+
+    fn resolved_server(
+        &self,
+        config: DnsNameserver,
+        endpoint: SocketAddr,
+        physical: Option<crate::dialer::Dialer>,
+        source_generation: u64,
+        source_binding: Option<super::source::DnsBinding>,
+    ) -> Result<ResolvedNameserver, AttemptError> {
+        #[cfg(feature = "tun")]
+        let path = if let Some(dialer) = physical.as_ref().or_else(|| {
+            self.source_dialer.as_ref().filter(|_| {
+                config.route == DnsRoute::Direct && matches!(self.egress, DnsEgress::Routed { .. })
+            })
+        }) {
+            dialer
+                .egress_lease(endpoint)?
+                .map_or(DnsPath::Stable, DnsPath::Direct)
+        } else {
+            self.sources
+                .revision()
+                .map_or(DnsPath::Stable, DnsPath::Dispatched)
+        };
+        Ok(ResolvedNameserver {
+            config,
+            endpoint,
+            physical: physical.map(|dialer| {
+                Arc::new(crate::outbound::DirectOutbound::new(dialer)) as Arc<dyn Dispatcher>
+            }),
+            source_generation,
+            source_binding,
+            #[cfg(feature = "tun")]
+            path,
         })
     }
 
@@ -2205,7 +2378,7 @@ impl RuntimeDns {
             Arc::new(EmptyGeoMatcher),
             64,
             0,
-            dialer.dns_sources().epoch(),
+            dialer.dns_sources(),
             security,
         );
         let pool = Arc::get_mut(&mut dns.tcp_pool).expect("fresh measurement ECH pool");
@@ -2235,9 +2408,11 @@ impl RuntimeDns {
             permit.decision.check()?;
             match classified.kind {
                 DnsQueryKind::Address(_) => {
+                    let parsed = parse_query(query).map_err(RuntimeDnsError::InvalidQuery)?;
                     self.exchange_address_upstream(
                         query,
                         &classified,
+                        &parsed,
                         permit.deadline,
                         FailureMode::BoundedError,
                     )
@@ -2306,13 +2481,13 @@ impl RuntimeDns {
     pub(crate) async fn exchange_admitted(
         &self,
         query: &[u8],
+        classified: &ClassifiedDnsQuery,
         permit: &DnsQueryPermit,
     ) -> Result<Vec<u8>, RuntimeDnsError> {
         if !self.enabled {
             return Err(RuntimeDnsError::Disabled);
         }
-        let classified = classify_query(query).map_err(RuntimeDnsError::InvalidQuery)?;
-        self.exchange_classified_admitted(query, &classified, permit, FailureMode::WireServfail)
+        self.exchange_classified_admitted(query, classified, permit, FailureMode::WireServfail)
             .await
     }
 
@@ -2438,7 +2613,7 @@ impl RuntimeDns {
             return self.synthetic_answer(&parsed_query, &parsed_query.question.name);
         }
 
-        self.exchange_address_upstream(query, classified, deadline, failure_mode)
+        self.exchange_address_upstream(query, classified, &parsed_query, deadline, failure_mode)
             .await
     }
 
@@ -2446,14 +2621,13 @@ impl RuntimeDns {
         &self,
         query: &[u8],
         classified: &ClassifiedDnsQuery,
+        parsed_query: &DnsMessage,
         deadline: TokioInstant,
         failure_mode: FailureMode,
     ) -> Result<Vec<u8>, RuntimeDnsError> {
-        let parsed_query = parse_query(query).map_err(RuntimeDnsError::InvalidQuery)?;
-
         loop {
             let (role, epoch) = {
-                let epoch = self.cache_epoch.read().await;
+                let epoch = self.read_epoch().await;
                 // Keep the cache lock through registry selection. A completing
                 // leader populates this cache before removing its registry
                 // entry, so a caller cannot observe a miss and then create a
@@ -2475,7 +2649,7 @@ impl RuntimeDns {
                             Instant::now(),
                             allow_stale,
                         )
-                        .map(|(value, ttl)| synthesize_response(&parsed_query, &value, ttl))
+                        .map(|(value, ttl)| synthesize_response(parsed_query, &value, ttl))
                 };
                 match cached {
                     super::CacheLookup::Fresh(wire) => {
@@ -2599,7 +2773,7 @@ impl RuntimeDns {
     ) -> Result<Vec<u8>, RuntimeDnsError> {
         loop {
             let (role, epoch) = {
-                let epoch = self.cache_epoch.read().await;
+                let epoch = self.read_epoch().await;
                 let mut cache = self.cache.lock().await;
                 let allow_stale = self
                     .refresh
@@ -2667,7 +2841,7 @@ impl RuntimeDns {
             .exchange_opaque_upstreams(nameservers, &upstream_query, &upstream_classified, deadline)
             .await?;
         {
-            let current_epoch = self.cache_epoch.read().await;
+            let current_epoch = self.read_epoch().await;
             if *current_epoch == epoch {
                 self.cache
                     .lock()
@@ -2687,6 +2861,8 @@ impl RuntimeDns {
             return None;
         }
         let hints = self.hints.as_ref()?;
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+        self.sources.synchronize().await;
         hints
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2913,30 +3089,24 @@ impl RuntimeDns {
                         .source_dialer
                         .as_ref()
                         .map(|dialer| {
-                            dialer
-                                .for_dns_source(endpoint.binding.clone(), endpoint.endpoint)
-                                .map(|dialer| {
-                                    Arc::new(crate::outbound::DirectOutbound::new(dialer))
-                                        as Arc<dyn Dispatcher>
-                                })
+                            dialer.for_dns_source(endpoint.binding.clone(), endpoint.endpoint)
                         })
                         .transpose();
-                    let resolved = ResolvedNameserver {
-                        config,
-                        endpoint: endpoint.endpoint,
-                        physical: None,
-                        source_generation: selection.generation,
-                        source_binding: Some(endpoint.binding.clone()),
-                    };
+                    let generation = selection.generation;
                     let matches = &matches;
                     let validate = &validate;
                     async move {
-                        let mut resolved = resolved;
-                        resolved.physical = physical?;
                         let _attempt = permits
                             .acquire()
                             .await
                             .map_err(|_| super::source::unavailable())?;
+                        let resolved = self.resolved_server(
+                            config,
+                            endpoint.endpoint,
+                            physical?,
+                            generation,
+                            Some(endpoint.binding),
+                        )?;
                         self.exchange_resolved_validated(resolved, query, matches, validate)
                             .await
                     }
@@ -2989,6 +3159,10 @@ impl RuntimeDns {
         M: Fn(&[u8]) -> Result<bool, AttemptError>,
         V: Fn(&[u8]) -> Result<R, AttemptError>,
     {
+        #[cfg(feature = "tun")]
+        if !server.path.current(self.sources.revision()) {
+            return Err(super::source::unavailable().into());
+        }
         if server.transport == DnsTransport::Quic {
             #[cfg(feature = "dns-quic")]
             return Box::pin(self.exchange_quic(&server, query, validate, super::quic::Kind::Doq))
@@ -3121,14 +3295,10 @@ impl RuntimeDns {
             .tcp_pool
             .checkout_for(nameserver, |state| {
                 self.egress_for(nameserver, Network::Tcp, |egress| {
-                    !dot_reuse_disabled(&nameserver.config)
-                        && state.idle.iter().any(|idle| {
-                            idle.key.upstream == nameserver.config
-                                && idle.key.endpoint == nameserver.endpoint()
-                                && idle.key.egress == egress
-                                && idle.key.source_generation == nameserver.source_generation
-                                && idle.key.source_binding == nameserver.source_binding
-                        })
+                    !dot_reuse_disabled(&nameserver.config) && {
+                        let key = nameserver.pool_key(egress);
+                        state.idle.iter().any(|idle| idle.key == key)
+                    }
                 })
             })
             .await?;
@@ -3196,13 +3366,7 @@ impl RuntimeDns {
         }
         let resolve = |state: &TcpPoolState| {
             self.egress_for(nameserver, Network::Tcp, |egress| {
-                let key = TcpPoolKey {
-                    upstream: nameserver.config.clone(),
-                    endpoint: nameserver.endpoint(),
-                    egress,
-                    source_generation: nameserver.source_generation,
-                    source_binding: nameserver.source_binding.clone(),
-                };
+                let key = nameserver.pool_key(egress);
                 self.tcp_pool.http2.has(&key) || state.idle.iter().any(|idle| idle.key == key)
             })
         };
@@ -3225,13 +3389,7 @@ impl RuntimeDns {
             let key = {
                 let state = self.tcp_pool.state.lock().await;
                 let (egress, _) = resolve(&state)?;
-                TcpPoolKey {
-                    upstream: nameserver.config.clone(),
-                    endpoint: nameserver.endpoint(),
-                    egress,
-                    source_generation: nameserver.source_generation,
-                    source_binding: nameserver.source_binding.clone(),
-                }
+                nameserver.pool_key(egress)
             };
             if let Some(lease) = self.tcp_pool.http2.get(&key) {
                 self.tcp_pool
@@ -3425,24 +3583,9 @@ impl RuntimeDns {
         nameserver: &ResolvedNameserver,
     ) -> Result<(TcpPoolKey, Arc<dyn Dispatcher>), AttemptError> {
         let (egress, dispatcher) = self.egress_for(nameserver, Network::Udp, |egress| {
-            self.tcp_pool.quic.has(&TcpPoolKey {
-                upstream: nameserver.config.clone(),
-                endpoint: nameserver.endpoint(),
-                egress,
-                source_generation: nameserver.source_generation,
-                source_binding: nameserver.source_binding.clone(),
-            })
+            self.tcp_pool.quic.has(&nameserver.pool_key(egress))
         })?;
-        Ok((
-            TcpPoolKey {
-                upstream: nameserver.config.clone(),
-                endpoint: nameserver.endpoint(),
-                egress,
-                source_generation: nameserver.source_generation,
-                source_binding: nameserver.source_binding.clone(),
-            },
-            dispatcher,
-        ))
+        Ok((nameserver.pool_key(egress), dispatcher))
     }
 
     #[cfg(feature = "dns-quic")]
@@ -3465,13 +3608,7 @@ impl RuntimeDns {
     ) -> Result<super::quic::Pending<TcpPoolKey>, AttemptError> {
         let route = self.quic_route(nameserver);
         let key = route.as_ref().map_or_else(
-            |_| TcpPoolKey {
-                upstream: nameserver.config.clone(),
-                endpoint: nameserver.endpoint(),
-                egress: DnsEgressKey::Single,
-                source_generation: nameserver.source_generation,
-                source_binding: nameserver.source_binding.clone(),
-            },
+            |_| nameserver.pool_key(DnsEgressKey::Single),
             |(key, _)| key.clone(),
         );
         let nameserver = nameserver.clone();
@@ -3558,7 +3695,7 @@ impl RuntimeDns {
         wire: &[u8],
         epoch: u64,
     ) -> Result<(), RuntimeDnsError> {
-        let current_epoch = self.cache_epoch.read().await;
+        let current_epoch = self.read_epoch().await;
         if *current_epoch != epoch {
             return Ok(());
         }
@@ -3764,6 +3901,8 @@ struct ResolvedNameserver {
     physical: Option<Arc<dyn Dispatcher>>,
     source_generation: u64,
     source_binding: Option<super::source::DnsBinding>,
+    #[cfg(feature = "tun")]
+    path: DnsPath,
 }
 impl std::ops::Deref for ResolvedNameserver {
     type Target = DnsNameserver;
@@ -3772,6 +3911,17 @@ impl std::ops::Deref for ResolvedNameserver {
     }
 }
 impl ResolvedNameserver {
+    fn pool_key(&self, egress: DnsEgressKey) -> TcpPoolKey {
+        TcpPoolKey {
+            upstream: self.config.clone(),
+            endpoint: self.endpoint(),
+            egress,
+            source_generation: self.source_generation,
+            source_binding: self.source_binding.clone(),
+            #[cfg(feature = "tun")]
+            path: self.path.clone(),
+        }
+    }
     fn endpoint(&self) -> SocketAddr {
         self.endpoint
     }
@@ -5582,6 +5732,87 @@ dns:
         assert_eq!(snapshot.stale_retries, 1);
         assert_eq!(snapshot.discards, 1);
         assert_eq!(snapshot.current_idle, 1);
+    }
+
+    #[cfg(feature = "tun")]
+    #[tokio::test]
+    async fn dns_egress_change_rechecks_cached_answers_and_retires_old_dispatcher_tcp() {
+        let old: IpAddr = "203.0.113.52".parse().unwrap();
+        let new: IpAddr = "203.0.113.53".parse().unwrap();
+        let dispatcher = Arc::new(ScriptedTcpDispatcher::new(vec![
+            vec![
+                TcpScriptReply::Response(ResponseSpec::answer(old)),
+                TcpScriptReply::Response(ResponseSpec::answer(old)),
+            ],
+            vec![TcpScriptReply::Response(ResponseSpec::answer(new))],
+        ]));
+        let resolver = Arc::new(RuntimeDns::new(
+            &config(false, vec![nameserver(1, DnsTransport::Tcp)]),
+            dispatcher.clone(),
+        ));
+        let (tx, rx) = tokio::sync::watch::channel(0);
+        resolver.sources.observe(rx);
+        resolver.sources.register(&resolver);
+        assert_eq!(resolver.resolve("swap.example").await.unwrap(), [old]);
+        // No watcher task is scheduled. The next query must still see the
+        // change before reading the cache or checking out the old connection.
+        tx.send(1).unwrap();
+        assert_eq!(resolver.resolve("swap.example").await.unwrap(), [new]);
+        assert_eq!(dispatcher.tcp_calls.load(Ordering::Acquire), 2);
+        assert!(resolver.domain_hint(old).await.is_none());
+    }
+
+    #[cfg(all(feature = "tun", target_os = "linux"))]
+    #[tokio::test]
+    async fn dns_egress_change_preserves_hints_only_while_all_resolver_paths_survive() {
+        use crate::{
+            egress::{EgressManager, Route},
+            platform::linux_network::SocketPolicy,
+        };
+        let manager = Arc::new(EgressManager::default());
+        let route = |index, ip: &str, prefix| Route {
+            interface: format!("wan{index}"),
+            index,
+            address: ip.parse().unwrap(),
+            prefix,
+            gateway: None,
+            metric: 0,
+        };
+        let wan = route(1, "192.0.2.2", 0);
+        manager.publish(vec![wan.clone()]);
+        let mut server = nameserver(1, DnsTransport::Tcp);
+        server.route = DnsRoute::Direct;
+        let mut cfg = config(false, vec![server.clone()]);
+        server.address = DnsAddress::Ip("198.51.100.53".parse().unwrap());
+        cfg.nameserver_policies = vec![dns_policy(&["cn"], vec![server])];
+        let ip = "203.0.113.55".parse().unwrap();
+        let dispatcher = Arc::new(ScriptedTcpDispatcher::new(vec![vec![
+            TcpScriptReply::Response(ResponseSpec::answer(ip)),
+        ]]));
+        let dialer = crate::dialer::Dialer::default()
+            .with_linux_policy(Arc::new(SocketPolicy::for_routes(manager.clone())));
+        let resolver = Arc::new(
+            RuntimeDns::new_routed(
+                &cfg,
+                dispatcher.clone(),
+                dispatcher.clone(),
+                RuleSet::compile(vec![rule(RuleKind::Match, RuleAction::Direct)]).unwrap(),
+                Arc::new(EmptyGeoMatcher),
+            )
+            .with_network_sources(dialer, Default::default()),
+        );
+        resolver.sources.register(&resolver);
+        resolver.resolve("origin.example").await.unwrap();
+        manager.publish(vec![wan.clone(), route(2, "fe80::1", 64)]);
+        assert_eq!(
+            resolver.domain_hint(ip).await.as_deref(),
+            Some("origin.example")
+        );
+        assert_eq!(resolver.resolve("origin.example").await.unwrap(), [ip]);
+        assert_eq!(dispatcher.tcp_calls.load(Ordering::Acquire), 1);
+        // Only the policy server moved. It can supply answers to this tree.
+        manager.publish(vec![wan, route(3, "198.51.100.1", 24)]);
+        assert!(resolver.domain_hint(ip).await.is_none());
     }
 
     #[tokio::test]
@@ -8746,7 +8977,11 @@ dns:
         assert_eq!(active.dns_peak, 1);
 
         let query = build_query(91, "admitted.example", QueryType::A).unwrap();
-        let response = resolver.exchange_admitted(&query, &permit).await.unwrap();
+        let classified = classify_query(&query).unwrap();
+        let response = resolver
+            .exchange_admitted(&query, &classified, &permit)
+            .await
+            .unwrap();
         assert_eq!(parse_response(&response).unwrap().id, 91);
         drop(permit);
         assert_eq!(resolver.resource_stats.snapshot().dns_current, 0);

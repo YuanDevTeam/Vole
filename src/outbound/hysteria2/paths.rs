@@ -67,7 +67,11 @@ impl Paths {
             SocketAddr::from(([0, 0, 0, 0], config.port))
         } else {
             let destination = upstream.datagram_server(server, &context).await?;
-            context.resolve_ip(&destination).await?
+            let peer = context.resolve_ip(&destination).await?;
+            if matches!(destination, Destination::Domain { .. }) {
+                upstream.capture_datagram_peer(peer, &context)?;
+            }
+            peer
         };
         let mut paths = Self {
             config,
@@ -88,17 +92,15 @@ impl Paths {
         };
         let (socket, driver) = if let Some(options) = &paths.config.realm {
             let wire_mtu = paths.wire_mtu();
-            let (raw, peer) = realm
-                .pending
-                .open(
-                    options,
-                    realm.tls,
-                    &paths.upstream,
-                    &paths.datagram,
-                    &paths.context,
-                    DatagramBudget::new(wire_mtu, wire_mtu),
-                )
-                .await?;
+            let (raw, peer) = Box::pin(realm.pending.open(
+                options,
+                realm.tls,
+                &paths.upstream,
+                &paths.datagram,
+                &paths.context,
+                DatagramBudget::new(wire_mtu, wire_mtu),
+            ))
+            .await?;
             paths.peer = peer;
             paths.attach_transport(raw, peer)?
         } else {

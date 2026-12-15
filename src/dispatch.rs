@@ -74,12 +74,12 @@ impl HttpTcpReuseKey {
         self
     }
 
-    #[cfg(all(
-        windows,
-        feature = "windows-uwp",
-        feature = "inbound-http",
-        feature = "tun"
-    ))]
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    pub(crate) fn with_path(self, path: &crate::egress::Lease) -> Self {
+        self.chain(path.clone(), crate::egress::Lease::same)
+    }
+
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
     fn chain<T: Send + Sync + 'static>(self, extra: T, equal_extra: fn(&T, &T) -> bool) -> Self {
         type Pair<T> = (HttpTcpReuseKey, T, fn(&T, &T) -> bool);
         Self {
@@ -90,6 +90,7 @@ impl HttpTcpReuseKey {
                     .is_some_and(|((a, old, eq), (b, new, _))| a.same(b) && eq(old, new))
             },
             generation: None,
+            #[cfg(all(windows, feature = "windows-uwp"))]
             revocation: None,
         }
     }

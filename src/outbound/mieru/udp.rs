@@ -845,11 +845,14 @@ pub(super) async fn drive(
             PacketDecoder::new(&key, false)?,
         ))
     };
+    // A DIRECT UDP socket may not open until the first send. Capture the
+    // resolved server path as well as any carrier admitted by a proxy chain.
+    let setup = crate::resources::CarrierPaths::capture(setup);
     let result = tokio::select! {biased;()=shared.cancel.cancelled()=>Err(closed()),result=timeout_at(context.deadline(),setup)=>result.map_err(|_|io::Error::from(io::ErrorKind::TimedOut)).and_then(|result|result)};
     match result {
-        Ok((mut transport, peer, budget, mut encoder, mut decoder)) => {
-            if ready.send(Ok(())).is_ok() {
-                let _ = run(
+        Ok(((mut transport, peer, budget, mut encoder, mut decoder), paths)) => {
+            if shared.ready(&paths, ready) {
+                let driver = run(
                     &mut *transport,
                     &peer,
                     budget,
@@ -859,8 +862,12 @@ pub(super) async fn drive(
                     pattern,
                     shared,
                     commands,
-                )
-                .await;
+                );
+                tokio::select! {
+                    biased;
+                    () = paths.revoked() => {}
+                    _ = driver => {}
+                }
             }
             shared.fail();
             let _ = tokio::time::timeout(Duration::from_secs(1), transport.close()).await;

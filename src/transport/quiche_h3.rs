@@ -30,6 +30,7 @@ const DATAGRAM_QUEUE: usize = 64;
 const WORK: usize = 32;
 const RECEIVE_BATCH: usize = if cfg!(windows) { 64 } else { 16 };
 const DATAGRAM_WORK: usize = if cfg!(windows) { 64 } else { WORK };
+const LINUX_DATAGRAM_BATCH: usize = 64;
 
 #[derive(Clone, Debug, Default)]
 struct OwnedBuffers;
@@ -244,16 +245,17 @@ impl Driver {
             config.set_max_connection_window(max_connection_window);
             config.set_max_stream_window(max_stream_window);
             config.set_cc_algorithm(options.congestion);
-            if cfg!(windows) && options.datagrams {
+            if cfg!(any(windows, target_os = "linux")) && options.datagrams {
                 config.set_initial_congestion_window_packets(64);
                 config.set_max_ack_delay(5);
             }
             config.set_send_capacity_factor(options.send_capacity_factor);
-            let (dgram_recv_queue, dgram_send_queue) = if cfg!(windows) && options.datagrams {
-                (256, 32)
-            } else {
-                (DATAGRAM_QUEUE, DATAGRAM_QUEUE)
-            };
+            let (dgram_recv_queue, dgram_send_queue) =
+                if cfg!(any(windows, target_os = "linux")) && options.datagrams {
+                    (256, 32)
+                } else {
+                    (DATAGRAM_QUEUE, DATAGRAM_QUEUE)
+                };
             config.enable_dgram(options.datagrams, dgram_recv_queue, dgram_send_queue);
             let mut cid = [0_u8; 20];
             boring::rand::rand_bytes(&mut cid).map_err(failure)?;
@@ -281,7 +283,13 @@ impl Driver {
         } else {
             quic::attach_windows_udp_batch(raw.transport, raw.peer, budget)?
         };
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        let (socket, datagram) = if options.datagrams {
+            quic::attach_linux_h3_datagrams(raw.transport, raw.peer, budget)?
+        } else {
+            quic::attach(raw.transport, raw.peer, budget)?
+        };
+        #[cfg(not(any(windows, target_os = "linux")))]
         let (socket, datagram) = quic::attach(raw.transport, raw.peer, budget)?;
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -349,7 +357,11 @@ impl Driver {
         loop {
             // One native-pop allowance for the complete owner turn, including
             // the outer H3 pass, inline RX and the publication pass below.
-            let mut datagram_work = DATAGRAM_WORK;
+            let mut datagram_work = if cfg!(target_os = "linux") && self.options.datagrams {
+                LINUX_DATAGRAM_BATCH
+            } else {
+                DATAGRAM_WORK
+            };
             let mut retirement_work = WORK;
             if cancel.is_cancelled() && closing.is_none() {
                 closing = Some(tokio::time::Instant::now() + quic::CLOSE_TIMEOUT);
@@ -423,11 +435,12 @@ impl Driver {
                 if ready_send.is_empty() {
                     send_batch.clear();
                     send_lens.clear();
-                    let send_work = if cfg!(windows) && self.options.datagrams {
-                        8
-                    } else {
-                        WORK
-                    };
+                    let send_work =
+                        if cfg!(any(windows, target_os = "linux")) && self.options.datagrams {
+                            8
+                        } else {
+                            WORK
+                        };
                     for _ in 0..send_work {
                         if pending.is_none() {
                             let sent = sending.connection.as_mut().unwrap().send(&mut output);
@@ -555,7 +568,12 @@ impl Driver {
                 // Decode one ready burst before delivering H3 bodies and
                 // waking writers. Never wait for a batch to fill or retain
                 // additional packet buffers, and bound owner work per poll.
-                for _ in 0..RECEIVE_BATCH {
+                let receive_batch = if cfg!(target_os = "linux") && self.options.datagrams {
+                    LINUX_DATAGRAM_BATCH
+                } else {
+                    RECEIVE_BATCH
+                };
+                for _ in 0..receive_batch {
                     match self.socket.poll_recv_owned(cx) {
                         Poll::Ready(Ok(payload)) => {
                             let info = quiche::RecvInfo {

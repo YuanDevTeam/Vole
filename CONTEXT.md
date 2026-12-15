@@ -13,7 +13,7 @@ The packaged AppContainer participant that owns one active Windows tunnel sessio
 _Avoid_: Plugin, background task when referring to the whole participant, proxy core
 
 **Windows Wintun adapter**:
-The desktop raw-IP platform adapter backed by a host-provided Wintun DLL. It connects to the shared Vole TUN runtime without a Windows VPN Provider, package identity or packet channel; the first release leaves system network configuration to the host.
+The desktop raw-IP platform adapter backed by a host-provided Wintun DLL. It connects to the shared Vole TUN runtime without a Windows VPN Provider, package identity or packet channel. The host manages system networking unless automatic configuration is enabled.
 _Avoid_: Windows VPN provider, second proxy core, Unix fd emulation
 
 **Windows VPN profile**:
@@ -57,7 +57,7 @@ The small package-local record that lets one Windows session host locate the act
 _Avoid_: Session record, tunnel snapshot, configuration file
 
 **Physical network binding**:
-The immutable adapter identity and source-IP/interface-index pairs selected by the WinRT Provider for one Windows VPN session and passed to its Session Host. Desktop Wintun leaves physical egress and routing isolation to the host; its default Dialer does not acquire this Provider-owned binding.
+The adapter identity and source address with interface index used on a physical first hop. The UWP Session Host requires Provider approval. Wintun and Linux can select the physical interface independently of the capture route. A superseded path cannot admit new streams even if the same address later returns.
 _Avoid_: Default interface, automatic fallback, interface-only binding
 
 **TUN traffic snapshot**:

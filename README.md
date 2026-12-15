@@ -80,7 +80,7 @@ rules:
   - MATCH,Proxy
 ```
 
-Replace the example endpoint and credentials. GeoSite/DAT/ASN assets use `<dataDir>/geodata`; the default GeoIP mode uses a country MMDB in `<dataDir>` (`geodata-mode: true` selects DAT); missing required assets are downloaded through the configured route, and affected rules remain unavailable until loading succeeds. See the [complete configuration reference](docs/config.yaml) and [GeoData behavior](docs/geodata.md).
+Replace the example endpoint and credentials. Vole caches GeoSite, GeoIP and ASN downloads by type and source under `<dataDir>/geodata`. GeoIP defaults to country MMDB (`geodata-mode: true` selects DAT). Missing required assets are downloaded through the configured route, and affected rules remain unavailable until loading succeeds. See the [complete configuration reference](docs/config.yaml) and [GeoData behavior](docs/geodata.md).
 
 `mixed-port` shares one TCP port between HTTP and SOCKS5 and enables SOCKS5 UDP on the same port. `allow-lan` controls binding independently of `authentication`: omitting `authentication` or using `[]` allows unauthenticated access on either loopback or wildcard addresses; configured credentials are checked by both HTTP and SOCKS5. Top-level `port`, `socks-port`, `udp` and `listeners` are rejected; proxy-node `port` and `udp` keep their outbound meanings.
 
@@ -112,7 +112,7 @@ vole -t -f ./config.yaml
 
 Vole provides native libraries and a foreground CLI. Apple, Android and Windows hosts own system network configuration and application lifecycle; Linux core-owned TUN additionally supports automatic routes and system DNS. Unix hosts own the original TUN descriptor; Vole uses and closes its own duplicate. Apple's public packetFlow API does not guarantee raw-fd access, so actual Network Extension integration and device validation remain host responsibilities. See [TUN integration](docs/tun-platform.md) and [platform acceptance boundaries](docs/acceptance.md).
 
-Desktop Wintun loads a host-provided `wintun.dll` from the process executable's directory. The host configures interface addresses, DNS, routes and physical egress; Windows Wintun and packaged UWP require separate device validation. See [CLI usage and tag releases](docs/cli.md) for command-line delivery.
+Desktop Wintun loads a host-provided `wintun.dll` from the process executable's directory. The host manages networking by default. Wintun supports opt-in route management and automatic egress selection. Windows Wintun and packaged UWP require separate device validation. See [CLI usage and tag releases](docs/cli.md) for command-line delivery.
 
 The cross-platform C ABI accepts JSON requests through Invoke API:
 

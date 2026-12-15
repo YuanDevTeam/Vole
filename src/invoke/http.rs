@@ -14,15 +14,11 @@ use tokio_util::sync::CancellationToken;
 mod evaluation;
 pub(super) use evaluation::{TestPayload, TestResources, evaluate};
 
-pub(super) fn check_envelope(input: &str) -> Result<Option<TestResources>, InvokeFailure> {
+pub(super) fn check_envelope(
+    envelope: &super::RawRequestEnvelope<'_>,
+    len: usize,
+) -> Result<Option<TestResources>, InvokeFailure> {
     use serde_json::value::RawValue;
-    #[derive(Deserialize)]
-    struct Envelope<'a> {
-        #[serde(borrow)]
-        method: &'a RawValue,
-        #[serde(borrow)]
-        payload: &'a RawValue,
-    }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Input<'a> {
@@ -43,6 +39,8 @@ pub(super) fn check_envelope(input: &str) -> Result<Option<TestResources>, Invok
         #[serde(borrow)]
         url: Option<&'a RawValue>,
         execute_scripts: Option<bool>,
+        #[serde(borrow)]
+        runtime_overrides: Option<&'a RawValue>,
     }
     #[derive(Deserialize)]
     struct Context<'a> {
@@ -70,18 +68,14 @@ pub(super) fn check_envelope(input: &str) -> Result<Option<TestResources>, Invok
         status: Option<&'a RawValue>,
     }
     let invalid = |_| InvokeFailure::invalid_request("invalid HTTP input envelope");
-    let envelope: Envelope<'_> = serde_json::from_str(input).map_err(invalid)?;
-    if envelope.method.get().len() > 256 {
-        return Err(InvokeFailure::invalid_request("invalid method"));
-    }
-    let method: String = serde_json::from_str(envelope.method.get()).map_err(invalid)?;
+    let method = &envelope.method;
     if !matches!(
         method.as_str(),
         "start" | "reconnect" | "validateConfig" | "testHttp"
     ) {
         return Ok(None);
     }
-    if input.len().saturating_sub(envelope.payload.get().len()) > 64 * 1024 {
+    if len.saturating_sub(envelope.payload.get().len()) > 64 * 1024 {
         return Err(InvokeFailure::invalid_request(
             "HTTP envelope overhead exceeds limit",
         ));
@@ -90,6 +84,18 @@ pub(super) fn check_envelope(input: &str) -> Result<Option<TestResources>, Invok
     if input.execute_scripts.is_some() && method != "testHttp" {
         return Err(InvokeFailure::invalid_request(
             "executeScripts requires testHttp",
+        ));
+    }
+    if input.runtime_overrides.is_some() && !matches!(method.as_str(), "start" | "reconnect") {
+        return Err(InvokeFailure::invalid_request(
+            "runtimeOverrides requires start or reconnect",
+        ));
+    }
+    if let Some(raw) = input.runtime_overrides
+        && raw.get().len() > 16 * 1024
+    {
+        return Err(InvokeFailure::invalid_request(
+            "runtimeOverrides exceeds size limit",
         ));
     }
     let known: usize = [
@@ -101,6 +107,7 @@ pub(super) fn check_envelope(input: &str) -> Result<Option<TestResources>, Invok
         input.request,
         input.response,
         input.url,
+        input.runtime_overrides,
     ]
     .into_iter()
     .flatten()
@@ -378,6 +385,8 @@ pub(super) struct StartPayload {
     #[serde(default, deserialize_with = "present")]
     pub(super) http_plugins: Option<Vec<PluginInput>>,
     pub(super) http_context: Option<HttpContextInput>,
+    #[serde(default)]
+    pub(super) runtime_overrides: Option<crate::config::live_update::RuntimeOverrides>,
     #[serde(skip)]
     pub(super) cancellation: Option<CancellationToken>,
     #[serde(skip)]
@@ -492,17 +501,22 @@ pub(crate) fn bind(
         .map_err(|_| InvokeFailure::new("invalid HTTP settings or private CA"))
 }
 
+pub(super) fn parse_inputs(
+    inputs: Option<HttpInputs>,
+) -> Result<Option<Arc<PolicyCandidate>>, InvokeFailure> {
+    inputs
+        .as_ref()
+        .map(HttpInputs::candidate)
+        .transpose()
+        .map(Option::flatten)
+}
+
 pub(super) fn attach(
     config: &mut Config,
-    inputs: Option<HttpInputs>,
+    candidate: Option<Arc<PolicyCandidate>>,
     context: Option<HttpContextInput>,
     cancellation: Option<&CancellationToken>,
 ) -> Result<(), InvokeFailure> {
-    let candidate = inputs
-        .as_ref()
-        .map(HttpInputs::candidate)
-        .transpose()?
-        .flatten();
     let policy = bind(
         candidate.as_ref(),
         context,
@@ -515,12 +529,7 @@ pub(super) fn static_policy(
     inputs: Option<HttpInputs>,
     context: Option<HttpContextInput>,
 ) -> Result<Option<Arc<Policy>>, InvokeFailure> {
-    let Some(candidate) = inputs
-        .as_ref()
-        .map(HttpInputs::candidate)
-        .transpose()?
-        .flatten()
-    else {
+    let Some(candidate) = parse_inputs(inputs)? else {
         return if context.is_some() {
             Err(InvokeFailure::invalid_request(
                 "httpContext requires at least one HTTP plugin",
@@ -553,8 +562,12 @@ mod tests {
                 }}
             }
         }).to_string();
-        assert!(check_envelope(&oversized).is_err());
+        assert!(
+            check_envelope(&serde_json::from_str(&oversized).unwrap(), oversized.len()).is_err()
+        );
         let validation = r#"{"method":"validateConfig","payload":{"configYaml":"","httpContext":{"ca":{"certificate":"public","privateKey":"secret"}}}}"#;
-        assert!(check_envelope(validation).is_err());
+        assert!(
+            check_envelope(&serde_json::from_str(validation).unwrap(), validation.len()).is_err()
+        );
     }
 }

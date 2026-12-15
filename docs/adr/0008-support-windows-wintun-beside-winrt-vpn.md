@@ -18,9 +18,15 @@ WinRT VPN 功能或包宿主，UWP 选择也不引入 tun-rs 的 Windows Wintun 
 Wintun 依赖的 Win32 bindings 可以间接存在于图中；按实际 Windows features
 区分它们与 `Networking_Vpn` / `ApplicationModel` 等 WinRT 包功能。
 
-Wintun 的动态库由宿主提供，Windows CLI 归档不携带 `wintun.dll`。首版地址、DNS、
-路由和防递归物理出口配置由宿主负责，Vole 不自动配置系统网络。
-平台启动失败和资源取消都受同步停止屏障约束，不能回退到未经保护的普通 socket。
+Wintun 的动态库由宿主提供，Windows CLI 归档不携带 `wintun.dll`。
+省略 `auto-route` 和 `auto-detect-interface` 时保留宿主配置网络的约定。
+显式开启自动路由时，Core 仅在本次创建并校验 GUID 的适配器上设置地址、捕获路由和
+按需启用的 DNS。捕获前须有自动选卡或显式全局接口，并确认存在可绑定的物理出口。
+启动失败和停止都按逆序释放本次添加的网络设置，等待监听和设备线程退出。
+
+两个 Windows 后端共用 IP Helper 双栈快照、变化通知和按目标复核的物理绑定。
+Wintun 排除自身接口，WinRT 的业务出口还须满足 Provider 的系统通道约束。
+物理路径失效时，受影响的新拨号返回网络错误，不能回退到未经保护的普通 socket。
 
 ADR 0001、0002、0004 与 0007 的安装包参与者和所有权约束继续适用于 WinRT VPN；
 它们不定义桌面 Wintun 的进程边界。ADR 0003 中不引入 Wintun 的拆分理由也仅适用于

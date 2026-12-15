@@ -14,7 +14,7 @@ use windows::{
     core::{GUID, PCWSTR},
 };
 
-fn interface_index(name: &str) -> io::Result<NonZeroU32> {
+pub(crate) fn interface_index(name: &str) -> io::Result<NonZeroU32> {
     let mut luid = NET_LUID_LH::default();
     let status = if let Ok(guid) = GUID::try_from(name.trim_matches(['{', '}'])) {
         // SAFETY: both SDK values remain live for the synchronous conversion.
@@ -55,6 +55,10 @@ impl Dialer {
     ) -> io::Result<()> {
         if destination.ip().is_loopback() {
             return Ok(());
+        }
+        if let Some(path) = &self.bound_path {
+            path.check()?;
+            crate::windows_network::check_route(path.route(), destination.ip())?;
         }
         let Some(name) = &self.egress.interface else {
             return Ok(());

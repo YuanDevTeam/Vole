@@ -4,139 +4,19 @@ use crate::{
     dispatch::{DatagramBudget, DatagramTransport, DispatchError},
     dns::resolution::ResolutionContext,
     outbound::DEFAULT_ESTABLISH_TIMEOUT,
-    resources::observation::{self, ResourceKind},
     session::{Datagram, Destination},
 };
 use async_trait::async_trait;
 use bytes::Bytes;
-use std::{
-    collections::HashMap,
-    net::SocketAddr,
-    sync::{Arc, Mutex, Weak},
-};
+use std::{net::SocketAddr, sync::Arc};
 use tokio::{sync::mpsc, time::Instant};
 use vole_netstack::{Packet, UdpDatagram, encode_udp_packet_into};
 
-const FIRST_PORT: u16 = 1024;
-const RESPONSE_QUEUE: usize = if cfg!(windows) { 256 } else { 64 };
-
-struct Entry {
-    id: u64,
-    slot: Weak<Slot>,
-}
-struct State {
-    next_port: u16,
-    next_id: u64,
-    entries: HashMap<u16, Entry>,
-}
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            next_port: 49152,
-            next_id: 0,
-            entries: HashMap::new(),
-        }
-    }
-}
-
-#[derive(Default)]
-pub(super) struct Registry(Mutex<State>);
-
-struct Slot {
-    port: u16,
-    id: u64,
-    registry: Arc<Registry>,
-    sender: mpsc::Sender<Datagram>,
-    maximum: u16,
-    _observation: observation::Guard,
-}
-impl Registry {
-    fn open(
-        self: &Arc<Self>,
-        maximum: u16,
-    ) -> Result<(Arc<Slot>, mpsc::Receiver<Datagram>), DispatchError> {
-        let mut state = self.0.lock().unwrap();
-        for _ in FIRST_PORT..=u16::MAX {
-            let port = state.next_port;
-            state.next_port = if port == u16::MAX {
-                FIRST_PORT
-            } else {
-                port + 1
-            };
-            if state
-                .entries
-                .get(&port)
-                .is_some_and(|entry| entry.slot.strong_count() > 0)
-            {
-                continue;
-            }
-            state.next_id = state.next_id.checked_add(1).ok_or_else(|| {
-                DispatchError::Other("MASQUE UDP lease identifiers exhausted".into())
-            })?;
-            let id = state.next_id;
-            let (sender, receiver) = mpsc::channel(RESPONSE_QUEUE);
-            let slot = Arc::new(Slot {
-                port,
-                id,
-                registry: self.clone(),
-                sender,
-                maximum,
-                _observation: observation::track(ResourceKind::Association),
-            });
-            state.entries.insert(
-                port,
-                Entry {
-                    id,
-                    slot: Arc::downgrade(&slot),
-                },
-            );
-            return Ok((slot, receiver));
-        }
-        Err(DispatchError::Other(
-            "MASQUE UDP source ports exhausted".into(),
-        ))
-    }
-
-    pub fn deliver(&self, source: SocketAddr, destination: SocketAddr, payload: &[u8]) {
-        let slot = self
-            .0
-            .lock()
-            .unwrap()
-            .entries
-            .get(&destination.port())
-            .and_then(|entry| entry.slot.upgrade());
-        let Some(slot) = slot.filter(|slot| payload.len() <= usize::from(slot.maximum)) else {
-            return;
-        };
-        // Reserve before copying: a slow consumer drops this UDP reply without
-        // allocating another packet or blocking TCP/control ingress.
-        if let Ok(permit) = slot.sender.try_reserve() {
-            permit.send(Datagram {
-                remote: Destination::Ip(source),
-                payload: Bytes::copy_from_slice(payload),
-                sniffed_domain: None,
-            });
-        }
-    }
-}
-impl Drop for Slot {
-    fn drop(&mut self) {
-        let mut state = self.registry.0.lock().unwrap();
-        if state
-            .entries
-            .get(&self.port)
-            .is_some_and(|entry| entry.id == self.id)
-        {
-            state.entries.remove(&self.port);
-        }
-        if state.entries.capacity() > state.entries.len().saturating_mul(4).max(64) {
-            state.entries.shrink_to_fit();
-        }
-    }
-}
+pub(super) use crate::outbound::udp_lease::{Registry, Slot};
 
 pub(super) struct Datagrams {
     engine: Arc<Engine>,
+    lease: Option<tokio_util::task::task_tracker::TaskTrackerToken>,
     slot: Option<Arc<Slot>>,
     receiver: mpsc::Receiver<Datagram>,
     resolution: ResolutionContext,
@@ -149,9 +29,7 @@ impl Datagrams {
         budget: DatagramBudget,
         resolution: ResolutionContext,
     ) -> Result<Self, DispatchError> {
-        if engine.cancel.is_cancelled() {
-            return Err(DispatchError::ConnectionRefused);
-        }
+        let lease = engine.lease()?;
         let maximum = engine
             .client
             .prefixes()
@@ -170,14 +48,16 @@ impl Datagrams {
             .max()
             .unwrap_or(0)
             .min(usize::from(budget.receive()));
-        let (slot, receiver) = engine
-            .registry
-            .open(u16::try_from(maximum).expect("UDP wire limit fits u16"))?;
+        let (slot, receiver) = engine.registry.open(
+            "MASQUE",
+            u16::try_from(maximum).expect("UDP wire limit fits u16"),
+        )?;
         if engine.cancel.is_cancelled() {
             return Err(DispatchError::ConnectionRefused);
         }
         Ok(Self {
             engine,
+            lease: Some(lease),
             slot: Some(slot),
             receiver,
             resolution,
@@ -272,6 +152,7 @@ impl DatagramTransport for Datagrams {
 
     async fn close(&mut self) -> Result<(), DispatchError> {
         self.slot.take();
+        self.lease.take();
         self.receiver.close();
         while self.receiver.try_recv().is_ok() {}
         self.frame = Vec::new();
@@ -282,12 +163,13 @@ impl DatagramTransport for Datagrams {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::outbound::udp_lease::RESPONSE_QUEUE;
 
     #[test]
     fn masque_udp_leases_bound_replies_without_retaining_closed_ports() {
         let registry = Arc::new(Registry::default());
-        let (first, mut receiver) = registry.open(4).unwrap();
-        let (second, mut other) = registry.open(4).unwrap();
+        let (first, mut receiver) = registry.open("MASQUE", 4).unwrap();
+        let (second, mut other) = registry.open("MASQUE", 4).unwrap();
         assert_ne!(first.port, second.port);
         let remote = "192.0.2.1:53".parse().unwrap();
         let destination = SocketAddr::new("10.0.0.2".parse().unwrap(), first.port);
@@ -307,12 +189,11 @@ mod tests {
         assert!(other.try_recv().is_err());
         registry.deliver(remote, destination, b"back");
         assert_eq!(&receiver.try_recv().unwrap().payload[..], b"back");
-        let port = first.port;
         drop(first);
-        assert!(!registry.0.lock().unwrap().entries.contains_key(&port));
+        assert!(receiver.is_closed());
         registry.deliver(remote, destination, b"late");
         assert!(receiver.try_recv().is_err());
         drop(second);
-        assert!(registry.0.lock().unwrap().entries.is_empty());
+        assert!(other.is_closed());
     }
 }

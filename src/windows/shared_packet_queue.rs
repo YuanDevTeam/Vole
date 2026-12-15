@@ -94,12 +94,20 @@ impl Ring {
     }
 }
 
+// Keep the existing cursor offset and use a previously reserved word in
+// the same cache line. Each authenticated session has a fresh mapping.
+#[repr(C, align(64))]
+struct ProviderStatus {
+    // The Provider queue serializes updates: odd is armed, even is drained.
+    egress: AtomicU32,
+    disconnected: AtomicU32,
+}
+
 #[repr(C)]
 struct Layout {
     to_host: Ring,
     to_provider: Ring,
-    // The Provider queue serializes updates: odd is armed, even is drained.
-    provider_egress: Cursor,
+    provider: ProviderStatus,
 }
 
 pub(super) struct Mapping(NonNull<Layout>);
@@ -197,9 +205,9 @@ impl Mapping {
         }
     }
 
-    fn provider_egress(&self) -> &AtomicU32 {
+    fn provider(&self) -> &ProviderStatus {
         // SAFETY: The mapped Layout remains alive and the field is atomic.
-        unsafe { &self.0.as_ref().provider_egress.0 }
+        unsafe { &self.0.as_ref().provider }
     }
 }
 
@@ -341,13 +349,28 @@ pub(super) struct ProviderWake {
 }
 
 impl ProviderWake {
+    pub(super) fn confirm_disconnect(&self) {
+        if let Some(mapping) = self.mapping.get() {
+            mapping.provider().disconnected.store(1, Ordering::Release);
+        }
+    }
+
     /// Call under the Provider egress queue lock on each armed/drained transition.
     pub(super) fn transition(&self) {
         self.mapping
             .get()
             .expect("Provider wake mapping must be attached before packet I/O")
-            .provider_egress()
+            .provider()
+            .egress
             .fetch_add(1, Ordering::Release);
+    }
+}
+
+pub(super) struct DisconnectReceipt(Arc<Mapping>);
+
+impl DisconnectReceipt {
+    pub(super) fn confirmed(&self) -> bool {
+        self.0.provider().disconnected.load(Ordering::Acquire) == 1
     }
 }
 
@@ -357,6 +380,10 @@ pub(super) struct WakeProgress {
 }
 
 impl WakeProgress {
+    pub(super) fn disconnect_receipt(&self) -> DisconnectReceipt {
+        DisconnectReceipt(Arc::clone(&self.mapping))
+    }
+
     pub(super) fn state(&self) -> (u32, bool, u32) {
         let ring = self.mapping.ring(&Side::Host, true);
         let written = ring.written.0.load(Ordering::Acquire);
@@ -366,7 +393,7 @@ impl WakeProgress {
         let unread = (1..=CAPACITY).contains(&written.wrapping_sub(consumed));
         // Read readiness after consumed. The Provider publishes the local
         // queue edge before releasing the shared slots.
-        let ready = self.mapping.provider_egress().load(Ordering::Acquire);
+        let ready = self.mapping.provider().egress.load(Ordering::Acquire);
         (consumed, unread, ready)
     }
 
@@ -469,6 +496,36 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn disconnect_receipt_survives_queue_teardown_and_is_session_local() {
+        assert_eq!(size_of::<ProviderStatus>(), size_of::<Cursor>());
+        let (provider, handle) = Mapping::create().unwrap();
+        let host = Mapping::duplicate(unsafe { GetCurrentProcess() }, (*handle).0 as usize as u64)
+            .unwrap();
+        let wake = ProviderWake::default();
+        provider.split(Side::Provider).0.attach_provider_wake(&wake);
+        let receipt = host
+            .split(Side::Host)
+            .1
+            .wake_progress()
+            .disconnect_receipt();
+        wake.transition();
+        assert!(!receipt.confirmed());
+        wake.confirm_disconnect();
+        drop(wake);
+        drop(handle);
+        assert!(receipt.confirmed());
+        let (next, _) = Mapping::create().unwrap();
+        assert!(
+            !next
+                .split(Side::Host)
+                .1
+                .wake_progress()
+                .disconnect_receipt()
+                .confirmed()
+        );
+    }
 
     #[tokio::test]
     async fn duplicated_mapping_preserves_order_across_full_queues() {

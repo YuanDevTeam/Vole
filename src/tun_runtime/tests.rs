@@ -1947,7 +1947,7 @@ async fn default_udp_response_queue_absorbs_bounded_bursts_without_blocking_dns(
             resources: None,
             config: test_tun_config(),
             dispatcher: Arc::new(MockDispatcher::default()),
-            dns: None,
+            dns: Some(test_runtime_dns(Arc::new(DnsReplyDispatcher::default()))),
             sniffer: None,
             limits: ResourceLimits::default(),
             resource_stats: stats.clone(),
@@ -1979,14 +1979,22 @@ async fn default_udp_response_queue_absorbs_bounded_bursts_without_blocking_dns(
         panic!("full queue must return its uncommitted response")
     };
     assert_eq!(last_activity.load(Ordering::Acquire), 355);
-    assert_eq!(stats.snapshot().udp_response_queue_drops, 0);
-    assert_eq!(stats.snapshot().udp_association_queue_drops, 0);
-    assert_eq!(stats.snapshot().dns_queue_drops, 0);
 
-    // Saturating the ordinary channel neither consumes DNS capacity nor
-    // overwrites any accepted response. Freeing one slot admits the held packet.
-    try_queue_tun_dns_response(&ingress.dns_responses, response(7), None, &stats);
-    assert_eq!(&dns.try_recv().unwrap().payload[..], 7_u32.to_be_bytes());
+    // A full ordinary queue must leave the DNS path usable and preserve its own FIFO.
+    let query = build_query(0x4567, "example.com", QueryType::Aaaa).unwrap();
+    let datagram = UdpPacketView {
+        source: "[2001:db8::10]:12000".parse().unwrap(),
+        destination: "[2001:db8::53]:53".parse().unwrap(),
+        payload: &query,
+    };
+    ingress.offer(datagram);
+    ingress.dns_tasks.join_next().await.unwrap().unwrap();
+    let reply = dns.try_recv().unwrap();
+    assert_eq!(reply.source, datagram.destination);
+    assert_eq!(reply.destination, datagram.source);
+    let parsed = crate::dns::parse_response(&reply.payload).unwrap();
+    assert_eq!((parsed.id, parsed.rcode), (0x4567, 0));
+    drop(reply);
     assert_eq!(
         &ordinary.try_recv().unwrap().payload[..],
         0_u32.to_be_bytes()
@@ -2015,8 +2023,6 @@ async fn default_udp_response_queue_absorbs_bounded_bursts_without_blocking_dns(
         ResponseQueueResult::Closed
     ));
     assert_eq!(last_activity.load(Ordering::Acquire), 5_001);
-    assert_eq!(stats.snapshot().udp_queue_drops, 0);
-    assert_eq!(stats.snapshot().dns_queue_drops, 0);
     ingress.stop().await;
     assert!(!cancellation.is_cancelled());
 }
@@ -2063,7 +2069,7 @@ fn tun_tcp_send_budget_keeps_invalid_explicit_values_for_netstack_validation() {
         .validate()
         .unwrap();
         let config = tun_netstack_config(limits, false);
-        assert_eq!(config.tcp_recv_buffer, 32 * 1024);
+        assert_eq!(config.tcp_recv_buffer, limits.tcp_buffer_per_direction);
         assert_eq!(config.tcp_send_buffer, send);
         assert!(matches!(
             NetStack::start_tcp(config),
@@ -3144,150 +3150,64 @@ async fn android_tun_dns_replayed_ip_packet_gets_one_reply_and_new_retries_are_a
     assert!(admit(&mut flights, &zero, 1).is_some());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn queued_dns_response_is_bounded_and_a_full_queue_drops_the_new_response() {
-    let dns = test_runtime_dns(Arc::new(DnsReplyDispatcher::default()));
-    let source: SocketAddr = "192.0.2.10:12000".parse().unwrap();
-    let requested_server: SocketAddr = "198.51.100.20:53".parse().unwrap();
-    let request = UdpDatagram::new(
-        source,
-        requested_server,
-        build_query(0x2100, "queued.example", QueryType::A).unwrap(),
-    );
-    let (responses, mut queued) = mpsc::channel(1);
-    let resource_stats = RuntimeResourceStats::new("tun_runtime_test");
-
-    let permit = TunDnsQueryPermit {
-        dns: dns.begin_query(),
-        flight: None,
-    };
-    run_tun_dns_query(
-        dns.clone(),
-        permit,
-        request,
-        responses.clone(),
-        TUN_MTU,
-        resource_stats.clone(),
+    let stats = RuntimeResourceStats::new("tun_runtime_test");
+    let (mut ingress, _ordinary, mut replies) = UdpIngress::new(
+        UdpIngressContext {
+            // Echoing a query instead of a valid response exhausts the upstream.
+            dns: Some(test_runtime_dns(Arc::new(MockDispatcher::default()))),
+            dispatcher: Arc::new(MockDispatcher::default()),
+            resources: None,
+            config: test_tun_config(),
+            sniffer: None,
+            limits: ResourceLimits {
+                tun_dns_response_queue_capacity: 1,
+                ..ResourceLimits::default()
+            },
+            resource_stats: stats.clone(),
+        },
         CancellationToken::new(),
-    )
-    .await;
-    let response = queued.recv().await.unwrap();
-    assert_eq!(response.source, requested_server);
-    assert_eq!(response.destination, source);
-    drop(response);
-
-    responses
-        .send(QueuedUdpResponse::ordinary(UdpDatagram::new(
-            requested_server,
-            source,
-            b"occupied".as_slice(),
-        )))
-        .await
-        .unwrap();
-    let mut flights = DnsFlights::new(1);
-    let query = build_query(0x2101, "full.example", QueryType::A).unwrap();
-    let datagram = UdpPacketView {
-        source,
-        destination: requested_server,
+    );
+    let query = build_query(0x2100, "queued.example", QueryType::Aaaa).unwrap();
+    let request = UdpPacketView {
+        source: "[2001:db8::10]:12000".parse().unwrap(),
+        destination: "[2001:db8::53]:53".parse().unwrap(),
         payload: &query,
     };
-    let (wire, flight) = flights.admit(datagram, &dns, Some(0), &[]).unwrap();
-    let request = UdpDatagram::new(source, requested_server, wire);
-    let permit = TunDnsQueryPermit {
-        dns: dns.begin_query(),
-        flight,
-    };
-    run_tun_dns_query(
-        dns.clone(),
-        permit,
-        request,
-        responses,
-        TUN_MTU,
-        resource_stats.clone(),
-        CancellationToken::new(),
-    )
-    .await;
-    assert_eq!(resource_stats.snapshot().dns_queue_drops, 1);
-    assert!(
-        flights
-            .admit(datagram, &dns, Some(0), &[])
-            .unwrap()
-            .1
-            .is_some()
-    );
-    assert_eq!(&queued.recv().await.unwrap().payload[..], b"occupied");
-}
+    let probe = observation::ResourceProbe::default();
+    // Reserve the only queue slot without occupying the DNS flight table.
+    let held = ingress.dns_responses.clone().try_reserve_owned().unwrap();
+    probe.scope_sync(|| ingress.offer(request));
+    ingress.dns_tasks.join_next().await.unwrap().unwrap();
+    assert_eq!(stats.snapshot().dns_queue_drops, 1);
+    assert!(probe.snapshot().is_idle());
+    drop(held);
 
-#[tokio::test]
-async fn ordinary_and_dns_responses_have_independent_queue_capacity() {
-    let dns = test_runtime_dns(Arc::new(DnsReplyDispatcher::default()));
-    let source: SocketAddr = "192.0.2.10:12000".parse().unwrap();
-    let server: SocketAddr = "198.51.100.20:53".parse().unwrap();
-    let stats = RuntimeResourceStats::new("tun_runtime_test");
-    let (ordinary_tx, mut ordinary_rx) = mpsc::channel(1);
-    let (dns_tx, mut dns_rx) = mpsc::channel(1);
-
-    ordinary_tx
-        .send(QueuedUdpResponse::ordinary(UdpDatagram::new(
-            server,
-            source,
-            b"ordinary-occupied".as_slice(),
-        )))
-        .await
-        .unwrap();
-    let permit = TunDnsQueryPermit {
-        dns: dns.begin_query(),
-        flight: None,
-    };
-    try_queue_tun_dns_response(
-        &dns_tx,
-        UdpDatagram::new(server, source, b"dns-independent".as_slice()),
-        Some(permit),
-        &stats,
-    );
-
-    let dns_response = dns_rx.recv().await.unwrap();
-    assert_eq!(&dns_response.payload[..], b"dns-independent");
-    drop(dns_response);
+    // A dropped response must immediately release the identical query for retry.
+    probe.scope_sync(|| ingress.offer(request));
+    ingress.dns_tasks.join_next().await.unwrap().unwrap();
+    let other = build_query(0x2101, "full.example", QueryType::A).unwrap();
+    probe.scope_sync(|| {
+        ingress.offer(UdpPacketView {
+            payload: &other,
+            ..request
+        })
+    });
+    ingress.dns_tasks.join_next().await.unwrap().unwrap();
+    assert_eq!(stats.snapshot().dns_queue_drops, 2);
+    let response = replies.try_recv().unwrap();
+    assert_eq!(response.source, request.destination);
+    assert_eq!(response.destination, request.source);
+    let parsed = crate::dns::parse_response(&response.payload).unwrap();
+    assert_eq!((parsed.id, parsed.rcode), (0x2100, 2));
     assert_eq!(
-        &ordinary_rx.recv().await.unwrap().payload[..],
-        b"ordinary-occupied"
+        probe.snapshot().current(observation::ResourceKind::Waiter),
+        1
     );
-}
-
-#[tokio::test]
-async fn full_ordinary_response_queue_returns_data_without_refreshing_activity() {
-    let source: SocketAddr = "192.0.2.10:12000".parse().unwrap();
-    let server: SocketAddr = "198.51.100.20:443".parse().unwrap();
-    let last_activity = AtomicU64::new(5);
-    let (responses, mut queued) = mpsc::channel(1);
-
-    assert!(matches!(
-        try_queue_tun_udp_response(
-            &responses,
-            UdpDatagram::new(server, source, b"queued".as_slice()),
-            &last_activity,
-            100,
-        ),
-        ResponseQueueResult::Queued
-    ));
-    assert_eq!(last_activity.load(Ordering::Acquire), 100);
-    let ResponseQueueResult::Pending(pending) = try_queue_tun_udp_response(
-        &responses,
-        UdpDatagram::new(server, source, b"held".as_slice()),
-        &last_activity,
-        110,
-    ) else {
-        panic!("full queue must return its uncommitted response")
-    };
-    assert_eq!(last_activity.load(Ordering::Acquire), 100);
-    assert_eq!(&queued.recv().await.unwrap().payload[..], b"queued");
-    assert!(matches!(
-        try_queue_tun_udp_response(&responses, pending, &last_activity, 120),
-        ResponseQueueResult::Queued
-    ));
-    assert_eq!(last_activity.load(Ordering::Acquire), 120);
-    assert_eq!(&queued.recv().await.unwrap().payload[..], b"held");
+    drop(response);
+    assert!(probe.snapshot().is_idle());
+    ingress.stop().await;
 }
 
 #[tokio::test]
@@ -3405,33 +3325,6 @@ fn oversized_tun_dns_response_is_dropped() {
         usize::from(DatagramSession::for_tun(source, tun_mtu).max_response_payload_size());
     assert!(complete_tun_dns_response(&request, vec![0_u8; ceiling], tun_mtu).is_some());
     assert!(complete_tun_dns_response(&request, vec![0_u8; ceiling + 1], tun_mtu).is_none());
-}
-
-#[test]
-fn ipv6_tun_dns_responses_preserve_the_requested_server_and_client_endpoints() {
-    let source: SocketAddr = "[2001:db8::10]:12000".parse().unwrap();
-    let requested_server: SocketAddr = "[2001:db8::53]:53".parse().unwrap();
-    let query = build_query(0x4567, "example.com", QueryType::Aaaa).unwrap();
-    let classified = classify_query(&query).unwrap();
-    let request = UdpDatagram::new(source, requested_server, query);
-    let response = complete_tun_dns_response(
-        &request,
-        synthesize_empty_response(&classified, 0).unwrap(),
-        TUN_MTU,
-    )
-    .unwrap();
-    assert_eq!(response.source, requested_server);
-    assert_eq!(response.destination, source);
-    let parsed = crate::dns::parse_response(&response.payload).unwrap();
-    assert_eq!(parsed.id, classified.id);
-
-    let servfail = tun_dns_servfail_response(&request, &classified);
-    assert_eq!(servfail.source, requested_server);
-    assert_eq!(servfail.destination, source);
-    assert_eq!(
-        u16::from_be_bytes([servfail.payload[2], servfail.payload[3]]) & 0x000f,
-        2
-    );
 }
 
 #[tokio::test]

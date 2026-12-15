@@ -29,7 +29,7 @@ pub(crate) struct QuicTransport {
     ))]
     pub mux_route: Option<crate::windows::route_epoch::WindowsRouteLease>,
     #[cfg(all(
-        target_vendor = "apple",
+        any(target_vendor = "apple", target_os = "linux"),
         feature = "inbound-http",
         feature = "tun",
         feature = "sing-mux"
@@ -38,7 +38,7 @@ pub(crate) struct QuicTransport {
 }
 
 #[cfg(all(
-    target_vendor = "apple",
+    any(target_vendor = "apple", target_os = "linux"),
     feature = "inbound-http",
     feature = "tun",
     feature = "sing-mux"
@@ -51,7 +51,7 @@ pub(crate) struct BoundH3Path {
 }
 
 #[cfg(all(
-    target_vendor = "apple",
+    any(target_vendor = "apple", target_os = "linux"),
     feature = "inbound-http",
     feature = "tun",
     feature = "sing-mux"
@@ -157,7 +157,7 @@ pub(super) struct Sender {
     #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
     pub udp_control: Option<Arc<UdpAssociationControl>>,
     #[cfg(all(
-        target_vendor = "apple",
+        any(target_vendor = "apple", target_os = "linux"),
         feature = "inbound-http",
         feature = "tun",
         feature = "sing-mux"
@@ -214,7 +214,7 @@ pub(super) async fn connect(
                 ))]
                 mux_route,
                 #[cfg(all(
-                    target_vendor = "apple",
+                    any(target_vendor = "apple", target_os = "linux"),
                     feature = "inbound-http",
                     feature = "tun",
                     feature = "sing-mux"
@@ -346,7 +346,7 @@ pub(super) async fn connect(
                     // Keep a sender until retirement IO has finished.
                     let keep_requests = requests.clone();
                     #[cfg(all(
-                        target_vendor = "apple",
+                        any(target_vendor = "apple", target_os = "linux"),
                         feature = "inbound-http",
                         feature = "tun",
                         feature = "sing-mux"
@@ -404,7 +404,7 @@ pub(super) async fn connect(
                             #[cfg(feature = "interop-test")]
                             observation: connection.clone(),
                             #[cfg(all(
-                                target_vendor = "apple",
+                                any(target_vendor = "apple", target_os = "linux"),
                                 feature = "inbound-http",
                                 feature = "tun",
                                 feature = "sing-mux"

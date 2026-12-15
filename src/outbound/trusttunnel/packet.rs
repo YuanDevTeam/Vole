@@ -3,24 +3,27 @@
 //! creates no sockets and keeps parsing independent of receive-future lifetime.
 
 use std::{
+    future::Future,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::{Context, Poll, ready},
 };
 
 use async_trait::async_trait;
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{BufMut, Bytes};
 use futures_util::future::BoxFuture;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, WriteHalf},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, WriteHalf},
     sync::mpsc,
     task::JoinHandle,
     time::{Instant, timeout_at},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::{
     dispatch::{BoxStream, DatagramBudget, DatagramTransport, DispatchError},
@@ -32,13 +35,21 @@ use crate::{
 
 const ADDRESS_BYTES: usize = 36;
 const APP_NAME: &[u8] = b"Vole";
-const RESPONSE_QUEUE_CAPACITY: usize = 1;
+const RESPONSE_QUEUE_CAPACITY: usize = if cfg!(target_vendor = "apple") { 8 } else { 32 };
+const READ_BUFFER_BYTES: usize = if cfg!(target_vendor = "apple") {
+    8 * 1024
+} else {
+    16 * 1024
+};
+const SEND_BUFFER_RETAIN_LIMIT: usize = 4 * 1024;
 const DRAIN_BUFFER_BYTES: usize = 2_048;
 
 pub(super) struct PacketTransport {
     writer: Option<WriteHalf<BoxStream>>,
+    send_buf: Vec<u8>,
     responses: mpsc::Receiver<io::Result<Datagram>>,
     cancellation: CancellationToken,
+    read_cancel: Pin<Box<WaitForCancellationFutureOwned>>,
     reader: Option<JoinHandle<()>>,
     reader_alive: Arc<AtomicBool>,
     resolution: ResolutionContext,
@@ -65,13 +76,14 @@ impl PacketTransport {
             return Err(io::ErrorKind::ConnectionAborted.into());
         }
         let cancellation = parent_cancellation.child_token();
+        let read_cancel = Box::pin(cancellation.clone().cancelled_owned());
         let (reader, writer) = tokio::io::split(io);
         let (responses, receiver) = mpsc::channel(RESPONSE_QUEUE_CAPACITY);
         let reader_alive = Arc::new(AtomicBool::new(true));
         // The guard also runs when admission rejects and drops the future.
         let lifetime = ReaderLifetime(reader_alive.clone());
         let reader = spawn(Box::pin(read_loop(
-            reader,
+            BufReader::with_capacity(READ_BUFFER_BYTES, reader),
             responses,
             request.budget().receive(),
             cancellation.clone(),
@@ -79,8 +91,10 @@ impl PacketTransport {
         )))?;
         Ok(Self {
             writer: Some(writer),
+            send_buf: Vec::new(),
             responses: receiver,
             cancellation,
+            read_cancel,
             reader: Some(reader),
             reader_alive,
             resolution: context.resolution(),
@@ -158,25 +172,28 @@ impl DatagramTransport for PacketTransport {
             self.closed = true;
             return Err(DispatchError::TimedOut);
         }
-        let address = tokio::select! {
-            biased;
-            () = self.cancellation.cancelled() => return Err(DispatchError::NotAllowed),
-            result = self.resolution.resolve_ip(&datagram.remote, deadline) => result?,
+        let address = match &datagram.remote {
+            Destination::Ip(address) => self.resolution.resolve_literal_ip(*address, deadline)?,
+            Destination::Domain { .. } => tokio::select! {
+                biased;
+                () = self.cancellation.cancelled() => return Err(DispatchError::NotAllowed),
+                result = self.resolution.resolve_ip(&datagram.remote, deadline) => result?,
+            },
         };
-        let packet = encode_packet(address, &datagram.payload);
+        encode_packet_into(address, &datagram.payload, &mut self.send_buf);
         let mut guard = SendGuard {
             writer: &mut self.writer,
             cancellation: self.cancellation.clone(),
             committed: false,
         };
         let initial_deadline = self.initial_deadline;
-        tokio::select! {
+        let send_result = tokio::select! {
             biased;
-            () = guard.cancellation.cancelled() => return Err(DispatchError::NotAllowed),
+            () = guard.cancellation.cancelled() => Err(DispatchError::NotAllowed),
             result = async {
                 let writing = async {
                     let writer = guard.writer.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
-                    writer.write_all(&packet).await?;
+                    writer.write_all(&self.send_buf).await?;
                     writer.flush().await
                 };
                 if let Some(deadline) = initial_deadline {
@@ -186,39 +203,60 @@ impl DatagramTransport for PacketTransport {
                 } else {
                     writing.await.map_err(DispatchError::from)
                 }
-            } => result?,
+            } => result,
+        };
+        if self.send_buf.capacity() > SEND_BUFFER_RETAIN_LIMIT {
+            self.send_buf = Vec::new();
         }
+        send_result?;
         guard.committed = true;
         drop(guard);
         self.initial_deadline = None;
         Ok(())
     }
 
-    async fn receive(&mut self) -> Result<Datagram, DispatchError> {
-        self.check_open()?;
-        let response = tokio::select! {
-            biased;
-            () = self.cancellation.cancelled() => return Err(DispatchError::NotAllowed),
-            response = self.responses.recv() => response,
-        };
-        match response {
-            Some(Ok(datagram)) => Ok(datagram),
+    fn supports_poll_receive(&self) -> bool {
+        true
+    }
+
+    fn poll_receive(
+        &mut self,
+        context: &mut Context<'_>,
+        _scratch: &mut Vec<u8>,
+    ) -> Poll<Result<Datagram, DispatchError>> {
+        if self.closed || self.writer.is_none() {
+            self.writer.take();
+            self.closed = true;
+            return Poll::Ready(Err(DispatchError::NotAllowed));
+        }
+        if self.cancellation.is_cancelled() || self.read_cancel.as_mut().poll(context).is_ready() {
+            self.writer.take();
+            self.closed = true;
+            return Poll::Ready(Err(DispatchError::NotAllowed));
+        }
+        match ready!(self.responses.poll_recv(context)) {
+            Some(Ok(datagram)) => Poll::Ready(Ok(datagram)),
             Some(Err(error)) => {
                 self.closed = true;
                 self.cancellation.cancel();
                 self.writer.take();
-                Err(DispatchError::from(error))
+                Poll::Ready(Err(DispatchError::from(error)))
             }
             None => {
                 self.closed = true;
                 self.cancellation.cancel();
                 self.writer.take();
-                Err(DispatchError::from(io::Error::new(
+                Poll::Ready(Err(DispatchError::from(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "TrustTunnel UDP response stream ended",
-                )))
+                ))))
             }
         }
+    }
+
+    async fn receive(&mut self) -> Result<Datagram, DispatchError> {
+        let mut scratch = Vec::new();
+        std::future::poll_fn(|context| self.poll_receive(context, &mut scratch)).await
     }
 
     async fn close(&mut self) -> Result<(), DispatchError> {
@@ -234,6 +272,7 @@ impl DatagramTransport for PacketTransport {
         // are unusable; releasing both halves closes the whole CONNECT stream
         // without waiting for a stalled peer to supply additional flow credit.
         self.writer.take();
+        self.send_buf = Vec::new();
         self.responses.close();
         while self.responses.try_recv().is_ok() {}
         result
@@ -250,9 +289,13 @@ impl Drop for PacketTransport {
     }
 }
 
-fn encode_packet(address: SocketAddr, payload: &[u8]) -> Bytes {
+fn encode_packet_into(address: SocketAddr, payload: &[u8], packet: &mut Vec<u8>) {
     let metadata_length = ADDRESS_BYTES + 1 + APP_NAME.len();
-    let mut packet = BytesMut::with_capacity(4 + metadata_length + payload.len());
+    let total = 4 + metadata_length + payload.len();
+    packet.clear();
+    if packet.capacity() < total {
+        packet.reserve(total - packet.len());
+    }
     packet.put_u32((metadata_length + payload.len()) as u32);
     packet.extend_from_slice(&[0; 18]); // Unknown local source IP and port.
     packet.extend_from_slice(&padded_ip(address.ip()));
@@ -260,7 +303,6 @@ fn encode_packet(address: SocketAddr, payload: &[u8]) -> Bytes {
     packet.put_u8(APP_NAME.len() as u8);
     packet.extend_from_slice(APP_NAME);
     packet.extend_from_slice(payload);
-    packet.freeze()
 }
 
 fn padded_ip(address: IpAddr) -> [u8; 16] {
@@ -479,6 +521,7 @@ mod tests {
                     assert!(remaining.is_empty());
                 });
                 assert!(shared.supports_shared_destinations());
+                assert!(shared.supports_poll_receive());
                 for target in targets {
                     shared
                         .send(Datagram {
@@ -672,6 +715,77 @@ mod tests {
         )
         .await
         .expect("TrustTunnel UDP memory operation must finish");
+        assert!(probe.snapshot().is_idle());
+    }
+
+    #[tokio::test]
+    async fn trusttunnel_udp_literal_ip_enforces_policy_and_releases_large_send_buf() {
+        let probe = ResourceProbe::default();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            probe.scope(async {
+                let tasks = TaskTracker::new();
+                let parent = CancellationToken::new();
+                let resolution =
+                    ResolutionContext::default().with_ip_version(crate::config::IpVersion::Ipv4);
+                let context = EstablishContext::with_resolution(
+                    std::time::Duration::from_secs(5),
+                    resolution,
+                );
+                let (io, mut peer) = tokio::io::duplex(16 * 1024);
+                let mut transport = PacketTransport::new(
+                    Box::new(io),
+                    &request(8 * 1024),
+                    &context,
+                    parent.clone(),
+                    |future| Ok(tasks.spawn(crate::resources::observation::task(future))),
+                )
+                .unwrap();
+                // Port 0 and IPv6 under ip_version=Ipv4 must both be rejected.
+                assert!(matches!(
+                    transport
+                        .send(Datagram {
+                            remote: Destination::Ip("192.0.2.10:0".parse().unwrap()),
+                            payload: Bytes::from_static(b"bad"),
+                            sniffed_domain: None,
+                        })
+                        .await,
+                    Err(DispatchError::HostUnreachable)
+                ));
+                assert!(matches!(
+                    transport
+                        .send(Datagram {
+                            remote: Destination::Ip("[2001:db8::1]:53".parse().unwrap()),
+                            payload: Bytes::from_static(b"bad"),
+                            sniffed_domain: None,
+                        })
+                        .await,
+                    Err(DispatchError::HostUnreachable)
+                ));
+                // An oversized send buffer (>4 KiB) is released immediately after send.
+                let payload = vec![0x5a_u8; 6 * 1024];
+                let drain = tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 8 * 1024];
+                    let _ = peer.read(&mut buf).await;
+                });
+                transport
+                    .send(Datagram {
+                        remote: Destination::Ip("192.0.2.10:53".parse().unwrap()),
+                        payload: Bytes::from(payload),
+                        sniffed_domain: None,
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(transport.send_buf.capacity(), 0);
+                drain.await.unwrap();
+                transport.close().await.unwrap();
+                drop(transport);
+                tasks.close();
+                tasks.wait().await;
+            }),
+        )
+        .await
+        .expect("TrustTunnel UDP policy test must finish");
         assert!(probe.snapshot().is_idle());
     }
 }

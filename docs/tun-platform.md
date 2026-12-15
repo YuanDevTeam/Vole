@@ -129,9 +129,11 @@ Linux 创建或借用的 raw-IP TUN 保留原 MTU、包格式及 fd 标志，GRO
 `tun.file-descriptor: 0` 的 Linux 路径支持 `auto-route` 和 `auto-detect-interface`，
 两者缺省 true。其他平台缺省 false；借用 fd 路径不修改宿主网络，无论这两个字段的值。
 
-- `auto-detect-interface` 从主路由表检测每个地址族的默认物理出口，最多缓存一秒。
-  新建 TCP/UDP socket 绑定该接口，所有协议、DNS、资源下载共用 Dialer；没有出口时失败。
-  已有 socket 不迁移，下一次建链重新检测。回环目标保持本机访问。
+- `auto-detect-interface` 启用后，Linux 和 OpenWrt 使用 Netlink 跟踪链路、地址和主表路由。
+  物理首跳按地址族选择本机地址、最长直连前缀或最低 metric 的默认路由，排除本次 TUN。
+  TCP、UDP 和 ICMP 在建连时绑定物理接口及源地址。回环目标保留本机路径。
+  无可用路由时对应拨号失败。通知丢失时重新获取快照，读取失败时撤销旧路径并重试。
+  已建立的 TCP 不迁移。出口改变后新流使用新路径，旧地址仍在时活动流可排空。
   全局/节点 `interface-name` 的显式非空值优先于自动识别，DNS `#接口` 优先于全局接口；
   system/DHCP 来源保留自己的物理接口约束。显式接口不存在或绑定失败不会回退自动识别。
 - `auto-route` 独占创建配置命名的 raw-IP TUN，已有同名接口失败。IPv4 使用
@@ -196,7 +198,8 @@ UID/端口的显式旁路仍生效。它不代替宿主防火墙、权限设置�
 路由索引、输入接口、UID、端口和 CIDR 改动需要重建捕获计划，运行期应用会返回需要重连。
 
 这些自动设置仅用于 Core 自建 Linux TUN 且 `auto-route: true` 的路径。
-借用 fd 与 Apple/Android/UWP/Wintun 的接口地址、捕获范围、DNS 和权限由宿主应用；
+借用 fd 与 Apple/Android/UWP 的接口地址、捕获范围、DNS 和权限由宿主应用。
+Wintun 的独立系统网络选项见下文。
 Core 不修改借用接口或将跨平台解析成功视为系统网络配置完成。
 
 ## Linux 物理 ICMP Echo
@@ -226,9 +229,26 @@ TunRuntime、netstack、DNS、规则和出站图。启用 TUN 的普通 Windows 
 实际启动调用见 [Invoke API](invoke-api.md#start)。
 
 宿主提供与程序架构一致的官方 `wintun.dll`。加载路径固定为进程可执行文件所在目录下的
-`wintun.dll`；适配器名由 `tun.device` 控制，空值为 `Vole`，启动可打开已有同名适配器或创建新适配器。
+`wintun.dll`。适配器名由 `tun.device` 控制，空值为 `Vole`。
 Vole 不下载或打包该动态库，不搜索 PATH 或启动工作目录。
-系统接口地址、DNS、路由与防递归出口配置由宿主完成；YAML 不提供 DLL 路径，网络字段由宿主应用。
+YAML 不提供 DLL 路径。两个网络选项在 Wintun 上默认关闭。
+
+| `auto-route` | `auto-detect-interface` | 行为 |
+|---|---|---|
+| 关 | 关 | 宿主配置地址、路由、DNS 和防递归，允许打开同名适配器 |
+| 关 | 开 | 宿主仍配置捕获范围、地址和 DNS，Core 按目标选择并跟踪物理出口 |
+| 开 | 关 | 需要全局 `interface-name`，选定接口不可用时不得回退其他接口 |
+| 开 | 开 | Core 配置捕获范围、地址和按需 DNS，显式出站接口优先于自动选择 |
+
+自动路由要求有权限创建独立适配器并存在可绑定的物理默认出口。已有同名接口会阻止启动。
+Core 验证新接口的 GUID 后再配置 MTU、IPv4（`dns.fake-ip-range` 规范网段的首个可用地址，默认
+`198.18.0.1/30`）和启用的 `inet6-address`。每个启用的地址族独立处理
+`route-address`，先减去 `route-exclude-address`。完整默认捕获拆为两条 /1，
+保留原物理默认路由，更具体的系统路由继续按 Windows 路由表生效。
+Linux 的策略表、UID、入接口和端口筛选不应用到 Wintun。
+当 `dns.enable` 为真且 `dns-hijack` 匹配接口 IPv4 下一地址的 53 端口，
+Core 将该地址配置为本次 Wintun 接口的 DNS。接口和 DNS 使用 Fake-IP 池保留的前两个主机地址，不能与物理地址冲突。改变系统 DNS 指向需要重启隧道。启动中途失败和正常停止均只清理本次成功添加的设置。
+
 Wintun 使用配置的 MTU，共享原始包校验、IPv6 政策、局部队列预算和同步停止屏障。
 UWP 的 1400 MTU 上限只适用于该安装包路径；超过上限明确拒绝，不静默截断。
 Windows 不接受 Unix file-descriptor 借用路径。
@@ -262,7 +282,7 @@ WinRT VPN 使用 `Windows.Networking.Vpn` 回调，不使用文件描述符或 W
 - 系统和 Provider 创建的缓冲区都按 WinRT 所有权规则归还；
 - 回调不等待管道 I/O，入站和出站队列保持有界；
 - Session Host 通过绑定物理地址的本地 UDP 传输唤醒 `Decapsulate`；触发条件为 Provider 出站队列新就绪，或实际回包在共享队列或 Provider 出站队列中积压且没有交付进展；
-- Provider 与完全信任的 Session Host 通过匿名共享映射交换原始 IP 包。安装包命名空间中的控制管道负责生命周期，DATA 管道传递队列进度和 Provider 出站就绪通知；
+- Provider 校验主传输和系统约束，Session Host 只向业务拨号器发布本会话已确认的物理出口。双方通过匿名共享映射交换原始 IP 包。安装包命名空间中的控制管道负责生命周期，DATA 管道传递队列进度和 Provider 出站就绪通知；
 - 每个方向的共享队列包含 64 个槽，每槽为 `u16` 长度加 `1..=1500` 字节数据。写端最多合并 32 个就绪包，读端每批提交至多 32 个已校验的包；
 - Provider 入站队列容纳 1024 个包，耗尽时在 Windows 回调内丢当前包；Provider 出站队列容纳 512 个包，Session Host 数据面队列各为 256，异步任务可等待容量并响应停止取消；
 - EOF、截断、超限、任务异常和进程退出都会停止当前会话。
@@ -307,7 +327,7 @@ netstack 端点及纯 UDP codec，独立 crate 的通用 UDP endpoint 不在生�
 - Android：每个出站 TCP/UDP socket 在 connect 前调用宿主 protect；失败则当前连接失败关闭。
 - Windows WinRT：Provider 为当前会话选择不可变的物理网络绑定；每个地址族只从非 link-local 地址中选择一个源 IP 和接口索引交给 Session Host，同时独立保留物理适配器全部去重的 on-link prefixes（包括 link-local）用于 VPN 路由。普通出站 socket 必须同时绑定源地址和 WinSock 接口索引。
 - Windows WinRT 只有配置中显式使用 `127.0.0.0/8` 范围内的 IPv4 字面量或 `::1` 的本地出站可以跳过物理绑定；物理代理服务器的域名解析到任何回环地址都会失败关闭。
-- Windows Wintun：普通出站复用默认 Dialer，不获取 Provider 的物理绑定或网络变化监控。宿主必须配置物理出口和路由隔离，确保 Vole 出站不重新进入 Wintun；Vole 不自动修改地址、DNS 或路由。
-- WinRT 物理适配器、选定源地址、全部 on-link prefixes 或网络身份变化后，Provider 等待 2 秒消抖并停止会话，不迁移 socket 或自动回退。
+- Windows Wintun 在启用自动选卡或自动路由时监听地址、接口及路由变更，排除当前 Wintun。按本机地址、直连前缀、默认路由和接口与路由的合计 metric 选择出口。创建物理 socket 时以接口和源地址复核目标路由。旧绑定失效时停止复用，物理路径仍有效的活动连接可以排空。
+- UWP 的 Provider 通过 VpnChannel 配置路由和 DNS。开启 `auto-route` 时应用捕获与排除范围。显式开启 `auto-detect-interface` 后，Session Host 可在已批准的网卡之间调整新流。主传输失效或必需路由变化时，Provider 消抖复验后停止旧会话。符合条件的动态会话在清理完成并重新确认物理出口后请求重新连接，见 [Windows VPN](windows-vpn.md#网络变化)。
 
 主机测试只能证明帧、所有权、队列和生命周期逻辑；平台实测范围见 [验收矩阵](acceptance.md)。

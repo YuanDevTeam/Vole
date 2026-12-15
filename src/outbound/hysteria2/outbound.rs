@@ -54,6 +54,7 @@ pub struct Hysteria2Outbound {
 }
 
 struct Session {
+    paths: crate::resources::CarrierPaths,
     connection: quinn::Connection,
     cancel: CancellationToken,
     udp_enabled: bool,
@@ -71,7 +72,9 @@ struct Session {
 
 impl Session {
     fn is_open(&self) -> bool {
-        !self.cancel.is_cancelled() && self.connection.close_reason().is_none()
+        self.paths.current()
+            && !self.cancel.is_cancelled()
+            && self.connection.close_reason().is_none()
     }
 }
 
@@ -129,7 +132,11 @@ impl Handshake {
     }
 
     fn finished(&self) -> bool {
-        matches!(*self.ready.borrow(), Ready::Failed(_))
+        match &*self.ready.borrow() {
+            Ready::Failed(_) => true,
+            Ready::Open(session) => !session.paths.current(),
+            Ready::Pending => false,
+        }
     }
 
     async fn wait_ready(&self) -> Result<Arc<Session>, DispatchError> {
@@ -141,6 +148,7 @@ impl Handshake {
                     if !session.is_open() {
                         return Err(DispatchError::ConnectionRefused);
                     }
+                    session.paths.admit()?;
                     return Ok(session);
                 }
                 Ready::Failed(error) => return Err(copy_failure(&error)),
@@ -313,7 +321,12 @@ impl Hysteria2Outbound {
     fn bound_http_path(&self, inbound: InboundKind) -> Option<(UpstreamPath, BoundRouteLease)> {
         if self.cancel.is_cancelled()
             || inbound != InboundKind::Tun
+            || self.config.realm.is_some()
             || !self.tls.permits_static_http_reuse()
+            || !cfg!(any(
+                target_vendor = "apple",
+                all(windows, feature = "windows-uwp")
+            ))
             || (cfg!(target_vendor = "apple") && !apple_bound_http_profile(&self.config))
         {
             return None;
@@ -434,7 +447,7 @@ impl Hysteria2Outbound {
         let receive_rate =
             self.config.down / count + u64::from((index as u64) < self.config.down % count);
         let task = observation::track(ResourceKind::Task);
-        self.tasks.spawn(observation::bind(async move {
+        self.tasks.spawn(observation::bind(Box::pin(async move {
             let _task = task;
             drive(
                 config,
@@ -453,7 +466,7 @@ impl Hysteria2Outbound {
                 bound_http,
             )
             .await;
-        }));
+        })));
         Ok(handshake)
     }
 }
@@ -512,7 +525,7 @@ impl OutboundConnector for Hysteria2Outbound {
         session: StreamSession,
         context: EstablishContext,
     ) -> Option<Box<dyn HttpTcpPlan>> {
-        if session.inbound != InboundKind::Tun || !self.supports_bound_http_tcp() {
+        if session.inbound != InboundKind::Tun {
             return None;
         }
         let (shared, generation) = self.ready_bound_http(session.source)?;
@@ -665,7 +678,7 @@ async fn drive(
             .quic_config_with_context(&context)
             .await
             .map_err(failure)?;
-        let path = super::paths::Paths::open(
+        let path = crate::resources::CarrierPaths::capture(super::paths::Paths::open(
             config.clone(),
             upstream,
             &server,
@@ -681,7 +694,7 @@ async fn drive(
                 any(unix, all(windows, feature = "windows-uwp", feature = "interop-test"))
             ))]
             hop_observer,
-        )
+        ))
         .await;
         #[cfg(all(
             feature = "interop-test-hy2-hop",
@@ -692,7 +705,7 @@ async fn drive(
                 observer.error("initial_path_failed");
             }
         });
-        let (path, socket) = path?;
+        let ((path, socket), egress) = path?;
         let peer = path.peer;
         let mtu = path.mtu;
         paths = Some(path);
@@ -799,7 +812,9 @@ async fn drive(
             result = auth => result?,
         };
         drop(_handshake);
+        egress.admit()?;
         let session = Arc::new(Session {
+            paths: egress.clone(),
             connection: connection.clone(),
             cancel: cancel.clone(),
             udp_enabled,
@@ -834,6 +849,7 @@ async fn drive(
         ready.send_replace(Ready::Open(session));
         tokio::select! {
             _ = connection.closed() => {},
+            () = egress.revoked() => {},
             _ = control.wait_idle() => {},
             _ = super::datagram::receive(&connection, &datagrams) => {},
             _ = super::datagram::transmit(&connection, &datagrams, submissions) => {},
@@ -911,6 +927,16 @@ mod bound_http_memory_tests {
         config.as_ref().clone()
     }
 
+    fn tun_http_target() -> StreamSession {
+        StreamSession {
+            inbound: InboundKind::Tun,
+            source: "198.18.0.2:40000".parse().unwrap(),
+            destination: Destination::Ip("192.0.2.20:443".parse().unwrap()),
+            metadata: Default::default(),
+            sniffed_domain: None,
+        }
+    }
+
     #[cfg(target_vendor = "apple")]
     #[test]
     fn apple_bound_brutal_http_requires_exact_path_and_profile() {
@@ -949,12 +975,14 @@ mod bound_http_memory_tests {
         let direct = UpstreamPath::LazyDirect {
             dialer: dialer.clone(),
         };
-        let outbound = Hysteria2Outbound::new_with_path(&positive, direct.clone()).unwrap();
+        let outbound =
+            Arc::new(Hysteria2Outbound::new_with_path(&positive, direct.clone()).unwrap());
         assert!(outbound.bound_http_path(InboundKind::Tun).is_some());
         assert!(outbound.bound_http_path(InboundKind::Socks5).is_none());
         assert!(
             outbound
-                .ready_bound_http("198.18.0.2:40000".parse().unwrap())
+                .clone()
+                .prepare_bound_http_tcp(tun_http_target(), EstablishContext::default())
                 .is_none()
         );
         let mut domain = positive;
@@ -1014,8 +1042,8 @@ mod bound_http_memory_tests {
                 "expected WinRT bound HTTP reuse for {fields:?}"
             );
             assert!(
-                outbound
-                    .ready_bound_http("198.18.0.2:40000".parse().unwrap())
+                Arc::new(outbound)
+                    .prepare_bound_http_tcp(tun_http_target(), EstablishContext::default())
                     .is_none(),
                 "no warm carrier before first dial"
             );
@@ -1043,9 +1071,42 @@ mod bound_http_memory_tests {
         .unwrap();
         assert!(gecko.supports_bound_http_tcp());
         assert!(realm.supports_bound_http_tcp());
+        assert!(realm.bound_http_path(InboundKind::Tun).is_none());
         revoke.cancel();
         assert!(!gecko.supports_bound_http_tcp());
         assert!(!realm.supports_bound_http_tcp());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_bound_http_path_never_pins_realm_placeholder_server() {
+        use crate::{
+            dialer::Dialer,
+            egress::{EgressManager, Route},
+            platform::linux_network::SocketPolicy,
+        };
+        let manager = Arc::new(EgressManager::default());
+        manager.publish(vec![Route {
+            interface: "eth0".into(),
+            index: 2,
+            address: "192.0.2.2".parse().unwrap(),
+            prefix: 0,
+            gateway: Some("192.0.2.1".parse().unwrap()),
+            metric: 1,
+        }]);
+        let dialer =
+            Dialer::default().with_linux_policy(Arc::new(SocketPolicy::for_routes(manager)));
+        let direct = UpstreamPath::LazyDirect { dialer };
+        let realm = Hysteria2Outbound::new_with_path(
+            &config(
+                "203.0.113.250",
+                "    realm-opts: {enable: true, server-url: 'https://192.0.2.30:36002', realm-id: synthetic, stun-servers: ['192.0.2.30:36003']}\n",
+            ),
+            direct,
+        )
+        .unwrap();
+        assert!(!realm.supports_bound_http_tcp());
+        assert!(realm.bound_http_path(InboundKind::Tun).is_none());
     }
 }
 

@@ -59,7 +59,7 @@ impl Pool {
             let generation = sources.generation();
             let leased = sockets
                 .get(&peer)
-                .filter(|socket| socket.generation == generation)
+                .filter(|socket| socket.generation == generation && socket.current())
                 .and_then(|socket| {
                     socket
                         .lease(&header.question)
@@ -78,7 +78,7 @@ impl Pool {
         wire[..2].copy_from_slice(&lease.id.to_be_bytes());
         socket.send(&wire, peer).await?;
         let mut wire = socket.receive_reply(&wire, peer, reply).await?;
-        if self.stop.is_cancelled() {
+        if !socket.current() || socket.generation != sources.generation() {
             return Err(closed().into());
         }
         wire[..2].copy_from_slice(&header.id.to_be_bytes());
@@ -95,6 +95,8 @@ impl Pool {
         generation: u64,
         question: &WireQuestion,
     ) -> io::Result<(Arc<Socket>, Lease, oneshot::Receiver<Vec<u8>>)> {
+        #[cfg(feature = "tun")]
+        let path = dialer.egress_lease(peer)?;
         #[cfg(target_os = "linux")]
         let bind = dialer.bind_udp_for(peer);
         #[cfg(target_os = "android")]
@@ -110,6 +112,8 @@ impl Pool {
             state: state.clone(),
             stop: self.stop.child_token(),
             generation,
+            #[cfg(feature = "tun")]
+            path,
         });
         let (lease, reply) = socket.lease(question).ok_or_else(closed)?;
         let stop = socket.stop.clone();
@@ -128,6 +132,17 @@ impl Pool {
 
     pub(super) fn close(&self) {
         self.stop.cancel();
+    }
+
+    #[cfg(all(feature = "tun", target_os = "linux"))]
+    pub(super) async fn retire_changed(&self) {
+        self.sockets.lock().await.retain(|_, socket| {
+            if socket.current() {
+                return true;
+            }
+            socket.stop.cancel();
+            false
+        });
     }
 
     #[cfg(test)]
@@ -155,9 +170,19 @@ struct Socket {
     state: Arc<Mutex<State>>,
     stop: CancellationToken,
     generation: u64,
+    #[cfg(feature = "tun")]
+    path: Option<crate::egress::Lease>,
 }
 
 impl Socket {
+    fn current(&self) -> bool {
+        #[cfg(feature = "tun")]
+        if self.path.as_ref().is_some_and(|path| !path.is_current()) {
+            return false;
+        }
+        !self.stop.is_cancelled()
+    }
+
     async fn receive_reply(
         &self,
         query: &[u8],
@@ -180,7 +205,7 @@ impl Socket {
     }
 
     fn lease(&self, question: &WireQuestion) -> Option<(Lease, oneshot::Receiver<Vec<u8>>)> {
-        if self.stop.is_cancelled() {
+        if !self.current() {
             return None;
         }
         let (id, response) = self.state.lock().unwrap().register(question)?;
@@ -194,6 +219,9 @@ impl Socket {
     }
 
     async fn send(&self, query: &[u8], peer: SocketAddr) -> io::Result<()> {
+        if !self.current() {
+            return Err(closed());
+        }
         let written = tokio::select! {
             biased;
             () = self.stop.cancelled() => return Err(closed()),

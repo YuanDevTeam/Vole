@@ -258,9 +258,9 @@ async fn saturated() -> Saturated {
 
     let (outbound, _, _) = super::super::tests::outbound(false);
     let registry = Arc::new(Registry::default());
-    let (udp_slot, udp) = registry.memory_open(1200).unwrap();
+    let (udp_slot, udp) = registry.open("WireGuard", 1200).unwrap();
     let probe = Arc::new(Mutex::new(PendingMemoryCounts::default()));
-    let (ready, _) = watch::channel(Ready::Established);
+    let (ready, _) = watch::channel(Ready::Established(Generation::default()));
     let driver = Driver {
         config,
         index: 0,
@@ -775,7 +775,7 @@ mod ready_data_batch_memory_tests {
                 let cancel = CancellationToken::new();
                 let (packets_tx, mut packets) = mpsc::channel(32);
                 let (commands_tx, mut commands) = mpsc::channel(1);
-                let (ready, _ready_rx) = watch::channel(Ready::Established);
+                let (ready, _ready_rx) = watch::channel(Ready::Established(Generation::default()));
                 let (outbound, _, _) = super::super::super::tests::outbound(false);
                 let driver = Driver {
                     config,
@@ -914,13 +914,16 @@ mod ready_data_batch_memory_tests {
         Control,
         Single,
     }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Ciphertext {
+        counter: u64,
+        address: usize,
+        bytes: Vec<u8>,
+    }
     #[derive(Default)]
     struct ControlFacts {
-        attempts: usize,
-        submitted: Vec<(u64, usize)>,
-        ordinary: Vec<(u64, usize)>,
-        submitted_bytes: Vec<Vec<u8>>,
-        ordinary_bytes: Vec<Vec<u8>>,
+        submitted: Vec<Vec<Ciphertext>>,
+        ordinary: Vec<Ciphertext>,
         controls: usize,
     }
     struct Controlled {
@@ -928,14 +931,18 @@ mod ready_data_batch_memory_tests {
         case: ControlCase,
         facts: Arc<Mutex<ControlFacts>>,
     }
-    fn wire_id(packet: &Datagram) -> (u64, usize) {
+    fn ciphertext(packet: &Datagram) -> Ciphertext {
         let counter = packet
             .payload
             .get(8..16)
             .and_then(|b| b.try_into().ok())
             .map(u64::from_le_bytes)
             .unwrap_or(u64::MAX);
-        (counter, packet.payload.as_ptr() as usize)
+        Ciphertext {
+            counter,
+            address: packet.payload.as_ptr() as usize,
+            bytes: packet.payload.to_vec(),
+        }
     }
     #[async_trait::async_trait]
     impl DatagramTransport for Controlled {
@@ -949,7 +956,14 @@ mod ready_data_batch_memory_tests {
             &mut self,
             packets: Vec<Datagram>,
         ) -> Result<crate::dispatch::OwnedDatagramBatchSend, Vec<Datagram>> {
-            self.facts.lock().unwrap().attempts += 1;
+            {
+                // A refused batch still identifies the exact suffix offered.
+                let mut facts = self.facts.lock().unwrap();
+                assert!(facts.submitted.iter().map(Vec::len).sum::<usize>() + packets.len() <= 16);
+                facts
+                    .submitted
+                    .push(packets.iter().map(ciphertext).collect());
+            }
             if self.case == ControlCase::Unsupported {
                 return Err(packets);
             }
@@ -960,7 +974,6 @@ mod ready_data_batch_memory_tests {
                 state.peak = state.peak.max(state.active);
             }
             let lease = SendLease(shared.clone());
-            let facts = self.facts.clone();
             let endpoint = self.physical.endpoint;
             let case = self.case;
             Ok(Box::pin(async move {
@@ -970,16 +983,6 @@ mod ready_data_batch_memory_tests {
                         > crate::dispatch::DATAGRAM_SEND_BATCH_BYTES
                 {
                     return Err(std::io::ErrorKind::InvalidData.into());
-                }
-                {
-                    let mut recorded = facts.lock().unwrap();
-                    if recorded.submitted.len() + packets.len() > 16 {
-                        return Err(std::io::ErrorKind::InvalidData.into());
-                    }
-                    recorded.submitted.extend(packets.iter().map(wire_id));
-                    recorded
-                        .submitted_bytes
-                        .extend(packets.iter().map(|p| p.payload.to_vec()));
                 }
                 shared.lock().unwrap().batches += 1;
                 if matches!(case, ControlCase::Cancel | ControlCase::Deadline) {
@@ -1024,8 +1027,7 @@ mod ready_data_batch_memory_tests {
                 if facts.ordinary.len() >= 16 {
                     return Err(DispatchError::NotAllowed);
                 }
-                facts.ordinary.push(wire_id(&packet));
-                facts.ordinary_bytes.push(packet.payload.to_vec());
+                facts.ordinary.push(ciphertext(&packet));
             }
             self.physical.send(packet).await
         }
@@ -1043,11 +1045,8 @@ mod ready_data_batch_memory_tests {
         before_stop: usize,
         ended_before_cancel: bool,
         timed_out: bool,
-        attempts: usize,
-        submitted: Vec<(u64, usize)>,
-        ordinary: Vec<(u64, usize)>,
-        submitted_bytes: Vec<Vec<u8>>,
-        ordinary_bytes: Vec<Vec<u8>>,
+        submitted: Vec<Vec<Ciphertext>>,
+        ordinary: Vec<Ciphertext>,
         controls: usize,
     }
     async fn controlled_case(case: ControlCase) -> ControlResult {
@@ -1081,7 +1080,7 @@ mod ready_data_batch_memory_tests {
                 let cancel = CancellationToken::new();
                 let (packets_tx, mut packets) = mpsc::channel(32);
                 let (commands_tx, mut commands) = mpsc::channel(1);
-                let (ready, _ready_rx) = watch::channel(Ready::Established);
+                let (ready, _ready_rx) = watch::channel(Ready::Established(Generation::default()));
                 let (outbound, _, _) = super::super::super::tests::outbound(false);
                 let driver = Driver {
                     config,
@@ -1227,11 +1226,8 @@ mod ready_data_batch_memory_tests {
                     before_stop,
                     ended_before_cancel,
                     timed_out,
-                    attempts: facts.attempts,
                     submitted: facts.submitted.clone(),
                     ordinary: facts.ordinary.clone(),
-                    submitted_bytes: facts.submitted_bytes.clone(),
-                    ordinary_bytes: facts.ordinary_bytes.clone(),
                     controls: facts.controls,
                 };
                 (
@@ -1262,34 +1258,35 @@ mod ready_data_batch_memory_tests {
     async fn wireguard_memory_ready_batch_short_prefix_keeps_original_ciphertext_suffix() {
         let got = controlled_case(ControlCase::Short).await;
         assert_eq!(got.emitted, [0, 1, 2, 3]);
-        assert_eq!((got.batches, got.singles), (1, 2));
-        assert_eq!(got.submitted.len(), 4);
-        assert_eq!(
-            got.ordinary,
-            got.submitted[2..],
-            "unsent suffix was copied or re-encapsulated"
-        );
-        assert_eq!(
-            got.ordinary_bytes,
-            got.submitted_bytes[2..],
-            "original ciphertext suffix bytes changed"
-        );
+        let [original, suffix] = got.submitted.as_slice() else {
+            panic!("expected the initial batch and a retry of its unaccepted suffix");
+        };
+        assert_eq!(original.len(), 4);
+        assert_eq!(suffix, &original[2..], "ciphertext changed before retry");
+        assert_eq!((got.batches, got.singles), (2, 0));
     }
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn wireguard_memory_ready_batch_unsupported_and_single_keep_ordinary_fifo() {
         let unsupported = controlled_case(ControlCase::Unsupported).await;
         let single = controlled_case(ControlCase::Single).await;
         assert_eq!(unsupported.emitted, [0, 1, 2, 3]);
+        assert_eq!((unsupported.batches, unsupported.singles), (0, 4));
+        // A refusal sends just the head. Every remaining batch must contain
+        // the same ciphertext objects as the eventual ordinary sends.
+        let sent = &unsupported.ordinary;
         assert_eq!(
-            (
-                unsupported.attempts,
-                unsupported.batches,
-                unsupported.singles
-            ),
-            (1, 0, 4)
+            unsupported
+                .submitted
+                .iter()
+                .map(Vec::as_slice)
+                .collect::<Vec<_>>(),
+            [&sent[..], &sent[1..], &sent[2..]]
         );
         assert_eq!(single.emitted, [0]);
-        assert_eq!((single.attempts, single.batches, single.singles), (0, 0, 1));
+        assert_eq!(
+            (single.submitted.len(), single.batches, single.singles),
+            (0, 0, 1)
+        );
     }
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn wireguard_memory_ready_batch_error_after_physical_prefix_never_replays() {
@@ -1320,11 +1317,14 @@ mod ready_data_batch_memory_tests {
         let large = controlled_case(ControlCase::HighMtu).await;
         let control = controlled_case(ControlCase::Control).await;
         assert_eq!(large.emitted, [0, 1, 2, 3]);
-        assert_eq!((large.attempts, large.batches, large.singles), (0, 0, 4));
+        assert_eq!(
+            (large.submitted.len(), large.batches, large.singles),
+            (0, 0, 4)
+        );
         assert!(!control.ended_before_cancel && control.emitted.is_empty());
         assert_eq!(
             (
-                control.attempts,
+                control.submitted.len(),
                 control.batches,
                 control.singles,
                 control.controls

@@ -455,7 +455,7 @@ fn validate_config_yaml(config_yaml: &str) -> Result<()> {
     Ok(())
 }
 
-fn session_directory(local_folder: &Path, create: bool) -> Result<PathBuf> {
+pub(super) fn session_directory(local_folder: &Path, create: bool) -> Result<PathBuf> {
     let sessions = local_folder.join(SESSION_DIRECTORY);
     if create {
         fs::create_dir_all(&sessions).map_err(windows_error)?;
@@ -498,7 +498,7 @@ fn is_private_file_name(name: &str) -> bool {
     })
 }
 
-fn read_regular_file(path: &Path, maximum: u64) -> Result<Vec<u8>> {
+pub(super) fn read_regular_file(path: &Path, maximum: u64) -> Result<Vec<u8>> {
     // Inspect the opened object, not a path that could be replaced between a
     // metadata lookup and the read. Never follow a final reparse point.
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;

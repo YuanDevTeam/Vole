@@ -26,8 +26,8 @@ use crate::{
     BUILD_IDENTITY, ENGINE, Lifecycle, LifecycleState, ResourceLimits, VoleError,
     config::Config,
     data_dir::DataDirectory,
-    dialer::{Dialer, SocketProtector, SystemResolver},
-    geodata::{GeoDataManager, GeoDataStatus, GeoResourceState},
+    dialer::{Dialer, SocketProtector},
+    geodata::{GeoDataManager, GeoDataStatus},
     resource::config_apply::{ConfigApplyHandle, ConfigUpdate},
     runtime::PreparedCore,
 };
@@ -44,6 +44,7 @@ type InvokeTun = (TunFd, TunFraming, u16);
 type InvokeTun = ();
 
 mod age;
+mod ca;
 mod compose;
 /// Maximum JSON transport size of a composition payload, including escaped inline strings.
 pub const MAX_COMPOSE_PAYLOAD_BYTES: usize = compose::MAX_PAYLOAD;
@@ -129,7 +130,7 @@ enum StartupConfig {
     #[cfg(test)]
     Yaml(String),
     Input(Box<http::StartPayload>),
-    Resolved(Box<crate::runtime::RecoverySnapshot>),
+    Resolved(Box<crate::runtime::ResolvedConfig>),
 }
 
 #[derive(Default)]
@@ -365,26 +366,10 @@ impl From<io::Error> for InvokeFailure {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RequestEnvelope {
     method: String,
     payload: Value,
-    #[serde(
-        rename = "instanceId",
-        default,
-        deserialize_with = "deserialize_present_instance_id"
-    )]
     instance_id: Option<String>,
-}
-
-fn deserialize_present_instance_id<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    String::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -433,9 +418,25 @@ pub(crate) struct InvokeResponse {
 
 #[derive(serde::Serialize)]
 #[serde(untagged)]
+enum SensitiveData {
+    Age(age::SensitiveResponse),
+    Ca(ca::SensitiveResponse),
+}
+
+impl SensitiveData {
+    fn text_bytes(&self) -> usize {
+        match self {
+            Self::Age(data) => data.text_bytes(),
+            Self::Ca(data) => data.text_bytes(),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
 enum ResponseData {
     Public(Value),
-    Sensitive(age::SensitiveResponse),
+    Sensitive(SensitiveData),
 }
 
 impl InvokeResponse {
@@ -451,7 +452,16 @@ impl InvokeResponse {
     fn sensitive(data: age::SensitiveResponse) -> Self {
         Self {
             success: true,
-            data: ResponseData::Sensitive(data),
+            data: ResponseData::Sensitive(SensitiveData::Age(data)),
+            error: String::new(),
+            _http_test: None,
+        }
+    }
+
+    fn sensitive_ca(data: ca::SensitiveResponse) -> Self {
+        Self {
+            success: true,
+            data: ResponseData::Sensitive(SensitiveData::Ca(data)),
             error: String::new(),
             _http_test: None,
         }
@@ -795,8 +805,8 @@ fn invoke_instance_guarded<T>(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRequestEnvelope<'a> {
-    #[serde(borrow)]
-    method: &'a serde_json::value::RawValue,
+    #[serde(deserialize_with = "deserialize_method")]
+    method: String,
     #[serde(borrow)]
     payload: &'a serde_json::value::RawValue,
     #[serde(
@@ -806,6 +816,18 @@ struct RawRequestEnvelope<'a> {
         deserialize_with = "deserialize_present_raw_instance_id"
     )]
     instance_id: Option<&'a serde_json::value::RawValue>,
+}
+
+// Keep the original encoded bound even for escaped methods. The method
+// selects the preflight before allocating a payload or decoding secrets.
+fn deserialize_method<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let raw = <&serde_json::value::RawValue>::deserialize(deserializer)?.get();
+    if raw.len() > 256 {
+        return Err(serde::de::Error::custom("invalid method"));
+    }
+    serde_json::from_str(raw).map_err(serde::de::Error::custom)
 }
 
 fn deserialize_present_raw_instance_id<'de, D>(
@@ -821,14 +843,7 @@ fn check_dns_network_envelope(
     raw: &RawRequestEnvelope<'_>,
     envelope_len: usize,
 ) -> Result<(), InvokeFailure> {
-    // An ASCII method's JSON spelling can use at most six bytes per letter.
-    // Decode only that bounded scalar; never search request/config contents.
-    if raw.method.get().len() > 6 * "updateDnsNetwork".len() + 2 {
-        return Ok(());
-    }
-    let is_update = serde_json::from_str::<String>(raw.method.get())
-        .is_ok_and(|method| method == "updateDnsNetwork");
-    if !is_update {
+    if raw.method != "updateDnsNetwork" {
         return Ok(());
     }
     let bytes = raw.payload.get().len();
@@ -848,16 +863,11 @@ fn check_dns_network_envelope(
 
 // Admit configuration work before allocating a JSON Value or decoded YAML.
 // Both Controller and Invoke use the one runtime candidate worker.
-fn dispatch_config_update(request: &str) -> Result<Option<InvokeResponse>, InvokeFailure> {
-    let raw: RawRequestEnvelope<'_> = serde_json::from_str(request)
-        .map_err(|_| InvokeFailure::invalid_request("invalid request envelope"))?;
-    if raw.method.get().len() > 6 * "updateConfig".len() + 2
-        || !serde_json::from_str::<String>(raw.method.get())
-            .is_ok_and(|method| method == "updateConfig")
-    {
-        return Ok(None);
-    }
-    if request.len() - raw.payload.get().len() > 64 * 1024 {
+fn dispatch_config(
+    raw: &RawRequestEnvelope<'_>,
+    len: usize,
+) -> Result<InvokeResponse, InvokeFailure> {
+    if raw.method == "updateConfig" && len - raw.payload.get().len() > 64 * 1024 {
         return Err(InvokeFailure::invalid_request(
             "configuration envelope overhead exceeds 64 KiB",
         ));
@@ -866,7 +876,10 @@ fn dispatch_config_update(request: &str) -> Result<Option<InvokeResponse>, Invok
         .instance_id
         .filter(|id| id.get() != "null")
         .ok_or_else(|| {
-            InvokeFailure::invalid_request("instanceId is required for method `updateConfig`")
+            InvokeFailure::invalid_request(format!(
+                "instanceId is required for method `{}`",
+                raw.method
+            ))
         })?;
     if id.get().len() > 128 {
         return Err(InvokeFailure::invalid_request("invalid instanceId"));
@@ -876,6 +889,21 @@ fn dispatch_config_update(request: &str) -> Result<Option<InvokeResponse>, Invok
     let controller = registry().instance(&id)?;
     invoke_instance_guarded(&controller, || {
         let _command = controller.try_command()?;
+        if raw.method != "updateConfig" {
+            // Keep configuration and CA bytes borrowed until admission.
+            if !raw.payload.get().starts_with('{') {
+                return Err(InvokeFailure::invalid_request("payload must be an object"));
+            }
+            http::check_envelope(raw, len)?;
+            let payload: http::StartPayload = serde_json::from_str(raw.payload.get())
+                .map_err(|_| InvokeFailure::invalid_request("invalid startup payload"))?;
+            if raw.method == "reconnect" {
+                controller.reconnect_locked(payload)?;
+            } else {
+                controller.start_locked(StartupConfig::Input(Box::new(payload)))?;
+            }
+            return Ok(InvokeResponse::success(json!({})));
+        }
         let apply = {
             let mut inner = lock(&controller.inner);
             refresh_runtime_status(&mut inner);
@@ -929,7 +957,7 @@ fn dispatch_config_update(request: &str) -> Result<Option<InvokeResponse>, Invok
             .map_err(|e| InvokeFailure::new(e.message()))?
             .wait_blocking()
             .map_err(|e| InvokeFailure::new(e.message()))?;
-        Ok(Some(InvokeResponse::success(json!({}))))
+        Ok(InvokeResponse::success(json!({})))
     })
 }
 
@@ -1067,6 +1095,7 @@ fn bounded_json_string_len(raw: &str, limit: usize) -> Result<usize, InvokeFailu
 
 enum DecodedRequest {
     Age(age::Request),
+    Ca(ca::Request),
     Complete(InvokeResponse),
     Envelope(RequestEnvelope, Option<http::TestResources>),
 }
@@ -1092,14 +1121,29 @@ fn decode_request(request: &[u8]) -> Result<DecodedRequest, InvokeFailure> {
     if let Some(request) = age::decode_request(&raw, request.len())? {
         return Ok(DecodedRequest::Age(request));
     }
-    check_dns_network_envelope(&raw, request.len())?;
-    let http_test = http::check_envelope(request)?;
-    foreground::check_envelope(request)?;
-    if let Some(response) = dispatch_config_update(request)? {
-        return Ok(DecodedRequest::Complete(response));
+    if let Some(request) = ca::decode_request(&raw, request.len())? {
+        return Ok(DecodedRequest::Ca(request));
     }
-    let envelope: RequestEnvelope =
-        serde_json::from_str(request).map_err(InvokeFailure::invalid_request)?;
+    check_dns_network_envelope(&raw, request.len())?;
+    if matches!(raw.method.as_str(), "updateConfig" | "start" | "reconnect") {
+        return dispatch_config(&raw, request.len()).map(DecodedRequest::Complete);
+    }
+    let http_test = http::check_envelope(&raw, request.len())?;
+    if raw.method == "foreground" {
+        foreground::check_envelope(raw.payload.get())?;
+    }
+    let instance_id = raw
+        .instance_id
+        .map(|value| serde_json::from_str(value.get()))
+        .transpose()
+        .map_err(|_| InvokeFailure::invalid_request("invalid instanceId"))?;
+    let payload = serde_json::from_str(raw.payload.get())
+        .map_err(|_| InvokeFailure::invalid_request("invalid payload"))?;
+    let envelope = RequestEnvelope {
+        method: raw.method,
+        instance_id,
+        payload,
+    };
     if !envelope.payload.is_object() {
         return Err(InvokeFailure::invalid_request("payload must be an object"));
     }
@@ -1110,6 +1154,7 @@ fn decode_request(request: &[u8]) -> Result<DecodedRequest, InvokeFailure> {
 fn dispatch_request(request: DecodedRequest) -> Result<InvokeResponse, InvokeFailure> {
     let (envelope, http_test) = match request {
         DecodedRequest::Age(request) => return request.execute(),
+        DecodedRequest::Ca(request) => return request.execute(),
         DecodedRequest::Complete(response) => return Ok(response),
         DecodedRequest::Envelope(envelope, http_test) => (envelope, http_test),
     };
@@ -1170,30 +1215,29 @@ fn dispatch_request(request: DecodedRequest) -> Result<InvokeResponse, InvokeFai
             let summary_error = |_| InvokeFailure::new("HTTP plugin summary encoding failed");
             let targets = serde_json::to_value(targets).map_err(summary_error)?;
             let plugins = serde_json::to_value(plugins).map_err(summary_error)?;
+            let summary = json!({
+                "ipv6": config.ipv6,
+                "tunMtu": config.raw_tun_mtu(),
+                "dnsEnabled": config.dns.enable,
+                "configDigest": config.config_digest(),
+            });
             config
                 .set_http_policy(policy)
                 .map_err(InvokeFailure::from)?;
             PreparedCore::validate_config(config).map_err(InvokeFailure::from)?;
-            json!({"httpResourcesValidated":true,"httpsReady":false,"httpTargets":targets,"httpPlugins":plugins})
+            json!({
+                "httpResourcesValidated": true,
+                "httpsReady": false,
+                "httpTargets": targets,
+                "httpPlugins": plugins,
+                "summary": summary
+            })
         }
         "measureDelay" => {
             require_instance_omitted(&envelope)?;
             let payload: measure_delay::MeasureDelayPayload = decode_payload(envelope.payload)?;
             let results = measure_delay::measure_delay(payload)?;
             json!({"results": results})
-        }
-        "start" | "reconnect" => {
-            let controller = require_instance(&envelope)?;
-            let reconnect = envelope.method == "reconnect";
-            let payload: http::StartPayload = decode_payload(envelope.payload)?;
-            invoke_instance_guarded(&controller, || {
-                if reconnect {
-                    controller.reconnect(payload)?;
-                } else {
-                    controller.start_config(StartupConfig::Input(Box::new(payload)))?;
-                }
-                Ok(json!({}))
-            })?
         }
         "testHttp" => {
             require_instance_omitted(&envelope)?;
@@ -1349,11 +1393,14 @@ impl CoreController {
         // protect controller for a configuration that actually contains TUN;
         // non-TUN configurations do not depend on controller registration.
         let _data_directory = registry().data_directory()?;
-        let (mut config, http_input, resolved_cache) = match input {
+        let (mut config, http_input, resolved_resources) = match input {
             #[cfg(test)]
             StartupConfig::Yaml(yaml) => (parse_config_yaml(&yaml)?, None, None),
             StartupConfig::Input(mut payload) => {
-                let mut config = parse_config_yaml(&payload.config_yaml)?;
+                let mut config = parse_config_yaml_with_overrides(
+                    &payload.config_yaml,
+                    payload.runtime_overrides.as_ref(),
+                )?;
                 if let (Some(template), Some(paths)) =
                     (&mut config.providers, payload.provider_paths.clone())
                 {
@@ -1362,9 +1409,7 @@ impl CoreController {
                 std::mem::take(&mut payload.foreground_overrides).apply(&mut config);
                 (config, Some(payload), None)
             }
-            StartupConfig::Resolved(snapshot) => {
-                (snapshot.config, None, Some(snapshot.provider_cache))
-            }
+            StartupConfig::Resolved(snapshot) => (snapshot.config, None, Some(snapshot.resources)),
         };
         let dispatch = crate::logging::dispatch(config.log_level);
         let _logging = tracing::dispatcher::set_default(&dispatch);
@@ -1407,37 +1452,50 @@ impl CoreController {
                 let cancellation = http_input
                     .as_ref()
                     .and_then(|input| input.cancellation.clone());
-                if let Some(input) = http_input {
-                    let inputs = http::HttpInputs::new(
-                        input.http_config_yaml,
-                        input.http_config_yamls,
-                        input.http_plugins,
-                        input.http_parameter_overrides,
-                    )?;
-                    http::attach(
-                        &mut config,
-                        inputs,
+                let prepared_http = match http_input {
+                    Some(input) => Some((
+                        http::parse_inputs(http::HttpInputs::new(
+                            input.http_config_yaml,
+                            input.http_config_yamls,
+                            input.http_plugins,
+                            input.http_parameter_overrides,
+                        )?)?,
                         input.http_context,
-                        input.cancellation.as_ref(),
-                    )?;
+                        input.cancellation,
+                    )),
+                    None => None,
+                };
+                // Reject malformed plugins before starting blocking OS trust
+                // I/O. Overlap the load with platform binding and routing.
+                let security = PreparedCore::load_security(&config);
+                if let Some((candidate, http_context, http_cancellation)) = prepared_http
+                    && let Err(error) = http::attach(
+                        &mut config,
+                        candidate,
+                        http_context,
+                        http_cancellation.as_ref(),
+                    )
+                {
+                    let _ = security.await;
+                    return Err(error);
                 }
-                let prepared = match resolved_cache {
-                    Some(cache) => {
-                        PreparedCore::prepare_resolved(
+                let prepared = match resolved_resources {
+                    Some(resources) => {
+                        PreparedCore::prepare_resolved_with_security(
                             config,
-                            cache,
+                            resources,
                             geodata_manager,
-                            &SystemResolver,
                             limits,
+                            security,
                         )
                         .await
                     }
                     None => {
-                        PreparedCore::prepare_config(
+                        PreparedCore::prepare_config_with_security(
                             config,
                             geodata_manager,
-                            &SystemResolver,
                             limits,
+                            security,
                         )
                         .await
                     }
@@ -1481,6 +1539,10 @@ impl CoreController {
 
     fn start_config(&self, config: StartupConfig) -> Result<(), InvokeFailure> {
         let _command = self.try_command()?;
+        self.start_locked(config)
+    }
+
+    fn start_locked(&self, config: StartupConfig) -> Result<(), InvokeFailure> {
         self.prepare_locked(config)?;
         let result = self.start_prepared_locked();
         if result.is_err() {
@@ -1489,8 +1551,7 @@ impl CoreController {
         result
     }
 
-    fn reconnect(&self, input: http::StartPayload) -> Result<(), InvokeFailure> {
-        let _command = self.try_command()?;
+    fn reconnect_locked(&self, input: http::StartPayload) -> Result<(), InvokeFailure> {
         let apply = {
             let mut inner = lock(&self.inner);
             refresh_runtime_status(&mut inner);
@@ -1508,15 +1569,14 @@ impl CoreController {
                 })?
         };
         let running = apply
-            .recovery_snapshot()
+            .snapshot(ConfigUpdate::ReconnectInputs)
             .map_err(|error| InvokeFailure::new(error.message()))?;
-        let mut config = parse_config_yaml(&input.config_yaml)?;
+        let mut config =
+            parse_config_yaml_with_overrides(&input.config_yaml, input.runtime_overrides.as_ref())?;
         if let (Some(template), Some(paths)) = (&mut config.providers, input.provider_paths) {
             Arc::make_mut(template).resource_paths = paths;
-        } else if let (Some(template), Some(active)) =
-            (&mut config.providers, &running.config.providers)
-        {
-            Arc::make_mut(template).resource_paths = active.resource_paths.clone();
+        } else if let (Some(template), Some(active)) = (&mut config.providers, &running.paths) {
+            Arc::make_mut(template).resource_paths = active.clone();
         }
         let inputs = http::HttpInputs::new(
             input.http_config_yaml,
@@ -1526,12 +1586,12 @@ impl CoreController {
         )?;
         if inputs.is_none() && input.http_context.is_none() {
             config
-                .set_http_policy(running.config.http_policy())
+                .set_http_policy(running.policy.clone())
                 .map_err(InvokeFailure::from)?;
         } else {
             http::attach(
                 &mut config,
-                inputs,
+                http::parse_inputs(inputs)?,
                 input.http_context,
                 input.cancellation.as_ref(),
             )?;
@@ -1547,12 +1607,12 @@ impl CoreController {
         let next = runtime.block_on(PreparedCore::resolve_config(config, &manager));
         runtime.shutdown_timeout(Duration::from_millis(100));
         let (config, provider_cache) = next.map_err(InvokeFailure::from)?;
-        let next = Box::new(crate::runtime::RecoverySnapshot {
+        let next = Box::new(crate::runtime::ResolvedConfig {
             config,
-            provider_cache,
+            resources: crate::runtime::ResolvedResources::candidate(provider_cache),
         });
         let previous = apply
-            .recovery_snapshot()
+            .snapshot(ConfigUpdate::RecoverySnapshot)
             .map_err(|error| InvokeFailure::new(error.message()))?;
         self.stop_locked()?;
         let result = self
@@ -1857,9 +1917,19 @@ pub(crate) fn invalidate_bound_android_socket_protector(registration_id: i64) ->
 }
 
 fn parse_config_yaml(config_yaml: &str) -> Result<Config, InvokeFailure> {
+    parse_config_yaml_with_overrides(config_yaml, None)
+}
+
+fn parse_config_yaml_with_overrides(
+    config_yaml: &str,
+    overrides: Option<&crate::config::live_update::RuntimeOverrides>,
+) -> Result<Config, InvokeFailure> {
     let directory = registry().data_directory().ok();
-    let mut config =
-        parse_config_yaml_with_directory(config_yaml, directory.as_ref().map(|dir| dir.root()))?;
+    let mut config = parse_config_yaml_with_directory_and_overrides(
+        config_yaml,
+        directory.as_ref().map(|dir| dir.root()),
+        overrides,
+    )?;
     if let (Some(template), Some(paths)) = (&mut config.providers, registry().provider_paths()) {
         Arc::make_mut(template).resource_paths = paths;
     }
@@ -1870,32 +1940,23 @@ fn parse_config_yaml_with_directory(
     config_yaml: &str,
     directory: Option<&Path>,
 ) -> Result<Config, InvokeFailure> {
+    parse_config_yaml_with_directory_and_overrides(config_yaml, directory, None)
+}
+
+fn parse_config_yaml_with_directory_and_overrides(
+    config_yaml: &str,
+    directory: Option<&Path>,
+    overrides: Option<&crate::config::live_update::RuntimeOverrides>,
+) -> Result<Config, InvokeFailure> {
     if config_yaml.is_empty() {
         return Err(InvokeFailure::invalid_request("configYaml is empty"));
     }
-    Config::parse_yaml_with_directory(config_yaml.as_bytes(), directory)
+    Config::parse_yaml_with_overrides(config_yaml.as_bytes(), directory, overrides)
         .map_err(InvokeFailure::from)
 }
 
 fn geodata_status_data(status: GeoDataStatus) -> Value {
-    json!({
-        "geosite": geodata_resource_data(status.geosite),
-        "geoip": geodata_resource_data(status.geoip),
-        "asn": geodata_resource_data(status.asn),
-    })
-}
-
-fn geodata_resource_data(state: GeoResourceState) -> Value {
-    json!({
-        "required": state.required,
-        "available": state.available,
-        "updating": state.updating,
-        "lastSuccess": state.last_success,
-        "nextCheck": state.next_check,
-        "lastError": state.last_error,
-        "etag": state.etag,
-        "hash": state.hash,
-    })
+    status.to_json()
 }
 
 #[cfg(unix)]
@@ -2831,13 +2892,11 @@ rules:
         let max = crate::config::MAX_CONFIG_BYTES;
         let escaped = format!(r#"{{"configYaml":"{}"}}"#, r"\u0061".repeat(max + 1));
         assert!(decode_update_yaml(&escaped).is_err());
-        // A raw input of arbitrary JSON shape cannot bypass method matching.
-        assert!(
-            dispatch_config_update(r#"{"method":"version","payload":{}}"#)
-                .unwrap()
-                .is_none()
+        assert_eq!(
+            invoke(r#"{"method":"version","payload":{}}"#)["success"],
+            true
         );
-        assert!(dispatch_config_update(r#"{"method":"updateConfig","payload":{}}"#).is_err());
+        assert_failure(&invoke(r#"{"method":"\u0075pdateConfig","payload":{}}"#));
     }
 
     #[test]
@@ -3176,46 +3235,124 @@ rules: ['MATCH,selected']
         assert_registry_is_idle();
     }
 
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn start_keeps_missing_geodata_rules_dormant_and_reports_state() {
         let _guard = TEST_LOCK.lock().unwrap();
         reset_registry();
         let _directory = initialize_test_data_directory();
-        let config_yaml = current_config(
-            free_ports(1)[0],
-            "  - GEOSITE,cn,DIRECT\n  - GEOIP,private,DIRECT,no-resolve\n  - MATCH,proxy",
-        );
         let instance_id = create_instance();
-
-        let prepared = request(
-            "start",
-            Some(&instance_id),
-            json!({"configYaml": config_yaml}),
-        );
-        assert_eq!(prepared["success"], true, "{prepared}");
-        let geodata = request("getGeoDataState", None, json!({}));
-        assert_eq!(geodata["success"], true, "{geodata}");
-        for kind in ["geosite", "geoip"] {
-            assert_eq!(geodata["data"][kind]["required"], true);
-            assert_eq!(geodata["data"][kind]["available"], false);
-            assert!(
-                geodata["data"][kind]["lastError"]
-                    .as_str()
-                    .is_some_and(|error| error.contains(".dat")),
-                "{geodata}"
+        for (mode, ip_file) in [("", "geoip.metadb"), ("geodata-mode: true", "geoip.dat")] {
+            let config_yaml = format!(
+                "{mode}
+geo-auto-update: false
+rules:
+  - GEOSITE,cn,DIRECT
+  - GEOIP,private,DIRECT,no-resolve
+  - MATCH,DIRECT"
             );
-        }
+            let started = request(
+                "start",
+                Some(&instance_id),
+                json!({"configYaml": config_yaml}),
+            );
+            assert_eq!(started["success"], true, "{started}");
+            assert_eq!(state(&instance_id)["data"]["state"], "running");
+            let geodata = request("getGeoDataState", None, json!({}));
+            for (kind, file) in [("geosite", "geosite.dat"), ("geoip", ip_file)] {
+                let status = &geodata["data"][kind];
+                assert_eq!(status["required"], true);
+                assert_eq!(status["available"], false);
+                assert!(
+                    status["lastError"]
+                        .as_str()
+                        .is_some_and(|error| error.contains(file)),
+                    "{geodata}"
+                );
+            }
 
-        assert_eq!(state(&instance_id)["data"]["state"], "running");
-        assert_eq!(
-            request("stop", Some(&instance_id), json!({}))["success"],
-            true
-        );
-        let stopped = request("getGeoDataState", None, json!({}));
-        assert_eq!(stopped["data"]["geosite"]["required"], false);
-        assert_eq!(stopped["data"]["geoip"]["required"], false);
+            assert_eq!(
+                request("stop", Some(&instance_id), json!({}))["success"],
+                true
+            );
+            let stopped = request("getGeoDataState", None, json!({}));
+            assert_eq!(stopped["data"]["geosite"]["required"], false);
+            assert_eq!(stopped["data"]["geoip"]["required"], false);
+        }
         destroy_instance(&instance_id);
+        assert_registry_is_idle();
+    }
+
+    #[test]
+    fn reconnect_stops_at_a_failed_shutdown_barrier() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_registry();
+        let _directory = initialize_test_data_directory();
+        let id = create_instance();
+        let config = json!({"configYaml": "rules: ['MATCH,REJECT']"});
+        assert_eq!(request("start", Some(&id), config.clone())["success"], true);
+        // Join the real engine before simulating a failed shutdown result.
+        let instance = registry().instance(&id).unwrap();
+        {
+            let mut inner = lock(&instance.inner);
+            let engine = inner.engine.as_mut().unwrap();
+            let previous = engine.thread.take().unwrap();
+            engine.thread = Some(thread::spawn(move || {
+                previous.join().unwrap()?;
+                Err(io::Error::other("shutdown barrier failed"))
+            }));
+        }
+        let result = request("reconnect", Some(&id), config.clone());
+        assert_failure(&result);
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .contains("shutdown barrier failed")
+        );
+        assert_eq!(state(&id)["data"]["state"], "stopped");
+        assert_eq!(request("start", Some(&id), config)["success"], true);
+        destroy_instance(&id);
+        assert_registry_is_idle();
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn reconnect_restores_updated_rules_after_tun_startup_failure() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_registry();
+        let _directory = initialize_test_data_directory();
+        let id = create_instance();
+        let invoke = |method, payload| request(method, Some(&id), payload);
+        let initial = json!({"configYaml":"geo-auto-update: false\nrules: ['MATCH,DIRECT']"});
+        assert_eq!(invoke("start", initial.clone())["success"], true);
+        let updated = json!({"configYaml":"geo-auto-update: false\nrules: ['GEOSITE,cn,REJECT','GEOIP,cn,REJECT,no-resolve','MATCH,REJECT']"});
+        assert_eq!(invoke("updateConfig", updated)["success"], true);
+        let verify = || {
+            assert_eq!(state(&id)["data"]["state"], "running");
+            let geo = request("getGeoDataState", None, json!({}));
+            for kind in ["geoip", "geosite"] {
+                assert_eq!(geo["data"][kind]["required"], true, "{geo}");
+            }
+            assert!(lock(&registry().platform).tun_owner.is_none());
+        };
+        verify();
+        assert_failure(&invoke("reconnect", json!({"configYaml":"broken: ["})));
+        verify();
+        // The candidate resolves successfully. Its blocking socket is rejected
+        // only when the new engine tries to acquire the packet device.
+        let (invalid, _peer) = UnixDatagram::pair().unwrap();
+        let mut candidate = initial.clone();
+        candidate["runtimeOverrides"] = json!({"tun":{
+            "enable":true, "autoRoute":false, "fileDescriptor":invalid.as_raw_fd()
+        }});
+        for _ in 0..2 {
+            assert_failure(&invoke("reconnect", candidate.clone()));
+            verify();
+        }
+        assert_eq!(invoke("reconnect", initial)["success"], true);
+        let geo = request("getGeoDataState", None, json!({}));
+        assert_eq!(geo["data"]["geosite"]["required"], false);
+        destroy_instance(&id);
         assert_registry_is_idle();
     }
 
@@ -3357,7 +3494,27 @@ rules: ['MATCH,selected']
         let response = request("stop", Some(&instance_id), json!({}));
         assert_failure(&response);
         assert!(response["error"].as_str().unwrap().contains("is busy"));
+        for method in ["start", "reconnect", "updateConfig"] {
+            let raw = format!(
+                r#"{{"method":"{method}","instanceId":"{instance_id}","payload":{{"configYaml":"secret","private":"{}"}}}}"#,
+                "x".repeat(256 * 1024)
+            );
+            let response = invoke(&raw);
+            assert!(response["error"].as_str().unwrap().contains("is busy"));
+        }
         drop(command);
+        let response = request(
+            "start",
+            Some(&instance_id),
+            json!({"configYaml":"", "sensitive-test-key": true}),
+        );
+        assert_failure(&response);
+        assert!(
+            !response["error"]
+                .as_str()
+                .unwrap()
+                .contains("sensitive-test-key")
+        );
         destroy_instance(&instance_id);
     }
 
@@ -3778,7 +3935,11 @@ rules: ['MATCH,selected']
                 .config_apply
                 .clone()
                 .unwrap();
-            apply.recovery_snapshot().unwrap().config.http_policy()
+            apply
+                .snapshot(ConfigUpdate::RecoverySnapshot)
+                .unwrap()
+                .config
+                .http_policy()
         };
         let assert_frozen_http = || {
             let current = active().expect("the original HTTP plugin remains active");
@@ -3900,5 +4061,26 @@ rules: ['MATCH,selected']
             "httpConfigYamls": ["x".repeat(crate::http_processing::MAX_ADDENDUM), "y"],
         });
         assert!(decode_update_input(&input.to_string()).is_err());
+    }
+
+    #[test]
+    fn validate_config_returns_summary_and_rejects_runtime_overrides() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let yaml = "ipv6: false\ntun: {mtu: 1420}\ndns: {enable: true, nameserver: [1.1.1.1]}\nrules: ['MATCH,DIRECT']\n";
+        let result = request("validateConfig", None, json!({"configYaml": yaml}));
+        assert_eq!(result["success"], true, "{result}");
+        assert_eq!(result["data"]["summary"]["ipv6"], false);
+        assert_eq!(result["data"]["summary"]["tunMtu"], 1420);
+        assert_eq!(result["data"]["summary"]["dnsEnabled"], true);
+        assert_eq!(
+            result["data"]["summary"]["configDigest"],
+            crate::config::live_update::config_digest(yaml.as_bytes())
+        );
+        let rejected = request(
+            "validateConfig",
+            None,
+            json!({"configYaml": yaml, "runtimeOverrides": {"ipv6": false}}),
+        );
+        assert_failure(&rejected);
     }
 }

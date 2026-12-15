@@ -11,7 +11,7 @@ use std::{io, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 #[cfg(all(
-    target_vendor = "apple",
+    any(target_vendor = "apple", target_os = "linux"),
     feature = "inbound-http",
     feature = "tun",
     feature = "outbound-vless"
@@ -19,7 +19,10 @@ use tokio_util::sync::CancellationToken;
 use crate::config::SingMuxProtocol;
 #[cfg(all(
     any(
-        all(target_vendor = "apple", feature = "outbound-vless"),
+        all(
+            any(target_vendor = "apple", target_os = "linux"),
+            feature = "outbound-vless"
+        ),
         all(windows, feature = "windows-uwp")
     ),
     feature = "inbound-http",
@@ -211,7 +214,7 @@ impl SingMuxConnector {
             })
         };
         #[cfg(all(
-            target_vendor = "apple",
+            any(target_vendor = "apple", target_os = "linux"),
             feature = "inbound-http",
             feature = "tun",
             feature = "outbound-vless"
@@ -251,6 +254,23 @@ impl SingMuxConnector {
             feature = "tun"
         ))]
         let bound_plan = self.prepare_bound_carrier(&session, context);
+        // Keep the Linux TCP control capture (including Brutal) on the normal
+        // connect path. Admission also checks the physical lease it recorded.
+        #[cfg(all(
+            target_os = "linux",
+            feature = "inbound-http",
+            feature = "tun",
+            feature = "outbound-vless"
+        ))]
+        let bound_http = if session.inbound == InboundKind::Tun
+            && self.pool.warm_http_protocol() == Some(SingMuxProtocol::H2Mux)
+        {
+            self.inner
+                .bound_sing_mux_http_peer(SingMuxProtocol::H2Mux)
+                .map(BoundMuxPath::NativeH2Mux)
+        } else {
+            None
+        };
         let connect = || async move {
             self.inner
                 .connect_stream(session, context)
@@ -305,17 +325,18 @@ impl SingMuxConnector {
                 .stream(raw),
         };
         #[cfg(all(
-            target_vendor = "apple",
+            any(target_vendor = "apple", target_os = "linux"),
             feature = "inbound-http",
             feature = "tun",
             feature = "outbound-vless"
         ))]
-        let bound_http = bound_http.or_else(|| {
-            h3_capture
+        let bound_http = {
+            let smux_path = h3_capture
                 .as_ref()
                 .and_then(|capture| capture.take_bound_smux())
-                .map(BoundMuxPath::H3Smux)
-        });
+                .map(BoundMuxPath::H3Smux);
+            bound_http.or(smux_path)
+        };
         Ok(SuppliedStream {
             io,
             #[cfg(target_os = "linux")]
@@ -324,7 +345,10 @@ impl SingMuxConnector {
             h3_udp: h3_capture.as_ref().and_then(|capture| capture.take()),
             #[cfg(all(
                 any(
-                    all(target_vendor = "apple", feature = "outbound-vless"),
+                    all(
+                        any(target_vendor = "apple", target_os = "linux"),
+                        feature = "outbound-vless"
+                    ),
                     all(windows, feature = "windows-uwp")
                 ),
                 feature = "inbound-http",
@@ -372,7 +396,10 @@ impl OutboundConnector for SingMuxConnector {
 
     #[cfg(all(
         any(
-            all(target_vendor = "apple", feature = "outbound-vless"),
+            all(
+                any(target_vendor = "apple", target_os = "linux"),
+                feature = "outbound-vless"
+            ),
             all(windows, feature = "windows-uwp")
         ),
         feature = "inbound-http",
@@ -382,7 +409,7 @@ impl OutboundConnector for SingMuxConnector {
         if self.cancellation.is_cancelled() {
             return false;
         }
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
         {
             self.pool.warm_http_protocol().is_some()
         }
@@ -394,7 +421,10 @@ impl OutboundConnector for SingMuxConnector {
 
     #[cfg(all(
         any(
-            all(target_vendor = "apple", feature = "outbound-vless"),
+            all(
+                any(target_vendor = "apple", target_os = "linux"),
+                feature = "outbound-vless"
+            ),
             all(windows, feature = "windows-uwp")
         ),
         feature = "inbound-http",
@@ -408,7 +438,7 @@ impl OutboundConnector for SingMuxConnector {
         if session.inbound != InboundKind::Tun || !self.supports_bound_http_tcp() {
             return None;
         }
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
         let (protocol, carrier) = {
             let protocol = self.pool.warm_http_protocol()?;
             let peer = self.inner.bound_sing_mux_http_peer(protocol)?;
@@ -417,8 +447,8 @@ impl OutboundConnector for SingMuxConnector {
         #[cfg(windows)]
         let carrier = self.pool.winrt_http_carrier()?;
         match carrier.proof.clone() {
-            #[cfg(target_vendor = "apple")]
-            CarrierProof::Apple(peer) => {
+            #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+            CarrierProof::Interface(peer) => {
                 let key = HttpTcpReuseKey::new(carrier.clone());
                 Some(Box::new(super::connector::BoundHttpTcpPlan::new(
                     key,
@@ -534,6 +564,12 @@ impl OutboundConnector for SingMuxConnector {
                     .pool
                     .open(&target, true, context.deadline(), || self.connect(session, context))
                     .await?;
+                #[cfg(all(target_os = "linux", feature = "outbound-vless"))]
+                let (io, buffers) = if request.session.inbound == InboundKind::Tun && buffers.can_batch_h3_udp() {
+                    self.pool.batch_udp_upload(io, buffers)?
+                } else {
+                    (io, buffers)
+                };
                 let transport = DatagramIo::new(io,request.budget(),context.resolution(),context.deadline(),self.cancellation.clone());
                 let transport = if self.pool.autonomous_writes() { transport.with_autonomous_writes() } else { transport };
                 let transport =

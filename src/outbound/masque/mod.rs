@@ -131,13 +131,9 @@ impl ConnectionFactory {
         fixed_peer: bool,
     ) -> io::Result<h3_connect::QuicTransport> {
         let tls = self.tls.quiche_config(self.server_name.clone())?;
-        let server = self
+        let peer = self
             .upstream
-            .datagram_server(&self.server, context)
-            .await
-            .map_err(io::Error::other)?;
-        let peer = context
-            .resolve_ip(&server)
+            .quic_peer(&self.server, context)
             .await
             .map_err(io::Error::other)?;
         #[cfg(all(feature = "inbound-http", feature = "tun"))]
@@ -302,6 +298,8 @@ impl MasqueOutbound {
                         MasqueNetwork::Quic | MasqueNetwork::H3L4Proxy
                     )
                     .then_some(2 * 1024 * 1024)
+                } else if cfg!(target_os = "linux") {
+                    (config.network == MasqueNetwork::Quic).then_some(2 * 1024 * 1024)
                 } else {
                     (config.network == MasqueNetwork::Quic).then_some(512 * 1024)
                 },
@@ -448,8 +446,8 @@ impl MasqueOutbound {
                 let mut current=self.current.lock().await;
                 let _admission=self.admission.lock().unwrap();
                 if self.cancel.is_cancelled() { return Err(DispatchError::NotAllowed); }
-                if let Some(engine)=current.as_ref().filter(|engine|!engine.cancel.is_cancelled()) {return Ok((engine.clone(),false));}
-                if let Some(old)=current.take() {self.retired.spawn(crate::resources::observation::task(async move{old.stop().await;}));}
+                if let Some(engine)=current.as_ref().filter(|engine|engine.accepting()) {return Ok((engine.clone(),false));}
+                if let Some(old)=current.take() {self.retired.spawn(crate::resources::observation::task(async move{old.retire().await;}));}
                 let setup = context.clone().with_metadata(&session.metadata);
                 let setup = if self.config.handshake_timeout > 0 {
                     setup.masque_handshake(self.config.handshake_timeout)
@@ -785,7 +783,14 @@ mod tests {
     }
     #[tokio::test]
     async fn masque_memory_physical_receive_hint_reaches_the_selected_quic_carrier() {
-        let platform_hint = if cfg!(windows) {
+        let quic_hint = if cfg!(any(windows, target_os = "linux")) {
+            Some(2 * 1024 * 1024)
+        } else if cfg!(target_os = "android") {
+            Some(crate::limits::H3_CONNECT_ANDROID_UDP_RECEIVE_BUFFER)
+        } else {
+            Some(512 * 1024)
+        };
+        let l4_hint = if cfg!(windows) {
             Some(2 * 1024 * 1024)
         } else if cfg!(target_os = "android") {
             Some(crate::limits::H3_CONNECT_ANDROID_UDP_RECEIVE_BUFFER)
@@ -793,8 +798,8 @@ mod tests {
             None
         };
         for (network, hint) in [
-            (MasqueNetwork::Quic, platform_hint.or(Some(512 * 1024))),
-            (MasqueNetwork::H3L4Proxy, platform_hint),
+            (MasqueNetwork::Quic, quic_hint),
+            (MasqueNetwork::H3L4Proxy, l4_hint),
             (MasqueNetwork::H2, None),
         ] {
             let upstream = Arc::new(PendingUpstream {

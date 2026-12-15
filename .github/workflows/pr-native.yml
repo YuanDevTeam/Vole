@@ -74,6 +74,55 @@ jobs:
         run: uv run --project scripts --locked vole-scripts build windows --backend uwp
       - name: Check unpackaged UWP COM lifecycle
         run: python scripts/check_windows_com.py --dll dist/windows/arm64/uwp/vole.dll
+      - name: Test UWP queue ownership and route revocation
+        run: |
+          uv run --project scripts --locked python - <<'PY'
+          import subprocess
+          from vole_scripts.builds import CORE_DIR, native_target, windows_cargo_environment
+
+          filters = [
+              "windows::shared_packet_queue::tests::",
+              "windows::route_epoch::tests::",
+              "platform::windows_tun_io::tests::",
+              "windows_bound_origin_shares_h2c_only_on_the_current_route",
+              "windows_bound_origin_requires_a_live_proved_reality_carrier",
+              "winrt_bound_http_admits_direct_static_tuic_profiles_and_revokes_on_route_change",
+              "winrt_bound_http_admits_direct_static_and_gecko_profiles_and_revokes_on_route_change",
+          ]
+          command = [
+              "cargo",
+              "test",
+              "--locked",
+              "--target",
+              native_target(),
+              "--no-default-features",
+              "--features",
+              "ffi,windows-uwp",
+              "--lib",
+              "--",
+              "--test-threads=1",
+              *filters,
+          ]
+          process = subprocess.run(
+              command,
+              cwd=CORE_DIR,
+              env=windows_cargo_environment("uwp"),
+              stdout=subprocess.PIPE,
+              encoding="utf-8",
+              errors="replace",
+              check=False,
+          )
+          print(process.stdout, end="", flush=True)
+          if process.returncode != 0:
+              raise SystemExit(process.returncode)
+          lines = process.stdout.splitlines()
+          for item in filters:
+              if not any(
+                  line.startswith("test ") and item in line and line.endswith(" ... ok")
+                  for line in lines
+              ):
+                  raise SystemExit(f"No passing UWP test matched {item}")
+          PY
 
   android:
     name: Android

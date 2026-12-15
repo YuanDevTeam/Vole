@@ -304,9 +304,13 @@ impl GrpcPool {
         let _opening = self.opening.lock().await;
         let existing = {
             let mut connections = self.connections.lock().unwrap();
-            connections.retain(|connection| !connection.closed.load(Ordering::Acquire));
+            connections.retain(|connection| {
+                !connection.closed.load(Ordering::Acquire)
+                    && (connection.active.load(Ordering::Acquire) > 0 || connection.paths.current())
+            });
             connections
                 .iter()
+                .filter(|c| c.paths.current())
                 .min_by_key(|connection| connection.active.load(Ordering::Acquire))
                 .filter(|connection| {
                     let active = connection.active.load(Ordering::Acquire);
@@ -324,8 +328,9 @@ impl GrpcPool {
         match existing {
             Some(pair) => Ok(pair),
             None => {
-                let raw = connect().await?;
-                let connection = self.establish(raw).await?;
+                let (raw, paths) = crate::resources::CarrierPaths::capture(connect()).await?;
+                let mut connection = self.establish(raw).await?;
+                connection.paths = paths;
                 let pair = connection.reserve(&self.connections)?;
                 let _admission = self.admission.lock().unwrap();
                 if self.cancellation.is_cancelled() {
@@ -456,6 +461,7 @@ impl GrpcPool {
             }
         }));
         Ok(Connection {
+            paths: Default::default(),
             sender: Sender {
                 request: sender,
                 writes,
@@ -1138,6 +1144,7 @@ mod tests {
     }
 }
 struct Connection {
+    paths: crate::resources::CarrierPaths,
     sender: Sender,
     empty: Option<super::h2_empty::Registry>,
     active: Arc<AtomicUsize>,
@@ -1149,6 +1156,7 @@ struct Connection {
 }
 impl Connection {
     fn reserve(&self, pool: &Arc<SyncMutex<Vec<Connection>>>) -> io::Result<(Sender, Lease)> {
+        self.paths.admit()?;
         self.active
             .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 count.checked_add(1)
@@ -1244,6 +1252,9 @@ impl Drop for Lease {
                 }
                 if connection.active.load(Ordering::Acquire) > 0 {
                     return true;
+                }
+                if !connection.paths.current() {
+                    return false;
                 }
                 idle += 1;
                 idle <= MAX_IDLE_CONNECTIONS

@@ -246,7 +246,8 @@ jobs:
             shift
             local test_log
             test_log="$(mktemp "$RUNNER_TEMP/vole-tests.XXXXXX")"
-            "${test_command[@]}" "$@" | tee "$test_log"
+            echo "Running $*"
+            "$@" | tee "$test_log"
             test "$(grep -Ec '^test result: ok\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored;' "$test_log")" -eq "$expected_summaries"
             test "$(grep -Ec '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$test_log")" -eq "$expected_summaries"
             rm -f "$test_log"
@@ -264,11 +265,16 @@ jobs:
           )
           target_flags=()
           for target in "${targets[@]}"; do target_flags+=(--test "$target"); done
-          run_test "${#targets[@]}" "${target_flags[@]}"
+          run_test "${#targets[@]}" "${test_command[@]}" "${target_flags[@]}"
+          # Let Cargo locate the current profile's harness once, including on warm caches.
+          lib_test="$("${test_command[@]}" --lib --no-run --message-format=json-render-diagnostics |
+            python3 -c 'import json, sys
+          [path] = [m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable") and m["profile"]["test"]]
+          print(path)')"
           # Keep this explicit allowlist: unfiltered legacy tests may open host listeners.
           filters=(
             geodata:: routing:: outbound::vless::encryption config::
-            connections::tests::
+            connections::tests:: controller::configs::tests::
             polled_datagram_
             resource::http::tests:: sniffing::tests:: tcp_sniffer::tests::
             resource::age_provider::tests:: resource::bundle::tests:: resource::bundle_limits::tests::
@@ -279,8 +285,9 @@ jobs:
             dns::runtime::encrypted_tests::
             dns::options::tests:: dns::runtime::quic_tests:: dns::runtime::ech_tests::
             outbound::http::tests:: outbound::wireguard::tests:: inbound::mixed::tests:: inbound::socks5::association::tests::
+            outbound::wireguard::peer::pending_ingress_memory_tests::
             inbound::http::parser::tests:: inbound::http::framing::tests::
-            http_processing::h2_frame_validation::
+            http_processing::h2_frame_validation:: http_processing::tests::https_h1_reuse_memory_tests::
             h2_remote_goaway_moves_unsent_post_to_fresh_origin_without_interrupting_inflight_get
             outbound::hysteria2:: outbound::shadowsocks::tests::official_tcp_
             outbound::anytls:: outbound::uot:: outbound::tuic:: transport::h2_write::tests::
@@ -288,31 +295,60 @@ jobs:
             transport::quic:: transport::quinn_h3:: transport::quiche_h3:: transport::masque_codec:: transport::h3_connect::
             transport::smux::tests:: transport::sing_mux::tests::
             grpc_duplex_pool_keeps_response
-            outbound::sing_mux::tests::
-            platform::linux_network::tests:: platform::tun_rs_io::tests:: platform::windows_tun_io::tests::
-            platform::windows_wintun_io::tests:: tun_runtime::tests::
-            invoke::compose::tests:: invoke::foreground::tests:: runtime::shutdown_tests:: runtime::providers::tests:: resource::probe::tests:: invoke::measure_delay::tests::
+            outbound::sing_mux::tests:: outbound::udp_lease::tests:: dialer::native_init_memory_tests::
           )
-          for filter in "${filters[@]}"; do run_test 1 --lib "$filter"; done
+          # Check each selector against completed tests, even when its neighbours passed.
+          batch_log="$(mktemp "$RUNNER_TEMP/vole-batch.XXXXXX")"
+          "$lib_test" "${filters[@]}" | tee "$batch_log"
+          sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' "$batch_log" > "$batch_log.passed"
+          for filter in "${filters[@]}"; do
+            if ! grep -Fq -- "$filter" "$batch_log.passed"; then
+              echo "::error::No passing test for filter $filter"
+              exit 1
+            fi
+          done
+          rm -f "$batch_log" "$batch_log.passed"
+          # Keep separate processes for platform state, global registries and runtime shutdown.
+          isolated_filters=(
+            platform::linux_network::tests:: platform::tun_rs_io::tests:: platform::windows_tun_io::tests::
+            platform::windows_wintun_io::tests:: tun_runtime::tests:: tun_runtime::echo::tests::
+            invoke::compose::tests:: invoke::foreground::tests:: invoke::ca::tests::
+            runtime::shutdown_tests:: runtime::providers::tests::
+            runtime::providers::apply::tests:: runtime::providers::apply::http_tests::
+            resource::probe::tests:: invoke::measure_delay::tests::
+          )
+          for filter in "${isolated_filters[@]}"; do run_test 1 "$lib_test" "$filter"; done
           # Configuration and routing tests are already covered above.
-          run_test 1 --lib security:: -- --skip config::
-          run_test 1 --lib fake_ip_ -- --skip routing::
-          run_test 1 --lib controller_secure_ -- --skip config::
-          run_test 1 --lib quickjs_engine::tests:: -- --test-threads=1
-          run_test 1 --bin vole cli::tests::
+          run_test 1 "$lib_test" security:: --skip config::
+          run_test 1 "$lib_test" fake_ip_ --skip routing::
+          run_test 1 "$lib_test" controller_secure_ --skip config::
+          run_test 1 "$lib_test" quickjs_engine::tests:: --test-threads=1
+          run_test 1 "$lib_test" http_processing::scripts::plan_dispatch_tests:: --test-threads=1
+          run_test 1 "${test_command[@]}" --bin vole cli::tests::
           exact_tests=(
+            platform::process_memory::tests::concurrent_samples_claim_each_threshold_once
+            dialer::tests::disabled_ipv6_rejects_all_physical_socket_paths
             dialer::tests::socket_initialization_churn_reclaims_completed_work
             dialer::tests::socket_initialization_cancellation_joins_started_and_queued_work
             dialer::tests::socket_initialization_shared_pool_contention_reclaims_cancelled_work
             outbound::connector::tests::authenticated_continuation_keeps_group_choice_but_has_a_new_io_deadline
             outbound::connector::tests::ingress_connector_dispatcher_preserves_user_for_dialer_proxy_and_continuations
             runtime::tests::integration_feature_admission_is_explicit_without_opening_sockets
+            runtime::tests::prepared_program_routes_to_the_configured_proxy
+            runtime::tests::measurement_resolves_only_the_physical_root_and_its_download_leg
+            runtime::tests::proxy_graph_builds_protocol_combinations_and_long_chains
             invoke::tests::version_and_state_use_the_fixed_response_envelope
             invoke::http::evaluation::tests::platform_fixture_rewrites_each_origin_through_test_http
             invoke::tests::initialize_is_idempotent_only_for_the_same_data_directory
             invoke::tests::envelope_and_payload_are_strict
             invoke::tests::config_yaml_input_is_strict_bounded_and_never_loaded_as_a_path
             invoke::tests::validate_and_start_accept_the_same_compatible_clash_yaml
+            invoke::tests::validate_config_returns_summary_and_rejects_runtime_overrides
+            invoke::tests::update_config_invoke_shares_admission_and_keeps_lifecycle_command_serial
+            invoke::tests::update_config_raw_string_budget_and_strict_shape_precede_decoding
+            invoke::tests::reconnect_retains_frozen_http_on_omission_and_replaces_only_valid_input
+            invoke::tests::reconnect_restores_updated_rules_after_tun_startup_failure
+            invoke::tests::reconnect_stops_at_a_failed_shutdown_barrier
             invoke::tests::runtime_thread_cannot_reenter_invoke
             invoke::tests::engine_workers_preserve_invoke_admission_and_shutdown
             invoke::tests::update_dns_network_raw_admission_is_bounded_before_value_or_registry_work
@@ -321,6 +357,8 @@ jobs:
             dns::runtime::tests::subrule_dns_rules_keep_round_robin_for_new_physical_connections
             dns::runtime::tests::runtime_dns_separates_bootstrap_proxy_direct_and_hosts
             dns::runtime::tests::udp_truncation_retries_the_same_upstream_over_tcp
+            dns::runtime::tests::pre_observed_exchange_uses_one_raii_query_guard_and_five_second_deadline
+            dns::runtime::tests::retained_wire_response_holds_query_observation_until_the_caller_drops_it
             dns::runtime::tests::concurrent_redir_host_hint_reads_and_dns_updates_complete
             dns::runtime::tests::domain_policies_use_specificity_and_preserve_geosite_order
             dns::runtime::tests::dns_policy_selection_is_consistent_across_snapshot_swaps
@@ -335,8 +373,8 @@ jobs:
             invoke::tests::start_accepts_only_config_yaml_and_removed_prepare_is_unknown
             invoke::tests::validation_reports_targets_from_ordered_raw_plugins
           )
-          for test_name in "${exact_tests[@]}"; do run_test 1 --lib "$test_name" -- --exact; done
-          run_test 1 --test quic_datagram_foundations pending_send_is_not_restarted_and_stop_cancels_without_waiting_for_writable -- --exact
+          for test_name in "${exact_tests[@]}"; do run_test 1 "$lib_test" "$test_name" --exact; done
+          run_test 1 "${test_command[@]}" --test quic_datagram_foundations pending_send_is_not_restarted_and_stop_cancels_without_waiting_for_writable -- --exact
       - name: Compile all test targets
         if: matrix.profile == 'debug'
         # Historical listener fixtures must only be compiled on CI hosts.

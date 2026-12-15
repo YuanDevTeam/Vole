@@ -1,5 +1,5 @@
 use super::{
-    channel::{Ready, Refresh},
+    channel::{Generation, Ready, Refresh},
     datagram::{Registry, local_destination},
     routes::Routes,
 };
@@ -10,6 +10,7 @@ use crate::{
         DEFAULT_ESTABLISH_TIMEOUT, DatagramRequest, EstablishContext, UpstreamPath,
         server_destination,
     },
+    resources::CarrierPaths,
     session::{Datagram, DatagramSession, Destination},
 };
 use boringtun::{
@@ -76,6 +77,7 @@ impl PendingIngress {
     }
 }
 struct PeerState {
+    generation: Generation,
     timer: tokio::time::Interval,
     established: bool,
     handshake_deadline: Instant,
@@ -88,6 +90,7 @@ impl PeerState {
         let mut timer = tokio::time::interval(Duration::from_millis(250));
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         Self {
+            generation: Generation::default(),
             timer,
             established: false,
             handshake_deadline,
@@ -158,6 +161,11 @@ impl Drop for PendingIngress {
     }
 }
 
+struct Opening {
+    endpoint: SocketAddr,
+    transport: Box<dyn DatagramTransport>,
+    generation: Generation,
+}
 struct Driver {
     config: Arc<WireGuardOutboundConfig>,
     index: usize,
@@ -176,6 +184,51 @@ impl Driver {
     fn peer(&self) -> &WireGuardPeerConfig {
         &self.config.peers[self.index]
     }
+    // Keep the unpinned policy on the driver. Resolve, bind and attest the
+    // actual socket again even when only the route to a fixed peer changed.
+    async fn open(
+        &self,
+        context: &EstablishContext,
+        previous: Option<(SocketAddr, &CarrierPaths)>,
+    ) -> Result<Option<Opening>, DispatchError> {
+        let setup = async {
+            let (endpoint, path) = self.endpoint(context, previous.is_some()).await?;
+            if previous.is_some_and(|(old, paths)| old == endpoint && paths.current()) {
+                return Ok(None);
+            }
+            #[cfg(all(feature = "inbound-http", feature = "tun"))]
+            let (path, bound_http) = match super::channel::bound_http_path(
+                &self.config,
+                &self.upstream,
+                self.session.inbound,
+            ) {
+                Some((bound, route)) if route.matches_peer(endpoint) => {
+                    (bound, Some(Arc::new(route)))
+                }
+                Some(_) => return Err(DispatchError::NotAllowed),
+                None => (path, None),
+            };
+            Ok::<_, DispatchError>(Some(Opening {
+                endpoint,
+                transport: self.transport(endpoint, &path, context).await?,
+                generation: Generation {
+                    paths: CarrierPaths::default(),
+                    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+                    bound_http,
+                },
+            }))
+        };
+        let (opening, paths) = CarrierPaths::capture(setup).await?;
+        let Some(mut opening) = opening else {
+            return Ok(None);
+        };
+        if !paths.current() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), opening.transport.close()).await;
+            return Err(DispatchError::ConnectionRefused);
+        }
+        opening.generation.paths = paths;
+        Ok(Some(opening))
+    }
     async fn endpoint(
         &self,
         context: &EstablishContext,
@@ -193,6 +246,9 @@ impl Driver {
             .into_iter()
             .next()
             .ok_or(DispatchError::HostUnreachable)?;
+        if matches!(server, Destination::Domain { .. }) {
+            path.capture_datagram_peer(endpoint, context)?;
+        }
         Ok((endpoint, path))
     }
     async fn transport(
@@ -204,7 +260,7 @@ impl Driver {
         let size = self.config.mtu + 32;
         // The physical WireGuard socket multiplexes every inner TCP and UDP flow.
         // Give a TUN peer the same burst headroom as routed Android UDP.
-        let receive_buffer = if cfg!(windows)
+        let receive_buffer = if cfg!(any(windows, target_os = "linux"))
             || (cfg!(target_os = "android")
                 && self.session.inbound == crate::session::InboundKind::Tun
                 && matches!(
@@ -418,9 +474,6 @@ pub(super) async fn drive(
     registry: Arc<Registry>,
     routes: Arc<Routes>,
     updated: Arc<Mutex<Instant>>,
-    #[cfg(all(feature = "inbound-http", feature = "tun"))] bound_route: Option<
-        super::channel::BoundHttpRoute,
-    >,
 ) {
     let driver = Driver {
         config,
@@ -436,18 +489,16 @@ pub(super) async fn drive(
         #[cfg(test)]
         pending_probe: None,
     };
-    let setup = async {
-        let (endpoint, path) = driver.endpoint(&context, false).await?;
-        #[cfg(all(feature = "inbound-http", feature = "tun"))]
-        if let Some(route) = &bound_route
-            && !route.matches_peer(endpoint)
-        {
-            return Err(DispatchError::NotAllowed);
-        }
-        Ok((endpoint, driver.transport(endpoint, &path, &context).await?))
+    let result = tokio::select! {biased;
+        ()=driver.cancel.cancelled()=>Err(DispatchError::NotAllowed),
+        result=context.run("WireGuard outer UDP",driver.open(&context, None))=>result,
     };
-    let result = tokio::select! {biased;()=driver.cancel.cancelled()=>Err(DispatchError::NotAllowed),result=context.run("WireGuard outer UDP",setup)=>result};
-    if let Ok((endpoint, mut transport)) = result {
+    if let Ok(Some(Opening {
+        endpoint,
+        mut transport,
+        generation,
+    })) = result
+    {
         *driver.updated.lock().unwrap() = Instant::now();
         let mut tunn = Tunn::new(
             x25519::StaticSecret::from(driver.config.private_key.bytes()),
@@ -473,12 +524,14 @@ pub(super) async fn drive(
             .await
             .is_ok()
         {
+            let mut state = PeerState::new(context.deadline(), ingress);
+            state.generation = generation;
             let _ = run_peer(
                 &driver,
                 &mut tunn,
                 endpoint,
                 &mut transport,
-                PeerState::new(context.deadline(), ingress),
+                state,
                 &mut packets,
                 &mut commands,
                 &mut scratch,
@@ -504,7 +557,7 @@ async fn handle_peer_datagram(
     network: &mut [u8],
     datagram: Datagram,
 ) -> Result<(), DispatchError> {
-    #[cfg(any(target_vendor = "apple", windows))]
+    #[cfg(any(target_vendor = "apple", windows, target_os = "linux"))]
     if driver.cancel.is_cancelled() {
         return Err(DispatchError::ConnectionRefused);
     }
@@ -553,14 +606,16 @@ async fn handle_peer_datagram(
     }
     if !state.established && authenticated {
         state.established = true;
-        driver.ready.send_replace(Ready::Established);
+        driver
+            .ready
+            .send_replace(Ready::Established(state.generation.clone()));
         tracing::debug!("WireGuard handshake ready");
     }
 
     Ok(())
 }
 
-#[cfg(any(target_vendor = "apple", windows))]
+#[cfg(any(target_vendor = "apple", windows, target_os = "linux"))]
 async fn poll_ready_datagram(
     transport: &mut Box<dyn DatagramTransport>,
     recv_scratch: &mut Vec<u8>,
@@ -577,7 +632,7 @@ async fn poll_ready_datagram(
     std::future::poll_fn(|context| std::task::Poll::Ready(receive.as_mut().poll(context))).await
 }
 
-#[cfg(any(target_vendor = "apple", windows))]
+#[cfg(any(target_vendor = "apple", windows, target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 async fn drain_ready_datagrams(
     driver: &Driver,
@@ -590,7 +645,11 @@ async fn drain_ready_datagrams(
     network: &mut [u8],
     recv_scratch: &mut Vec<u8>,
 ) -> Result<(), DispatchError> {
-    let extra = if cfg!(windows) { 31 } else { 3 };
+    let extra = if cfg!(any(windows, target_os = "linux")) {
+        31
+    } else {
+        3
+    };
     // The selected packet was already processed. Every complete extra outer
     // datagram, including invalid input and keepalives, consumes one slot.
     for _ in 0..extra {
@@ -643,6 +702,9 @@ async fn run_peer(
         Timer,
     }
     let mut recv_scratch = Vec::with_capacity(network.len());
+    let revoked = |paths: CarrierPaths| async move { paths.revoked().await };
+    let cancellation = revoked(state.generation.paths.clone());
+    tokio::pin!(cancellation);
     loop {
         let deadline = if state.established {
             Instant::now() + DEFAULT_ESTABLISH_TIMEOUT
@@ -654,6 +716,7 @@ async fn run_peer(
         let has_pending = state.ingress.is_some();
         let event = tokio::select! {biased;
             ()=driver.cancel.cancelled()=>return Err(DispatchError::ConnectionRefused),
+            ()=&mut cancellation=>return Err(DispatchError::ConnectionRefused),
             ()=tokio::time::sleep_until(state.handshake_deadline),if !state.established=>return Err(DispatchError::TimedOut),
             event=async {
                 tokio::select! {
@@ -667,14 +730,14 @@ async fn run_peer(
         };
         match event {
             Event::Datagram(datagram) => {
-                #[cfg(any(target_vendor = "apple", windows))]
+                #[cfg(any(target_vendor = "apple", windows, target_os = "linux"))]
                 let was_established = state.established;
                 handle_peer_datagram(
                     driver, tunn, endpoint, transport, &mut state, deadline, scratch, network,
                     datagram?,
                 )
                 .await?;
-                #[cfg(any(target_vendor = "apple", windows))]
+                #[cfg(any(target_vendor = "apple", windows, target_os = "linux"))]
                 if was_established {
                     drain_ready_datagrams(
                         driver,
@@ -738,23 +801,21 @@ async fn run_peer(
                 let Some(command) = command else {
                     return Err(DispatchError::ConnectionRefused);
                 };
-                let refresh = async {
-                    let (next, path) = driver.endpoint(&command.context, true).await?;
-                    if next == endpoint {
-                        return Ok(None);
-                    }
-                    Ok(Some((
-                        next,
-                        driver.transport(next, &path, &command.context).await?,
-                    )))
+                let refresh =
+                    driver.open(&command.context, Some((endpoint, &state.generation.paths)));
+                let update = tokio::select! {biased;
+                    ()=driver.cancel.cancelled()=>return Err(DispatchError::ConnectionRefused),
+                    ()=&mut cancellation=>return Err(DispatchError::ConnectionRefused),
+                    result=command.context.run("WireGuard refresh",refresh)=>result,
                 };
-                let update = tokio::select! {biased;()=driver.cancel.cancelled()=>return Err(DispatchError::ConnectionRefused),result=command.context.run("WireGuard refresh",refresh)=>result};
                 if let Ok(next) = update {
                     *driver.updated.lock().unwrap() = Instant::now();
-                    if let Some((next, new)) = next {
+                    if let Some(next) = next {
                         state.discard_for_refresh();
-                        let mut old = std::mem::replace(transport, new);
-                        endpoint = next;
+                        let mut old = std::mem::replace(transport, next.transport);
+                        endpoint = next.endpoint;
+                        state.generation = next.generation;
+                        cancellation.set(revoked(state.generation.paths.clone()));
                         state.established = false;
                         #[cfg(windows)]
                         {

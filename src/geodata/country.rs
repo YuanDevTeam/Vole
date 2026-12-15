@@ -283,6 +283,9 @@ fn project_meta(
     let Ok(networks) = reader.networks(WithinOptions::default().include_aliased_networks()) else {
         return Ok(None);
     };
+    // Many networks share one data record. Remember only verified misses for
+    // this projection, never networks or pointers into another database.
+    let mut excluded = [None; 256];
     for (visited, record) in networks.enumerate() {
         // Aliases can revisit the same verified subtree. If projection work
         // ceases to be proportional to this file, keep its compact MMDB tree.
@@ -290,12 +293,17 @@ fn project_meta(
             return Ok(None);
         }
         let Ok(record) = record else { return Ok(None) };
+        let (Some(offset), Ok(network)) = (record.offset(), record.network()) else {
+            return Ok(None);
+        };
+        let slot = offset % excluded.len();
+        if excluded[slot] == Some(offset) {
+            continue;
+        }
         let Ok(Some(codes)) = record.decode::<BorrowedCodes<'_>>() else {
             return Ok(None);
         };
-        let Ok(network) = record.network() else {
-            return Ok(None);
-        };
+        let mut selected = false;
         let codes: &[&str] = match &codes {
             BorrowedCodes::One(code) => std::slice::from_ref(code),
             BorrowedCodes::Many(codes) => codes,
@@ -307,6 +315,7 @@ fn project_meta(
             else {
                 continue;
             };
+            selected = true;
             let category = &mut categories[at];
             match network.network() {
                 IpAddr::V4(address) => {
@@ -342,6 +351,9 @@ fn project_meta(
                     }
                 }
             }
+        }
+        if !selected {
+            excluded[slot] = Some(offset);
         }
         if ledger.used >= bytes.len() {
             compact_projection(&mut categories, &mut ledger)?;

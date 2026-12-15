@@ -110,7 +110,7 @@ vole -t -f ./config.yaml
 
 Vole 提供原生库和前台 CLI。Apple、Android、Windows 的系统网络与 App 生命周期由宿主负责；Linux 自建 TUN 另外支持自动路由和系统 DNS。Unix 宿主持有原始 TUN 描述符；Vole 使用并关闭自己复制的描述符。Apple 公开的 packetFlow API 不保证可获取 raw fd，因此实际 Network Extension 集成和设备验证仍由宿主负责。详见 [TUN 集成](../docs/tun-platform.md)与[平台验收边界](../docs/acceptance.md)。
 
-桌面 Wintun 从进程可执行文件所在目录加载宿主提供的 `wintun.dll`。接口地址、DNS、路由与物理出口由宿主配置；Wintun 与安装包 UWP 分别进行设备验收。命令行使用与交付见 [CLI 与 tag 发布](../docs/cli.md)。
+桌面 Wintun 从进程可执行文件所在目录加载宿主提供的 `wintun.dll`。网络默认由宿主管理，可单独开启自动路由和动态选卡。Wintun 与安装包 UWP 分别进行设备验收。命令行使用与交付见 [CLI 与 tag 发布](../docs/cli.md)。
 
 跨平台 C ABI 通过 Invoke API 接受 JSON 请求：
 

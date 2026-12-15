@@ -24,7 +24,7 @@ use crate::dispatch::BoxStream;
 mod h2_driver;
 mod h3_driver;
 #[cfg(all(
-    target_vendor = "apple",
+    any(target_vendor = "apple", target_os = "linux"),
     feature = "inbound-http",
     feature = "tun",
     feature = "sing-mux"
@@ -119,12 +119,16 @@ pub(crate) struct UdpAssociationCapture {
     pub(crate) winrt_h2mux_tuning: bool,
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     short_tun_packet_up_delay: bool,
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(
+        any(target_vendor = "apple", target_os = "linux"),
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
     smux: Option<BoundSmuxCapture>,
 }
 
 #[cfg(all(
-    target_vendor = "apple",
+    any(target_vendor = "apple", target_os = "linux"),
     feature = "inbound-http",
     feature = "tun",
     feature = "sing-mux"
@@ -137,7 +141,11 @@ struct BoundSmuxCapture {
 
 #[cfg(all(feature = "outbound-vless", feature = "sing-mux"))]
 impl UdpAssociationCapture {
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(
+        any(target_vendor = "apple", target_os = "linux"),
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
     pub(crate) fn for_bound_smux(peer: (std::net::SocketAddr, u32)) -> Self {
         Self {
             smux: Some(BoundSmuxCapture {
@@ -148,12 +156,20 @@ impl UdpAssociationCapture {
         }
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(
+        any(target_vendor = "apple", target_os = "linux"),
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
     pub(crate) fn bound_smux_peer(&self) -> Option<(std::net::SocketAddr, u32)> {
         self.smux.as_ref().map(|capture| capture.peer)
     }
 
-    #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
+    #[cfg(all(
+        any(target_vendor = "apple", target_os = "linux"),
+        feature = "inbound-http",
+        feature = "tun"
+    ))]
     pub(crate) fn take_bound_smux(&self) -> Option<Weak<BoundH3Path>> {
         self.smux.as_ref()?.selected.lock().unwrap().take()
     }
@@ -860,7 +876,7 @@ impl XHttpClient {
                 )
             });
             #[cfg(all(
-                target_vendor = "apple",
+                any(target_vendor = "apple", target_os = "linux"),
                 feature = "inbound-http",
                 feature = "tun",
                 feature = "sing-mux"
@@ -875,7 +891,7 @@ impl XHttpClient {
             };
             let connected = self.connect_http(sender, driver, overlap).await?;
             #[cfg(all(
-                target_vendor = "apple",
+                any(target_vendor = "apple", target_os = "linux"),
                 feature = "inbound-http",
                 feature = "tun",
                 feature = "sing-mux"
@@ -1086,7 +1102,7 @@ impl XHttpClient {
     #[cfg(all(feature = "outbound-vless", feature = "inbound-http", feature = "tun"))]
     pub(crate) fn permits_bound_h3_http_reuse(&self) -> bool {
         self.http_version == crate::config::XHttpVersion::Http3
-            && (cfg!(windows) || self.mode == XHttpMode::PacketUp)
+            && (cfg!(any(windows, target_os = "linux")) || self.mode == XHttpMode::PacketUp)
             && self.reuse.is_none()
             && !self.shared_packet_up
             && self.packet_up_policy.is_none()
@@ -1099,7 +1115,7 @@ impl XHttpClient {
     }
 
     #[cfg(all(
-        target_vendor = "apple",
+        any(target_vendor = "apple", target_os = "linux"),
         feature = "inbound-http",
         feature = "tun",
         feature = "sing-mux"

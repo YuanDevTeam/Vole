@@ -72,6 +72,9 @@ enum WorkerAttachment {
 }
 
 thread_local! {
+    // Android expands `thread_local!` through OS-key TLS, which triggers a
+    // false positive even though the initializer already uses `const { ... }`.
+    #[allow(clippy::missing_const_for_thread_local)]
     static WORKER_ATTACHMENT: Cell<WorkerAttachment> = const { Cell::new(WorkerAttachment::OutsideRuntime) };
 }
 

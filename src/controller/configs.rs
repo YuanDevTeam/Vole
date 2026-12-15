@@ -8,6 +8,8 @@ const MAX_CONFIG_BODY: usize = 8 * 1024 * 1024;
 #[serde(deny_unknown_fields)]
 struct InlineConfig {
     payload: String,
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 pub(super) async fn apply<S: ControllerIo>(
@@ -29,7 +31,12 @@ pub(super) async fn maintenance<S: ControllerIo>(
     cancellation: CancellationToken,
 ) -> io::Result<()> {
     if request.method != "POST" {
-        return write_error(stream, 405, "Method not allowed", &[("Allow", "POST")]).await;
+        let allow = if request.target == "/configs/geo" {
+            "GET, POST"
+        } else {
+            "POST"
+        };
+        return write_error(stream, 405, "Method not allowed", &[("Allow", allow)]).await;
     }
     let mut lengths = header_values(&request.headers, "content-length");
     if lengths.next().is_some_and(|length| length != "0")
@@ -142,7 +149,13 @@ async fn apply_with_handle<S: ControllerIo>(
     }
     let update = if request.method == "PUT" {
         match serde_json::from_slice::<InlineConfig>(&body) {
-            Ok(config) if !config.payload.is_empty() => ConfigUpdate::Replace(config.payload),
+            Ok(config) if !config.payload.is_empty() => match config.mode {
+                Some(mode) => ConfigUpdate::ReplaceWithMode {
+                    yaml: config.payload,
+                    mode,
+                },
+                None => ConfigUpdate::Replace(config.payload),
+            },
             _ => return write_error(stream, 400, "Body invalid", &[]).await,
         }
     } else {
@@ -247,6 +260,32 @@ mod tests {
                 .await
                 .starts_with("HTTP/1.1 400")
         );
+    }
+    #[tokio::test]
+    async fn inline_update_accepts_optional_mode_override() {
+        let cancellation = CancellationToken::new();
+        let (handle, mut receiver) = ConfigApplyHandle::channel(cancellation.clone());
+        let (mut client, server) = tokio::io::duplex(4096);
+        let req = request(r#"{"payload":"rules: [MATCH,DIRECT]","mode":"global"}"#);
+        let worker = tokio::spawn(async move {
+            let mut task = receiver.recv().await.unwrap();
+            assert!(matches!(
+                task.take_update(),
+                ConfigUpdate::ReplaceWithMode { yaml, mode }
+                    if yaml == "rules: [MATCH,DIRECT]" && mode == "global"
+            ));
+            task.complete(Ok(()));
+        });
+        let controller = tokio::spawn(async move {
+            apply_with_handle(&mut H1Io(server), req, handle, cancellation)
+                .await
+                .unwrap();
+        });
+        let mut result = String::new();
+        client.read_to_string(&mut result).await.unwrap();
+        controller.await.unwrap();
+        worker.await.unwrap();
+        assert!(result.starts_with("HTTP/1.1 204"));
     }
     #[tokio::test]
     async fn busy_admission_rejects_before_waiting_for_the_declared_body() {

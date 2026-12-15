@@ -39,6 +39,8 @@ use crate::{
     platform::validate_packet_channel_config,
 };
 
+pub(super) mod recovery;
+
 const BRIDGE_VERSION: u32 = 3;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 4096;
@@ -170,6 +172,13 @@ impl Drop for WinRtGuard {
     }
 }
 
+// Libtest workers can exit between WinRT calls. Use the same process MTA
+// lifetime as the host so cached factories stay valid across test threads.
+#[cfg(test)]
+pub(super) fn enter_test_winrt() -> impl Drop {
+    WinRtGuard::enter().expect("initialize WinRT for Windows VPN test")
+}
+
 /// Executes a packaged Windows host request. The returned string must be
 /// released with `VoleFree` from the same DLL.
 ///
@@ -263,6 +272,8 @@ fn start_vpn(payload: StartPayload) -> Result<Value, String> {
             network_settings.dns_ipv6_address(),
         )
         .map_err(str::to_owned)?;
+    super::vpn::validate_route_policy(&config.tun, config.ipv6, &network_settings, &policy)
+        .map_err(display_error)?;
     #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
     if let Some(witness) = &hy2_hop_witness {
         let egress = policy
@@ -389,6 +400,13 @@ fn start_vpn(payload: StartPayload) -> Result<Value, String> {
     require_management_ok(status, "save Windows VPN profile")?;
     _ = snapshot.prune(&environment.local_folder, previous.as_ref());
 
+    recovery::prepare(
+        &environment.local_folder,
+        &profile_name.0,
+        &profile_configuration,
+        config.tun.auto_detect_interface,
+    )?;
+
     let status = agent
         .ConnectProfileAsync(&profile)
         .and_then(|operation| operation.join())
@@ -403,12 +421,17 @@ fn start_vpn(payload: StartPayload) -> Result<Value, String> {
 
 fn stop_vpn(payload: ProfilePayload) -> Result<Value, String> {
     let environment = package_environment()?;
+    // Always submit the system disconnect, even if a package-storage error
+    // prevented us from recording cancellation of an outstanding activation.
+    let cancellation = recovery::cancel(&environment.local_folder, &payload.profile_name.0);
     let agent = VpnManagementAgent::new().map_err(display_error)?;
     let Some(profile) = find_profile(&agent, &environment.family_name, &payload.profile_name.0)?
     else {
+        cancellation?;
         return Ok(json!({"status": "disconnected", "snapshotToken": null}));
     };
     if profile.status == VpnManagementConnectionStatus::Disconnected {
+        cancellation?;
         return profile_status_data(Some(&profile));
     }
     let status = agent
@@ -427,6 +450,7 @@ fn stop_vpn(payload: ProfilePayload) -> Result<Value, String> {
             status.0
         ));
     }
+    cancellation?;
     Ok(json!({
         "status": if status == VpnManagementErrorStatus::AlreadyDisconnecting {
             "disconnecting"
@@ -501,6 +525,14 @@ fn find_profile(
         .GetProfilesAsync()
         .and_then(|operation| operation.join())
         .map_err(display_error)?;
+    select_profile(&profiles, family_name, profile_name)
+}
+
+fn select_profile(
+    profiles: &windows_collections::IVectorView<IVpnProfile>,
+    family_name: &str,
+    profile_name: &str,
+) -> Result<Option<ProfileMatch>, String> {
     let mut found = None;
     for index in 0..profiles.Size().map_err(display_error)? {
         let profile: IVpnProfile = profiles.GetAt(index).map_err(display_error)?;

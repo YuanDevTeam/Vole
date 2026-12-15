@@ -19,7 +19,7 @@ use vole_netstack::{
 };
 #[cfg(all(feature = "inbound-http", feature = "tun"))]
 use {
-    super::channel::BoundHttpRoute, crate::outbound::bound_route::BoundRouteLease,
+    super::channel::{BoundHttpRoute, bound_http_path},
     crate::session::InboundKind,
 };
 #[derive(Default)]
@@ -56,14 +56,22 @@ impl Engine {
         cancel: CancellationToken,
         security: crate::security::SecurityContext,
     ) -> Result<Arc<Self>, DispatchError> {
-        let windows = cfg!(windows);
+        let high_throughput = cfg!(any(windows, target_os = "linux"));
         let netstack_config = NetStackConfig {
             mtu: usize::from(config.mtu),
-            packet_queue: if windows { 256 } else { 32 },
-            tcp_recv_buffer: if windows { 512 * 1024 } else { 128 * 1024 },
+            packet_queue: if high_throughput { 256 } else { 32 },
+            tcp_recv_buffer: if high_throughput {
+                512 * 1024
+            } else {
+                128 * 1024
+            },
             map_tcp_recv_buffer: cfg!(target_vendor = "apple"),
-            tcp_send_buffer: if windows { 256 * 1024 } else { 64 * 1024 },
-            tcp_ack_delay: windows.then_some(std::time::Duration::from_millis(2)),
+            tcp_send_buffer: if high_throughput {
+                256 * 1024
+            } else {
+                64 * 1024
+            },
+            tcp_ack_delay: high_throughput.then_some(std::time::Duration::from_millis(2)),
             ..Default::default()
         };
         let addresses = ClientAddresses {
@@ -76,7 +84,7 @@ impl Engine {
             tcp_connector,
             control,
             ..
-        } = if windows {
+        } = if high_throughput {
             NetStack::start_client_with_fair_egress(netstack_config, addresses)
         } else {
             NetStack::start_client(netstack_config, addresses)
@@ -124,40 +132,23 @@ impl Engine {
     }
 
     #[cfg(all(feature = "inbound-http", feature = "tun"))]
-    fn bound_http_path(&self, inbound: InboundKind) -> Option<(UpstreamPath, BoundRouteLease)> {
-        if self.cancel.is_cancelled()
-            || inbound != InboundKind::Tun
-            || !self.config.dns.is_empty()
-            || self.config.refresh_server_ip_interval != 0
-        {
-            return None;
-        }
-        let [peer] = self.config.peers.as_slice() else {
-            return None;
-        };
-        let server = crate::outbound::server_destination(&peer.address, peer.port).ok()?;
-        self.upstream
-            .for_server(&server, false)
-            .acquire_bound_http_route(&server)
-    }
-
-    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     pub(super) fn ready_bound_http(&self, ip: IpAddr) -> Option<(Arc<Channel>, BoundHttpRoute)> {
         self.local(ip).ok()?;
         let slot = &self.slots[self.routes.select(ip)?];
         let channel = slot.current.lock().unwrap().as_ref()?.clone();
         // Ready refers to the Noise handshake on this Channel's actual socket.
-        let route = channel.bound_http.as_ref()?.clone();
-        if !channel.is_ready() {
-            return None;
-        }
-        let current = self
-            .bound_http_path(InboundKind::Tun)
-            .map(|(_, lease)| lease);
+        let route = channel.ready_bound_http()?;
+        let current =
+            bound_http_path(&self.config, &self.upstream, InboundKind::Tun).map(|(_, lease)| lease);
         if !current.as_ref().is_some_and(|lease| route.same(lease))
             || route.verify_current().is_err()
         {
-            channel.cancel.cancel();
+            if channel
+                .ready_bound_http()
+                .is_some_and(|active| Arc::ptr_eq(&active, &route))
+            {
+                channel.cancel.cancel();
+            }
             return None;
         }
         (channel.is_ready() && !self.cancel.is_cancelled()).then_some((channel, route))
@@ -180,26 +171,23 @@ impl Engine {
             if let Some(channel)=current.as_ref().filter(|c|!c.cancel.is_cancelled()){return Ok(channel.clone());}
             let _admission=self.admission.lock().unwrap();if self.cancel.is_cancelled(){return Err(DispatchError::NotAllowed);}
             if let Some(old)=current.take(){self.retired.spawn(observation::task(async move{old.stop().await;}));}
-            let upstream=self.upstream.clone();
-            #[cfg(all(feature = "inbound-http", feature = "tun"))]
-            let (upstream, bound_http) = self
-                .bound_http_path(session.inbound)
-                .map_or((upstream, None), |(path, route)| (path, Some(Arc::new(route))));
-            let channel=Channel::start(self.config.clone(),index,upstream,session,context.clone(),self.cancel.child_token(),self.sink.clone(),self.registry.clone(),self.routes.clone(),
-                #[cfg(all(feature = "inbound-http", feature = "tun"))]
-                bound_http);
+            let channel=Channel::start(self.config.clone(),index,self.upstream.clone(),session,context.clone(),self.cancel.child_token(),self.sink.clone(),self.registry.clone(),self.routes.clone());
             *current=Some(channel.clone());Ok(channel)
         })=>result?};
-        channel.wait_ready(context).await?;
-        self.refresh_active(context).await;
-        channel.wait_ready(context).await?;
+        let mut paths = channel.wait_ready(context).await?;
+        if self.config.refresh_server_ip_interval != 0 {
+            self.refresh_active(context).await;
+            paths = channel.wait_ready(context).await?;
+        }
+        if paths.current() {
+            paths.admit()?;
+        } else {
+            channel.rebind(context).await?;
+        }
         Ok(channel)
     }
     async fn refresh_active(&self, context: &EstablishContext) {
         let interval = self.config.refresh_server_ip_interval;
-        if interval == 0 {
-            return;
-        }
         // A business call can refresh every live peer, including one whose
         // route has not recently carried traffic. Unused peers stay lazy.
         let channels = self
@@ -266,15 +254,15 @@ async fn pump_output(
     routes: Arc<Routes>,
     cancel: CancellationToken,
 ) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     packets.defer_receive_notifications();
     loop {
         let packet = tokio::select! {biased;()=cancel.cancelled()=>break,packet=packets.recv()=>match packet{Some(p)=>p,None=>break}};
         let mut next = Some(packet);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let mut batch = 0usize;
         while let Some(packet) = next.take() {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             {
                 batch += 1;
             }
@@ -295,7 +283,7 @@ async fn pump_output(
                     }
                 };
                 if let Some((channel, packet)) = pending {
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     packets.flush_receive_notification();
                     // Keep only this Full packet and its original peer generation.
                     // One peer can wait for space; multiple peers get one cooperative
@@ -324,12 +312,12 @@ async fn pump_output(
                     break;
                 }
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if batch < 32 && !cancel.is_cancelled() {
                 next = packets.try_recv().ok();
             }
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         packets.flush_receive_notification();
     }
     cancel.cancel();
@@ -385,10 +373,12 @@ async fn wireguard_bound_http_uses_only_the_ready_channel_generation() {
     *slot.lock().unwrap() = Some(ordinary);
     assert!(prepare(InboundKind::Tun).is_none());
 
-    let (_, lease) = engine.bound_http_path(InboundKind::Tun).unwrap();
+    let (_, lease) = bound_http_path(&engine.config, &engine.upstream, InboundKind::Tun).unwrap();
     let install = |route| {
         let (mut channel, _) = Channel::memory_ready(engine.cancel.child_token());
-        Arc::get_mut(&mut channel).unwrap().bound_http = Some(Arc::new(route));
+        Arc::get_mut(&mut channel)
+            .unwrap()
+            .set_memory_route(Arc::new(route));
         if let Some(old) = slot.lock().unwrap().replace(channel.clone()) {
             old.cancel.cancel();
         }
@@ -414,7 +404,10 @@ async fn wireguard_bound_http_uses_only_the_ready_channel_generation() {
     ));
 
     let (peer, idx) = lease.apple_binding();
-    let stale = install(BoundRouteLease::from_apple((peer, idx.wrapping_add(1))));
+    let stale = install(crate::outbound::bound_route::BoundRouteLease::from_apple((
+        peer,
+        idx.wrapping_add(1),
+    )));
     assert!(prepare(InboundKind::Tun).is_none());
     assert!(stale.cancel.is_cancelled());
     node.shutdown().await;
@@ -449,9 +442,11 @@ async fn wireguard_bound_http_route_loss_still_cancels_stale_channel_via_dispatc
     let adapted = ConnectorDispatcher::new(node.clone());
     let context = EstablishContext::default();
     let engine = node.engine(&context).await.unwrap();
-    let (_, lease) = engine.bound_http_path(InboundKind::Tun).unwrap();
+    let (_, lease) = bound_http_path(&engine.config, &engine.upstream, InboundKind::Tun).unwrap();
     let (mut channel, _) = Channel::memory_ready(engine.cancel.child_token());
-    Arc::get_mut(&mut channel).unwrap().bound_http = Some(Arc::new(lease));
+    Arc::get_mut(&mut channel)
+        .unwrap()
+        .set_memory_route(Arc::new(lease));
     *engine.slots[0].current.lock().unwrap() = Some(channel.clone());
 
     let session = StreamSession {

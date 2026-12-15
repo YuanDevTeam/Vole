@@ -27,6 +27,13 @@ APPLE_TARGETS = (
     "aarch64-apple-tvos-sim",
 )
 WINDOWS_BACKENDS = {"wintun", "uwp"}
+WINDOWS_ARM64_TOOLCHAIN_VARIABLES = (
+    "CC_aarch64_pc_windows_msvc",
+    "CXX_aarch64_pc_windows_msvc",
+    "VOLE_WINDOWS_ARM64_CLANG",
+    "CMAKE_GENERATOR_aarch64_pc_windows_msvc",
+    "CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_msvc",
+)
 MUSL_TARGETS = ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl")
 CLI_TARGETS = {
     "x86_64-unknown-linux-gnu": ("Linux", "x64"),
@@ -313,8 +320,13 @@ def prepare_native_dependencies(
                 "VOLE_MUSL_RUSTC_WRAPPER",
             )
         )
-    elif target.endswith("-pc-windows-msvc") and backend == "uwp":
-        entries.append("CARGO_ENCODED_RUSTFLAGS=" + env["CARGO_ENCODED_RUSTFLAGS"])
+    elif target.endswith("-pc-windows-msvc"):
+        if backend == "uwp":
+            entries.append("CARGO_ENCODED_RUSTFLAGS=" + env["CARGO_ENCODED_RUSTFLAGS"])
+        if target == "aarch64-pc-windows-msvc":
+            entries.extend(
+                f"{name}={env[name]}" for name in WINDOWS_ARM64_TOOLCHAIN_VARIABLES
+            )
     entries.extend(
         f"{name}={value}"
         for name, value in _windows_quickjs_variables(target, env, backend).items()
@@ -741,6 +753,20 @@ def _windows_msvc_environment(architecture: str) -> dict[str, str]:
             }
         )
     return env
+
+
+def windows_cargo_environment(backend: str = "uwp") -> dict[str, str]:
+    """Return the native MSVC, CRT, BLAKE3 and QuickJS environment for Cargo."""
+    if platform.system() != "Windows":
+        raise RuntimeError("Windows builds must run on Windows")
+    if backend not in WINDOWS_BACKENDS:
+        raise ValueError("Windows backend must be wintun or uwp")
+    target = native_target()
+    architecture = CLI_TARGETS[target][1]
+    env = _windows_msvc_environment(architecture)
+    env = _windows_runtime_environment(target, env, backend)
+    env = blake3.environment(target, target, env, backend)
+    return env | _windows_quickjs_variables(target, env, backend)
 
 
 def build_windows(backend: str = "uwp") -> Path:

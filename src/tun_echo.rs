@@ -202,11 +202,18 @@ enum Event {
     Tick,
     Request(Option<Request>),
     Received(usize, io::Result<PingReceipt>),
+    Revoked(usize),
 }
 async fn receive(socket: Option<&PhysicalPing>, bytes: &mut [u8]) -> io::Result<PingReceipt> {
     match socket {
         Some(socket) => socket.recv(bytes).await,
         None => std::future::pending().await,
+    }
+}
+async fn revoked(socket: Option<&PhysicalPing>) {
+    match socket {
+        Some(socket) => socket.revoked().await,
+        None => std::future::pending::<()>().await,
     }
 }
 impl EchoDriver {
@@ -225,6 +232,8 @@ impl EchoDriver {
                 () = cancellation.cancelled() => Event::Stop,
                 _ = tick.tick() => Event::Tick,
                 request = self.requests.recv() => Event::Request(request),
+                () = revoked(self.families[0].socket.as_ref()) => Event::Revoked(0),
+                () = revoked(self.families[1].socket.as_ref()) => Event::Revoked(1),
                 result = receive(self.families[0].socket.as_ref(), &mut v4) => Event::Received(0, result),
                 result = receive(self.families[1].socket.as_ref(), &mut v6) => Event::Received(1, result),
             };
@@ -232,6 +241,10 @@ impl EchoDriver {
                 Event::Stop | Event::Request(None) => return Ok(()),
                 Event::Tick => self.expire(),
                 Event::Request(Some(request)) => self.send(request, &cancellation).await,
+                Event::Revoked(family) => {
+                    tracing::debug!(family, "closing revoked physical ICMP socket");
+                    self.close_family(family);
+                }
                 Event::Received(family, Ok(receipt)) => {
                     let bytes = if family == 0 {
                         &v4[..receipt.length]
@@ -269,8 +282,20 @@ impl EchoDriver {
             }
         }
         for family in 0..2 {
+            if self.families[family]
+                .socket
+                .as_ref()
+                .is_some_and(PhysicalPing::is_revoked)
+            {
+                self.close_family(family);
+                continue;
+            }
             if !self.has_pending(family)
-                && now.duration_since(self.families[family].used_at) >= IDLE_SOCKET
+                && (now.duration_since(self.families[family].used_at) >= IDLE_SOCKET
+                    || self.families[family]
+                        .socket
+                        .as_ref()
+                        .is_some_and(|socket| socket.path().is_some_and(|path| !path.is_current())))
             {
                 self.families[family].socket = None;
             }
@@ -278,8 +303,18 @@ impl EchoDriver {
     }
     async fn ensure_socket(&mut self, family: usize, destination: IpAddr) -> io::Result<()> {
         self.dialer.permit_ping_destination(destination)?;
-        let change = self.families[family].loopback != destination.is_loopback()
-            || self.families[family].next_sequence > u32::from(u16::MAX);
+        if self.families[family]
+            .socket
+            .as_ref()
+            .is_some_and(PhysicalPing::is_revoked)
+        {
+            self.close_family(family);
+        }
+        let change = self.families[family].socket.as_ref().is_some_and(|socket| {
+            self.families[family].loopback != destination.is_loopback()
+                || self.families[family].next_sequence > u32::from(u16::MAX)
+                || !self.dialer.permits_ping_socket(socket, destination)
+        });
         if change {
             // Never rebind/reconfigure a socket with unrelated in-flight probes.
             if self.has_pending(family) {
@@ -302,6 +337,7 @@ impl EchoDriver {
                     self.families[family].socket = Some(socket);
                     self.families[family].loopback = destination.is_loopback();
                     self.families[family].next_sequence = 0;
+                    self.families[family].used_at = Instant::now();
                     return Ok(());
                 }
                 Err(error) if error.raw_os_error() == Some(libc::EADDRINUSE) => {}
@@ -338,7 +374,6 @@ impl EchoDriver {
         let wire_id = socket.identifier;
         let wire_sequence = state.next_sequence as u16;
         state.next_sequence += 1;
-        state.used_at = Instant::now();
         let mut body = Vec::with_capacity(8 + request.payload.len());
         body.extend_from_slice(&[if family == 0 { 8 } else { 128 }, 0, 0, 0]);
         body.extend_from_slice(&wire_id.to_be_bytes());
@@ -356,8 +391,22 @@ impl EchoDriver {
             result = tokio::time::timeout_at(request.deadline, socket.send(request.destination, &body)) => result,
         };
         if !matches!(sent, Ok(Ok(()))) {
+            if self.families[family]
+                .socket
+                .as_ref()
+                .is_some_and(PhysicalPing::is_revoked)
+            {
+                self.close_family(family);
+            } else if !self.has_pending(family)
+                && self.families[family].socket.as_ref().is_some_and(|socket| {
+                    !self.dialer.permits_ping_socket(socket, request.destination)
+                })
+            {
+                self.families[family].socket = None;
+            }
             return;
         }
+        self.families[family].used_at = Instant::now();
         self.pending[slot] = Some(Pending {
             family,
             wire_id,
@@ -617,5 +666,163 @@ mod tests {
         assert!(driver.requests.try_recv().is_err());
         assert_eq!(ingress.permits.available_permits(), MAX_PENDING);
         assert!(driver.families.iter().all(|f| f.socket.is_none()));
+    }
+
+    fn route(
+        interface: &str,
+        index: u32,
+        address: &str,
+        prefix: u8,
+        metric: u64,
+    ) -> crate::egress::Route {
+        crate::egress::Route {
+            interface: interface.into(),
+            index,
+            address: address.parse().unwrap(),
+            prefix,
+            gateway: None,
+            metric,
+        }
+    }
+
+    fn setup_with_egress() -> (
+        Arc<crate::egress::EgressManager>,
+        EchoIngress,
+        mpsc::Receiver<QueuedEchoResponse>,
+        EchoDriver,
+    ) {
+        let manager = Arc::new(crate::egress::EgressManager::default());
+        let dialer = Dialer::default().with_linux_policy(Arc::new(
+            crate::platform::linux_network::SocketPolicy::for_routes(manager.clone()),
+        ));
+        let (ingress, responses, driver) = channel(
+            EchoOptions {
+                dialer,
+                local_prefixes: vec![IpCidr {
+                    network: "10.0.0.0".parse().unwrap(),
+                    prefix_len: 24,
+                }],
+                fake_ranges: [None, None],
+                timeout: Duration::from_secs(10),
+                disabled: false,
+            },
+            1500,
+        );
+        (manager, ingress, responses, driver)
+    }
+
+    #[tokio::test]
+    async fn retired_or_mismatched_egress_evicts_cached_ping_socket_after_inflight_probes() {
+        let (manager, ingress, _responses, mut driver) = setup_with_egress();
+        let primary = route("vole-test-eth0", 2, "192.0.2.2", 0, 10);
+        let secondary_specific = route("vole-test-eth1", 3, "198.51.100.2", 24, 5);
+        let failover = route("vole-test-eth1", 3, "192.0.2.3", 0, 1);
+        manager.publish(vec![primary.clone()]);
+
+        let destination: IpAddr = "203.0.113.9".parse().unwrap();
+        let other: IpAddr = "198.51.100.7".parse().unwrap();
+        let lease = manager.select(destination).unwrap();
+        driver.families[0].socket = Some(PhysicalPing::for_test(Some(lease.clone()), 17).unwrap());
+
+        driver.ensure_socket(0, destination).await.unwrap();
+        driver.ensure_socket(0, other).await.unwrap();
+        assert_eq!(driver.families[0].socket.as_ref().unwrap().identifier, 17);
+
+        // A more specific route on another interface rejects reusing the cached
+        // default-route socket for that destination while protecting in-flight probes.
+        manager.publish(vec![primary.clone(), secondary_specific]);
+        install_pending(&ingress, &mut driver);
+        assert_eq!(
+            driver.ensure_socket(0, other).await.unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(driver.families[0].socket.is_some());
+        driver.ensure_socket(0, destination).await.unwrap();
+
+        // Retiring the default route preserves draining in-flight probes, then
+        // evicts the cached socket immediately once pending drains.
+        manager.publish(vec![failover.clone(), primary]);
+        assert!(!lease.is_current() && !lease.revoked().is_cancelled());
+        assert_eq!(
+            driver
+                .ensure_socket(0, destination)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(driver.families[0].socket.is_some());
+
+        driver.pending[0] = None;
+        driver.expire();
+        assert!(driver.families[0].socket.is_none());
+
+        // Even before a housekeeping tick, ensure_socket evicts a retired cached
+        // socket and attempts to bind on the new egress instead of reusing it.
+        driver.families[0].socket = Some(PhysicalPing::for_test(Some(lease.clone()), 17).unwrap());
+        let stale_used_at = driver.families[0].used_at;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        assert!(driver.ensure_socket(0, destination).await.is_err());
+        assert!(driver.families[0].socket.is_none());
+        assert_eq!(driver.families[0].used_at, stale_used_at);
+
+        // Sending a new Echo request on a retired cached socket evicts the old
+        // socket without refreshing used_at or leaking the request permit.
+        driver.families[0].socket = Some(PhysicalPing::for_test(Some(lease), 17).unwrap());
+        assert_eq!(
+            ingress.offer(&request([203, 0, 113, 9])),
+            EchoOffer::Consumed
+        );
+        let probe = driver.requests.try_recv().unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        driver.send(probe, &CancellationToken::new()).await;
+        assert!(driver.families[0].socket.is_none());
+        assert_eq!(driver.families[0].used_at, stale_used_at);
+        assert_eq!(ingress.permits.available_permits(), MAX_PENDING);
+    }
+
+    #[tokio::test]
+    async fn revoked_egress_closes_cached_ping_socket_and_pending_immediately() {
+        let (manager, ingress, _responses, mut driver) = setup_with_egress();
+        let primary = route("vole-test-eth0", 2, "192.0.2.2", 0, 10);
+        let failover = route("vole-test-eth1", 3, "192.0.2.3", 0, 1);
+        manager.publish(vec![primary.clone()]);
+
+        let destination: IpAddr = "203.0.113.9".parse().unwrap();
+        let lease = manager.select(destination).unwrap();
+        driver.families[0].socket = Some(PhysicalPing::for_test(Some(lease.clone()), 17).unwrap());
+        install_pending(&ingress, &mut driver);
+        assert_eq!(ingress.permits.available_permits(), MAX_PENDING - 1);
+
+        // Revoking the bound interface drops both socket and pending entries on
+        // admission without waiting for the old probe deadline.
+        manager.publish(vec![failover.clone()]);
+        assert!(lease.revoked().is_cancelled());
+        assert!(driver.ensure_socket(0, destination).await.is_err());
+        assert!(driver.families[0].socket.is_none());
+        assert_eq!(ingress.permits.available_permits(), MAX_PENDING);
+
+        // The running driver loop also wakes on revocation and releases permits.
+        manager.publish(vec![primary]);
+        let live_lease = manager.select(destination).unwrap();
+        driver.families[0].socket = Some(PhysicalPing::for_test(Some(live_lease), 18).unwrap());
+        install_pending(&ingress, &mut driver);
+        assert_eq!(ingress.permits.available_permits(), MAX_PENDING - 1);
+
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let task = tokio::spawn(async move { driver.run(run_cancel).await });
+        tokio::task::yield_now().await;
+        manager.publish(vec![failover]);
+        let permits = tokio::time::timeout(
+            Duration::from_secs(1),
+            ingress.permits.acquire_many(MAX_PENDING as u32),
+        )
+        .await
+        .expect("revoked ping socket must release pending permits immediately")
+        .unwrap();
+        drop(permits);
+        cancel.cancel();
+        task.await.unwrap().unwrap();
     }
 }
