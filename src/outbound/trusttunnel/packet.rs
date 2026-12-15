@@ -35,11 +35,7 @@ use crate::{
 
 const ADDRESS_BYTES: usize = 36;
 const APP_NAME: &[u8] = b"Vole";
-const RESPONSE_QUEUE_CAPACITY: usize = if cfg!(target_vendor = "apple") {
-    8
-} else {
-    32
-};
+const RESPONSE_QUEUE_CAPACITY: usize = if cfg!(target_vendor = "apple") { 8 } else { 32 };
 const READ_BUFFER_BYTES: usize = if cfg!(target_vendor = "apple") {
     8 * 1024
 } else {
@@ -730,8 +726,8 @@ mod tests {
             probe.scope(async {
                 let tasks = TaskTracker::new();
                 let parent = CancellationToken::new();
-                let resolution = ResolutionContext::default()
-                    .with_ip_version(crate::config::IpVersion::Ipv4);
+                let resolution =
+                    ResolutionContext::default().with_ip_version(crate::config::IpVersion::Ipv4);
                 let context = EstablishContext::with_resolution(
                     std::time::Duration::from_secs(5),
                     resolution,
