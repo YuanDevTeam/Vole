@@ -32,6 +32,14 @@ impl Dialer {
         self.require_permitted(SocketAddr::new(destination, 0))?;
         self.validate_egress()
     }
+    pub(crate) fn permits_ping_socket(&self, socket: &PhysicalPing, destination: IpAddr) -> bool {
+        match socket.path() {
+            Some(path) => self
+                .egress_manager()
+                .is_some_and(|manager| manager.permits_datagram(path, destination)),
+            None => destination.is_loopback() || self.egress_manager().is_none(),
+        }
+    }
     // Reuse the same tracked initialization scope as TCP/UDP, including protect
     // callback cancellation and shutdown's spawn_blocking owner barrier.
     pub(crate) async fn ping_tun_prefixes(&self, tun: Arc<TunIo>) -> io::Result<Vec<IpCidr>> {
@@ -132,13 +140,50 @@ fn enable_packet_info(fd: libc::c_int, ipv6: bool) -> io::Result<()> {
     Ok(())
 }
 impl PhysicalPing {
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        path: Option<crate::egress::Lease>,
+        identifier: u16,
+    ) -> io::Result<Self> {
+        let socket = Socket::new(Domain::UNIX, Type::DGRAM, None)?;
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            // SAFETY: Socket owns this descriptor and keeps it open and
+            // unchanged until AsyncFd releases the socket.
+            socket: unsafe { AsyncFd::register(socket) }?,
+            path,
+            _guard: track(ResourceKind::Socket),
+            identifier,
+        })
+    }
+    pub(crate) fn path(&self) -> Option<&crate::egress::Lease> {
+        self.path.as_ref()
+    }
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.path
+            .as_ref()
+            .is_some_and(|path| path.revoked().is_cancelled())
+    }
+    pub(crate) async fn revoked(&self) {
+        match &self.path {
+            Some(path) => path.revoked().cancelled().await,
+            None => std::future::pending::<()>().await,
+        }
+    }
     pub(crate) async fn send(&self, destination: IpAddr, bytes: &[u8]) -> io::Result<()> {
         if let Some(path) = &self.path {
             path.check()?;
         }
         let address = SocketAddr::new(destination, 0).into();
         loop {
-            let mut ready = self.socket.writable().await?;
+            let mut ready = tokio::select! {
+                biased;
+                () = self.revoked() => return Err(io::ErrorKind::NetworkUnreachable.into()),
+                ready = self.socket.writable() => ready?,
+            };
+            if let Some(path) = &self.path {
+                path.check()?;
+            }
             match ready.try_io(|socket| socket.get_ref().send_to(bytes, &address)) {
                 Ok(Ok(n)) if n == bytes.len() => return Ok(()),
                 Ok(Ok(_)) => return Err(io::Error::other("partial ICMP datagram write")),

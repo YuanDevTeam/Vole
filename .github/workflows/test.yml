@@ -311,7 +311,7 @@ jobs:
           # Keep separate processes for platform state, global registries and runtime shutdown.
           isolated_filters=(
             platform::linux_network::tests:: platform::tun_rs_io::tests:: platform::windows_tun_io::tests::
-            platform::windows_wintun_io::tests:: tun_runtime::tests::
+            platform::windows_wintun_io::tests:: tun_runtime::tests:: tun_runtime::echo::tests::
             invoke::compose::tests:: invoke::foreground::tests:: invoke::ca::tests::
             runtime::shutdown_tests:: runtime::providers::tests::
             runtime::providers::apply::tests:: runtime::providers::apply::http_tests::
