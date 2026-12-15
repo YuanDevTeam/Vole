@@ -8521,12 +8521,7 @@ dns:
             #[cfg(target_os = "android")]
             let dialer = role.source_dialer.as_ref().unwrap();
             #[cfg(target_os = "android")]
-            assert!(
-                dialer
-                    .dns_udp_network_revocation()
-                    .unwrap()
-                    .is_cancelled()
-            );
+            assert!(dialer.dns_udp_network_revocation().unwrap().is_cancelled());
             let err = role
                 .udp_pool
                 .exchange(&dialer, &role.sources, peer, &wire)

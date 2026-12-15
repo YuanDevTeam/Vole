@@ -3736,19 +3736,16 @@ rules:
         // flow/DNS tokens, and switches new lookups to the replacement handle.
         assert_eq!(registry.update_bound_android_socket_protector(2, 99), None);
         assert_eq!(registry.update_bound_android_socket_protector(1, 0), None);
-        let rotated_id = registry.update_bound_android_socket_protector(1, 42).unwrap();
+        let rotated_id = registry
+            .update_bound_android_socket_protector(1, 42)
+            .unwrap();
         assert_eq!(rotated_id, 2);
         assert!(revoked.is_cancelled());
         assert!(dns_pool_stop.is_cancelled());
         let (new_handle, new_revoked) = dialer.bound_android_network().unwrap();
         assert_eq!(new_handle, 42);
         assert!(!new_revoked.is_cancelled());
-        assert!(
-            !dialer
-                .dns_udp_network_revocation()
-                .unwrap()
-                .is_cancelled()
-        );
+        assert!(!dialer.dns_udp_network_revocation().unwrap().is_cancelled());
         #[cfg(all(feature = "inbound-http", feature = "tun"))]
         {
             let key_after_rotation = dialer.http_network_registration().unwrap().0;
@@ -3804,7 +3801,10 @@ rules:
         assert_eq!(current_state["data"]["state"], "running");
         assert_eq!(current_state["data"]["controllerHttp"], addr_str);
 
-        assert_eq!(request("stop", Some(&instance_id), json!({}))["success"], true);
+        assert_eq!(
+            request("stop", Some(&instance_id), json!({}))["success"],
+            true
+        );
         let stopped = state(&instance_id);
         assert_eq!(stopped["data"]["state"], "stopped");
         assert!(stopped["data"].get("controllerHttp").is_none());
