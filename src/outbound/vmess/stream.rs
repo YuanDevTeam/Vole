@@ -297,7 +297,7 @@ impl VmessStream {
                 .poll_read(cx, &mut buf)
             {
                 Poll::Pending => {
-                    if self.header_len == 0 && self.input.capacity() > 0 {
+                    if self.header_len == 0 {
                         self.input = BytesMut::new();
                     }
                     return Poll::Pending;
@@ -331,7 +331,7 @@ impl VmessStream {
                 .poll_read(cx, &mut buf)
             {
                 Poll::Pending => {
-                    if self.input.is_empty() && self.input.capacity() > 0 {
+                    if self.input.is_empty() {
                         self.input = BytesMut::new();
                     }
                     return Poll::Pending;
@@ -348,7 +348,11 @@ impl VmessStream {
                 });
             }
             if self.input.capacity() < length {
-                self.input.reserve(length - self.input.len());
+                if self.input.is_empty() {
+                    self.input = BytesMut::with_capacity(length);
+                } else {
+                    self.input.reserve(length - self.input.len());
+                }
             }
             self.input.extend_from_slice(filled);
         }
@@ -420,9 +424,10 @@ impl VmessStream {
                 }
                 ReadStage::Body { length, padding } => {
                     ready!(self.fill(cx, length, false))?;
-                    let data = self.read.decode_body(self.input.split(), padding)?;
+                    let data = self
+                        .read
+                        .decode_body(std::mem::take(&mut self.input), padding)?;
                     self.stage = if data.is_empty() {
-                        self.input = BytesMut::new();
                         ReadStage::Eof
                     } else {
                         ReadStage::Length
@@ -466,9 +471,7 @@ impl VmessStream {
                     self.stage = ReadStage::Length;
                 }
                 ReadStage::Length if !self.read.framed => {
-                    if self.input.capacity() > 0 {
-                        self.input = BytesMut::new();
-                    }
+                    self.input = BytesMut::new();
                     let before = output.filled().len();
                     ready!(Pin::new(self.io.as_mut().unwrap()).poll_read(cx, output))?;
                     if output.filled().len() == before {
@@ -503,7 +506,7 @@ impl VmessStream {
                         self.input.clear();
                     } else {
                         self.input.advance(take);
-                        self.plain = self.input.split().freeze();
+                        self.plain = std::mem::take(&mut self.input).freeze();
                     }
                     return Poll::Ready(Ok(()));
                 }
@@ -1258,6 +1261,84 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn vmess_stream_releases_udp_buffer_and_bounds_tcp_input_capacity() {
+        use crate::{outbound::vmess::VmessIdentity, session::Destination};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target = Destination::Ip("192.0.2.1:53".parse().unwrap());
+        let options = BodyOptions::new(BodyCipher::Aes128Gcm, false, false).unwrap();
+
+        // 1. UDP: delivered Bytes must hold sole ownership so idle stream.input
+        // does not pin the previous packet's backing allocation via KIND_ARC.
+        let mut encoder = codec(BodyCipher::Aes128Gcm, false, false);
+        let (io, mut peer) = tokio::io::duplex(32 * 1024);
+        let handshake = ClientHandshake::new(
+            &VmessIdentity::new(uuid::Uuid::from_bytes([9; 16])),
+            Command::Udp,
+            &target,
+            options,
+        )
+        .unwrap();
+        let mut udp_stream = VmessStream::new(Box::new(io), handshake);
+        udp_stream.read = codec(BodyCipher::Aes128Gcm, false, false);
+        udp_stream.stage = ReadStage::Length;
+        udp_stream.handshake = None;
+        let wire = encoder.encode(&vec![0xab_u8; 4096]).unwrap();
+        peer.write_all(&wire).await.unwrap();
+        let packet = udp_stream.receive_packet().await.unwrap();
+        assert_eq!(packet.len(), 4096);
+        assert_eq!(udp_stream.input.capacity(), 0);
+        // Sole ownership proves udp_stream.input does not retain an Arc to the buffer.
+        assert!(packet.try_into_mut().is_ok());
+
+        // 2. TCP: partial read followed by a larger frame must never double
+        // input capacity past MAX_BODY_WIRE, and Pending drops input to 0 B.
+        let mut tcp_encoder = codec(BodyCipher::Aes128Gcm, false, false);
+        tcp_encoder.first_written = true;
+        let (io, mut peer) = tokio::io::duplex(64 * 1024);
+        let handshake = ClientHandshake::new(
+            &VmessIdentity::new(uuid::Uuid::from_bytes([10; 16])),
+            Command::Tcp,
+            &target,
+            options,
+        )
+        .unwrap();
+        let mut tcp_stream = VmessStream::new(Box::new(io), handshake);
+        tcp_stream.read = codec(BodyCipher::Aes128Gcm, false, false);
+        tcp_stream.stage = ReadStage::Length;
+        tcp_stream.handshake = None;
+
+        let first = tcp_encoder.encode(&vec![0x11_u8; 8192]).unwrap();
+        let second = tcp_encoder.encode(&vec![0x22_u8; 16000]).unwrap();
+        peer.write_all(&first).await.unwrap();
+        peer.write_all(&second).await.unwrap();
+
+        // Read only 1 KiB of the first 8 KiB frame to exercise partial-read split.
+        let mut head = [0_u8; 1024];
+        tcp_stream.read_exact(&mut head).await.unwrap();
+        assert_eq!(tcp_stream.input.capacity(), 0);
+        let mut rest = vec![0_u8; 7168];
+        tcp_stream.read_exact(&mut rest).await.unwrap();
+
+        // Read the entire 16,000-byte second frame; input capacity must stay <= MAX_BODY_WIRE.
+        let mut big = vec![0_u8; 16000];
+        tcp_stream.read_exact(&mut big).await.unwrap();
+        assert!(
+            tcp_stream.input.capacity() <= MAX_BODY_WIRE,
+            "input capacity {} exceeded MAX_BODY_WIRE {}",
+            tcp_stream.input.capacity(),
+            MAX_BODY_WIRE
+        );
+
+        // Next poll hits Pending at frame boundary and releases input completely.
+        let mut probe = [0_u8; 16];
+        let mut read_fut = std::pin::pin!(tcp_stream.read(&mut probe));
+        assert!(futures_util::poll!(read_fut.as_mut()).is_pending());
+        drop(read_fut);
+        assert_eq!(tcp_stream.input.capacity(), 0);
     }
 }
 
