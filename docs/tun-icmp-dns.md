@@ -143,6 +143,7 @@ dns:
 ### Endpoint
 
 - `dns.enable`、`dns.ipv6` 默认 false。主 nameserver 默认使用 DoH/DoT，可显式替换为非空列表。
+- `dns.listen` 可选，在 `dns.enable: true` 时启动独立 UDP/TCP DNS 监听（复用运行时 DNS 的 hosts、fake-IP/redir-host、policy 与缓存，并随资源代际热更新）。`allow-lan: false` 时非回环绑定地址自动收敛到 `127.0.0.1:PORT`；端口小于 1024 时自动分配并绑定大于 1024 的空闲端口。内部 DNS 上游列表若指向自身 `dns.listen`，归一化阶段会自动过滤并在进程内短路，避免回环递归和节点解析拿到 fake-IP。
 - 接受裸 IPv4/IPv6、`udp://`、`tcp://`、`tls://`、`https://`、`http://` 和 `quic://`。加密连接复用会话的内置、可读系统与 `tls.custom-certifactes` 信任根；各解析角色及 WireGuard/MASQUE 私有 DNS 同样适用，平台边界见 [TLS 契约](tls-client-fingerprint.md)。HTTPS 根据实际 ALPN 使用 HTTP/2 或 HTTP/1.1；没有 ALPN 时使用 HTTP/1.1。明文 HTTP 仅支持 HTTP/1.1，不启用 h2c。
 - `rcode://success`、`rcode://format_error`、`rcode://server_failure`、`rcode://name_error`、`rcode://not_implemented`、`rcode://refused` 分别返回本地 RCODE 0–5；可用于 nameserver、policy、fallback、节点和直连 resolver，不能用于 default-nameserver。
 - 同一个上游列表中存在本地 RCODE 时使用第一项本地响应，不建立网络连接，也不把 SERVFAIL/REFUSED 当作上游故障重试。响应保留原查询的 flags 和 additional，仅设置 QR 与 RCODE；不额外开启 RA，不写入结果缓存。

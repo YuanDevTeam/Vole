@@ -396,6 +396,7 @@ pub struct DnsConfig {
     pub fake_ip: FakeIpConfig,
     pub fallback: DnsFallbackConfig,
     pub enable: bool,
+    pub listen: Option<SocketAddr>,
     pub ipv6: bool,
     pub prefer_h3: bool,
     pub ipv6_timeout: Duration,
@@ -1706,6 +1707,8 @@ struct RawDnsConfig {
     #[serde(default)]
     enable: bool,
     #[serde(default)]
+    listen: Option<String>,
+    #[serde(default)]
     ipv6: bool,
     #[serde(rename = "prefer-h3", default)]
     prefer_h3: bool,
@@ -2673,7 +2676,7 @@ impl RawVoleConfig {
         };
         let mut dns = self
             .dns
-            .map_or_else(DnsConfig::disabled, |dns| dns.normalize(lookup))?;
+            .map_or_else(DnsConfig::disabled, |dns| dns.normalize(lookup, allow_lan))?;
         dns.ipv6 &= self.ipv6;
         dns.hosts = dns::normalize_hosts(self.hosts)?;
         let (rules, sub_rules) = normalize_rule_program(self.rules, self.sub_rules, lookup)?;

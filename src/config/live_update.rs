@@ -294,6 +294,8 @@ pub(crate) fn startup_compatible(current: &Config, next: &Config) -> bool {
         .and_then(|overrides| overrides.tun.as_ref())
         .and_then(|tun| tun.mtu)
         .is_some();
+    let active_dns_listen =
+        |config: &Config| config.dns.enable.then_some(config.dns.listen).flatten();
     current.tls == next.tls
         && current.ipv6 == next.ipv6
         && current.external_controller == next.external_controller
@@ -303,6 +305,7 @@ pub(crate) fn startup_compatible(current: &Config, next: &Config) -> bool {
         && (!host_overrides_mtu || current.raw_tun_mtu() == next.raw_tun_mtu())
         && current.profile == next.profile
         && current.geodata_update == next.geodata_update
+        && active_dns_listen(current) == active_dns_listen(next)
         && current.dns.fake_ip.enabled == next.dns.fake_ip.enabled
         && current.dns.fake_ip.range == next.dns.fake_ip.range
         && current.dns.fake_ip.range6 == next.dns.fake_ip.range6
@@ -336,6 +339,29 @@ mod tests {
         assert!(!next.sniffer.enable);
         assert!(next.connections.tcp_concurrent);
         assert_eq!(next.find_process_mode, FindProcessMode::Off);
+    }
+
+    #[test]
+    fn startup_compatible_requires_restart_when_active_dns_listen_changes() {
+        let base = Config::parse_yaml(
+            b"dns:\n  enable: true\n  listen: 127.0.0.1:7874\n  nameserver: [223.5.5.5]\nrules: ['MATCH,DIRECT']\n",
+        )
+        .unwrap();
+        let same = Config::parse_yaml(
+            b"dns:\n  enable: true\n  listen: 127.0.0.1:7874\n  nameserver: [119.29.29.29]\nrules: ['MATCH,DIRECT']\n",
+        )
+        .unwrap();
+        let moved = Config::parse_yaml(
+            b"dns:\n  enable: true\n  listen: 127.0.0.1:7875\n  nameserver: [223.5.5.5]\nrules: ['MATCH,DIRECT']\n",
+        )
+        .unwrap();
+        let removed = Config::parse_yaml(
+            b"dns:\n  enable: true\n  nameserver: [223.5.5.5]\nrules: ['MATCH,DIRECT']\n",
+        )
+        .unwrap();
+        assert!(startup_compatible(&base, &same));
+        assert!(!startup_compatible(&base, &moved));
+        assert!(!startup_compatible(&base, &removed));
     }
     #[test]
     fn live_candidates_reject_startup_resource_changes_but_allow_new_routes() {

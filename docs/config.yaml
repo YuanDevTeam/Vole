@@ -927,6 +927,7 @@ hosts:
 # @!cn 是字面 key。资产不可用不因反选变成全匹配。命中后仅使用当前策略的上游。
 dns:
   enable: true
+  # listen: 127.0.0.1:7874 # 可选独立 UDP/TCP DNS 监听；allow-lan: false 收敛到 127.0.0.1:PORT，端口 < 1024 自动改绑 > 1024 的空闲端口
   ipv6: true
   prefer-h3: false
   ipv6-timeout: 100 # 毫秒；内部 A/AAAA 并发，A 完成后最多等待 AAAA；0 同缺省 100

@@ -571,6 +571,7 @@ impl PreparedCore {
     async fn start_local_inner(self, dialer: Dialer) -> io::Result<RunningCore> {
         let BuiltRuntimeParts {
             dispatcher,
+            dns,
             geodata_updater,
             proxy_groups,
             proxy_graph,
@@ -578,6 +579,7 @@ impl PreparedCore {
             ..
         } = self.build_dispatcher(dialer)?;
         let controller = self.bind_controller(None, proxy_groups).await?;
+        let dns_server = self.bind_dns_server(dns.as_ref(), resources.as_ref())?;
         #[cfg(any(feature = "inbound-http", feature = "inbound-socks5"))]
         let controller = {
             let control = resources.as_ref().map(|resources| {
@@ -593,6 +595,7 @@ impl PreparedCore {
         RunningCore::start_components(
             &self.config.inbounds,
             dispatcher,
+            dns_server,
             None,
             None,
             controller,
@@ -602,6 +605,32 @@ impl PreparedCore {
             resources,
         )
         .await
+    }
+
+    fn bind_dns_server(
+        &self,
+        dns: Option<&Arc<RuntimeDns>>,
+        resources: Option<&Arc<ProviderRuntime>>,
+    ) -> io::Result<Option<crate::inbound::dns::DnsServer>> {
+        let Some(address) = self
+            .config
+            .dns
+            .enable
+            .then_some(self.config.dns.listen)
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        let Some(dns) = dns else {
+            return Ok(None);
+        };
+        let control = resources.map(|resources| {
+            resources.clone() as Arc<dyn crate::resource::control::RuntimeResources>
+        });
+        Ok(Some(
+            crate::inbound::dns::DnsServer::bind(address, dns.clone(), control)?
+                .with_connections(self.config.connections),
+        ))
     }
 
     #[must_use]
@@ -728,6 +757,7 @@ impl PreparedCore {
                 let controller = controller.with_dns_network(proxy_graph.dialer.dns_sources());
                 controller
             });
+        let dns_server = self.bind_dns_server(dns.as_ref(), resources.as_ref())?;
         let tun_limits = self.limits;
         #[cfg(windows)]
         let tun_limits = ResourceLimits {
@@ -768,6 +798,7 @@ impl PreparedCore {
         RunningCore::start_components(
             &self.config.inbounds,
             dispatcher,
+            dns_server,
             Some(tun_runtime),
             Some(traffic_stats),
             controller,
@@ -1834,6 +1865,8 @@ pub(crate) struct RunningCore {
     tasks: Vec<JoinHandle<io::Result<()>>>,
     traffic_stats: Option<Arc<TunTrafficStats>>,
     controller_http: Option<SocketAddr>,
+    #[cfg(test)]
+    dns_listen_addr: Option<SocketAddr>,
     proxy_graph: Arc<BuiltProxyGraph>,
     resources: Option<Arc<ProviderRuntime>>,
     _geodata_registration: GeoDataRegistration,
@@ -1863,6 +1896,18 @@ impl RunningCore {
         self.controller_http
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn dns_listen_addr(&self) -> Option<SocketAddr> {
+        self.dns_listen_addr
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn proxy_graph_dns_for_test(&self) -> Option<Arc<RuntimeDns>> {
+        self.proxy_graph.resolution.runtime_dns()
+    }
+
     // Runtime construction keeps ownership transfers explicit; grouping these
     // independent components into another one-use container would only hide
     // the shutdown responsibilities enforced below.
@@ -1870,6 +1915,7 @@ impl RunningCore {
     async fn start_components(
         inbounds: &[InboundConfig],
         dispatcher: Arc<dyn Dispatcher>,
+        dns_server: Option<crate::inbound::dns::DnsServer>,
         tun_runtime: Option<TunRuntime>,
         traffic_stats: Option<Arc<TunTrafficStats>>,
         controller: Option<RuntimeController>,
@@ -1881,6 +1927,7 @@ impl RunningCore {
         let cancellation = CancellationToken::new();
         let mut tasks = Vec::with_capacity(
             inbounds.len()
+                + usize::from(dns_server.is_some())
                 + usize::from(tun_runtime.is_some())
                 + usize::from(controller.is_some())
                 + usize::from(geodata_updater.is_some()),
@@ -1927,6 +1974,17 @@ impl RunningCore {
         for server in mixed_servers {
             let child = cancellation.clone();
             tasks.push(crate::resources::observation::spawn(server.serve(child)));
+        }
+
+        #[cfg(test)]
+        let dns_listen_addr = dns_server
+            .as_ref()
+            .map(crate::inbound::dns::DnsServer::local_addr);
+        if let Some(dns_server) = dns_server {
+            let child = cancellation.clone();
+            tasks.push(crate::resources::observation::spawn(
+                dns_server.serve(child),
+            ));
         }
 
         #[cfg(all(
@@ -1980,6 +2038,8 @@ impl RunningCore {
             tasks,
             traffic_stats,
             controller_http,
+            #[cfg(test)]
+            dns_listen_addr,
             proxy_graph,
             _geodata_registration: geodata_registration,
         })

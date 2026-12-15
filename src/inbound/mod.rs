@@ -1,7 +1,8 @@
+pub(crate) mod dns;
+
 #[cfg(any(feature = "inbound-http", feature = "inbound-socks5"))]
 pub mod http;
 
-#[cfg(any(feature = "inbound-http", feature = "inbound-socks5"))]
 pub(crate) mod listen;
 
 #[cfg(feature = "inbound-socks5")]

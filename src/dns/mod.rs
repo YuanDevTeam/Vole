@@ -171,6 +171,7 @@ pub struct ClassifiedDnsQuery {
     pub recursion_desired: bool,
     pub question: WireQuestion,
     pub kind: DnsQueryKind,
+    udp_payload_size: u16,
     question_wire: Box<[u8]>,
     semantics_digest: [u8; 32],
     // Plain address lookups use the small address cache. Client EDNS or
@@ -183,6 +184,11 @@ impl ClassifiedDnsQuery {
     #[must_use]
     pub const fn is_opaque(&self) -> bool {
         matches!(self.kind, DnsQueryKind::Opaque)
+    }
+
+    #[must_use]
+    pub const fn udp_payload_size(&self) -> u16 {
+        self.udp_payload_size
     }
 
     /// Canonical uncompressed question bytes, excluding the DNS header.
@@ -419,6 +425,7 @@ pub fn classify_query(message: &[u8]) -> Result<ClassifiedDnsQuery> {
     }
 
     let mut cursor = parsed.records_offset;
+    let mut udp_payload_size: u16 = 512;
     let mut dnssec_context =
         parsed.flags & 0x0030 != 0 || dnssec_record_type(parsed.question.query_type);
     for _ in 0..parsed.additional_count {
@@ -426,6 +433,7 @@ pub fn classify_query(message: &[u8]) -> Result<ClassifiedDnsQuery> {
         if record.record_type != TYPE_OPT || !record.owner.is_empty() {
             return Err(DnsError::InvalidRecord);
         }
+        udp_payload_size = record.record_class.clamp(512, MAX_MESSAGE_SIZE as u16);
         dnssec_context |= record.ttl & 0x8000 != 0;
         validate_edns_options(
             message,
@@ -449,6 +457,7 @@ pub fn classify_query(message: &[u8]) -> Result<ClassifiedDnsQuery> {
         recursion_desired: parsed.flags & 0x0100 != 0,
         question: parsed.question,
         kind,
+        udp_payload_size,
         question_wire,
         semantics_digest,
         needs_wire_cache: parsed.additional_count != 0 || parsed.flags & !0x0100 != 0,
@@ -475,6 +484,14 @@ pub fn synthesize_empty_response(query: &ClassifiedDnsQuery, rcode: u8) -> Resul
     response.extend_from_slice(&0_u16.to_be_bytes());
     response.extend_from_slice(&0_u16.to_be_bytes());
     response.extend_from_slice(&query.question_wire);
+    Ok(response)
+}
+
+/// Builds a truncated (`TC=1`) header+question response when a UDP reply
+/// exceeds the client's advertised UDP payload budget.
+pub fn synthesize_truncated_response(query: &ClassifiedDnsQuery, rcode: u8) -> Result<Vec<u8>> {
+    let mut response = synthesize_empty_response(query, rcode)?;
+    response[2] |= 0x02;
     Ok(response)
 }
 

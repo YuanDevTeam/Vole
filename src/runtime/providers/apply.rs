@@ -470,6 +470,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 parts.geodata_updater,
                 prepared.geodata_registration,
                 parts.proxy_graph,
