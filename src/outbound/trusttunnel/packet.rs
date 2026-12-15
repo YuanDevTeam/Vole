@@ -36,12 +36,12 @@ use crate::{
 const ADDRESS_BYTES: usize = 36;
 const APP_NAME: &[u8] = b"Vole";
 const RESPONSE_QUEUE_CAPACITY: usize = if cfg!(target_vendor = "apple") {
-    1
+    8
 } else {
     32
 };
 const READ_BUFFER_BYTES: usize = if cfg!(target_vendor = "apple") {
-    2 * 1024
+    8 * 1024
 } else {
     16 * 1024
 };
