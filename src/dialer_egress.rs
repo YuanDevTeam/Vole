@@ -30,6 +30,7 @@ impl Dialer {
         None
     }
 
+    #[cfg(any(target_os = "linux", windows, test))]
     pub(crate) fn egress_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
         self.egress_manager().map(EgressManager::subscribe)
     }

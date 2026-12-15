@@ -1000,7 +1000,7 @@ impl fmt::Debug for RuntimeDns {
 
 impl RuntimeDns {
     async fn read_epoch(&self) -> tokio::sync::RwLockReadGuard<'_, u64> {
-        #[cfg(feature = "tun")]
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
         self.sources.synchronize().await;
         self.cache_epoch.read().await
     }
@@ -1020,7 +1020,7 @@ impl RuntimeDns {
         exclusions: super::source::SourceExclusions,
     ) -> Self {
         self.sources = dialer.dns_sources();
-        #[cfg(feature = "tun")]
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
         if let Some(changes) = dialer.egress_changes() {
             self.sources.observe(changes);
         }
@@ -1139,7 +1139,7 @@ impl RuntimeDns {
         // A private node resolves through its dispatcher. Share the change
         // signal, never the host's DNS metadata or an unprotected dialer.
         // These leaves have no idle pools, so no separate watcher is needed.
-        #[cfg(feature = "tun")]
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
         if self.source_dialer.is_none()
             && let Some(changes) = parent
                 .as_ref()
@@ -1149,7 +1149,7 @@ impl RuntimeDns {
             self.sources.observe(changes);
             self.sources.register(self);
         }
-        #[cfg(feature = "tun")]
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
         if self.node_bootstrap.is_none()
             && let Some(mut changes) = self
                 .source_dialer
@@ -1345,7 +1345,7 @@ impl RuntimeDns {
     /// before a query. Include every fallback, policy and bootstrap endpoint.
     /// System discovery, proxy routing and hostname resolution always require
     /// invalidation. The answer family says nothing about the resolver path.
-    #[cfg(feature = "tun")]
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
     pub(super) fn direct_paths(&self) -> Option<Vec<crate::egress::Lease>> {
         let dialer = self.source_dialer.as_ref()?;
         dialer.egress_manager()?;
@@ -1399,7 +1399,7 @@ impl RuntimeDns {
                 continue;
             }
             resolver.cache.lock().await.clear();
-            #[cfg(feature = "tun")]
+            #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
             resolver.retire_obsolete_paths().await;
             if let Some(hints) = &resolver.hints {
                 hints
@@ -1422,7 +1422,7 @@ impl RuntimeDns {
 
     /// Active streams hold their own references and can drain. Remove the
     /// pool's references, including initialization gates, for changed paths.
-    #[cfg(feature = "tun")]
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
     async fn retire_obsolete_paths(&self) {
         let revision = self.sources.revision();
         let current = |key: &TcpPoolKey| key.path.current(revision);
@@ -1441,7 +1441,7 @@ impl RuntimeDns {
                 .unwrap()
                 .retain(|(key, _)| current(key));
         }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         self.udp_pool.retire_changed().await;
     }
 
@@ -2860,7 +2860,7 @@ impl RuntimeDns {
             return None;
         }
         let hints = self.hints.as_ref()?;
-        #[cfg(feature = "tun")]
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
         self.sources.synchronize().await;
         hints
             .lock()

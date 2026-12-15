@@ -134,7 +134,7 @@ impl Pool {
         self.stop.cancel();
     }
 
-    #[cfg(feature = "tun")]
+    #[cfg(all(feature = "tun", target_os = "linux"))]
     pub(super) async fn retire_changed(&self) {
         self.sockets.lock().await.retain(|_, socket| {
             if socket.current() {

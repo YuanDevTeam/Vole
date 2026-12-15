@@ -173,7 +173,7 @@ struct Discovery {
     revision: Option<u64>,
 }
 
-#[cfg(feature = "tun")]
+#[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
 struct Egress {
     changes: tokio::sync::watch::Receiver<u64>,
     applied: std::sync::atomic::AtomicU64,
@@ -187,7 +187,7 @@ struct SourceState {
 
 struct Root {
     resolver: Weak<super::runtime::RuntimeDns>,
-    #[cfg(feature = "tun")]
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
     paths: Option<Vec<crate::egress::Lease>>,
 }
 
@@ -198,7 +198,7 @@ pub(crate) struct NetworkSources {
     state: StdMutex<SourceState>,
     roots: StdMutex<Vec<Root>>,
     discovery: Mutex<()>,
-    #[cfg(feature = "tun")]
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
     egress: arc_swap::ArcSwapOption<Egress>,
 }
 impl Default for NetworkSources {
@@ -208,7 +208,7 @@ impl Default for NetworkSources {
             state: StdMutex::new(SourceState::default()),
             roots: StdMutex::new(Vec::new()),
             discovery: Mutex::new(()),
-            #[cfg(feature = "tun")]
+            #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
             egress: Default::default(),
         }
     }
@@ -224,7 +224,7 @@ impl NetworkSources {
         self.epoch.clone()
     }
 
-    #[cfg(feature = "tun")]
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
     pub(super) fn observe(&self, changes: tokio::sync::watch::Receiver<u64>) {
         if self
             .egress
@@ -249,7 +249,7 @@ impl NetworkSources {
     }
 
     pub(super) fn revision(&self) -> Option<u64> {
-        #[cfg(feature = "tun")]
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
         if let Some(egress) = self.egress.load().as_ref() {
             return Some(*egress.changes.borrow());
         }
@@ -258,7 +258,7 @@ impl NetworkSources {
 
     /// The watcher eagerly retires idle transports. Queries use this same
     /// barrier so they cannot join an old flight while the watcher is queued.
-    #[cfg(feature = "tun")]
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
     pub(super) async fn synchronize(&self) {
         use std::sync::atomic::Ordering;
         let Some(egress) = self.egress.load_full() else {
@@ -295,7 +295,7 @@ impl NetworkSources {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .generation
     }
-    #[cfg(feature = "tun")]
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
     fn paths_unchanged(&self) -> bool {
         let mut roots = self
             .roots
@@ -318,7 +318,7 @@ impl NetworkSources {
         roots.retain(|root| root.resolver.strong_count() != 0);
         roots.push(Root {
             resolver: Arc::downgrade(root),
-            #[cfg(feature = "tun")]
+            #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
             paths: root.direct_paths(),
         });
     }
