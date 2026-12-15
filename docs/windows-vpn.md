@@ -235,7 +235,8 @@ vole-windows-session-host.exe
 - Provider activation class 来自 `vole.dll`；
 - 宿主为同一 package 使用一个稳定的 VPN profile 名称；`startVpn`、`getVpnStatus`、`stopVpn` 的可选 `profileName` 缺省为 `Vole`，匹配和改名边界见 [Invoke API](invoke-api.md#vpn-profile-名称)。同包仍只允许一个活动会话；
 - custom configuration 是最大 4 KiB 的严格 JSON，只含修订版 4、Session token、顶层 IPv6 开关、四个网络地址和完整 policy；
-- Session Snapshot 是 `LocalState/vole/windows/sessions/<sha256>.json`，revision 2 覆盖完整 YAML、可选进程顺序、路径和参数；读取验证大小、普通文件、reparse point、规范 JSON、摘要和每个 executable。参数引用的文件由宿主保持存在且不可变，Vole 不读取其内容；
+- Session Snapshot 是 `LocalState/vole/windows/sessions/<sha256>.json`，revision 2 覆盖完整 YAML、可选 `runtimeOverrides`、可选 HTTP 插件（原始文档或托管 `httpPlugins`）及可选进程顺序、路径和参数；读取验证大小、普通文件、reparse point、规范 JSON、摘要和每个 executable。参数引用的文件由宿主保持存在且不可变，Vole 不读取其内容；
+- 运行态回执是 `LocalState/vole/windows/runtime-state.json`（≤ 8 KiB 普通文件，拒绝 reparse point），由 Session Host 在发送 `RuntimeReady` 前及完成全部停机清理后原子更新，仅记录 `snapshotToken`、阶段、`cleanedUp`、实际绑定的 `controllerHttp`、`configDigest` 与只读 `physicalEgress`，不包含 YAML、Controller `secret` 或 CA 私钥。`stopVpn` 有界等待系统断开与清理回执完成；
 - 活动 Session token、IPv6 开关、网络地址或 policy 不同时必须先显式 Stop，不能热切换；
 - 安装包更新只能在 VPN 已断开时进行，并要求版本递增。
 
@@ -419,8 +420,8 @@ Stopped { version, packet_counters, transport_counters }
 - [`CoIncrementMTAUsage`](https://learn.microsoft.com/windows/win32/api/combaseapi/nf-combaseapi-coincrementmtausage)
 
 
-`startVpn` 使用 `httpConfigYaml` 或有序 `httpConfigYamls` 接收[独立 HTTP 插件](http-processing.md)原文，通过 `httpContext` 接收本机设置及私密 CA。canonical Session Snapshot 固定主设置、插件原文、本机非私密设置和公开 CA 指纹，参与 token。私钥仅在当前用户 DPAPI sidecar 中，entropy 绑定 package family 与 token，先发布 sidecar 再发布普通快照。随机密文不参与 token。
+`startVpn` 使用 `httpConfigYaml`、有序 `httpConfigYamls` 或托管 `httpPlugins`（三者互斥）接收[独立 HTTP 插件](http-processing.md)原文与实例权限，通过 `httpContext` 接收本机设置及私密 CA，并可传入 `runtimeOverrides`（在 Session Host 启动和在线 `PUT /configs` 重放宿主绑定）。canonical Session Snapshot 固定主设置、`runtimeOverrides`、插件输入、本机非私密设置和公开 CA 指纹，参与 token。私钥仅在当前用户 DPAPI sidecar 中，entropy 绑定 package family 与 token，先发布 sidecar 再发布普通快照。随机密文不参与 token。
 
-Session Host 完成 token 握手后读取并解密 sidecar，复验 token、CA 身份和证私匹配，根据快照中的原文编译规则。私密 sidecar 随当前／上一份快照保留并同步清理。
+Session Host 完成 token 握手后初始化 `LocalState/vole` 数据目录与 Provider 路径上下文，读取并解密 sidecar，复验 token、CA 身份和证私匹配，根据快照中的原文或托管插件编译规则。私密 sidecar 随当前／上一份快照保留并同步清理。
 
-主配置上限 8 MiB，独立 HTTP 插件原文合计最多 1 MiB。普通 Session Snapshot 在写出前精确计算 JSON 转义后的大小，只预留实际所需字节。读取上限计入配置、插件、本机非私密设置和有界 backend 元数据。bridge 请求仍最多 1 MiB。公开 CA 身份使用证书 DER 的 SHA-256，使用时验证有效期、CA 约束和证私匹配。实际 Windows DPAPI 与 VPN 需在目标平台验证。
+主配置上限 8 MiB，独立 HTTP 插件原文合计最多 1 MiB，`runtimeOverrides` 最多 16 KiB。普通 Session Snapshot 在写出前精确计算 JSON 转义后的大小，只预留实际所需字节。`startVpn` 按字段有界准入，其余控制方法上限 64 KiB。公开 CA 身份使用证书 DER 的 SHA-256，使用时验证有效期、CA 约束和证私匹配。实际 Windows DPAPI 与 VPN 需在目标平台验证。

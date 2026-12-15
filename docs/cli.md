@@ -60,7 +60,7 @@ Unix 用户目录取 `HOME`，Windows 取 `USERPROFILE`，缺失时使用工作�
 配置文件必须是普通文件，文件和标准输入上限均为 8 MiB，CLI 不写回配置。
 正常运行时，`VOLE_OVERRIDE_EXTERNAL_CONTROLLER`、`VOLE_OVERRIDE_EXTERNAL_CONTROLLER_TLS`、
 `VOLE_OVERRIDE_EXTERNAL_CONTROLLER_UNIX`、`VOLE_OVERRIDE_SECRET` 提供 Controller 覆盖的环境默认。显式参数优先，显式空值清除该环境默认，
-且不覆盖 YAML 原值；只更改具体的 Controller 配置，不提供通用字段覆盖。
+且不覆盖 YAML 原值；只更改具体的 Controller 配置，不提供通用字段覆盖。这些启动期 Controller 覆盖同样在运行中通过 `PUT /configs` 热更新主配置时自动重放。
 地址沿用 YAML 的 IP／localhost／空 host 与数字端口规则，不查询域名；密钥不会输出到日志或错误。
 `-ext-ctl-routing-mark` 在 CLI 按 Go flag 的平台 int/base-0 语法解析，支持符号、进制前缀和合法下划线；
 非法显式数字参数返回 2，`-t` 也执行参数语法检查。Invoke 接收数值元数据；32 位 socket mark 范围由运行期统一校验。

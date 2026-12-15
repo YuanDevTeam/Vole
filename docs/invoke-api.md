@@ -673,7 +673,10 @@ Android 发行工具默认启用 `http-js-quickjs`，HTTP 脚本复用 Core 进�
 
 桥接把 YAML、进程顺序、路径和参数发布为 `vole-session-v2:<sha256>` Session Snapshot。参数引用的文件由调用方保持存在且不可变，Vole 不读取或摘要其内容。`getVpnStatus.data.snapshotToken` 返回该完整 Session token。
 
-桥接请求最大 1 MiB。它负责安装包身份、按名称选择的 VPN profile、不可变 Session Snapshot、连接/断开命令和系统 VPN 状态；Provider 负责激活 Session Host。桥接不公开 profile CRUD、内部文件路径、backend 描述、参数、PID、管道名称或 Snapshot 维护。数据包、Controller 流量查询、代理组查询/切换和业务生命周期不经过该 JSON 桥接。
+- `startVpn` 的 payload 另支持可选的 `runtimeOverrides`（`mode`、`ipv6`、`tun: {enable, mtu, autoRoute}`、`controller: {http, tls, secret}`，其中 `tun.fileDescriptor` 不可非零、`tun.mtu` 限 `1280..=1400`、拒绝 `controller.unix`）以及与 `httpConfigYaml`/`httpConfigYamls` 互斥的托管 `httpPlugins`（沿用与 `start` 相同的原文、摘要、参数和权限契约）。`runtimeOverrides` 中除 `mode` 外的宿主绑定会在后续在线 `PUT /configs` 热更新时自动重放，并保留纯 `configYaml` 的 `config-digest`。
+- `startVpn`、`getVpnStatus` 与 `stopVpn` 除 `status` 与 `snapshotToken` 外，结合 Session Host 发布的非敏感运行回执同步返回 `controllerHttp`（支持 `127.0.0.1:0` 临时端口的实际绑定地址）、`configDigest`、`physicalEgress`（只读物理出口摘要）与 `cleanedUp`（`stopVpn` 有界等待断开与清理完成后报告是否清理完毕）。回执不包含 YAML、`secret` 或 CA 私钥。
+
+`startVpn` 请求按字段有界准入，支持完整 8 MiB 主配置、托管 HTTP 插件、`httpContext`、`runtimeOverrides` 与 `sessionBackend`；其余控制方法（`getEnvironment`、`getVpnStatus`、`stopVpn`、`getStartupTaskStatus`、`setStartupTaskEnabled`）限制在 64 KiB 以内。桥接负责安装包身份、按名称选择的 VPN profile、不可变 Session Snapshot、连接/断开命令和系统 VPN 状态；Provider 负责激活 Session Host。桥接不公开 profile CRUD、内部文件路径、backend 描述、参数、PID、管道名称或 Snapshot 维护。数据包、Controller 流量查询、代理组查询/切换和业务生命周期不经过该 JSON 桥接。
 
 ## 编码与安全边界
 
@@ -690,7 +693,7 @@ Android 发行工具默认启用 `http-js-quickjs`，HTTP 脚本复用 Core 进�
 
 ## HTTP 插件与本机设置
 
-`validateConfig`、`start`、`reconnect` 可接收单份 `httpConfigYaml` 或有序的 `httpConfigYamls` 数组，也可以传入本机托管的 `httpPlugins`。三种输入互斥，YAML 统一按原始字符串交付。插件格式见 [HTTP 处理](http-processing.md)。
+`validateConfig`、`start`、`reconnect` 及 Windows `startVpn` 可接收单份 `httpConfigYaml` 或有序的 `httpConfigYamls` 数组，也可以传入本机托管的 `httpPlugins`。三种输入互斥，YAML 统一按原始字符串交付。插件格式见 [HTTP 处理](http-processing.md)。
 
 宿主通过有序输入选择本次参与运行的插件，停用时从输入中移除对应插件。Core 按输入顺序采用插件，在业务请求或响应命中规则时执行相应的内联脚本。
 

@@ -69,7 +69,7 @@ impl Default for HttpSettings {
 }
 
 /// Host-local installation input. Only the YAML bytes are shared.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct PluginInput {
     pub(crate) id: String,
@@ -81,7 +81,7 @@ pub(crate) struct PluginInput {
     pub(crate) permissions: PluginPermissions,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct PluginPermissions {
     pub(crate) https_origins: Vec<String>,

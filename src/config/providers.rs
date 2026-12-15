@@ -247,6 +247,25 @@ impl ProviderTemplate {
                 Value::Number(mark.into()),
             );
         }
+        if http.is_some() || tls.is_some() || unix.is_some() || mark.is_some() || secret.is_some() {
+            let overrides = self.runtime_overrides.get_or_insert_with(Default::default);
+            let controller = overrides.controller.get_or_insert_with(Default::default);
+            if let Some(http) = http {
+                controller.http = Some(http.to_string());
+            }
+            if let Some(tls) = tls {
+                controller.tls = Some(tls.to_string());
+            }
+            if let Some(unix) = unix {
+                controller.unix = Some(unix.to_owned());
+            }
+            if let Some(mark) = mark {
+                controller.routing_mark = Some(mark);
+            }
+            if let Some(secret) = secret {
+                controller.secret = Some(zeroize::Zeroizing::new(secret.to_owned()));
+            }
+        }
     }
     #[cfg(any(feature = "invoke", test))]
     pub(crate) fn controller_secret(&self) -> Option<&str> {

@@ -1,7 +1,7 @@
 //! Startup resources are owned by the host; a live candidate only replaces graphs.
 use super::providers::ProviderTemplate;
 use crate::{Result, VoleError};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_yaml_ng::{Mapping, Value};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -22,23 +22,50 @@ where
     Option::<String>::deserialize(deserializer).map(|value| value.map(Zeroizing::new))
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+fn serialize_opt_zeroizing<S>(
+    value: &Option<Zeroizing<String>>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    match value {
+        Some(value) => serializer.serialize_str(value.as_str()),
+        None => serializer.serialize_none(),
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct TunRuntimeOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) enable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) file_descriptor: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mtu: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) auto_route: Option<bool>,
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct ControllerRuntimeOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) http: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tls: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) unix: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_opt_zeroizing")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_zeroizing",
+        serialize_with = "serialize_opt_zeroizing"
+    )]
     pub(crate) secret: Option<Zeroizing<String>>,
+    #[serde(skip)]
+    pub(crate) routing_mark: Option<u32>,
 }
 
 impl fmt::Debug for ControllerRuntimeOverrides {
@@ -48,16 +75,21 @@ impl fmt::Debug for ControllerRuntimeOverrides {
             .field("tls", &self.tls)
             .field("unix", &self.unix)
             .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .field("routing_mark", &self.routing_mark)
             .finish()
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct RuntimeOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ipv6: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tun: Option<TunRuntimeOverrides>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) controller: Option<ControllerRuntimeOverrides>,
 }
 
@@ -127,6 +159,12 @@ impl RuntimeOverrides {
                 {
                     old.zeroize();
                 }
+            }
+            if let Some(mark) = ctrl.routing_mark {
+                base.insert(
+                    "external-controller-routing-mark".into(),
+                    Value::Number(mark.into()),
+                );
             }
         }
         Ok(())
@@ -333,6 +371,7 @@ mod tests {
                 tls: Some(String::new()),
                 unix: Some(String::new()),
                 secret: Some(Zeroizing::new("secret-token".into())),
+                routing_mark: None,
             }),
         };
         let started = Config::parse_yaml_with_overrides(yaml, None, Some(&overrides)).unwrap();
