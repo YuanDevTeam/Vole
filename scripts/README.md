@@ -68,8 +68,8 @@ uv run --project scripts --locked vole-scripts deps
 该命令打印两个目标后缀环境变量；在当前 shell 中设置后执行 Cargo。
 Windows 在原生 MSVC 开发者 shell 中按目标选择 `deps --backend uwp` 或
 `deps --backend wintun`，将全部输出变量设到同一 shell 再执行 Cargo。
-LLVM 路径和带目标后缀的参数用于 QuickJS-NG C 编译和绑定生成。UWP 还通过
-`CARGO_ENCODED_RUSTFLAGS` 选择动态 CRT。
+LLVM 路径和带目标后缀的参数用于 QuickJS-NG C 编译和绑定生成；ARM64 同时输出
+LLVM 与 Ninja 的 CMake 工具链变量。UWP 还通过 `CARGO_ENCODED_RUSTFLAGS` 选择动态 CRT。
 CI 使用 `deps --github-env "$GITHUB_ENV"` 自动传给后续步骤。
 显式提供 `VOLE_BLAKE3_INCLUDE_DIR_<TARGET>` 与 `VOLE_BLAKE3_LIB_DIR_<TARGET>`
 可复用已准备的同目标 namespaced 静态包；`<TARGET>` 为大写 Rust target，连字符改成下划线。

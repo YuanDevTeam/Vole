@@ -254,6 +254,15 @@ class BuildTests(unittest.TestCase):
     def test_direct_uwp_dependencies_export_crt_and_quickjs_environment(self):
         output = io.StringIO()
         github_env = self.root / "github.env"
+        arm64_toolchain = {
+            "CC_aarch64_pc_windows_msvc": str(self.llvm_bin / "clang-cl.exe"),
+            "CXX_aarch64_pc_windows_msvc": str(self.llvm_bin / "clang-cl.exe"),
+            "VOLE_WINDOWS_ARM64_CLANG": str(self.llvm_bin / "clang.exe"),
+            "CMAKE_GENERATOR_aarch64_pc_windows_msvc": "Ninja",
+            "CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_msvc": str(
+                self.root / "scripts/cmake/windows-arm64.toolchain.cmake"
+            ),
+        }
 
         def dependency_environment(target, host, env, backend):
             self.assertEqual((target, host), ("aarch64-pc-windows-msvc",) * 2)
@@ -271,6 +280,7 @@ class BuildTests(unittest.TestCase):
                 builds,
                 "_windows_msvc_environment",
                 return_value=dict(os.environ)
+                | arm64_toolchain
                 | {"CFLAGS_aarch64-pc-windows-msvc": "-DKEEP_FLAG=1"},
             ),
             patch.object(
@@ -286,6 +296,8 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(
             exported["CARGO_ENCODED_RUSTFLAGS"], "-C\x1ftarget-feature=-crt-static"
         )
+        for name, expected in arm64_toolchain.items():
+            self.assertEqual(exported[name], expected)
         self.assertEqual(exported["LIBCLANG_PATH"], str(self.llvm_bin))
         self.assertEqual(exported["TARGET_CC"], str(self.llvm_bin / "clang-cl.exe"))
         self.assertEqual(
@@ -294,6 +306,50 @@ class BuildTests(unittest.TestCase):
         )
         self.assertEqual(
             exported["BINDGEN_EXTRA_CLANG_ARGS_aarch64_pc_windows_msvc"],
+            "-DWINAPI_FAMILY=WINAPI_FAMILY_APP -D_WIN32_WINNT=0x0A00",
+        )
+
+    def test_windows_cargo_environment_matches_uwp_build_environment(self):
+        arm64_toolchain = {
+            "INCLUDE": r"C:\SDK\Include",
+            "LIB": r"C:\SDK\Lib",
+            "CC_aarch64_pc_windows_msvc": str(self.llvm_bin / "clang-cl.exe"),
+            "CXX_aarch64_pc_windows_msvc": str(self.llvm_bin / "clang-cl.exe"),
+            "VOLE_WINDOWS_ARM64_CLANG": str(self.llvm_bin / "clang.exe"),
+            "CMAKE_GENERATOR_aarch64_pc_windows_msvc": "Ninja",
+            "CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_msvc": str(
+                self.root / "scripts/cmake/windows-arm64.toolchain.cmake"
+            ),
+        }
+        suffix = "_AARCH64_PC_WINDOWS_MSVC"
+        blake3_paths = {
+            name + suffix: str(self.root / name)
+            for name in builds.blake3.DEPENDENCY_NAMES
+        }
+        with (
+            patch.object(builds.platform, "system", return_value="Windows"),
+            patch.object(builds, "_windows_architecture", return_value="arm64"),
+            patch.object(
+                builds,
+                "_windows_msvc_environment",
+                return_value=dict(os.environ) | arm64_toolchain,
+            ),
+            patch.object(
+                builds.blake3,
+                "environment",
+                side_effect=lambda target, host, env, backend: env | blake3_paths,
+            ),
+        ):
+            env = builds.windows_cargo_environment("uwp")
+        for name, expected in (arm64_toolchain | blake3_paths).items():
+            self.assertEqual(env[name], expected)
+        self.assertEqual(
+            env["CARGO_ENCODED_RUSTFLAGS"], "-C\x1ftarget-feature=-crt-static"
+        )
+        self.assertEqual(env["LIBCLANG_PATH"], str(self.llvm_bin))
+        self.assertEqual(env["TARGET_CC"], str(self.llvm_bin / "clang-cl.exe"))
+        self.assertEqual(
+            env["CFLAGS_aarch64_pc_windows_msvc"],
             "-DWINAPI_FAMILY=WINAPI_FAMILY_APP -D_WIN32_WINNT=0x0A00",
         )
 
