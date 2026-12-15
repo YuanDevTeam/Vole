@@ -155,7 +155,7 @@ impl Engine {
         let tcp = engine.tcp.clone();
         // The worker owns endpoint handles, never its Engine Arc. Publication
         // precedes authentication, so Stop owns setup as well as packet I/O.
-        *engine.job.try_lock().unwrap() = Some(observation::spawn(async move {
+        *engine.job.try_lock().unwrap() = Some(observation::spawn(Box::pin(async move {
             let result = run(
                 config,
                 factory,
@@ -177,7 +177,7 @@ impl Engine {
             ready_sender.send_replace(Ready::Failed);
             cancel.cancel();
             control.stop().await;
-        }));
+        })));
         Ok(engine)
     }
     pub async fn wait_ready(&self, context: &EstablishContext) -> Result<(), DispatchError> {
@@ -407,29 +407,32 @@ async fn run(
             let request = h2_request(&config.uri)?;
             #[cfg(windows)]
             {
-                let (read, write) = h2_pool
-                    .open_connect_admitted_split(request, context.deadline(), move || async move {
-                        factory.connect_h2(session, &setup).await
-                    })
-                    .await?;
+                let (read, write) = Box::pin(h2_pool.open_connect_admitted_split(
+                    request,
+                    context.deadline(),
+                    move || async move { factory.connect_h2(session, &setup).await },
+                ))
+                .await?;
                 return Ok(Tunnel::H2Split(read, write));
             }
             #[cfg(not(windows))]
             {
-                let io = h2_pool
-                    .open_connect_admitted(request, context.deadline(), move || async move {
-                        factory.connect_h2(session, &setup).await
-                    })
-                    .await?;
+                let io = Box::pin(h2_pool.open_connect_admitted(
+                    request,
+                    context.deadline(),
+                    move || async move { factory.connect_h2(session, &setup).await },
+                ))
+                .await?;
                 return Ok(Tunnel::H2(io));
             }
         }
         let request = request(&config.uri)?;
-        let mut tunnel = pool
-            .open_ip_connect(request, context.deadline(), move || async move {
-                factory.connect_ip(session, &setup).await
-            })
-            .await?;
+        let mut tunnel = Box::pin(pool.open_ip_connect(
+            request,
+            context.deadline(),
+            move || async move { factory.connect_ip(session, &setup).await },
+        ))
+        .await?;
         tunnel.capsules.write_all(&routes()?).await?;
         tunnel.capsules.flush().await?;
         if client.has_ipv6() {
@@ -452,7 +455,10 @@ async fn run(
         }
         Ok::<_, io::Error>(Tunnel::H3(tunnel))
     };
-    let setup_fut = tokio::time::timeout_at(context.deadline(), CarrierPaths::capture(connect));
+    let setup_fut = Box::pin(tokio::time::timeout_at(
+        context.deadline(),
+        CarrierPaths::capture(connect),
+    ));
     let (tunnel, paths) = tokio::select! {biased;
         () = cancel.cancelled() => return Err(closed()),
         result = setup_fut => result.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??,

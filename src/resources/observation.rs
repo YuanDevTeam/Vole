@@ -137,8 +137,8 @@ mod enabled {
             let _restore = Restore(SYNCHRONOUS.with(|slot| slot.replace(Some(self.clone()))));
             operation()
         }
-        pub async fn scope<F: Future>(&self, future: F) -> F::Output {
-            ACTIVE.scope(self.clone(), future).await
+        pub fn scope<F: Future>(&self, future: F) -> impl Future<Output = F::Output> {
+            ACTIVE.scope(self.clone(), future)
         }
         pub fn snapshot(&self) -> ResourceSnapshot {
             ResourceSnapshot {
@@ -190,13 +190,11 @@ mod enabled {
         }
     }
     pub fn bind<F: Future>(future: F) -> impl Future<Output = F::Output> {
-        let probe = current();
-        async move {
-            if let Some(probe) = probe {
-                probe.scope(future).await
-            } else {
-                future.await
-            }
+        #[cfg(debug_assertions)]
+        let future = Box::pin(future);
+        match current() {
+            Some(probe) => futures_util::future::Either::Left(ACTIVE.scope(probe, future)),
+            None => futures_util::future::Either::Right(future),
         }
     }
 }
@@ -245,6 +243,8 @@ where
 pub(crate) fn task<F: Future>(future: F) -> impl Future<Output = F::Output> {
     use tracing::instrument::WithSubscriber;
     let guard = track(ResourceKind::Task);
+    #[cfg(debug_assertions)]
+    let future = Box::pin(future);
     bind(async move {
         let _guard = guard;
         future.await

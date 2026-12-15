@@ -447,7 +447,7 @@ impl Hysteria2Outbound {
         let receive_rate =
             self.config.down / count + u64::from((index as u64) < self.config.down % count);
         let task = observation::track(ResourceKind::Task);
-        self.tasks.spawn(observation::bind(async move {
+        self.tasks.spawn(observation::bind(Box::pin(async move {
             let _task = task;
             drive(
                 config,
@@ -466,7 +466,7 @@ impl Hysteria2Outbound {
                 bound_http,
             )
             .await;
-        }));
+        })));
         Ok(handshake)
     }
 }

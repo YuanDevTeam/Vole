@@ -11,7 +11,7 @@ use {
 
 #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
 tokio::task_local! {
-    static BUILDING: RefCell<Vec<Lease>>;
+    static BUILDING: RefCell<Option<Vec<Lease>>>;
 }
 
 #[derive(Debug, Clone, Default)]
@@ -24,8 +24,9 @@ impl CarrierPaths {
     #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
     pub(crate) fn record(path: &Lease) {
         let _ = BUILDING.try_with(|entries| {
-            let mut entries = entries.borrow_mut();
-            if !entries.contains(path) {
+            if let Some(entries) = entries.borrow_mut().as_mut()
+                && !entries.contains(path)
+            {
                 entries.push(path.clone());
             }
         });
@@ -33,12 +34,14 @@ impl CarrierPaths {
 
     // DNS and other auxiliary dials have their own lifetime. Nested pools
     // still collect their own proof without donating it to the caller.
-    pub(crate) async fn independent<T>(work: impl Future<Output = T>) -> T {
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
-        if BUILDING.try_with(|_| ()).is_ok() {
-            return BUILDING.scope(RefCell::new(Vec::new()), work).await;
-        }
-        work.await
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+    pub(crate) fn independent<F: Future>(work: F) -> impl Future<Output = F::Output> {
+        BUILDING.scope(RefCell::new(None), work)
+    }
+
+    #[cfg(not(all(feature = "tun", any(target_os = "linux", windows, test))))]
+    pub(crate) fn independent<F: Future>(work: F) -> impl Future<Output = F::Output> {
+        work
     }
 
     #[cfg(all(target_os = "linux", feature = "tun"))]
@@ -48,18 +51,24 @@ impl CarrierPaths {
         })
     }
 
-    pub(crate) async fn capture<T, E>(
-        creation: impl Future<Output = Result<T, E>>,
-    ) -> Result<(T, Self), E> {
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
-        return BUILDING
-            .scope(RefCell::new(Vec::new()), async {
-                let result = creation.await?;
-                let paths = BUILDING.with(|entries| entries.take().into());
-                Ok((result, Self { paths }))
-            })
-            .await;
-        #[cfg(not(all(feature = "tun", any(target_os = "linux", windows, test))))]
+    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+    pub(crate) fn capture<F, T, E>(creation: F) -> impl Future<Output = Result<(T, Self), E>>
+    where
+        F: Future<Output = Result<T, E>>,
+    {
+        BUILDING.scope(RefCell::new(Some(Vec::new())), async move {
+            let result = creation.await?;
+            let paths =
+                BUILDING.with(|entries| entries.borrow_mut().take().unwrap_or_default().into());
+            Ok((result, Self { paths }))
+        })
+    }
+
+    #[cfg(not(all(feature = "tun", any(target_os = "linux", windows, test))))]
+    pub(crate) async fn capture<F, T, E>(creation: F) -> Result<(T, Self), E>
+    where
+        F: Future<Output = Result<T, E>>,
+    {
         Ok((creation.await?, Self::default()))
     }
 

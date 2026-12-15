@@ -290,7 +290,7 @@ impl TuicOutbound {
                     };
                     let context = context.clone();
                     let task = observation::track(ResourceKind::Task);
-                    self.tasks.spawn(observation::bind(async move {
+                    self.tasks.spawn(observation::bind(Box::pin(async move {
                         let _task = task;
                         drive(
                             config,
@@ -306,7 +306,7 @@ impl TuicOutbound {
                             ready,
                         )
                         .await;
-                    }));
+                    })));
                 }
                 let session = reply.await.map_err(|_|DispatchError::ConnectionRefused)??;
                 session.paths.admit()?;
