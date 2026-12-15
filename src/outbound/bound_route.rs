@@ -20,7 +20,7 @@ pub(crate) enum BoundRouteLease {
     Provider(crate::windows::route_epoch::WindowsRouteLease),
     #[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
     #[allow(dead_code)]
-    Unavailable(std::convert::Infallible),
+    Unavailable,
 }
 
 #[allow(dead_code)]
@@ -66,7 +66,7 @@ impl BoundRouteLease {
             #[cfg(all(windows, feature = "windows-uwp"))]
             Self::Provider(route) => route.matches_peer(peer),
             #[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
-            Self::Unavailable(never) => match *never {},
+            Self::Unavailable => false,
         }
     }
 
@@ -95,7 +95,7 @@ impl BoundRouteLease {
             #[cfg(all(windows, feature = "windows-uwp"))]
             Self::Provider(route) => route.verify_current(),
             #[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
-            Self::Unavailable(never) => match *never {},
+            Self::Unavailable => Err(io::ErrorKind::Unsupported.into()),
         }
     }
 
@@ -108,7 +108,9 @@ impl BoundRouteLease {
             #[cfg(all(windows, feature = "windows-uwp"))]
             Self::Provider(route) => route.http_reuse_key(),
             #[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
-            Self::Unavailable(never) => match *never {},
+            Self::Unavailable => {
+                unreachable!("bound HTTP routes are unsupported on this platform")
+            }
         }
     }
 

@@ -1163,7 +1163,10 @@ impl Dialer {
             }
         };
         #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
-        return Err(io::ErrorKind::Unsupported.into());
+        {
+            let _ = socket;
+            Err(io::ErrorKind::Unsupported.into())
+        }
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         {
             if status < 0 {
