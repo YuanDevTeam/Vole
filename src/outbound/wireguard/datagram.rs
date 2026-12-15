@@ -3,139 +3,18 @@ use crate::{
     dispatch::{DatagramBudget, DatagramTransport, DispatchError},
     dns::resolution::ResolutionContext,
     outbound::DEFAULT_ESTABLISH_TIMEOUT,
-    resources::observation::{self, ResourceKind},
     session::{Datagram, DatagramSession, Destination},
 };
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::{
-    collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex, Weak},
+    sync::Arc,
 };
-use tokio::sync::mpsc;
-use tokio::time::Instant;
+use tokio::{sync::mpsc, time::Instant};
 use vole_netstack::{Packet, UdpDatagram, encode_udp_packet_into};
 
-const FIRST_PORT: u16 = 1024;
-const RESPONSE_QUEUE: usize = if cfg!(any(windows, target_os = "linux")) {
-    256
-} else {
-    64
-};
-struct Entry {
-    id: u64,
-    slot: Weak<Slot>,
-}
-struct State {
-    next: u16,
-    id: u64,
-    entries: HashMap<u16, Entry>,
-}
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            next: 49152,
-            id: 0,
-            entries: HashMap::new(),
-        }
-    }
-}
-#[derive(Default)]
-pub(super) struct Registry(Mutex<State>);
-pub(super) struct Slot {
-    pub port: u16,
-    id: u64,
-    registry: Arc<Registry>,
-    sender: mpsc::Sender<Datagram>,
-    maximum: u16,
-    _observation: observation::Guard,
-}
-impl Registry {
-    #[cfg(test)]
-    pub(super) fn memory_open(
-        self: &Arc<Self>,
-        maximum: u16,
-    ) -> Result<(Arc<Slot>, mpsc::Receiver<Datagram>), DispatchError> {
-        self.open(maximum)
-    }
-    fn open(
-        self: &Arc<Self>,
-        maximum: u16,
-    ) -> Result<(Arc<Slot>, mpsc::Receiver<Datagram>), DispatchError> {
-        let mut state = self.0.lock().unwrap();
-        for _ in FIRST_PORT..=u16::MAX {
-            let port = state.next;
-            state.next = if port == u16::MAX {
-                FIRST_PORT
-            } else {
-                port + 1
-            };
-            if state
-                .entries
-                .get(&port)
-                .is_some_and(|entry| entry.slot.strong_count() > 0)
-            {
-                continue;
-            }
-            state.id = state.id.checked_add(1).ok_or_else(|| {
-                DispatchError::Other("WireGuard UDP lease identifiers exhausted".into())
-            })?;
-            let id = state.id;
-            let (sender, receiver) = mpsc::channel(RESPONSE_QUEUE);
-            let slot = Arc::new(Slot {
-                port,
-                id,
-                registry: self.clone(),
-                sender,
-                maximum,
-                _observation: observation::track(ResourceKind::Association),
-            });
-            state.entries.insert(
-                port,
-                Entry {
-                    id,
-                    slot: Arc::downgrade(&slot),
-                },
-            );
-            return Ok((slot, receiver));
-        }
-        Err(DispatchError::Other(
-            "WireGuard UDP source ports exhausted".into(),
-        ))
-    }
-    pub fn deliver(&self, source: SocketAddr, destination: SocketAddr, payload: &[u8]) {
-        let slot = self
-            .0
-            .lock()
-            .unwrap()
-            .entries
-            .get(&destination.port())
-            .and_then(|entry| entry.slot.upgrade());
-        if let Some(slot) = slot.filter(|slot| payload.len() <= usize::from(slot.maximum)) {
-            let _ = slot.sender.try_send(Datagram {
-                remote: Destination::Ip(source),
-                payload: Bytes::copy_from_slice(payload),
-                sniffed_domain: None,
-            });
-        }
-    }
-}
-impl Drop for Slot {
-    fn drop(&mut self) {
-        let mut state = self.registry.0.lock().unwrap();
-        if state
-            .entries
-            .get(&self.port)
-            .is_some_and(|entry| entry.id == self.id)
-        {
-            state.entries.remove(&self.port);
-        }
-        if state.entries.capacity() > state.entries.len().saturating_mul(4).max(64) {
-            state.entries.shrink_to_fit();
-        }
-    }
-}
+pub(super) use crate::outbound::udp_lease::{Registry, Slot};
 pub(super) struct Datagrams {
     engine: Arc<Engine>,
     slot: Option<Arc<Slot>>,
@@ -158,7 +37,7 @@ impl Datagrams {
             maximum.min(request.transmit()),
             maximum.min(request.receive()),
         );
-        let (slot, receiver) = engine.registry.open(budget.receive())?;
+        let (slot, receiver) = engine.registry.open("WireGuard", budget.receive())?;
         let mtu = engine.mtu;
         Ok(Self {
             engine,
@@ -248,6 +127,7 @@ pub(super) fn local_destination(
 mod tests {
     use super::*;
     use crate::outbound::OutboundConnector;
+    use crate::outbound::udp_lease::RESPONSE_QUEUE;
     use crate::{
         outbound::EstablishContext, resources::observation::ResourceProbe, session::InboundKind,
     };
@@ -294,9 +174,19 @@ mod tests {
                 let response = sibling.receive().await.unwrap();
                 assert_eq!(response.remote, Destination::Ip(remote));
                 assert_eq!(response.payload.as_ref(), b"sibling");
-                assert_eq!(engine.registry.0.lock().unwrap().entries.len(), 1);
+                assert_eq!(
+                    probe
+                        .snapshot()
+                        .current(crate::resources::observation::ResourceKind::Association),
+                    1
+                );
                 sibling.close().await.unwrap();
-                assert!(engine.registry.0.lock().unwrap().entries.is_empty());
+                assert_eq!(
+                    probe
+                        .snapshot()
+                        .current(crate::resources::observation::ResourceKind::Association),
+                    0
+                );
                 drop((closed, sibling, engine));
                 outbound.shutdown().await;
                 assert!(probe.snapshot().is_idle());

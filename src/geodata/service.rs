@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::{GeoDataKind, GeoDataManager, GeoDataManagerError, manager::GeoDataRegistrationLease};
@@ -78,13 +79,45 @@ impl GeoDataUpdateService {
         &self.urls
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_transport(
+        &mut self,
+        dispatcher: Arc<dyn Dispatcher>,
+        security: crate::security::SecurityContext,
+    ) {
+        self.dispatcher = dispatcher;
+        self.security = security;
+    }
+
     /// Runs until cancelled. GeoData failures are recorded and retried but
     /// never terminate the business data plane.
-    pub(crate) async fn run(self, cancellation: CancellationToken) -> io::Result<()> {
+    pub(crate) async fn run(
+        self,
+        cancellation: CancellationToken,
+        mut demand: Option<watch::Receiver<bool>>,
+    ) -> io::Result<()> {
         let mut retries = RetryState::default();
         loop {
             if cancellation.is_cancelled() {
                 return Ok(());
+            }
+
+            // No disk reads or scheduled wake-ups until a published generation
+            // needs GeoData. A static session has no demand channel.
+            if let Some(changes) = &mut demand {
+                let active = *changes.borrow_and_update();
+                if !active {
+                    retries = RetryState::default();
+                    tokio::select! {
+                        () = cancellation.cancelled() => return Ok(()),
+                        result = changes.changed() => {
+                            if result.is_err() {
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                    }
+                }
             }
 
             match self.due_resources(cancellation.clone()).await {
@@ -132,6 +165,14 @@ impl GeoDataUpdateService {
             tokio::select! {
                 () = cancellation.cancelled() => return Ok(()),
                 () = tokio::time::sleep(delay) => {}
+                result = async {
+                    match &mut demand {
+                        Some(changes) => changes.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => if result.is_err() {
+                    return Ok(());
+                },
             }
         }
     }
@@ -380,7 +421,7 @@ impl RetryState {
     }
 }
 
-fn resource_url(urls: &GeoDataUrls, kind: GeoDataKind, geodata_mode: bool) -> &str {
+pub(super) fn resource_url(urls: &GeoDataUrls, kind: GeoDataKind, geodata_mode: bool) -> &str {
     match kind {
         GeoDataKind::GeoSite => &urls.geosite,
         GeoDataKind::GeoIp => {
@@ -483,7 +524,7 @@ mod tests {
             true,
             crate::security::SecurityContext::new(),
         );
-        let run = tokio::spawn(service.run(cancellation.clone()));
+        let run = tokio::spawn(service.run(cancellation.clone(), None));
         tokio::time::timeout(Duration::from_secs(1), async {
             while matcher.geosite_available("cn") {
                 tokio::task::yield_now().await;

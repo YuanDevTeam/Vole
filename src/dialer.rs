@@ -384,14 +384,27 @@ impl Default for SocketInitialization {
     }
 }
 
+#[must_use = "keep socket admission until setup has completed or failed"]
+struct SocketAdmission {
+    // Release observation, then the tracker token, then submission capacity.
+    _observation: crate::resources::observation::Guard,
+    _token: tokio_util::task::task_tracker::TaskTrackerToken,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    cancellation: CancellationToken,
+}
+
+impl SocketAdmission {
+    fn check(&self) -> io::Result<()> {
+        if self.cancellation.is_cancelled() {
+            Err(socket_initialization_cancelled())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl SocketInitialization {
-    async fn run<T, F>(&self, operation: F) -> io::Result<T>
-    where
-        T: Send + 'static,
-        F: FnOnce(&dyn Fn() -> io::Result<()>) -> io::Result<T> + Send + 'static,
-    {
-        // Await before registration/submission. Dropping the caller future
-        // cancels this wait; scope shutdown also wakes every waiting caller.
+    async fn admit(&self) -> io::Result<SocketAdmission> {
         let permit = tokio::select! {
             biased;
             () = self.cancellation.cancelled() => return Err(socket_initialization_cancelled()),
@@ -399,7 +412,6 @@ impl SocketInitialization {
                 permit.map_err(|_| socket_initialization_cancelled())?
             }
         };
-        let (response, receiver) = tokio::sync::oneshot::channel();
         let token = {
             let closed = self
                 .closed
@@ -408,54 +420,54 @@ impl SocketInitialization {
             if *closed {
                 return Err(socket_initialization_cancelled());
             }
-            // close() alone does not prohibit TaskTracker from admitting tasks.
-            // Register while holding the same short lock as begin_shutdown().
+            // TaskTracker::close permits new tokens. Register under the
+            // same lock as begin_shutdown so Stop cannot miss this work.
             self.tasks.token()
         };
-        // Struct fields drop in declaration order whether the blocking job
-        // executes or is aborted before starting: destroy the operation,
-        // result, and tracking guard before releasing the TaskTracker token
-        // and semaphore permit.
+        Ok(SocketAdmission {
+            _observation: track(ResourceKind::Task),
+            _token: token,
+            _permit: permit,
+            cancellation: self.cancellation.clone(),
+        })
+    }
+
+    async fn run<T, F>(&self, operation: F) -> io::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&dyn Fn() -> io::Result<()>) -> io::Result<T> + Send + 'static,
+    {
+        let admission = self.admit().await?;
+        let (response, receiver) = tokio::sync::oneshot::channel();
+        // Drop the operation and its response before releasing admission,
+        // including when Tokio aborts the blocking job before it starts.
         struct Job<T, F> {
-            operation: Option<F>,
-            response: Option<tokio::sync::oneshot::Sender<io::Result<T>>>,
-            cancellation: CancellationToken,
-            _guard: crate::resources::observation::Guard,
-            _token: tokio_util::task::task_tracker::TaskTrackerToken,
-            _permit: tokio::sync::OwnedSemaphorePermit,
+            operation: F,
+            response: tokio::sync::oneshot::Sender<io::Result<T>>,
+            admission: SocketAdmission,
         }
         impl<T, F> Job<T, F>
         where
             F: FnOnce(&dyn Fn() -> io::Result<()>) -> io::Result<T>,
         {
-            fn run(mut self) {
-                let Some(operation) = self.operation.take() else {
-                    return;
-                };
-                let Some(response) = self.response.take() else {
-                    return;
-                };
+            fn run(self) {
                 let check = || {
-                    if self.cancellation.is_cancelled() || response.is_closed() {
-                        Err(socket_initialization_cancelled())
-                    } else {
-                        Ok(())
+                    self.admission.check()?;
+                    if self.response.is_closed() {
+                        return Err(socket_initialization_cancelled());
                     }
+                    Ok(())
                 };
-                let result = check().and_then(|()| operation(&check));
-                // Do not return a socket as the blocking task's output: Tokio
-                // could retain it after our tracking token has been released.
-                // A cancelled receiver destroys the result inside this scope.
-                drop(response.send(result));
+                let result = check().and_then(|()| (self.operation)(&check));
+                // Tokio must never retain a returned socket past admission.
+                // A cancelled receiver destroys the result in this job.
+                drop(self.response.send(result));
             }
         }
         let job = Job {
-            operation: Some(operation),
-            response: Some(response),
-            cancellation: self.cancellation.clone(),
-            _guard: track(ResourceKind::Task),
-            _token: token,
-            _permit: permit,
+            operation,
+            response,
+            admission,
         };
         let task =
             tokio::task::spawn_blocking(crate::resources::observation::inherit_thread(move || {
@@ -2957,7 +2969,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 #[path = "dialer_native_init_memory_tests.rs"]
 mod native_init_memory_tests;
 

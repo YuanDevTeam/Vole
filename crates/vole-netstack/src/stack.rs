@@ -415,13 +415,7 @@ impl PacketSink {
         if self.cancellation.is_cancelled() {
             return Err((NetStackError::Stopped, packet));
         }
-        if let Err(error) = validate_raw_packet(&packet, self.mtu) {
-            return Err((error, packet));
-        }
-        self.sender.try_send(packet).map_err(|error| match error {
-            mpsc::error::TrySendError::Full(packet) => (NetStackError::Backpressure, packet),
-            mpsc::error::TrySendError::Closed(packet) => (NetStackError::Stopped, packet),
-        })
+        self.try_enqueue(packet)
     }
 
     /// Non-blocking ingress used by edge-triggered TUN adapters.
@@ -434,11 +428,17 @@ impl PacketSink {
         if self.cancellation.is_cancelled() {
             return Err(NetStackError::Stopped);
         }
-        let packet = packet.into();
-        validate_raw_packet(&packet, self.mtu)?;
+        self.try_enqueue(packet.into()).map_err(|(error, _)| error)
+    }
+
+    // Both entry points check shutdown before consuming or converting the input.
+    fn try_enqueue(&self, packet: Packet) -> Result<(), (NetStackError, Packet)> {
+        if let Err(error) = validate_raw_packet(&packet, self.mtu) {
+            return Err((error, packet));
+        }
         self.sender.try_send(packet).map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => NetStackError::Backpressure,
-            mpsc::error::TrySendError::Closed(_) => NetStackError::Stopped,
+            mpsc::error::TrySendError::Full(packet) => (NetStackError::Backpressure, packet),
+            mpsc::error::TrySendError::Closed(packet) => (NetStackError::Stopped, packet),
         })
     }
 }

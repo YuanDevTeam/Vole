@@ -170,8 +170,23 @@ fn windows_bound_origin_shares_h2c_only_on_the_current_route() {
         let carrier = select().unwrap().expect("bound h2c route");
         assert!(Arc::ptr_eq(&carrier, &select().unwrap().unwrap()));
         assert_eq!(carrier.download.is_some(), split);
+        // Change just one peer while the interface and route prefix stay live.
+        let mut upload = leaf.upload.clone();
+        let mut download = leaf.download.clone();
+        let leg = match &mut download {
+            Some(leg) => &mut leg.transport,
+            None => &mut upload,
+        };
+        leg.server = Destination::Ip("192.0.2.12:443".parse().unwrap());
+        let replacement = leaf
+            .windows_h2_for(&upload, download.as_ref(), &context)
+            .unwrap()
+            .unwrap();
+        assert!(!Arc::ptr_eq(&carrier, &replacement));
+        assert!(carrier.scope.is_cancelled());
+        replacement.prove(&upload, download.as_ref()).unwrap();
         revoked.cancel();
-        assert!(carrier.prove(&leaf.upload, leaf.download.as_ref()).is_err());
+        assert!(replacement.prove(&upload, download.as_ref()).is_err());
         assert!(select().is_err());
     }
 

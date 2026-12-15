@@ -57,6 +57,13 @@ async fn packet_recover_returns_same_full_owner_and_persistent_send_keeps_fifo()
 
 #[tokio::test(flavor = "current_thread")]
 async fn packet_recover_validation_closed_and_cancel_return_original_packet() {
+    struct Unconverted;
+    impl From<Unconverted> for Packet {
+        fn from(_: Unconverted) -> Self {
+            panic!("stopped ingress should not convert new input")
+        }
+    }
+
     let (sink, receiver, cancellation) = fixture();
     for original in [
         Packet::new(Vec::new()),
@@ -78,6 +85,10 @@ async fn packet_recover_validation_closed_and_cancel_return_original_packet() {
     assert!(matches!(error, NetStackError::Stopped));
     assert_eq!(returned.data().as_ptr(), address);
     cancellation.cancel();
+    assert!(matches!(
+        sink.try_send(Unconverted),
+        Err(NetStackError::Stopped)
+    ));
     let original = packet(2);
     let expected = original.clone();
     let (error, returned) = sink.try_send_recover(original).unwrap_err();

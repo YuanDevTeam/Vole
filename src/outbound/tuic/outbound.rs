@@ -220,6 +220,18 @@ impl TuicOutbound {
     }
 
     #[cfg(all(feature = "inbound-http", feature = "tun"))]
+    fn bound_http_route(&self) -> Option<BoundRouteLease> {
+        if !BoundRouteLease::is_winrt_platform()
+            || self.cancel.is_cancelled()
+            || self.config.max_open_streams == 0
+            || !self.tls.permits_static_http_reuse()
+        {
+            return None;
+        }
+        self.upstream.bound_http_route(&self.server)
+    }
+
+    #[cfg(all(feature = "inbound-http", feature = "tun"))]
     fn ready_bound_http(
         &self,
         source: std::net::SocketAddr,
@@ -271,10 +283,8 @@ impl TuicOutbound {
                     let server = self.server.clone();
                     let tls = self.tls.clone();
                     #[cfg(all(feature = "inbound-http", feature = "tun"))]
-                    let bound_http = if datagram.inbound == InboundKind::Tun
-                        && self.supports_bound_http_tcp()
-                    {
-                        self.upstream.bound_http_route(&self.server)
+                    let bound_http = if datagram.inbound == InboundKind::Tun {
+                        self.bound_http_route()
                     } else {
                         None
                     };
@@ -359,11 +369,7 @@ impl OutboundConnector for TuicOutbound {
 
     #[cfg(all(feature = "inbound-http", feature = "tun"))]
     fn supports_bound_http_tcp(&self) -> bool {
-        BoundRouteLease::is_winrt_platform()
-            && !self.cancel.is_cancelled()
-            && self.config.max_open_streams > 0
-            && self.tls.permits_static_http_reuse()
-            && self.upstream.bound_http_route(&self.server).is_some()
+        self.bound_http_route().is_some()
     }
 
     #[cfg(all(feature = "inbound-http", feature = "tun"))]
@@ -372,7 +378,7 @@ impl OutboundConnector for TuicOutbound {
         session: StreamSession,
         context: EstablishContext,
     ) -> Option<Box<dyn HttpTcpPlan>> {
-        if session.inbound != InboundKind::Tun || !self.supports_bound_http_tcp() {
+        if session.inbound != InboundKind::Tun {
             return None;
         }
         let (shared, route) = self.ready_bound_http(session.source)?;
@@ -984,8 +990,17 @@ mod winrt_bound_http_memory_tests {
                 "expected WinRT bound HTTP reuse for {fields:?}"
             );
             assert!(
-                outbound
-                    .ready_bound_http("198.18.0.2:40000".parse().unwrap())
+                Arc::new(outbound)
+                    .prepare_bound_http_tcp(
+                        StreamSession {
+                            inbound: InboundKind::Tun,
+                            source: "198.18.0.2:40000".parse().unwrap(),
+                            destination: Destination::Ip("192.0.2.20:443".parse().unwrap()),
+                            metadata: Default::default(),
+                            sniffed_domain: None,
+                        },
+                        EstablishContext::default(),
+                    )
                     .is_none(),
                 "no warm carrier before first dial"
             );

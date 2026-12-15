@@ -96,5 +96,12 @@ fn removed_fields_and_unknown_protocols_are_ignored() {
 
 #[test]
 fn over_limit_documents_remain_rejected() {
-    assert!(Config::parse_yaml(&vec![b'x'; vole::config::MAX_CONFIG_BYTES + 1]).is_err());
+    let mut yaml = b"{}\n#".to_vec();
+    yaml.resize(vole::config::MAX_CONFIG_BYTES, b'x');
+    Config::parse_yaml(&yaml).unwrap();
+    yaml.push(b'x');
+    assert!(matches!(
+        Config::parse_yaml(&yaml),
+        Err(vole::VoleError::InvalidConfig(_))
+    ));
 }

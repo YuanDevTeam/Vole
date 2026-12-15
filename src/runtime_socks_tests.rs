@@ -1,5 +1,5 @@
 use super::*;
-use crate::dialer::SystemResolver;
+
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
@@ -13,7 +13,7 @@ fn yaml(port: u16, controller: SocketAddr) -> String {
 }
 
 async fn prepared(yaml: &str) -> PreparedCore {
-    PreparedCore::prepare(yaml.as_bytes(), &SystemResolver, ResourceLimits::default())
+    PreparedCore::prepare(yaml.as_bytes(), ResourceLimits::default())
         .await
         .unwrap()
 }

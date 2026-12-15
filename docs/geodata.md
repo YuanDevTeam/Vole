@@ -1,7 +1,7 @@
 # GeoData 规则与资产
 
-Vole 管理 `dataDir/geodata` 下的 `geosite.dat`、DAT 模式的 `geoip.dat` 和独立 `ASN.mmdb`，
-国家 MMDB 位于 `dataDir` 根目录。`geodata-mode` 缺省为 false（MMDB），true 使用 DAT。
+Vole 在同一 `dataDir/geodata` 内按资源类型和下载来源独立缓存 GeoSite、GeoIP DAT、国家 MMDB 和 ASN。
+`geodata-mode` 缺省为 false（MMDB），true 使用 DAT。
 只为当前配置实际引用的
 分类与属性交集构建匹配器。主规则和所有 `sub-rules` 定义中的谓词、逻辑子项及
 classical provider 内容共同收集引用；每个定义只遍历一次，不沿调用边展开。所有平台均不设 GeoData 条数上限，不按数量截断记录，
@@ -68,19 +68,37 @@ Unicode 版本的 Mihomo 在所有新字符上完全等价。
 | 规则 | 文件 | 顶层消息 | 内容 |
 | --- | --- | --- | --- |
 | `GEOSITE` | `geosite.dat` | `GeoSiteList` | code 与 Domain 记录 |
-| `GEOIP` | `geoip.dat` | `GeoIPList` | code 与 IPv4/IPv6 CIDR |
-| `GEOIP`（默认模式） | 根目录 `country.mmdb`、`geoip.db` 或 `geoip.metadb` | MaxMind DB | 直接 IPv4/IPv6 国家/分类索引查询 |
+| `GEOIP`（DAT 模式） | `geoip.dat` | `GeoIPList` | code 与 IPv4/IPv6 CIDR |
+| `GEOIP`（默认模式） | `geoip.metadb` | MaxMind DB | 直接 IPv4/IPv6 国家/分类索引查询 |
 | `IP-ASN` / `SRC-IP-ASN` | 上游 `GeoLite2-ASN.mmdb`，管理名 `ASN.mmdb` | MaxMind DB | IPv4/IPv6 ASN 索引 |
 | `RULE-SET` | `*.mrs` | Zstd 压缩的 MRSv1 | `domain` / `ipcidr` rule provider，与 GeoData 分别配置 |
 
 增强 GeoSite 仍使用相同的 DAT 格式，支持四种 Domain 类型与属性标签，不按提供方区别加载。
 MRS 不能直接替代 GeoSite/GeoIP 资产；sing-box 的 `geosite.db` 与 SRS 不是 Mihomo 的 GeoSite 输入格式。
 
-- GeoData 的 YAML 字段不能指定本地路径或环境变量。MMDB 在 `dataDir` 的直接子文件中按文件名字典序，
-  不区分大小写寻找 `Country.mmdb`、`geoip.db`、`geoip.metadb`，选择第一个并保留实际名称；
-  不因它损坏而改选另一个数据库。缺省下载目标为 `geoip.metadb`。
+### 缓存与本地预置
+
+下载路径为 `dataDir/geodata/<类型>/<完整 URL 的 SHA-256 小写十六进制>/<文件名>`。
+类型与 `geox-url` 的键一致，即 `geosite`、`geoip`、`mmdb` 和 `asn`。省略 URL 时先填入对应默认值。
+相同类型和来源的多个配置复用同一份文件、ETag、内容摘要和检查时间。路径、认证或查询参数变化都会产生新来源。
+只变更一种资源不会影响其余种类。切回原来源时，只要缓存仍有效且未到检查时间，就不需要再次下载。
+状态文件只记录来源摘要和脱敏源站。切换来源后不会用其他来源的数据临时匹配，也不会发送其他来源的 ETag。
+
+注册配置或更新规则需求时，Core 在可取得更新锁的情况下清理缓存。每类保留最近使用的 4 个来源，
+优先清理未下载成功的空目录，连续 30 天未使用的来源也可清理。使用时间按选择该来源的时间记录。
+活动注册和下载持有共享锁，清理跳过仍在使用的目录，允许暂时超过上限。只删除受管理的文件、
+使用标记以及对应的更新状态。清理失败不阻塞配置加载。只为当前引用的资源构建内存匹配器。
+
+GeoData YAML 不接受本地路径或环境变量。默认来源缺少下载缓存时，可使用没有下载来源记录的预置库。
+GeoSite、GeoIP DAT 和 ASN 分别从 `dataDir/geodata` 直接读取 `geosite.dat`、`geoip.dat` 和 `ASN.mmdb`。
+国家 MMDB 在 `dataDir` 下按文件名字典序、不区分大小写寻找 `Country.mmdb`、`geoip.db`、`geoip.metadb`，
+选择第一个，不因损坏而改选其他库。自定义来源不使用预置库。后台下载和缓存清理均不覆盖或删除预置文件。
+
+### 资产校验
+
 - 所有资产必须是普通文件；DAT 校验外层帧、code、分类引用、实际选中的 CIDR / Domain 记录。
-- DAT 第一遍扫描建立 code 到文件范围的索引，容量按需增长；第二遍只解析被配置引用的分类。
+- DAT 使用有界读缓冲和逻辑偏移校验消息边界。第一遍建立 code 到文件范围的索引，
+  第二遍只解析被配置引用的分类。读缓冲在加载结束后释放，不保留整份 DAT。
 - 只引用属性交集时，先流式检查属性；未命中任何交集的记录按 wire/length 边界跳过，
   不校验 value 或编译 Regex。引用无属性 selector 时则包含该分类的全部记录。
 - DAT 目标 code 缺失、重复或损坏时，整份对应种类的快照不可用，不能当作空分类。
@@ -106,8 +124,8 @@ MaxMind/sing 使用 owned Reader，查询借用字符串。Meta 完整校验后�
 
 国家 MMDB 更新与 ASN 同样先借用候选字节完整校验，旧读者排空后构建国家库表示，
 或将同一缓冲移动到 owned Reader；
-无效候选、取消或提交失败保留/恢复旧代。模式和实际文件名共同绑定调度来源与 ETag/hash，
-下载暂存及原子替换始终使用被选中的实际路径，GeoSite/ASN 的存储与状态目录不变。
+无效候选、取消或提交失败保留/恢复旧代。DAT 与 MMDB 即便指向同一 URL，也各自维护下载文件、ETag 和更新周期。
+暂存与原子替换都在选定来源的目录内完成。
 
 ## ASN MMDB
 
@@ -156,7 +174,9 @@ geo-update-interval: 24
 - `geox-url` 只能包含 `geoip`、`mmdb`、`geosite` 和 `asn`；URL 必须是以域名为主机、无 fragment 的绝对 HTTPS URL。
   URL userinfo 按百分号编码解码后用于 HTTP Basic，不进入 Host、请求路径或日志；跨 origin 跳转不转发原认证。
 - `geo-update-interval` 单位为小时，支持非负整数；0 停用周期更新。
-- `validateConfig` 和准备阶段不下载。运行后仅为当前引用的资产启动资源任务；缺失或不可用时获取默认或配置的 URL，自动更新控制可用资产的周期检查。
+- `validateConfig` 和准备阶段不下载。运行时没有 Geo 需求，下载任务休眠。在线应用或更新规则集首次引入 Geo 需求时，
+  发布成功后立即唤醒检查。即使未开启自动更新或周期为 0，也会下载缺失或不可用的必需资产。手动刷新仍可主动检查。
+  `geo-auto-update` 只控制可用资产的周期检查。修改下载地址、格式或更新策略仍需重新启动会话。
 - 下载按当前 mode 与业务规则选路，未命中使用 DIRECT；可选目标包含内置动作、节点和代理组。选中代理组时，每次新建下载物理 transport 时沿嵌套组解析到当时选中的叶节点；失败不自动换成员，也不隐式回退 DIRECT 或系统代理。
 - 缺失资产立即检查；失败后按 1 分钟、5 分钟、15 分钟、1 小时退避，之后保持 1 小时上限。成功后恢复配置的更新周期。
 - `global-ua` 控制资源请求的 User-Agent，默认 `Vole/` 加 Core 版本；`etag-support` 默认 true，false 时不发送条件请求。ETag、SHA-256、精确来源 URL 的摘要、脱敏 origin 和下次检查时间保存在 Vole 管理的状态中。
@@ -302,8 +322,8 @@ fallible Vec 扩容、合法 protobuf 帧/长度、code、选中匹配值的 UTF
 前缀并合并对齐 sibling。分配失败可能返回错误；系统 OOM 或第三方不可恢复分配失败
 不保证可恢复。
 
-容量账本仅作诊断：统计 Vole 自有 matcher/index/value/临时 Vec 的可见容量，扩容时
-记录新旧缓冲可能重叠的容量；没有最大值、不控制准入。`regex::bytes::Regex` 不提供
+容量账本用于诊断，统计 Vole 自有 matcher/index/value/临时 Vec 的可见容量。加载峰值计入
+DAT 读缓冲和扩容时可能重叠的新旧缓冲。账本不控制准入。`regex::bytes::Regex` 不提供
 完整内部状态的准确 `memory_usage`；国家/ASN 文件缓冲容量计入快照容量，借用候选
 验证期的新旧字节重叠、Meta 投影构建期间的源字节、Reader 路径的多 code 临时引用索引与
 MMDB metadata/图校验状态未计入。因此账本**不包含正则内部编译状态、搜索缓存、

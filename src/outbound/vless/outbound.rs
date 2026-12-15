@@ -1560,7 +1560,33 @@ impl VlessOutbound {
             return Ok(None);
         };
         if let Some(previous) = cache.as_ref() {
-            if previous.matches_route(upload, download) {
+            // Selection acquired fresh proofs for both legs under this lock.
+            // Later establishment and stream checks still need a new lookup.
+            #[cfg(feature = "windows-uwp")]
+            let reusable = match (&previous.route, &route) {
+                (
+                    WindowsH2Route::Winrt {
+                        route: cached,
+                        download: cached_download,
+                    },
+                    WindowsH2Route::Winrt {
+                        route: current,
+                        download: current_download,
+                    },
+                ) => {
+                    !previous.scope.is_cancelled()
+                        && cached.same(current)
+                        && match (cached_download, current_download) {
+                            (None, None) => true,
+                            (Some(a), Some(b)) => a.same(b),
+                            _ => false,
+                        }
+                }
+                _ => previous.matches_route(upload, download),
+            };
+            #[cfg(not(feature = "windows-uwp"))]
+            let reusable = previous.matches_route(upload, download);
+            if reusable {
                 return Ok(Some(previous.clone()));
             }
             previous.scope.cancel();

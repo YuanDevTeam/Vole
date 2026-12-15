@@ -1,4 +1,5 @@
 //! Stateless composition of complete global and profile override documents.
+mod defaults;
 mod merge;
 #[cfg(not(target_vendor = "apple"))]
 mod quickjs;
@@ -159,12 +160,7 @@ pub(super) fn dispatch(
     raw: &RawRequestEnvelope<'_>,
     len: usize,
 ) -> Result<Option<InvokeResponse>, InvokeFailure> {
-    if raw.method.get().len() > 80
-        || serde_json::from_str::<String>(raw.method.get())
-            .ok()
-            .as_deref()
-            != Some("composeConfig")
-    {
+    if raw.method != "composeConfig" {
         return Ok(None);
     }
     if raw.instance_id.is_some() {
@@ -340,15 +336,18 @@ impl Write for Output {
 fn compose(input: Request) -> Result<String, InvokeFailure> {
     let until = Instant::now() + CHAIN_TIME;
     let mut budget = MAX_CONFIG_BYTES * 4;
-    let source = yaml::parse_with_budget(input.source_yaml.as_bytes(), &mut budget)
-        .map_err(|_| fail("source", "invalid or oversized YAML"))?;
-    if !source.is_mapping() {
-        return Err(fail("source", "configuration must be a mapping"));
-    }
-    if input.documents.is_empty() {
+    let (source, normalized) = defaults::parse_source(&input.source_yaml, &mut budget, until)?;
+    let override_names = if input.documents.is_empty() {
+        HashSet::new()
+    } else {
+        defaults::scan_override_target_names(input.documents.iter().map(|doc| doc.yaml.as_str()))
+    };
+    let mut root = source.clone();
+    let completed = defaults::apply_node_only_defaults(&mut root, &override_names);
+    let synthesized = normalized || completed;
+    if !synthesized && input.documents.is_empty() {
         return Ok(input.source_yaml);
     }
-    let mut root = source.clone();
     let mut origins = merge::Origins::default();
     let mut remaining_steps = MAX_STEPS;
     for document in input.documents {
@@ -373,7 +372,7 @@ fn compose(input: Request) -> Result<String, InvokeFailure> {
     if Instant::now() >= until {
         return Err(fail("output", "composition timed out"));
     }
-    if merge::equivalent(&source, &root, "") {
+    if !synthesized && merge::equivalent(&source, &root, "") {
         return Ok(input.source_yaml);
     }
     merge::check_references(&root, &origins)?;

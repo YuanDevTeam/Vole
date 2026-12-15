@@ -5,11 +5,9 @@
 //! referenced by the prepared rule set. No generated protobuf object graph or
 //! memory mapping is used.
 
-#[cfg(windows)]
-use std::io::{self, BufReader};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     mem,
     net::IpAddr,
     path::{Path, PathBuf},
@@ -572,6 +570,9 @@ pub struct GeoRequirements {
     ips: CodeSet,
     asn: bool,
     geodata_mode: bool,
+    // Raw file registrations have no download sources. Runtime registrations
+    // select each source before the first snapshot, including live additions.
+    sources: Option<std::sync::Arc<crate::config::GeoDataUrls>>,
 }
 
 impl GeoRequirements {
@@ -634,6 +635,10 @@ impl GeoRequirements {
             sites: requested.sites,
             ips: requested.ips,
             asn: requested.asn,
+            sources: config
+                .geodata_update
+                .as_ref()
+                .map(|update| std::sync::Arc::new(update.urls.clone())),
             geodata_mode: config
                 .geodata_update
                 .as_ref()
@@ -679,6 +684,7 @@ impl GeoRequirements {
             ips: requested.ips,
             asn: requested.asn,
             geodata_mode: false,
+            sources: None,
         })
     }
 
@@ -771,7 +777,7 @@ fn validate_asset_structure(asset_dir: &Path, kind: GeoDataKind) -> Result<(), G
     if kind == GeoDataKind::Asn {
         return asn::AsnCandidate::load(asset_dir).map(drop);
     }
-    let (mut file, len) = open_asset(asset_dir, kind)?;
+    let (mut file, len) = DatReader::open(asset_dir, kind)?;
     let mut ledger = AllocationLedger::default();
     let _ = index_selected(&mut file, len, kind, &CodeSet::EMPTY, &mut ledger)?;
     Ok(())
@@ -793,67 +799,26 @@ struct SelectedRange {
     record_count: usize,
 }
 
-#[cfg(not(windows))]
-type DatReader = File;
-
-#[cfg(windows)]
-const DAT_READ_BUFFER: usize = 16 * 1024;
-
-#[cfg(windows)]
-struct DatReader {
-    reader: BufReader<File>,
-    position: u64,
-}
-
-#[cfg(windows)]
-impl Read for DatReader {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        let count = self.reader.read(output)?;
-        self.position += count as u64;
-        Ok(count)
-    }
-}
-
-#[cfg(windows)]
-impl Seek for DatReader {
-    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        if let SeekFrom::Start(offset) = position
-            && let Ok(relative) = i64::try_from(i128::from(offset) - i128::from(self.position))
-        {
-            // Protobuf skips and rewinds often stay inside the current buffer.
-            self.reader.seek_relative(relative)?;
-            self.position = offset;
-        } else {
-            self.position = self.reader.seek(position)?;
-        }
-        Ok(self.position)
-    }
-
-    fn stream_position(&mut self) -> io::Result<u64> {
-        Ok(self.position)
-    }
-}
-
 fn load_site_file(
     config_dir: &Path,
     requested: &CodeSet,
     output: &mut Vec<SiteCategory>,
     ledger: &mut AllocationLedger,
 ) -> Result<(), GeoDataError> {
-    let kind = GeoDataKind::GeoSite;
-    let (mut file, len) = open_asset(config_dir, kind)?;
-    let mut selected = index_selected(&mut file, len, kind, requested, ledger)?;
-    selected.sort_unstable_by_key(|range| range.code);
-    for range in &selected {
-        let selectors = requested
-            .selectors
-            .iter()
-            .filter(|selector| range.code.cmp_str(selector_code(selector)).is_eq());
-        let category = parse_site_category(&mut file, *range, ledger, selectors)?;
-        output.push(category);
-    }
-    release_vec(&selected, ledger);
-    Ok(())
+    load_selected_file(
+        GeoDataKind::GeoSite,
+        config_dir,
+        requested,
+        output,
+        ledger,
+        |file, range, ledger| {
+            let selectors = requested
+                .selectors
+                .iter()
+                .filter(|selector| range.code.cmp_str(selector_code(selector)).is_eq());
+            parse_site_category(file, range, ledger, selectors)
+        },
+    )
 }
 
 fn load_ip_file(
@@ -890,31 +855,27 @@ fn load_selected_file<T>(
     requested: &CodeSet,
     output: &mut Vec<T>,
     ledger: &mut AllocationLedger,
-    parse_category: fn(
+    parse_category: impl Fn(
         &mut DatReader,
         SelectedRange,
         &mut AllocationLedger,
     ) -> Result<T, GeoDataError>,
 ) -> Result<(), GeoDataError> {
-    let (mut file, len) = open_asset(config_dir, kind)?;
+    let (mut file, len) = DatReader::open(config_dir, kind)?;
+    ledger.reserve(file.reader.capacity())?;
     let mut selected = index_selected(&mut file, len, kind, requested, ledger)?;
     selected.sort_unstable_by_key(|range| range.code);
     for range in &selected {
         output.push(parse_category(&mut file, *range, ledger)?);
     }
     release_vec(&selected, ledger);
+    ledger.release(file.reader.capacity());
     Ok(())
 }
 
-fn open_asset(config_dir: &Path, kind: GeoDataKind) -> Result<(DatReader, u64), GeoDataError> {
+fn open_asset(config_dir: &Path, kind: GeoDataKind) -> Result<(File, u64), GeoDataError> {
     let path = config_dir.join(kind.file_name());
-    let (file, len) = open_asset_path(&path)?;
-    #[cfg(windows)]
-    let file = DatReader {
-        reader: BufReader::with_capacity(DAT_READ_BUFFER, file),
-        position: 0,
-    };
-    Ok((file, len))
+    open_asset_path(&path)
 }
 
 fn open_asset_path(path: &Path) -> Result<(File, u64), GeoDataError> {
@@ -948,6 +909,52 @@ fn open_asset_path(path: &Path) -> Result<(File, u64), GeoDataError> {
     Ok((file, metadata.len()))
 }
 
+const DAT_READ_BUFFER_BYTES: usize = if cfg!(windows) { 16 * 1024 } else { 64 * 1024 };
+
+/// A logical cursor keeps protobuf bounds checks independent of the OS file
+/// offset. Both passes skip fields and revisit values within the same buffer.
+struct DatReader {
+    reader: BufReader<File>,
+    position: u64,
+}
+
+impl Read for DatReader {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.reader.read(bytes)?;
+        // Keep the logical offset in sync even when read_exact ends at EOF.
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+impl DatReader {
+    fn open(dir: &Path, kind: GeoDataKind) -> Result<(Self, u64), GeoDataError> {
+        let (file, len) = open_asset(dir, kind)?;
+        Ok((
+            Self {
+                reader: BufReader::with_capacity(DAT_READ_BUFFER_BYTES, file),
+                position: 0,
+            },
+            len,
+        ))
+    }
+
+    fn seek_to(&mut self, target: u64, kind: GeoDataKind) -> Result<(), GeoDataError> {
+        if target == self.position {
+            return Ok(());
+        }
+        let delta = i128::from(target) - i128::from(self.position);
+        if let Ok(delta) = i64::try_from(delta) {
+            self.reader.seek_relative(delta)
+        } else {
+            self.reader.seek(SeekFrom::Start(target)).map(drop)
+        }
+        .map_err(|source| io_error(kind, source))?;
+        self.position = target;
+        Ok(())
+    }
+}
+
 fn index_selected(
     file: &mut DatReader,
     file_len: u64,
@@ -955,9 +962,8 @@ fn index_selected(
     requested: &CodeSet,
     ledger: &mut AllocationLedger,
 ) -> Result<Vec<SelectedRange>, GeoDataError> {
-    seek(file, 0, kind)?;
     let mut index = Vec::<IndexEntry>::new();
-    while position(file, kind)? < file_len {
+    while file.position < file_len {
         let (field, wire) = read_key(file, file_len, kind)?;
         if field != 1 || wire != 2 {
             return malformed(
@@ -966,7 +972,7 @@ fn index_selected(
             );
         }
         let entry_len = read_length(file, file_len, kind)?;
-        let offset = position(file, kind)?;
+        let offset = file.position;
         let end = checked_end(offset, entry_len, file_len, kind)?;
         let (code, record_count) = scan_category_header(file, end, kind)?;
         ensure_vec_capacity(&mut index, 1, ledger)?;
@@ -976,7 +982,7 @@ fn index_selected(
             len: entry_len,
             record_count,
         });
-        seek(file, end, kind)?;
+        file.seek_to(end, kind)?;
     }
 
     index.sort_unstable_by_key(|entry| entry.code);
@@ -1029,7 +1035,7 @@ fn scan_category_header(
 ) -> Result<(Code, usize), GeoDataError> {
     let mut code = None;
     let mut record_count = 0_usize;
-    while position(file, kind)? < end {
+    while file.position < end {
         let (field, wire) = read_key(file, end, kind)?;
         match (field, kind) {
             (1, _) => {
@@ -1245,7 +1251,7 @@ fn parse_site_category<'a>(
 ) -> Result<SiteCategory, GeoDataError> {
     let kind = GeoDataKind::GeoSite;
     let end = checked_end(range.offset, range.len, u64::MAX, kind)?;
-    seek(file, range.offset, kind)?;
+    file.seek_to(range.offset, kind)?;
     let mut patterns = Vec::new();
     let mut values = Vec::new();
     let mut regex_bytes = Vec::new();
@@ -1299,7 +1305,7 @@ fn parse_site_category<'a>(
     filter_matches.resize(filters.len(), false);
 
     let result = (|| {
-        while position(file, kind)? < end {
+        while file.position < end {
             let (field, wire) = read_key(file, end, kind)?;
             match field {
                 1 => {
@@ -1322,7 +1328,7 @@ fn parse_site_category<'a>(
                         }
                     })?;
                     let len = read_length(file, end, kind)?;
-                    let start = position(file, kind)?;
+                    let start = file.position;
                     let record_end = checked_end(start, len, end, kind)?;
                     if !filters.is_empty() {
                         present.fill(false);
@@ -1343,7 +1349,7 @@ fn parse_site_category<'a>(
                                 present[at]
                             });
                         }
-                        seek(file, start, kind)?;
+                        file.seek_to(start, kind)?;
                     }
                     if unfiltered || filter_matches.iter().any(|matched| *matched) {
                         let pattern_start = patterns.len();
@@ -1373,7 +1379,7 @@ fn parse_site_category<'a>(
                             }
                         }
                     }
-                    seek(file, record_end, kind)?;
+                    file.seek_to(record_end, kind)?;
                 }
                 _ => skip_field_payload(file, wire, end, kind)?,
             }
@@ -1460,7 +1466,7 @@ fn parse_domain_record(
     let mut domain_type = 0_u64;
     let mut seen_type = false;
     let mut value_range = None;
-    while position(file, kind)? < end {
+    while file.position < end {
         let (field, wire) = read_key(file, end, kind)?;
         match field {
             1 => {
@@ -1477,18 +1483,18 @@ fn parse_domain_record(
                     return invalid_domain(code, "Domain.value occurs more than once");
                 }
                 let len = read_length(file, end, kind)?;
-                let start = position(file, kind)?;
+                let start = file.position;
                 let value_end = checked_end(start, len, end, kind)?;
                 value_range = Some((start, len));
-                seek(file, value_end, kind)?;
+                file.seek_to(value_end, kind)?;
             }
             3 => {
                 require_wire(kind, wire, 2, "Domain.attribute")?;
                 let len = read_length(file, end, kind)?;
-                let start = position(file, kind)?;
+                let start = file.position;
                 let attribute_end = checked_end(start, len, end, kind)?;
                 validate_attribute(file, attribute_end, kind)?;
-                seek(file, attribute_end, kind)?;
+                file.seek_to(attribute_end, kind)?;
             }
             _ => skip_field_payload(file, wire, end, kind)?,
         }
@@ -1633,7 +1639,7 @@ fn scan_domain_attributes(
     ledger: &mut AllocationLedger,
 ) -> Result<(), GeoDataError> {
     let kind = GeoDataKind::GeoSite;
-    while position(file, kind)? < end {
+    while file.position < end {
         let (field, wire) = read_key(file, end, kind)?;
         if field != 3 {
             skip_field_payload(file, wire, end, kind)?;
@@ -1641,16 +1647,16 @@ fn scan_domain_attributes(
         }
         require_wire(kind, wire, 2, "Domain.attribute")?;
         let len = read_length(file, end, kind)?;
-        let start = position(file, kind)?;
+        let start = file.position;
         let attribute_end = checked_end(start, len, end, kind)?;
         let mut key_range = None;
-        while position(file, kind)? < attribute_end {
+        while file.position < attribute_end {
             let (field, wire) = read_key(file, attribute_end, kind)?;
             match field {
                 1 => {
                     require_wire(kind, wire, 2, "Attribute.key")?;
                     let len = read_length(file, attribute_end, kind)?;
-                    let start = position(file, kind)?;
+                    let start = file.position;
                     validate_utf8_bytes(file, len, attribute_end, kind)?;
                     // Protobuf singular string fields use the last occurrence.
                     key_range = Some((start, len));
@@ -1680,7 +1686,7 @@ fn scan_domain_attributes(
                 ledger.release(key.capacity());
             }
         }
-        seek(file, attribute_end, kind)?;
+        file.seek_to(attribute_end, kind)?;
     }
     Ok(())
 }
@@ -1690,7 +1696,7 @@ fn validate_attribute(
     end: u64,
     kind: GeoDataKind,
 ) -> Result<(), GeoDataError> {
-    while position(file, kind)? < end {
+    while file.position < end {
         let (field, wire) = read_key(file, end, kind)?;
         match field {
             1 => {
@@ -1714,7 +1720,7 @@ fn validate_utf8_bytes(
     end: u64,
     kind: GeoDataKind,
 ) -> Result<(), GeoDataError> {
-    let start = position(file, kind)?;
+    let start = file.position;
     let _ = checked_end(start, len, end, kind)?;
     let mut remaining = len;
     let mut buffer = [0_u8; 256];
@@ -1912,13 +1918,13 @@ fn parse_ip_category(
 ) -> Result<IpCategory, GeoDataError> {
     let kind = GeoDataKind::GeoIp;
     let end = checked_end(range.offset, range.len, u64::MAX, kind)?;
-    seek(file, range.offset, kind)?;
+    file.seek_to(range.offset, kind)?;
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
     let mut seen_code = false;
     let mut remaining_records = range.record_count;
     let result = (|| {
-        while position(file, kind)? < end {
+        while file.position < end {
             let (field, wire) = read_key(file, end, kind)?;
             match field {
                 1 => {
@@ -1938,10 +1944,10 @@ fn parse_ip_category(
                         malformed_error(kind, "GeoIP record count changed between scan passes")
                     })?;
                     let len = read_length(file, end, kind)?;
-                    let start = position(file, kind)?;
+                    let start = file.position;
                     let record_end = checked_end(start, len, end, kind)?;
                     parse_cidr_record(file, record_end, range.code, &mut v4, &mut v6, ledger)?;
-                    seek(file, record_end, kind)?;
+                    file.seek_to(record_end, kind)?;
                 }
                 3 => {
                     require_wire(kind, wire, 0, "GeoIP.reverse_match")?;
@@ -1990,7 +1996,7 @@ fn parse_cidr_record(
     let mut ip_len = None;
     let mut prefix = 0_u64;
     let mut seen_prefix = false;
-    while position(file, kind)? < end {
+    while file.position < end {
         let (field, wire) = read_key(file, end, kind)?;
         match field {
             1 => {
@@ -2152,7 +2158,7 @@ fn read_scratch(
 ) -> Result<(), GeoDataError> {
     ensure_vec_capacity(scratch, len.saturating_sub(scratch.len()), ledger)?;
     scratch.resize(len, 0);
-    seek(file, offset, kind)?;
+    file.seek_to(offset, kind)?;
     let end = offset
         .checked_add(len as u64)
         .ok_or_else(|| malformed_error(kind, "value range overflows u64"))?;
@@ -2233,9 +2239,18 @@ fn read_key(file: &mut DatReader, end: u64, kind: GeoDataKind) -> Result<(u32, u
 }
 
 fn read_varint(file: &mut DatReader, end: u64, kind: GeoDataKind) -> Result<u64, GeoDataError> {
+    // A field key or short record length usually fits in one buffered byte.
+    // Never borrow a byte from the next enclosing message.
+    if file.position < end
+        && let Some(&byte @ 0..=127) = file.reader.buffer().first()
+    {
+        file.reader.consume(1);
+        file.position += 1;
+        return Ok(u64::from(byte));
+    }
     let mut value = 0_u64;
     for index in 0..10_u32 {
-        if position(file, kind)? >= end {
+        if file.position >= end {
             return malformed(kind, "truncated protobuf varint");
         }
         let mut byte = [0_u8; 1];
@@ -2254,7 +2269,7 @@ fn read_varint(file: &mut DatReader, end: u64, kind: GeoDataKind) -> Result<u64,
 
 fn read_length(file: &mut DatReader, end: u64, kind: GeoDataKind) -> Result<u64, GeoDataError> {
     let len = read_varint(file, end, kind)?;
-    let start = position(file, kind)?;
+    let start = file.position;
     let _ = checked_end(start, len, end, kind)?;
     Ok(len)
 }
@@ -2286,9 +2301,9 @@ fn skip_bytes(
     end: u64,
     kind: GeoDataKind,
 ) -> Result<(), GeoDataError> {
-    let start = position(file, kind)?;
+    let start = file.position;
     let target = checked_end(start, len, end, kind)?;
-    seek(file, target, kind)
+    file.seek_to(target, kind)
 }
 
 fn read_exact(
@@ -2297,7 +2312,7 @@ fn read_exact(
     end: u64,
     kind: GeoDataKind,
 ) -> Result<(), GeoDataError> {
-    let start = position(file, kind)?;
+    let start = file.position;
     let len = u64::try_from(output.len())
         .map_err(|_| malformed_error(kind, "read length does not fit u64"))?;
     let _ = checked_end(start, len, end, kind)?;
@@ -2318,17 +2333,6 @@ fn checked_end(
         return malformed(kind, "length-delimited field exceeds enclosing message");
     }
     Ok(end)
-}
-
-fn position(file: &mut DatReader, kind: GeoDataKind) -> Result<u64, GeoDataError> {
-    file.stream_position()
-        .map_err(|source| io_error(kind, source))
-}
-
-fn seek(file: &mut DatReader, position: u64, kind: GeoDataKind) -> Result<(), GeoDataError> {
-    file.seek(SeekFrom::Start(position))
-        .map(|_| ())
-        .map_err(|source| io_error(kind, source))
 }
 
 fn require_wire(

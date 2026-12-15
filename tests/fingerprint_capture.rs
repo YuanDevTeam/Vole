@@ -59,10 +59,9 @@ fn configuration(profile: &str, context: &str, sni: &str) -> SecurityClient {
     SecurityClient::from_proxy(proxy).unwrap()
 }
 
-async fn capture(client: &SecurityClient) -> Vec<u8> {
+async fn capture_client_random(client: &SecurityClient) -> [u8; 32] {
     let (io, mut observer) = tokio::io::duplex(65536);
     let observed = async {
-        let mut records = Vec::new();
         let mut hello = Vec::new();
         for _ in 0..8 {
             let mut header = [0; 5];
@@ -70,36 +69,34 @@ async fn capture(client: &SecurityClient) -> Vec<u8> {
             assert_eq!(header[0], 22);
             let length = u16::from_be_bytes([header[3], header[4]]) as usize;
             assert!((1..=16384).contains(&length));
-            let mut body = vec![0; length];
-            observer.read_exact(&mut body).await.unwrap();
-            records.extend(header);
-            records.extend(&body);
-            hello.extend(body);
-            assert!(hello.len() <= 65536);
+            let start = hello.len();
+            assert!(start + length <= 65536);
+            hello.resize(start + length, 0);
+            observer.read_exact(&mut hello[start..]).await.unwrap();
             if hello.len() >= 4 {
                 assert_eq!(hello[0], 1);
                 let expected = u32::from_be_bytes([0, hello[1], hello[2], hello[3]]) as usize + 4;
                 assert!(hello.len() <= expected);
                 if hello.len() == expected {
                     drop(observer);
-                    return records;
+                    // Skip the four-byte handshake header and legacy_version.
+                    return hello[6..38].try_into().unwrap();
                 }
             }
         }
         panic!("ClientHello record bound exceeded")
     };
-    let (result, records) = tokio::time::timeout(Duration::from_secs(3), async {
+    let (result, random) = tokio::time::timeout(Duration::from_secs(3), async {
         tokio::join!(client.connect(Box::new(io)), observed)
     })
     .await
     .unwrap();
     assert!(result.is_err(), "capture-only observer cannot authenticate");
-    records
+    random
 }
 
 #[tokio::test]
 async fn selected_public_profiles_emit_bounded_client_hellos() {
-    let mut cases = 0;
     for profile in ["chrome", "firefox", "safari", "ios"] {
         for context in [
             "tcp", "ws", "grpc", "reality", "vision", "xhttp-h1", "xhttp-h2",
@@ -109,12 +106,12 @@ async fn selected_public_profiles_emit_bounded_client_hellos() {
                 format!("{}.fingerprint.test", "f".repeat(63)),
             ] {
                 let client = configuration(profile, context, &sni);
-                for _ in 0..2 {
-                    drop(capture(&client).await);
-                    cases += 1;
-                }
+                assert_ne!(
+                    capture_client_random(&client).await,
+                    capture_client_random(&client).await,
+                    "{profile}/{context}/{sni} reused the ClientHello random"
+                );
             }
         }
     }
-    assert_eq!(cases, 112);
 }

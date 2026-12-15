@@ -18,7 +18,7 @@ mod lifecycle_tests;
 use std::sync::atomic::AtomicUsize;
 use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 
-use futures_util::future::{join_all, select_all};
+use futures_util::future::select_all;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -44,8 +44,6 @@ use crate::controller::RuntimeController;
 #[cfg(not(any(feature = "inbound-http", feature = "inbound-socks5")))]
 type RuntimeController = ();
 
-#[cfg(feature = "invoke")]
-use crate::config::MeasureConfig;
 #[cfg(test)]
 use crate::config::ProxyId;
 #[cfg(all(feature = "inbound-http", feature = "inbound-socks5"))]
@@ -56,7 +54,7 @@ use crate::{
         Config, InboundConfig, ProxyConfig, ProxyGroupMemberTarget, ProxyProtocol, RouteTargetId,
         SelectProxyGroupConfig, proxy_graph_order,
     },
-    dialer::{Dialer, ResolvedEndpoint, Resolver},
+    dialer::{Dialer, ResolvedEndpoint},
     dispatch::{Dispatcher, observe_handshakes_with_stats, observe_sessions_with_stats},
     dns::{resolution::ResolutionContext, runtime::RuntimeDns},
     geodata::{
@@ -70,6 +68,8 @@ use crate::{
     routing::{GeoMatcher, ProxyGroups, RouteTargetDispatchers, RoutingDispatcher, RuleSet},
     traffic::TunTrafficStats,
 };
+#[cfg(feature = "invoke")]
+use crate::{config::MeasureConfig, dialer::Resolver};
 
 #[cfg(feature = "outbound-shadowsocks")]
 use crate::outbound::ShadowsocksOutbound;
@@ -111,11 +111,11 @@ pub(crate) struct PreparedCore {
     config: Config,
     security: SecurityContext,
     provider_cache: std::sync::Mutex<Option<crate::resource::cache::ProviderCache>>,
-    endpoints: Vec<PreparedProxyEndpoints>,
     limits: ResourceLimits,
     #[cfg(windows)]
     tun_tcp_receive_buffer: Option<usize>,
     rules: RuleSet,
+    restored_groups: Option<Vec<usize>>,
     geodata_manager: Arc<GeoDataManager>,
     geodata_registration: GeoDataRegistration,
     // Shared TUN startup uses this in FFI, Windows CLI, and memory tests.
@@ -127,12 +127,30 @@ pub(crate) struct PreparedCore {
     traffic_stats: Option<Arc<TunTrafficStats>>,
 }
 
-/// A short-lived reconnect lease of actual configuration and provider content.
-/// It owns no live transports and never serializes private HTTP material.
-#[cfg(any(feature = "invoke", test))]
-pub(crate) struct RecoverySnapshot {
+/// Resolved provider content never needs to be read again during cutover.
+pub(crate) struct ResolvedConfig {
     pub(crate) config: Config,
-    pub(crate) provider_cache: Option<crate::resource::cache::ProviderCache>,
+    pub(crate) resources: ResolvedResources,
+}
+
+pub(crate) struct ResolvedResources {
+    provider_cache: Option<crate::resource::cache::ProviderCache>,
+    recovery: Option<RecoveredRouting>,
+}
+
+struct RecoveredRouting {
+    rules: RuleSet,
+    requirements: GeoRequirements,
+    forced_groups: Vec<usize>,
+}
+
+impl ResolvedResources {
+    pub(crate) fn candidate(provider_cache: Option<crate::resource::cache::ProviderCache>) -> Self {
+        Self {
+            provider_cache,
+            recovery: None,
+        }
+    }
 }
 
 /// A node-only outbound graph prepared for one built-in latency probe.
@@ -144,16 +162,16 @@ pub(crate) struct RecoverySnapshot {
 pub(crate) struct PreparedMeasurement {
     config: MeasureConfig,
     security: SecurityContext,
-    endpoints: Vec<PreparedProxyEndpoints>,
+    endpoints: Option<PreparedProxyEndpoints>,
     limits: ResourceLimits,
 }
 
 /// Pre-resolved physical destinations used by standalone measurements.
-/// Running sessions leave these empty and resolve node endpoints on demand.
+/// A measurement has a single physical root. Other nodes use their upstream.
 /// XHTTP measurements can retain a separate endpoint for the download leg.
-#[derive(Debug, Clone, Default)]
 struct PreparedProxyEndpoints {
-    upload: Option<ResolvedEndpoint>,
+    index: usize,
+    upload: ResolvedEndpoint,
     download: Option<ResolvedEndpoint>,
 }
 
@@ -192,6 +210,7 @@ impl Drop for MeasurementRuntime {
 }
 
 struct BuiltRuntimeParts {
+    rules: RuleSet,
     connections: Arc<crate::connections::Registry>,
     diagnostics: Option<Arc<diagnostics::Diagnostics>>,
     dispatcher: Arc<dyn Dispatcher>,
@@ -280,11 +299,7 @@ impl PreparedCore {
     }
 
     #[cfg(test)]
-    async fn prepare(
-        yaml: &[u8],
-        resolver: &dyn Resolver,
-        limits: ResourceLimits,
-    ) -> io::Result<Self> {
+    async fn prepare(yaml: &[u8], limits: ResourceLimits) -> io::Result<Self> {
         let config = Config::parse_yaml(yaml)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let directory = tempfile::tempdir()?;
@@ -293,21 +308,47 @@ impl PreparedCore {
             Duration::from_secs(24 * 60 * 60),
         )
         .map_err(io::Error::other)?;
-        Self::prepare_config(config, manager, resolver, limits).await
+        Self::prepare_config(config, manager, limits).await
     }
 
-    /// Completes bootstrap preparation for a configuration that has already
-    /// passed strict schema validation. The Invoke layer uses this split to
-    /// claim runtime-local resources, notably the unique TUN lease, before a
-    /// potentially blocking DNS lookup.
+    pub(crate) fn load_security(config: &Config) -> JoinHandle<SecurityContext> {
+        let trust = config.tls.clone();
+        tokio::task::spawn_blocking(move || SecurityContext::load(&trust))
+    }
+
+    #[cfg(any(test, all(windows, feature = "windows-uwp")))]
     pub(crate) async fn prepare_config(
         config: Config,
         geodata_manager: Arc<GeoDataManager>,
-        resolver: &dyn Resolver,
         limits: ResourceLimits,
     ) -> io::Result<Self> {
-        let (config, provider_cache) = Self::resolve_config(config, &geodata_manager).await?;
-        Self::prepare_resolved(config, provider_cache, geodata_manager, resolver, limits).await
+        let security = Self::load_security(&config);
+        Self::prepare_config_with_security(config, geodata_manager, limits, security).await
+    }
+
+    pub(crate) async fn prepare_config_with_security(
+        config: Config,
+        geodata_manager: Arc<GeoDataManager>,
+        limits: ResourceLimits,
+        security: JoinHandle<SecurityContext>,
+    ) -> io::Result<Self> {
+        let resolved = Self::resolve_config(config, &geodata_manager).await;
+        match resolved {
+            Ok((config, provider_cache)) => {
+                Self::prepare_resolved_with_security(
+                    config,
+                    ResolvedResources::candidate(provider_cache),
+                    geodata_manager,
+                    limits,
+                    security,
+                )
+                .await
+            }
+            Err(error) => {
+                let _ = security.await;
+                Err(error)
+            }
+        }
     }
 
     /// Resolve providers before stopping an existing session. Recovery uses
@@ -347,33 +388,40 @@ impl PreparedCore {
         Ok((config, provider_cache))
     }
 
-    pub(crate) async fn prepare_resolved(
+    pub(crate) async fn prepare_resolved_with_security(
         mut config: Config,
-        provider_cache: Option<crate::resource::cache::ProviderCache>,
+        resources: ResolvedResources,
         geodata_manager: Arc<GeoDataManager>,
-        resolver: &dyn Resolver,
         limits: ResourceLimits,
+        security: JoinHandle<SecurityContext>,
     ) -> io::Result<Self> {
-        limits
-            .validate()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        crate::dns::hosts::materialize_lan(&mut config.dns.hosts)?;
-        let (rules, geodata_registration) = prepare_routing(&mut config, &geodata_manager)?;
-        let _ = resolver;
-        let endpoints = vec![PreparedProxyEndpoints::default(); config.proxies.len()];
+        let routing = (|| {
+            limits
+                .validate()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            if let Some(recovery) = resources.recovery {
+                let registration =
+                    register_geodata(&config, &geodata_manager, recovery.requirements)?;
+                return Ok((recovery.rules, registration, Some(recovery.forced_groups)));
+            }
+            crate::dns::hosts::materialize_lan(&mut config.dns.hosts)?;
+            let (rules, registration) = prepare_routing(&mut config, &geodata_manager)?;
+            Ok::<_, io::Error>((rules, registration, None))
+        })();
+        // Platform trust and routing are independent. Join the blocking load
+        // even on a routing error so no work outlives this preparation.
+        let security = security.await;
+        let (rules, geodata_registration, restored_groups) = routing?;
+        let security = security.map_err(io::Error::other)?;
         let traffic_stats = config
             .tun
             .enable
             .then(|| Arc::new(TunTrafficStats::default()));
-        let trust = config.tls.clone();
-        let security = tokio::task::spawn_blocking(move || SecurityContext::load(&trust))
-            .await
-            .map_err(io::Error::other)?;
         Ok(Self {
             config,
             security,
-            provider_cache: std::sync::Mutex::new(provider_cache),
-            endpoints,
+            provider_cache: std::sync::Mutex::new(resources.provider_cache),
+            restored_groups,
             limits,
             #[cfg(windows)]
             tun_tcp_receive_buffer: None,
@@ -392,28 +440,6 @@ impl PreparedCore {
         RuleSet::compile_config(&mut config)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         Ok(())
-    }
-
-    #[must_use]
-    #[cfg(test)]
-    fn proxy(&self, id: ProxyId) -> &ProxyConfig {
-        &self.config.proxies[id.index()]
-    }
-
-    #[must_use]
-    #[cfg(test)]
-    fn endpoint(&self, id: ProxyId) -> Option<&ResolvedEndpoint> {
-        self.endpoints
-            .get(id.index())
-            .and_then(|endpoints| endpoints.upload.as_ref())
-    }
-
-    #[must_use]
-    #[cfg(test)]
-    fn download_endpoint(&self, id: ProxyId) -> Option<&ResolvedEndpoint> {
-        self.endpoints
-            .get(id.index())
-            .and_then(|endpoints| endpoints.download.as_ref())
     }
 
     #[must_use]
@@ -449,7 +475,7 @@ impl PreparedCore {
         build_proxy_graph(
             &self.config.proxies,
             &self.config.proxy_groups,
-            &self.endpoints,
+            None,
             self.limits,
             dialer,
             ResolutionContext::runtime(self.config.ipv6),
@@ -463,7 +489,6 @@ impl PreparedCore {
             security: self.security.clone(),
             connections: Arc::default(),
             config: self.config.clone(),
-            endpoints: self.endpoints.clone(),
             limits: self.limits,
             rules: self.rules.clone(),
             geo_matcher: self.geodata_registration.matcher(),
@@ -482,14 +507,10 @@ impl PreparedCore {
         }
         let report = self.geodata_registration.initial_report();
         if let Some(update) = self.config.geodata_update.as_ref().filter(|_| {
-            report.geosite.required
+            parts.resources.is_some()
+                || report.geosite.required
                 || report.geoip.required
                 || report.asn.required
-                || self
-                    .config
-                    .providers
-                    .as_ref()
-                    .is_some_and(|providers| !providers.rules.is_empty())
         }) {
             parts.geodata_updater = Some(GeoDataUpdateService::new(
                 self.geodata_manager.clone(),
@@ -763,7 +784,6 @@ struct GraphBuilder {
     security: SecurityContext,
     connections: Arc<crate::connections::Registry>,
     config: Config,
-    endpoints: Vec<PreparedProxyEndpoints>,
     limits: ResourceLimits,
     rules: RuleSet,
     geo_matcher: Arc<dyn GeoMatcher>,
@@ -930,6 +950,7 @@ impl GraphBuilder {
         let router: Arc<dyn Dispatcher> = Arc::new(router);
         let session_stats = RuntimeResourceStats::new("runtime_session_observation");
         Ok(BuiltRuntimeParts {
+            rules: self.rules.clone(),
             connections: self.connections.clone(),
             diagnostics,
             dispatcher: observe_sessions_with_stats(router, session_stats),
@@ -952,7 +973,7 @@ impl GraphBuilder {
         build_proxy_graph(
             &self.config.proxies,
             &self.config.proxy_groups,
-            &self.endpoints,
+            None,
             self.limits,
             dialer,
             ResolutionContext::runtime(self.config.ipv6),
@@ -1016,11 +1037,12 @@ impl PreparedMeasurement {
         limits
             .validate()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        let endpoints = prepare_proxy_endpoints(&config.proxies, &[], resolver, true).await?;
         let trust = config.tls.clone();
-        let security = tokio::task::spawn_blocking(move || SecurityContext::load(&trust))
-            .await
-            .map_err(io::Error::other)?;
+        let security = tokio::task::spawn_blocking(move || SecurityContext::load(&trust));
+        let endpoints = prepare_measurement_endpoints(&config, resolver).await;
+        let security = security.await;
+        let endpoints = endpoints?;
+        let security = security.map_err(io::Error::other)?;
         Ok(Self {
             config,
             security,
@@ -1048,7 +1070,7 @@ impl PreparedMeasurement {
         let proxy_graph = build_proxy_graph(
             &self.config.proxies,
             &[],
-            &self.endpoints,
+            self.endpoints.as_ref(),
             self.limits,
             dialer,
             resolution,
@@ -1083,19 +1105,13 @@ impl PreparedMeasurement {
 fn build_proxy_graph(
     proxies: &[ProxyConfig],
     groups: &[SelectProxyGroupConfig],
-    endpoints: &[PreparedProxyEndpoints],
+    endpoints: Option<&PreparedProxyEndpoints>,
     limits: ResourceLimits,
     dialer: Dialer,
     resolution: ResolutionContext,
     security: &SecurityContext,
     diagnostics: Option<&Arc<diagnostics::Diagnostics>>,
 ) -> io::Result<BuiltProxyGraph> {
-    if endpoints.len() != proxies.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "proxy endpoint registry length does not match the proxy graph",
-        ));
-    }
     let order = proxy_graph_order(proxies, groups)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     #[cfg(any(
@@ -1222,10 +1238,11 @@ fn build_proxy_graph(
                 let (address, port) = proxy
                     .server_endpoint()
                     .expect("remote protocol has an endpoint");
+                let physical = endpoints.filter(|pair| pair.index == index);
                 let upstream = build_upstream_path(
                     crate::outbound::server_destination(address, port)?,
                     proxy.dialer_proxy,
-                    endpoints[index].upload.clone(),
+                    physical.map(|pair| pair.upload.clone()),
                     &nodes,
                     &group_nodes,
                     &node_dialer,
@@ -1448,7 +1465,7 @@ fn build_proxy_graph(
                                             download.port,
                                         )?,
                                         proxy.dialer_proxy,
-                                        endpoints[index].download.clone(),
+                                        physical.and_then(|pair| pair.download.clone()),
                                         &nodes,
                                         &group_nodes,
                                         &node_dialer,
@@ -1613,118 +1630,56 @@ fn build_upstream_path(
     }
 }
 
-async fn prepare_proxy_endpoints(
-    proxies: &[ProxyConfig],
-    groups: &[SelectProxyGroupConfig],
+#[cfg(feature = "invoke")]
+async fn prepare_measurement_endpoints(
+    config: &MeasureConfig,
     resolver: &dyn Resolver,
-    ipv6: bool,
-) -> io::Result<Vec<PreparedProxyEndpoints>> {
-    let order = proxy_graph_order(proxies, groups)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    let mut direct_groups = vec![false; groups.len()];
-    for target in order {
-        if let RouteTargetId::Group(id) = target {
-            direct_groups[id.index()] =
-                groups[id.index()]
-                    .members
-                    .iter()
-                    .any(|member| match member.target {
-                        ProxyGroupMemberTarget::Direct => true,
-                        ProxyGroupMemberTarget::Route(RouteTargetId::Group(child)) => {
-                            direct_groups[child.index()]
-                        }
-                        _ => false,
-                    });
-        }
-    }
-    let lookups = proxies
+) -> io::Result<Option<PreparedProxyEndpoints>> {
+    // MeasureConfig validates a single chain. Resolve only its physical node,
+    // leaving any logical child address to its upstream.
+    let Some((index, proxy)) = config
+        .proxies
         .iter()
         .enumerate()
-        .filter(|(_, proxy)| {
-            proxy.server_endpoint().is_some()
-                && match proxy.dialer_proxy {
-                    None => true,
-                    Some(RouteTargetId::Group(id)) => direct_groups[id.index()],
-                    Some(RouteTargetId::Proxy(_)) => false,
-                }
-        })
-        .map(|(index, proxy)| async move {
-            let (upload_address, upload_port) =
-                proxy.server_endpoint().expect("filtered remote endpoint");
-            let download = match &proxy.protocol {
-                ProxyProtocol::Vless(config) => config.download(),
-                ProxyProtocol::Direct
-                | ProxyProtocol::Dns
-                | ProxyProtocol::Reject
-                | ProxyProtocol::Rematch(_)
-                | ProxyProtocol::WireGuard(_)
-                | ProxyProtocol::Masque(_)
-                | ProxyProtocol::Http(_)
-                | ProxyProtocol::Socks5(_)
-                | ProxyProtocol::Trojan(_)
-                | ProxyProtocol::TrustTunnel(_)
-                | ProxyProtocol::Mieru(_)
-                | ProxyProtocol::Vmess(_)
-                | ProxyProtocol::AnyTls(_)
-                | ProxyProtocol::Shadowsocks(_)
-                | ProxyProtocol::Tuic(_)
-                | ProxyProtocol::Hysteria2(_) => None,
-            };
-
-            let (upload, download) = match download {
-                Some(download)
-                    if download.address != upload_address || download.port != upload_port =>
-                {
-                    let (upload, download) = tokio::join!(
-                        resolver.resolve(upload_address, upload_port),
-                        resolver.resolve(&download.address, download.port),
-                    );
-                    (upload?, Some(download?))
-                }
-                Some(_) => {
-                    let upload = resolver.resolve(upload_address, upload_port).await?;
-                    (upload.clone(), Some(upload))
-                }
-                None => (resolver.resolve(upload_address, upload_port).await?, None),
-            };
-            let upload = restrict_endpoint_addresses(upload, ipv6)?;
-            let download = download
-                .map(|endpoint| restrict_endpoint_addresses(endpoint, ipv6))
-                .transpose()?;
-            Ok::<_, io::Error>((
-                index,
-                PreparedProxyEndpoints {
-                    upload: Some(upload),
-                    download,
-                },
-            ))
-        });
-    let resolved = tokio::time::timeout(Duration::from_secs(10), join_all(lookups))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bootstrap DNS timed out"))?;
-    let mut endpoints = vec![PreparedProxyEndpoints::default(); proxies.len()];
-    for endpoint in resolved {
-        let (index, endpoint) = endpoint?;
-        endpoints[index] = endpoint;
-    }
-    Ok(endpoints)
-}
-
-fn restrict_endpoint_addresses(
-    mut endpoint: ResolvedEndpoint,
-    ipv6: bool,
-) -> io::Result<ResolvedEndpoint> {
-    if ipv6 {
-        return Ok(endpoint);
-    }
-    endpoint.addresses.retain(SocketAddr::is_ipv4);
-    if endpoint.addresses.is_empty() {
+        .find(|(_, p)| p.dialer_proxy.is_none())
+    else {
         return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "proxy server did not resolve to a permitted address",
+            io::ErrorKind::InvalidInput,
+            "missing physical proxy",
         ));
-    }
-    Ok(endpoint)
+    };
+    let Some((upload_address, upload_port)) = proxy.server_endpoint() else {
+        return Ok(None);
+    };
+    let download = match &proxy.protocol {
+        ProxyProtocol::Vless(config) => config.download(),
+        _ => None,
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (upload, download) = match download {
+            Some(download)
+                if download.address != upload_address || download.port != upload_port =>
+            {
+                let (upload, download) = tokio::join!(
+                    resolver.resolve(upload_address, upload_port),
+                    resolver.resolve(&download.address, download.port),
+                );
+                (upload?, Some(download?))
+            }
+            Some(_) => {
+                let upload = resolver.resolve(upload_address, upload_port).await?;
+                (upload.clone(), Some(upload))
+            }
+            None => (resolver.resolve(upload_address, upload_port).await?, None),
+        };
+        Ok(Some(PreparedProxyEndpoints {
+            index,
+            upload,
+            download,
+        }))
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bootstrap DNS timed out"))?
 }
 
 #[cfg(any(
@@ -1836,13 +1791,12 @@ fn standard_tls_resumption_sessions(standard_tls_count: usize) -> usize {
     }
 }
 
-fn prepare_routing(
-    config: &mut Config,
+fn register_geodata(
+    config: &Config,
     geodata_manager: &Arc<GeoDataManager>,
-) -> io::Result<(RuleSet, GeoDataRegistration)> {
-    let requirements = GeoRequirements::for_config(config)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    let geodata_registration = geodata_manager
+    requirements: GeoRequirements,
+) -> io::Result<GeoDataRegistration> {
+    geodata_manager
         .register_with_interval(
             requirements,
             Duration::from_secs(
@@ -1855,7 +1809,16 @@ fn prepare_routing(
                     * 3600,
             ),
         )
-        .map_err(io::Error::other)?;
+        .map_err(io::Error::other)
+}
+
+fn prepare_routing(
+    config: &mut Config,
+    geodata_manager: &Arc<GeoDataManager>,
+) -> io::Result<(RuleSet, GeoDataRegistration)> {
+    let requirements = GeoRequirements::for_config(config)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let geodata_registration = register_geodata(config, geodata_manager, requirements)?;
     // GeoData must inspect the normalized rule specifications first. Once that
     // borrowing load is complete, move the rules directly into the compiled
     // set so PreparedCore does not retain a second owned rule graph.
@@ -1985,9 +1948,10 @@ impl RunningCore {
 
         if let Some(geodata_updater) = geodata_updater {
             let child = cancellation.clone();
-            tasks.push(crate::resources::observation::spawn(
-                geodata_updater.run(child),
-            ));
+            tasks.push(crate::resources::observation::spawn(geodata_updater.run(
+                child,
+                resources.as_ref().map(|runtime| runtime.geo_demand()),
+            )));
         }
 
         if let Some(resources) = &resources {
@@ -2209,11 +2173,7 @@ mod socks_tests;
 #[cfg(test)]
 mod tests {
     use crate::config::ProxyGroupId;
-    use std::net::{IpAddr, SocketAddr};
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::net::IpAddr;
 
     #[cfg(all(feature = "tun", any(unix, all(windows, feature = "windows-uwp"))))]
     use std::net::Ipv4Addr;
@@ -2221,7 +2181,6 @@ mod tests {
     #[cfg(all(unix, feature = "tun"))]
     use std::{os::fd::AsRawFd, os::unix::net::UnixDatagram};
 
-    use async_trait::async_trait;
     use tempfile::tempdir;
     #[cfg(all(unix, feature = "tun"))]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2229,7 +2188,6 @@ mod tests {
     use super::*;
     #[cfg(all(unix, feature = "tun"))]
     use crate::config::TunInboundConfig;
-    use crate::dialer::ResolvedEndpoint;
     #[cfg(all(windows, feature = "tun", feature = "windows-uwp"))]
     use crate::platform::TunIo;
 
@@ -2257,7 +2215,6 @@ mod tests {
             security: SecurityContext::new(),
             connections: Arc::default(),
             config,
-            endpoints: Vec::new(),
             limits: ResourceLimits::default(),
             rules,
             geo_matcher: Arc::new(crate::routing::EmptyGeoMatcher),
@@ -2431,8 +2388,6 @@ mod tests {
         stop_live_fake_ip_parts(restarted).await;
     }
 
-    struct FixedResolver;
-
     #[cfg(feature = "outbound-masque")]
     #[tokio::test]
     async fn masque_runtime_graph_owns_the_node_without_creating_physical_io() {
@@ -2464,7 +2419,7 @@ mod tests {
         let graph = build_proxy_graph(
             &config.proxies,
             &config.proxy_groups,
-            &[PreparedProxyEndpoints::default()],
+            None,
             ResourceLimits::default(),
             Dialer::default(),
             ResolutionContext::default(),
@@ -2555,10 +2510,9 @@ mod tests {
             let yaml = format!(
                 "mixed-port: 1080\nproxies:\n  - {{name: peer, type: {protocol}, server: 127.0.0.1, port: 443{fields}}}\nrules: ['MATCH,peer']\n"
             );
-            let core =
-                PreparedCore::prepare(yaml.as_bytes(), &FixedResolver, ResourceLimits::default())
-                    .await
-                    .unwrap_or_else(|error| panic!("{protocol} configuration: {error}"));
+            let core = PreparedCore::prepare(yaml.as_bytes(), ResourceLimits::default())
+                .await
+                .unwrap_or_else(|error| panic!("{protocol} configuration: {error}"));
             let graph = core
                 .build_proxy_graph(Dialer::default())
                 .unwrap_or_else(|error| panic!("{protocol} graph: {error}"));
@@ -2575,55 +2529,6 @@ mod tests {
                 Some(action),
                 "{protocol}"
             );
-        }
-    }
-
-    #[async_trait]
-    impl Resolver for FixedResolver {
-        async fn resolve(&self, host: &str, port: u16) -> io::Result<ResolvedEndpoint> {
-            Ok(ResolvedEndpoint {
-                logical_host: host.to_owned(),
-                port,
-                addresses: vec![SocketAddr::new(IpAddr::from([127, 0, 0, 1]), port)],
-            })
-        }
-    }
-
-    #[derive(Default)]
-    struct RecordingResolver {
-        hosts: Mutex<Vec<String>>,
-    }
-
-    #[async_trait]
-    impl Resolver for RecordingResolver {
-        async fn resolve(&self, host: &str, port: u16) -> io::Result<ResolvedEndpoint> {
-            self.hosts.lock().unwrap().push(host.to_owned());
-            Ok(ResolvedEndpoint {
-                logical_host: host.to_owned(),
-                port,
-                addresses: vec![SocketAddr::new(IpAddr::from([127, 0, 0, 1]), port)],
-            })
-        }
-    }
-
-    #[derive(Default)]
-    struct ConcurrentResolver {
-        active: AtomicUsize,
-        peak: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl Resolver for ConcurrentResolver {
-        async fn resolve(&self, host: &str, port: u16) -> io::Result<ResolvedEndpoint> {
-            let active = self.active.fetch_add(1, Ordering::AcqRel) + 1;
-            self.peak.fetch_max(active, Ordering::AcqRel);
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            self.active.fetch_sub(1, Ordering::AcqRel);
-            Ok(ResolvedEndpoint {
-                logical_host: host.to_owned(),
-                port,
-                addresses: vec![SocketAddr::new(IpAddr::from([127, 0, 0, 1]), port)],
-            })
         }
     }
 
@@ -2738,32 +2643,6 @@ rules:
         assert!(!path(CONFIG, mux));
     }
 
-    #[test]
-    fn disabled_ipv6_filters_proxy_bootstrap_addresses() {
-        let endpoint = ResolvedEndpoint {
-            logical_host: "proxy.example".to_owned(),
-            port: 443,
-            addresses: vec![
-                "[2001:db8::1]:443".parse().unwrap(),
-                "192.0.2.1:443".parse().unwrap(),
-            ],
-        };
-        let filtered = restrict_endpoint_addresses(endpoint, false).unwrap();
-        assert_eq!(filtered.addresses, vec!["192.0.2.1:443".parse().unwrap()]);
-
-        let ipv6_only = ResolvedEndpoint {
-            logical_host: "proxy.example".to_owned(),
-            port: 443,
-            addresses: vec!["[2001:db8::1]:443".parse().unwrap()],
-        };
-        assert_eq!(
-            restrict_endpoint_addresses(ipv6_only, false)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::NotFound
-        );
-    }
-
     fn config_with_rules(rules: &str) -> String {
         CONFIG.replacen("rules:\n  - MATCH,proxy\n", rules, 1)
     }
@@ -2784,10 +2663,9 @@ rules:
             if controller {
                 yaml.push_str("external-controller: 127.0.0.1:9090\nsecret: test-token\n");
             }
-            let prepared =
-                PreparedCore::prepare(yaml.as_bytes(), &FixedResolver, ResourceLimits::default())
-                    .await
-                    .unwrap();
+            let prepared = PreparedCore::prepare(yaml.as_bytes(), ResourceLimits::default())
+                .await
+                .unwrap();
             let parts = prepared.build_dispatcher(Dialer::default()).unwrap();
             let result = parts
                 .dispatcher
@@ -2828,7 +2706,6 @@ proxy-groups:
   - {name: disabled, type: select, proxies: [DIRECT], disable-udp: true}
   - {name: balanced, type: load-balance, proxies: [tcp-only]}
 "#,
-            &FixedResolver,
             ResourceLimits::default(),
         )
         .await
@@ -2880,7 +2757,6 @@ proxy-groups:
   - {name: selected, type: select, proxies: [mux-http, native-udp]}
   - {name: disabled, type: select, proxies: [mux-http], disable-udp: true}
 "#,
-            &FixedResolver,
             ResourceLimits::default(),
         ).await.unwrap();
         let parts = prepared.build_dispatcher(Dialer::default()).unwrap();
@@ -2931,7 +2807,6 @@ proxy-groups:
 
     #[tokio::test]
     async fn prepares_builtin_routes_without_static_nodes_or_bootstrap() {
-        let resolver = RecordingResolver::default();
         for (groups, target) in [
             ("", "DIRECT"),
             ("", "REJECT"),
@@ -2943,37 +2818,22 @@ proxy-groups:
             let yaml = format!(
                 "mixed-port: 1080\n{groups}dns:\n  enable: true\n  nameserver: [1.1.1.1]\n  nameserver-policy:\n    '+.example.com': 223.5.5.5\nrules: ['MATCH,{target}']\n"
             );
-            let prepared =
-                PreparedCore::prepare(yaml.as_bytes(), &resolver, ResourceLimits::default())
-                    .await
-                    .unwrap();
-            assert!(prepared.endpoints.is_empty());
+            let prepared = PreparedCore::prepare(yaml.as_bytes(), ResourceLimits::default())
+                .await
+                .unwrap();
             let parts = prepared.build_dispatcher(Dialer::default()).unwrap();
             assert_eq!(parts.proxy_graph.len(), 0);
             assert!(parts.dns.is_some());
             parts.proxy_graph.shutdown().await;
         }
-        assert!(resolver.hosts.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn prepare_defers_proxy_endpoint_resolution() {
-        let prepared =
-            PreparedCore::prepare(CONFIG.as_bytes(), &FixedResolver, ResourceLimits::default())
-                .await
-                .unwrap();
+    async fn prepared_program_routes_to_the_configured_proxy() {
+        let prepared = PreparedCore::prepare(CONFIG.as_bytes(), ResourceLimits::default())
+            .await
+            .unwrap();
         let id = ProxyId::new(0).unwrap();
-        assert_eq!(prepared.proxy(id).tag, "proxy");
-        assert!(matches!(
-            prepared.proxy(id).protocol,
-            ProxyProtocol::Vless(_)
-        ));
-        assert!(prepared.endpoint(id).is_none());
-        assert!(!prepared.has_tun());
-        assert!(
-            prepared.config.rules.is_empty(),
-            "normalized rules must be moved out of the retained config"
-        );
         assert_eq!(prepared.rules.len(), 1);
         assert_eq!(
             prepared.rules.rule(0).map(|rule| rule.action),
@@ -2984,43 +2844,63 @@ proxy-groups:
         );
     }
 
+    #[cfg(feature = "invoke")]
     #[tokio::test]
-    async fn prepare_defers_identical_download_endpoints() {
-        let resolver = RecordingResolver::default();
-        let yaml = CONFIG.replace(
-            "      mode: packet-up\n",
-            "      mode: packet-up\n      download-settings: {}\n",
-        );
-        let prepared = PreparedCore::prepare(yaml.as_bytes(), &resolver, ResourceLimits::default())
+    async fn measurement_resolves_only_the_physical_root_and_its_download_leg() {
+        struct ProbeResolver;
+        #[async_trait::async_trait]
+        impl Resolver for ProbeResolver {
+            async fn resolve(&self, host: &str, port: u16) -> io::Result<ResolvedEndpoint> {
+                let last = match (host, port) {
+                    ("server.test", 443) => 1,
+                    ("download.test", 8443) => 2,
+                    _ => return Err(io::Error::other("unexpected physical destination")),
+                };
+                Ok(ResolvedEndpoint {
+                    logical_host: host.to_owned(),
+                    port,
+                    addresses: vec![SocketAddr::from(([192, 0, 2, last], port))],
+                })
+            }
+        }
+        for (fields, expected) in [
+            ("        {}", "192.0.2.1:443"),
+            (
+                "        server: download.test\n        port: 8443",
+                "192.0.2.2:8443",
+            ),
+        ] {
+            let yaml = config_with_download(fields);
+            let nodes = yaml
+                .split_once("proxies:\n")
+                .unwrap()
+                .1
+                .split_once("rules:\n")
+                .unwrap()
+                .0;
+            let yaml = format!(
+                "proxies:\n  - {{name: child, type: socks5, server: logical.invalid, port: 1080, dialer-proxy: proxy}}\n{nodes}"
+            );
+            let config = MeasureConfig::parse_yaml(yaml.as_bytes()).unwrap();
+            let prepared = PreparedMeasurement::prepare_config(
+                config,
+                &ProbeResolver,
+                ResourceLimits::default(),
+            )
             .await
             .unwrap();
-        assert!(resolver.hosts.lock().unwrap().is_empty());
-
-        let id = ProxyId::new(0).unwrap();
-        assert!(prepared.endpoint(id).is_none());
-        assert!(prepared.download_endpoint(id).is_none());
-        assert_eq!(
-            prepared.build_proxy_graph(Dialer::default()).unwrap().len(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn prepare_defers_distinct_download_endpoints() {
-        let resolver = ConcurrentResolver::default();
-        let yaml = config_with_download("        server: download.test\n        port: 8443");
-        let prepared = PreparedCore::prepare(yaml.as_bytes(), &resolver, ResourceLimits::default())
-            .await
-            .unwrap();
-        assert_eq!(resolver.peak.load(Ordering::Acquire), 0);
-
-        let id = ProxyId::new(0).unwrap();
-        assert!(prepared.endpoint(id).is_none());
-        assert!(prepared.download_endpoint(id).is_none());
-        assert_eq!(
-            prepared.build_proxy_graph(Dialer::default()).unwrap().len(),
-            1
-        );
+            let pair = prepared.endpoints.as_ref().unwrap();
+            assert_eq!(
+                pair.upload.addresses[0],
+                "192.0.2.1:443".parse::<SocketAddr>().unwrap()
+            );
+            assert_eq!(
+                pair.download.as_ref().unwrap().addresses[0],
+                expected.parse::<SocketAddr>().unwrap()
+            );
+            let runtime = prepared.into_runtime(Dialer::default()).unwrap();
+            runtime.shutdown().await;
+        }
     }
 
     #[test]
@@ -3061,7 +2941,6 @@ sniffer:
 
         let no_tun = PreparedCore::prepare(
             format!("{}{sniffer}", config_with_rules(domain_rules)).as_bytes(),
-            &FixedResolver,
             ResourceLimits::default(),
         )
         .await
@@ -3070,7 +2949,6 @@ sniffer:
 
         let no_domain_rules = PreparedCore::prepare(
             format!("{CONFIG}{tun}{sniffer}").as_bytes(),
-            &FixedResolver,
             ResourceLimits::default(),
         )
         .await
@@ -3083,7 +2961,6 @@ sniffer:
                 config_with_rules(domain_rules)
             )
             .as_bytes(),
-            &FixedResolver,
             ResourceLimits::default(),
         )
         .await
@@ -3092,7 +2969,6 @@ sniffer:
 
         let enabled = PreparedCore::prepare(
             format!("{}{tun}{sniffer}", config_with_rules(domain_rules)).as_bytes(),
-            &FixedResolver,
             ResourceLimits::default(),
         )
         .await
@@ -3151,7 +3027,7 @@ geo-update-interval: 24
         }
 
         async fn updater_for(yaml: &str) -> Option<GeoDataUpdateService> {
-            PreparedCore::prepare(yaml.as_bytes(), &FixedResolver, ResourceLimits::default())
+            PreparedCore::prepare(yaml.as_bytes(), ResourceLimits::default())
                 .await
                 .unwrap()
                 .build_dispatcher(Dialer::default())
@@ -3165,7 +3041,17 @@ geo-update-interval: 24
         let asn_only = config_with_rules("rules:\n  - IP-ASN,0,proxy\n  - MATCH,proxy\n");
         assert!(updater_for(&asn_only).await.is_some());
         assert!(updater_for(&configured(false, true)).await.is_some());
-        assert!(updater_for(&configured(true, false)).await.is_none());
+        // Live configuration can introduce the first GeoData dependency later.
+        let idle = PreparedCore::prepare(
+            configured(true, false).as_bytes(),
+            ResourceLimits::default(),
+        )
+        .await
+        .unwrap()
+        .build_dispatcher(Dialer::default())
+        .unwrap();
+        assert!(idle.geodata_updater.is_some());
+        assert!(!*idle.resources.unwrap().geo_demand().borrow());
 
         let updater = updater_for(&configured(true, true))
             .await
@@ -3209,7 +3095,6 @@ geo-update-interval: 24
             )
             .unwrap(),
             manager.clone(),
-            &FixedResolver,
             ResourceLimits::default(),
         )
         .await
@@ -3220,75 +3105,12 @@ geo-update-interval: 24
             )
             .unwrap(),
             manager.clone(),
-            &FixedResolver,
             ResourceLimits::default(),
         )
         .await
         .unwrap_err();
 
         assert!(second.to_string().contains("active registration"));
-    }
-
-    fn two_socks_config(chained: bool) -> String {
-        let dialer = if chained {
-            "    dialer-proxy: node-b\n"
-        } else {
-            ""
-        };
-        format!(
-            r#"mixed-port: 18080
-authentication:
-  - measure:secret
-proxies:
-  - name: node-a
-    type: socks5
-{dialer}    server: a.test
-    port: 1080
-  - name: node-b
-    type: socks5
-    server: b.test
-    port: 1081
-rules:
-  - MATCH,node-a
-"#
-        )
-    }
-
-    #[tokio::test]
-    async fn prepare_defers_independent_proxy_roots() {
-        let resolver = RecordingResolver::default();
-        let prepared = PreparedCore::prepare(
-            two_socks_config(false).as_bytes(),
-            &resolver,
-            ResourceLimits::default(),
-        )
-        .await
-        .unwrap();
-        let mut hosts = resolver.hosts.lock().unwrap().clone();
-        hosts.sort();
-        assert!(hosts.is_empty());
-        assert!(prepared.endpoint(ProxyId::new(0).unwrap()).is_none());
-        assert!(prepared.endpoint(ProxyId::new(1).unwrap()).is_none());
-    }
-
-    #[cfg(feature = "outbound-socks5")]
-    #[tokio::test]
-    async fn prepare_defers_the_physical_chain_root() {
-        let resolver = RecordingResolver::default();
-        let prepared = PreparedCore::prepare(
-            two_socks_config(true).as_bytes(),
-            &resolver,
-            ResourceLimits::default(),
-        )
-        .await
-        .unwrap();
-        assert!(resolver.hosts.lock().unwrap().is_empty());
-        assert!(prepared.endpoint(ProxyId::new(0).unwrap()).is_none());
-        assert!(prepared.endpoint(ProxyId::new(1).unwrap()).is_none());
-        assert_eq!(
-            prepared.build_proxy_graph(Dialer::default()).unwrap().len(),
-            2
-        );
     }
 
     #[cfg(feature = "outbound-trusttunnel")]
@@ -3310,11 +3132,9 @@ proxy-groups:
     proxies: [DIRECT, tunnel-root]
 rules: ["MATCH,tunnel-child"]
 "#;
-        let resolver = RecordingResolver::default();
-        let prepared = PreparedCore::prepare(yaml, &resolver, ResourceLimits::default())
+        let prepared = PreparedCore::prepare(yaml, ResourceLimits::default())
             .await
             .unwrap();
-        assert!(resolver.hosts.lock().unwrap().is_empty());
         assert_eq!(security_counts(&prepared.config.proxies), (2, 2));
         assert_eq!(standard_tls_resumption_sessions(2), 2);
         let graph = prepared.build_proxy_graph(Dialer::default()).unwrap();
@@ -3356,14 +3176,9 @@ proxies:
 rules:
   - MATCH,vless-child
 "#;
-        let resolver = RecordingResolver::default();
-        let prepared = PreparedCore::prepare(yaml.as_bytes(), &resolver, ResourceLimits::default())
+        let prepared = PreparedCore::prepare(yaml.as_bytes(), ResourceLimits::default())
             .await
             .unwrap();
-        assert!(resolver.hosts.lock().unwrap().is_empty());
-        let child = ProxyId::new(0).unwrap();
-        assert!(prepared.endpoint(child).is_none());
-        assert!(prepared.download_endpoint(child).is_none());
         assert_eq!(
             prepared.build_proxy_graph(Dialer::default()).unwrap().len(),
             2
@@ -3470,20 +3285,20 @@ rules:
         assert_eq!(standard_tls_resumption_sessions(standard_tls_count), 2);
 
         async fn build(proxies: Vec<ProxyConfig>) -> usize {
-            let mut config = Config::parse_yaml(CONFIG.as_bytes()).unwrap();
-            config.proxies = proxies;
-            let directory = tempdir().unwrap();
-            let geodata_manager =
-                GeoDataManager::open(directory.path(), Duration::from_secs(24 * 60 * 60)).unwrap();
-            let prepared = PreparedCore::prepare_config(
-                config,
-                geodata_manager,
-                &FixedResolver,
+            let graph = build_proxy_graph(
+                &proxies,
+                &[],
+                None,
                 ResourceLimits::default(),
+                Dialer::default(),
+                ResolutionContext::default(),
+                &SecurityContext::new(),
+                None,
             )
-            .await
             .unwrap();
-            prepared.build_proxy_graph(Dialer::default()).unwrap().len()
+            graph.begin_shutdown();
+            graph.shutdown().await;
+            graph.len()
         }
 
         assert_eq!(build(vec![vless("selected")]).await, 1);
@@ -3523,7 +3338,6 @@ rules:
             CURRENT_TUN_CONFIG
                 .replace("mtu: 1500", "mtu: 1400")
                 .as_bytes(),
-            &FixedResolver,
             ResourceLimits::default(),
         )
         .await
@@ -3550,10 +3364,9 @@ rules:
     #[cfg(all(unix, feature = "tun"))]
     #[tokio::test]
     async fn start_tun_requires_exactly_one_tun_listener() {
-        let prepared =
-            PreparedCore::prepare(CONFIG.as_bytes(), &FixedResolver, ResourceLimits::default())
-                .await
-                .unwrap();
+        let prepared = PreparedCore::prepare(CONFIG.as_bytes(), ResourceLimits::default())
+            .await
+            .unwrap();
         let (tun, _peer) = test_tun();
         let error = prepared
             .start_tun(tun, Dialer::default())
@@ -3561,10 +3374,9 @@ rules:
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 
-        let mut prepared =
-            PreparedCore::prepare(CONFIG.as_bytes(), &FixedResolver, ResourceLimits::default())
-                .await
-                .unwrap();
+        let mut prepared = PreparedCore::prepare(CONFIG.as_bytes(), ResourceLimits::default())
+            .await
+            .unwrap();
         prepared.config.inbounds.extend([
             InboundConfig::Tun(TunInboundConfig {
                 tag: "tun-a".to_owned(),
@@ -3582,10 +3394,9 @@ rules:
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 
-        let mut prepared =
-            PreparedCore::prepare(CONFIG.as_bytes(), &FixedResolver, ResourceLimits::default())
-                .await
-                .unwrap();
+        let mut prepared = PreparedCore::prepare(CONFIG.as_bytes(), ResourceLimits::default())
+            .await
+            .unwrap();
         prepared
             .config
             .inbounds
@@ -3601,13 +3412,10 @@ rules:
     #[cfg(all(unix, feature = "tun"))]
     #[tokio::test]
     async fn current_tun_enables_local_icmp_echo() {
-        let prepared = PreparedCore::prepare(
-            CURRENT_TUN_CONFIG.as_bytes(),
-            &FixedResolver,
-            ResourceLimits::default(),
-        )
-        .await
-        .unwrap();
+        let prepared =
+            PreparedCore::prepare(CURRENT_TUN_CONFIG.as_bytes(), ResourceLimits::default())
+                .await
+                .unwrap();
         let reply = tun_echo_reply(prepared)
             .await
             .expect("TUN did not answer ICMP echo");
@@ -3631,10 +3439,9 @@ rules:
             &format!("external-controller: \"{controller_address}\"\nsecret: test-token\ntun:\n"),
             1,
         );
-        let prepared =
-            PreparedCore::prepare(yaml.as_bytes(), &FixedResolver, ResourceLimits::default())
-                .await
-                .unwrap();
+        let prepared = PreparedCore::prepare(yaml.as_bytes(), ResourceLimits::default())
+            .await
+            .unwrap();
         let stats = prepared
             .traffic_stats()
             .expect("TUN preparation allocates one statistics object");
@@ -3691,10 +3498,9 @@ rules:
             address.port()
         );
         drop(reserved);
-        let prepared =
-            PreparedCore::prepare(yaml.as_bytes(), &FixedResolver, ResourceLimits::default())
-                .await
-                .unwrap();
+        let prepared = PreparedCore::prepare(yaml.as_bytes(), ResourceLimits::default())
+            .await
+            .unwrap();
         let stats = prepared.traffic_stats().unwrap();
         let (tun, peer) = test_tun();
         peer.set_nonblocking(true).unwrap();

@@ -29,7 +29,7 @@ use crate::{
     config::{SnifferConfig, TunConfig},
     dispatch::{DatagramTransport, DispatchError, Dispatcher},
     dns::{
-        classify_query,
+        ClassifiedDnsQuery, classify_query,
         runtime::{DnsQueryPermit, RuntimeDns},
     },
     http_processing::diagnostics::{Counter, increment, record_tun_ingress_header},
@@ -78,8 +78,6 @@ fn closed_echo_lane() -> mpsc::Receiver<QueuedEchoResponse> {
     receiver
 }
 
-#[cfg(test)]
-use crate::dns::{ClassifiedDnsQuery, synthesize_servfail_response};
 #[cfg(all(test, unix))]
 use crate::quic_sniffer::{QuicSniffOutcome, quic_connection_key, quic_has_unsupported_version};
 #[cfg(test)]
@@ -651,10 +649,11 @@ async fn offer_netstack_packet(
     if cancellation.is_cancelled() {
         return Err(NetStackError::Stopped);
     }
-    match sink.try_send(packet.clone()) {
-        Err(NetStackError::Backpressure) => {}
-        result => return result,
-    }
+    let packet = match sink.try_send_recover(packet) {
+        Ok(()) => return Ok(()),
+        Err((NetStackError::Backpressure, packet)) => packet,
+        Err((error, _)) => return Err(error),
+    };
     // Reserve the next available slot without waiting indefinitely. Holding
     // this one packet across a yield does not create another ingress queue.
     let send = sink.send(packet);
@@ -1366,10 +1365,13 @@ impl UdpIngress {
                 })
             && snapshot.dns.is_enabled()
         {
-            if let Err(error) = classify_query(datagram.payload) {
-                tracing::debug!(%error, "dropping invalid TUN DNS datagram");
-                return;
-            }
+            let classified = match classify_query(datagram.payload) {
+                Ok(query) => query,
+                Err(error) => {
+                    tracing::debug!(%error, "dropping invalid TUN DNS datagram");
+                    return;
+                }
+            };
             #[cfg(any(target_os = "android", all(unix, test)))]
             let (payload, flight) = {
                 let epoch = snapshot.dns.try_tun_query_epoch();
@@ -1393,10 +1395,13 @@ impl UdpIngress {
                 #[cfg(any(target_os = "android", all(unix, test)))]
                 flight,
             };
-            let request = UdpDatagram::new(datagram.source, datagram.destination, payload);
-            self.dns_tasks.spawn(observation::task(run_tun_dns_snapshot(
-                snapshot,
+            let request = TunDnsQuery {
+                datagram: UdpDatagram::new(datagram.source, datagram.destination, payload),
+                classified,
                 permit,
+            };
+            self.dns_tasks.spawn(observation::task(run_tun_dns_query(
+                snapshot,
                 request,
                 self.dns_responses.clone(),
                 effective_tun_mtu(self.context.limits),
@@ -1551,41 +1556,33 @@ impl Deref for QueuedUdpResponse {
     }
 }
 
-async fn run_tun_dns_snapshot(
-    snapshot: crate::resource::control::DnsSnapshot,
+// The classification belongs to these exact client bytes. Rewritten upstream
+// packets keep their own IDs, parsing, and response validation.
+struct TunDnsQuery {
+    datagram: UdpDatagram,
+    classified: ClassifiedDnsQuery,
     permit: TunDnsQueryPermit,
-    request: UdpDatagram,
-    responses: mpsc::Sender<QueuedUdpResponse>,
-    tun_mtu: usize,
-    resource_stats: RuntimeResourceStats,
-    cancellation: CancellationToken,
-) {
-    let _generation = snapshot._generation;
-    run_tun_dns_query(
-        snapshot.dns,
-        permit,
-        request,
-        responses,
-        tun_mtu,
-        resource_stats,
-        cancellation,
-    )
-    .await;
 }
 
 async fn run_tun_dns_query(
-    dns: Arc<RuntimeDns>,
-    permit: TunDnsQueryPermit,
-    request: UdpDatagram,
+    snapshot: crate::resource::control::DnsSnapshot,
+    request: TunDnsQuery,
     responses: mpsc::Sender<QueuedUdpResponse>,
     tun_mtu: usize,
     resource_stats: RuntimeResourceStats,
     cancellation: CancellationToken,
 ) {
+    // Keep the resource generation alive through the response handoff.
+    let crate::resource::control::DnsSnapshot { dns, _generation } = snapshot;
+    let TunDnsQuery {
+        datagram,
+        classified,
+        permit,
+    } = request;
     let response = tokio::select! {
         biased;
         () = cancellation.cancelled() => return,
-        response = dns.exchange_admitted(&request.payload, &permit.dns) => match response {
+        response = dns.exchange_admitted(&datagram.payload, &classified, &permit.dns) => match response {
             Ok(response) => response,
             Err(error) => {
                 tracing::debug!(%error, "dropping invalid TUN DNS datagram");
@@ -1593,22 +1590,10 @@ async fn run_tun_dns_query(
             }
         },
     };
-    if let Some(response) = complete_tun_dns_response(&request, response, tun_mtu) {
-        try_queue_tun_dns_response(&responses, response, Some(permit), &resource_stats);
-    }
-}
-
-fn try_queue_tun_dns_response(
-    responses: &mpsc::Sender<QueuedUdpResponse>,
-    response: UdpDatagram,
-    permit: Option<TunDnsQueryPermit>,
-    resource_stats: &RuntimeResourceStats,
-) {
-    let response = match permit {
-        Some(permit) => QueuedUdpResponse::dns(response, permit),
-        None => QueuedUdpResponse::ordinary(response),
+    let Some(response) = complete_tun_dns_response(&datagram, response, tun_mtu) else {
+        return;
     };
-    match responses.try_send(response) {
+    match responses.try_send(QueuedUdpResponse::dns(response, permit)) {
         Ok(()) => {}
         Err(mpsc::error::TrySendError::Full(_)) => {
             resource_stats.queue_drop(ResourceQueue::Dns, responses.max_capacity());
@@ -1662,15 +1647,6 @@ fn complete_tun_dns_response(
         request.source,
         response,
     ))
-}
-
-#[cfg(test)]
-fn tun_dns_servfail_response(request: &UdpDatagram, query: &ClassifiedDnsQuery) -> UdpDatagram {
-    UdpDatagram::new(
-        request.destination,
-        request.source,
-        synthesize_servfail_response(query),
-    )
 }
 
 enum AssociationEvent<'a> {

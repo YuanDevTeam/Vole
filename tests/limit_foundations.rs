@@ -189,8 +189,11 @@ fn registry_matches_live_production_constants_and_has_owned_boundary_cases() {
     assert_eq!(rows.len(), expected.len());
     for row in rows {
         let id = row["id"].as_str().unwrap();
+        let value = row["platform_values"]
+            .get(std::env::consts::OS)
+            .unwrap_or(&row["value"]);
         assert_eq!(
-            Some(row["value"].as_u64().unwrap() as usize),
+            Some(value.as_u64().unwrap() as usize),
             expected.remove(id),
             "stale, unknown or duplicate limit: {id}"
         );

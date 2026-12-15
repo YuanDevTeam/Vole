@@ -62,6 +62,19 @@ impl ProviderRuntime {
             return Err(ApplyError::Stopped);
         }
         match &update {
+            ConfigUpdate::ReconnectInputs(reply) => {
+                // Both values are immutable and come from the same publication.
+                let current = self.current.load();
+                let inputs = crate::resource::config_apply::ReconnectInputs {
+                    paths: current
+                        .config
+                        .providers
+                        .as_ref()
+                        .map(|p| p.resource_paths.clone()),
+                    policy: current.config.http_policy(),
+                };
+                return reply.send(inputs).map_err(|_| ApplyError::Stopped);
+            }
             ConfigUpdate::RecoverySnapshot(reply) => {
                 let cache = self.cache.lock().await.clone();
                 let _publication = self.publication.lock().unwrap();
@@ -70,26 +83,31 @@ impl ProviderRuntime {
                 }
                 let current = self.current.load_full();
                 let mut config = current.config.clone();
-                for state in current.groups.list_states() {
-                    if state.kind == crate::config::GroupKind::LoadBalance {
+                // Controller mutations take the same publication lock. Changes
+                // after this cut belong only to the retiring session.
+                let mut forced_groups = Vec::new();
+                for (index, group) in config.proxy_groups.iter_mut().enumerate() {
+                    if group.kind == crate::config::GroupKind::LoadBalance {
                         continue;
                     }
-                    let Some(group) = config
-                        .proxy_groups
-                        .iter_mut()
-                        .find(|group| group.name == state.name)
-                    else {
-                        return Err(ApplyError::PreparationFailed);
+                    let selection = current.groups.selection(index);
+                    group.initial_member = if let Some(member) = selection.forced() {
+                        forced_groups.push(index);
+                        member
+                    } else {
+                        selection.load(std::sync::atomic::Ordering::Acquire)
                     };
-                    group.initial_member = group
-                        .members
-                        .iter()
-                        .position(|member| member.name == state.now)
-                        .ok_or(ApplyError::PreparationFailed)?;
                 }
-                let snapshot = Box::new(crate::runtime::RecoverySnapshot {
+                let snapshot = Box::new(ResolvedConfig {
                     config,
-                    provider_cache: Some(cache),
+                    resources: ResolvedResources {
+                        provider_cache: Some(cache),
+                        recovery: Some(RecoveredRouting {
+                            rules: current.rules.for_recovery(),
+                            requirements: current.requirements.clone(),
+                            forced_groups,
+                        }),
+                    },
                 });
                 return reply.send(snapshot).map_err(|_| ApplyError::Stopped);
             }
@@ -131,6 +149,18 @@ impl ProviderRuntime {
                     .map(|mut next| {
                         Arc::make_mut(&mut next).http_policy = previous.config.http_policy();
                         next
+                    })
+                }
+                ConfigUpdate::ReplaceWithMode { yaml, mode } => {
+                    crate::config::providers::ProviderTemplate::update_yaml(
+                        yaml.as_bytes(),
+                        &directory,
+                    )
+                    .and_then(|mut next| {
+                        let next_mut = Arc::make_mut(&mut next);
+                        next_mut.http_policy = previous.config.http_policy();
+                        next_mut.set_mode(&mode)?;
+                        Ok(next)
                     })
                 }
                 ConfigUpdate::ReplaceTemplate(mut next) => {
@@ -180,14 +210,20 @@ impl ProviderRuntime {
                     .patched(&patch),
                 ConfigUpdate::RefreshGeoData
                 | ConfigUpdate::FlushFakeIp
+                | ConfigUpdate::ReconnectInputs(_)
                 | ConfigUpdate::RecoverySnapshot(_) => {
                     unreachable!("maintenance handled before candidate construction")
                 }
             }
             .map_err(|_| ApplyError::InvalidConfig)?;
             if let Some(previous_template) = &previous.config.providers {
-                Arc::make_mut(&mut template).resource_paths =
-                    previous_template.resource_paths.clone();
+                let template_mut = Arc::make_mut(&mut template);
+                template_mut.resource_paths = previous_template.resource_paths.clone();
+                if !patch && let Some(overrides) = &previous_template.runtime_overrides {
+                    template_mut
+                        .apply_runtime_overrides(overrides, false)
+                        .map_err(|_| ApplyError::InvalidConfig)?;
+                }
             }
             let cache = ProviderCache::open_candidate(&directory, template, &blocking_cancel)
                 .map_err(|_| {
@@ -227,7 +263,6 @@ impl ProviderRuntime {
                 security,
                 connections: previous.connections.clone(),
                 config: config.clone(),
-                endpoints: vec![PreparedProxyEndpoints::default(); config.proxies.len()],
                 limits,
                 rules,
                 geo_matcher: geo,
@@ -327,10 +362,9 @@ impl ProviderRuntime {
                         dns.retire_configuration_hints();
                     }
                 }
-                let old = self.current.swap(next.clone());
+                self.publish_generation(&next);
                 *active_cache = cache;
                 self.record_states(&active_cache);
-                self.retired.lock().unwrap().push(old);
                 if let Some(logs) = &self.logs {
                     logs.set_level(next.config.log_level);
                 }
@@ -366,25 +400,281 @@ impl ProviderRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{dialer::SystemResolver, resource::config_apply::ConfigPatch};
+    use crate::resource::config_apply::ConfigPatch;
+
+    struct MemoryPeer(mpsc::Sender<tokio::io::DuplexStream>);
+    #[async_trait]
+    impl Dispatcher for MemoryPeer {
+        async fn connect_tcp(&self, session: StreamSession) -> Result<BoxStream, DispatchError> {
+            assert_eq!(
+                session.destination,
+                Destination::domain("geo.example", 443).unwrap()
+            );
+            let (client, peer) = tokio::io::duplex(16 * 1024);
+            self.0.try_send(peer).unwrap();
+            Ok(Box::new(client))
+        }
+        async fn open_datagram(
+            &self,
+            _: DatagramSession,
+        ) -> Result<Box<dyn DatagramTransport>, DispatchError> {
+            panic!("unexpected datagram")
+        }
+    }
+
+    struct GeoSession {
+        running: RunningCore,
+        server: tokio_rustls::TlsAcceptor,
+        rx: mpsc::Receiver<tokio::io::DuplexStream>,
+    }
+
+    impl GeoSession {
+        async fn start(root: &std::path::Path, yaml: &str) -> Self {
+            let manager =
+                GeoDataManager::open(&root.join("geodata"), Duration::from_secs(86400)).unwrap();
+            let prepared = PreparedCore::prepare_config(
+                Config::parse_yaml(yaml.as_bytes()).unwrap(),
+                manager,
+                ResourceLimits::default(),
+            )
+            .await
+            .unwrap();
+            let mut parts = prepared.build_dispatcher(Dialer::default()).unwrap();
+            // Exercise the real scheduler, HTTPS client and publication against an
+            // in-memory peer. Neither the listener nor the network is needed.
+            let certificate =
+                rcgen::generate_simple_self_signed(vec!["geo.example".into()]).unwrap();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(certificate.cert.der().clone()).unwrap();
+            let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate.cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    certificate.signing_key.serialize_der().into(),
+                ),
+            )
+            .unwrap();
+            let (tx, rx) = mpsc::channel(1);
+            parts.geodata_updater.as_mut().unwrap().set_test_transport(
+                Arc::new(MemoryPeer(tx)),
+                SecurityContext::with_tls_roots(roots),
+            );
+            let running = RunningCore::start_components(
+                &[],
+                parts.dispatcher,
+                None,
+                None,
+                None,
+                parts.geodata_updater,
+                prepared.geodata_registration,
+                parts.proxy_graph,
+                parts.resources,
+            )
+            .await
+            .unwrap();
+            Self {
+                running,
+                server: tokio_rustls::TlsAcceptor::from(Arc::new(server)),
+                rx,
+            }
+        }
+
+        fn live(&self) -> &ProviderRuntime {
+            self.running.resources.as_ref().unwrap()
+        }
+
+        async fn serve(&mut self, domain: &str) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let peer = self.rx.recv().await.unwrap();
+                let mut stream = self.server.accept(peer).await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.unwrap());
+                    assert!(head.len() < 16 * 1024);
+                }
+                let head = String::from_utf8(head).unwrap();
+                assert!(!head.to_ascii_lowercase().contains("if-none-match:"));
+                // GeoSite CN with one domain suffix.
+                assert_eq!(domain.len(), 11);
+                let mut data = b"\x0a\x15\x0a\x02cn\x12\x0f\x08\x02\x12\x0b".to_vec();
+                data.extend_from_slice(domain.as_bytes());
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"{domain}\"\r\nContent-Length: {}\r\n\r\n",
+                            data.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                stream.write_all(&data).await.unwrap();
+                stream.flush().await.unwrap();
+                while !self.live().geo.matches_geosite("cn", domain) {
+                    tokio::task::yield_now().await;
+                }
+                head.lines().next().unwrap().to_owned()
+            })
+            .await
+            .expect("missing GeoSite must trigger an immediate download")
+        }
+
+        async fn stop(mut self) {
+            self.running.stop().await.unwrap();
+            assert!(self.rx.try_recv().is_err(), "unexpected extra download");
+        }
+    }
 
     #[tokio::test]
-    async fn recovery_snapshot_keeps_current_group_member_without_selection_persistence() {
+    async fn first_live_geo_rule_wakes_idle_downloader_and_activates_the_asset() {
         let root = tempfile::tempdir().unwrap();
-        let config = Config::parse_yaml(b"profile: {store-selected: false}\nproxy-groups: [{name: chosen, type: select, proxies: [DIRECT, REJECT]}, {name: balanced, type: load-balance, proxies: [DIRECT, REJECT]}]\nrules: ['MATCH,chosen']\n").unwrap();
+        let yaml = |rules: &str| {
+            format!(
+                "geox-url: {{geosite: https://geo.example/site.dat}}\ngeo-auto-update: false\nrules: [{rules}'MATCH,REJECT']\n"
+            )
+        };
+        let mut session = GeoSession::start(root.path(), &yaml("")).await;
+        let demand = session.live().geo_demand();
+        assert!(!*demand.borrow());
+        let handle = session.running.config_apply_handle().unwrap();
+        let replace = |rules: &str| {
+            handle
+                .try_admit()
+                .unwrap()
+                .submit(ConfigUpdate::Replace(yaml(rules)))
+                .unwrap()
+                .wait()
+        };
+
+        assert_eq!(
+            replace("'GEOSITE,cn,missing',").await,
+            Err(ApplyError::InvalidConfig)
+        );
+        assert!(!*demand.borrow());
+        assert!(session.rx.try_recv().is_err());
+        replace("'GEOSITE,cn,DIRECT',").await.unwrap();
+        assert!(*demand.borrow());
+        assert_eq!(session.serve("old.example").await, "GET /site.dat HTTP/1.1");
+        assert!(session.live().manager.status().unwrap().geosite.available);
+        replace("").await.unwrap();
+        assert!(!*demand.borrow());
+        session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn geosite_cache_reuses_each_source_across_profile_restarts() {
+        for policy in ["", "geo-auto-update: true\n"] {
+            let root = tempfile::tempdir().unwrap();
+            let mut requests = Vec::new();
+            // Only the token distinguishes A and B. Each restart reopens the
+            // same data directory with a different configuration.
+            for (profile, token) in ["a", "a", "b", "a"].into_iter().enumerate() {
+                let url = format!("https://geo.example/site.dat?token={token}");
+                let yaml = format!(
+                    "{policy}geox-url: {{geosite: '{url}'}}\nrules: ['DOMAIN,profile-{profile}.example,DIRECT', 'GEOSITE,cn,DIRECT', 'MATCH,REJECT']\n"
+                );
+                let mut session = GeoSession::start(root.path(), &yaml).await;
+                let (expected, other) = if token == "a" {
+                    ("old.example", "new.example")
+                } else {
+                    ("new.example", "old.example")
+                };
+                let hit = matches!(profile, 1 | 3);
+                assert_eq!(session.live().geo.geosite_available("cn"), hit);
+                assert!(!session.live().geo.matches_geosite("cn", other));
+                if hit {
+                    assert!(session.live().geo.matches_geosite("cn", expected));
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(100), session.rx.recv())
+                            .await
+                            .is_err(),
+                        "cache hit started a download"
+                    );
+                } else {
+                    requests.push(session.serve(expected).await);
+                }
+                assert!(session.live().geo.matches_geosite("cn", expected));
+                assert!(!session.live().geo.matches_geosite("cn", other));
+                session.stop().await;
+            }
+            assert_eq!(
+                requests,
+                [
+                    "GET /site.dat?token=a HTTP/1.1",
+                    "GET /site.dat?token=b HTTP/1.1"
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_isolates_rule_switches_and_manual_choices_from_retiring_session() {
+        use crate::routing::{RoutingContext, RuleEvaluation};
+        let root = tempfile::tempdir().unwrap();
+        let yaml = r"
+external-controller: 127.0.0.1:9090
+profile: {store-selected: false}
+proxy-groups:
+  - {name: chosen, type: select, proxies: [DIRECT, REJECT]}
+  - {name: fastest, type: url-test, proxies: [DIRECT, REJECT]}
+  - {name: backup, type: fallback, proxies: [DIRECT, REJECT]}
+rules: ['DOMAIN,disabled.test,DIRECT', 'SUB-RULE,(NETWORK,TCP),child', 'MATCH,REJECT']
+sub-rules: {child: ['DOMAIN,via.test,chosen', 'MATCH,REJECT']}
+";
+        let config = Config::parse_yaml(yaml.as_bytes()).unwrap();
         let manager =
             GeoDataManager::open(&root.path().join("geodata"), Duration::from_secs(86400)).unwrap();
-        let prepared = PreparedCore::prepare_config(
-            config,
-            manager,
-            &SystemResolver,
-            ResourceLimits::default(),
-        )
-        .await
-        .unwrap();
+        let prepared =
+            PreparedCore::prepare_config(config, manager.clone(), ResourceLimits::default())
+                .await
+                .unwrap();
         let parts = prepared.build_dispatcher(Dialer::default()).unwrap();
-        let live = parts.resources.clone().unwrap();
-        live.select("chosen", "REJECT").unwrap();
+        let live = parts.resources.as_ref().unwrap();
+        let action = |rules: &RuleSet, host: &str| {
+            let destination = Destination::domain(host, 443).unwrap();
+            let context = RoutingContext::new(crate::config::Network::Tcp, &destination).unwrap();
+            let RuleEvaluation::Matched(result) = rules.evaluate(&context) else {
+                panic!("missing route for {host}")
+            };
+            result.action
+        };
+        async fn verify_dispatch(parts: &BuiltRuntimeParts) {
+            for host in ["disabled.test", "via.test"] {
+                let session = StreamSession {
+                    inbound: crate::session::InboundKind::Http,
+                    metadata: Default::default(),
+                    source: "127.0.0.1:18081".parse().unwrap(),
+                    destination: Destination::domain(host, 443).unwrap(),
+                    sniffed_domain: None,
+                };
+                assert!(
+                    matches!(
+                        parts.dispatcher.connect_tcp(session).await,
+                        Err(DispatchError::NotAllowed)
+                    ),
+                    "{host}"
+                );
+            }
+        }
+        let names = ["chosen", "fastest", "backup"];
+        for group in names {
+            live.select(group, "REJECT").unwrap();
+        }
+        live.disable_rules(&[(0, true)]).unwrap();
+        let before = action(&parts.rules, "via.test");
+        assert!(matches!(
+            before,
+            RuleAction::Route(crate::config::RouteTargetId::Group(_))
+        ));
+        assert_eq!(action(&parts.rules, "disabled.test"), RuleAction::Reject);
+        verify_dispatch(&parts).await;
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         live.apply_update(
             ConfigUpdate::RecoverySnapshot(send),
@@ -393,10 +683,53 @@ mod tests {
         .await
         .unwrap();
         let snapshot = receive.recv().unwrap();
-        assert!(!snapshot.config.profile.store_selected);
-        let group = &snapshot.config.proxy_groups[0];
-        assert_eq!(group.members[group.initial_member].name, "REJECT");
-        assert_eq!(live.current.load().config.proxy_groups[0].initial_member, 0);
+        live.disable_rules(&[(0, false)]).unwrap();
+        assert_eq!(action(&parts.rules, "disabled.test"), RuleAction::Direct);
+        for group in names {
+            live.select(group, "DIRECT").unwrap();
+        }
+        live.shutdown().await;
+        drop(parts);
+        drop(prepared);
+        let security = PreparedCore::load_security(&snapshot.config);
+        let restored = PreparedCore::prepare_resolved_with_security(
+            snapshot.config,
+            snapshot.resources,
+            manager,
+            ResourceLimits::default(),
+            security,
+        )
+        .await
+        .unwrap();
+        let parts = restored.build_dispatcher(Dialer::default()).unwrap();
+        assert_eq!(action(&parts.rules, "disabled.test"), RuleAction::Reject);
+        assert_eq!(action(&parts.rules, "via.test"), before);
+        for (index, name) in names.into_iter().enumerate() {
+            parts.proxy_groups.apply_health(index, &[Some(1), Some(99)]);
+            assert_eq!(
+                parts.proxy_groups.state(name).unwrap().now,
+                "REJECT",
+                "{name}"
+            );
+        }
+        verify_dispatch(&parts).await;
+        let live = parts.resources.as_ref().unwrap();
+        for (candidate, expected) in [
+            ("invalid: [", RuleAction::Reject),
+            (yaml, RuleAction::Direct),
+        ] {
+            let published = live
+                .apply_update(
+                    ConfigUpdate::Replace(candidate.to_owned()),
+                    CancellationToken::new(),
+                )
+                .await;
+            assert_eq!(published.is_ok(), candidate == yaml);
+            assert_eq!(
+                action(&live.current.load().rules, "disabled.test"),
+                expected
+            );
+        }
         live.shutdown().await;
     }
 
@@ -415,7 +748,6 @@ mod tests {
         let prepared = PreparedCore::prepare_config(
             Config::parse_yaml(yaml("").as_bytes()).unwrap(),
             manager,
-            &SystemResolver,
             ResourceLimits::default(),
         )
         .await
@@ -487,7 +819,7 @@ mod tests {
 #[cfg(all(test, feature = "inbound-http"))]
 mod http_tests {
     use super::*;
-    use crate::dialer::SystemResolver;
+
     #[tokio::test]
     async fn routing_updates_keep_active_http_and_changed_http_requires_reconnect() {
         let root = tempfile::tempdir().unwrap();
@@ -504,14 +836,9 @@ mod http_tests {
         let policy = config.http_policy().unwrap();
         let manager =
             GeoDataManager::open(&root.path().join("geodata"), Duration::from_secs(86400)).unwrap();
-        let prepared = PreparedCore::prepare_config(
-            config,
-            manager,
-            &SystemResolver,
-            ResourceLimits::default(),
-        )
-        .await
-        .unwrap();
+        let prepared = PreparedCore::prepare_config(config, manager, ResourceLimits::default())
+            .await
+            .unwrap();
         let parts = prepared.build_dispatcher(Dialer::default()).unwrap();
         let live = parts.resources.clone().unwrap();
         let pinned = live.http_context().unwrap();
@@ -626,6 +953,84 @@ mod http_tests {
         ));
         assert!(pinned.candidate_port(80));
         drop(pinned);
+        live.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_replace_replays_runtime_overrides_updates_digest_and_exposes_geodata() {
+        use crate::config::live_update::{
+            ControllerRuntimeOverrides, RuntimeOverrides, TunRuntimeOverrides, config_digest,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let manager =
+            GeoDataManager::open(&root.path().join("geodata"), Duration::from_secs(86400)).unwrap();
+        let initial = "mode: rule\nipv6: true\nrules: ['MATCH,DIRECT']\n";
+        let overrides = RuntimeOverrides {
+            mode: Some("rule".into()),
+            ipv6: Some(false),
+            tun: Some(TunRuntimeOverrides {
+                enable: Some(true),
+                file_descriptor: Some(23),
+                mtu: Some(1500),
+                auto_route: Some(false),
+            }),
+            controller: Some(ControllerRuntimeOverrides {
+                http: Some("127.0.0.1:26790".into()),
+                tls: Some(String::new()),
+                unix: Some(String::new()),
+                secret: Some(zeroize::Zeroizing::new("session-secret".into())),
+            }),
+        };
+        let config = Config::parse_yaml_with_overrides(
+            initial.as_bytes(),
+            Some(root.path()),
+            Some(&overrides),
+        )
+        .unwrap();
+        let prepared = PreparedCore::prepare_config(config, manager, ResourceLimits::default())
+            .await
+            .unwrap();
+        let parts = prepared.build_dispatcher(Dialer::default()).unwrap();
+        let live = parts.resources.clone().unwrap();
+        assert_eq!(
+            live.configs()["config-digest"],
+            config_digest(initial.as_bytes())
+        );
+        let geo = live.geodata_state().expect("geodata_state present");
+        assert!(
+            geo.get("geosite").is_some() && geo.get("geoip").is_some() && geo.get("asn").is_some()
+        );
+
+        // Replace with a clean YAML (no tun/controller fields) and explicit mode override.
+        let updated = "mode: rule\nipv6: true\nrules: ['MATCH,REJECT']\n";
+        live.apply_update(
+            ConfigUpdate::ReplaceWithMode {
+                yaml: updated.into(),
+                mode: "global".into(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            live.configs()["config-digest"],
+            config_digest(updated.as_bytes())
+        );
+        assert_eq!(live.configs()["mode"], "global");
+        assert_eq!(live.configs()["ipv6"], false);
+        assert_eq!(live.configs()["tun"]["file-descriptor"], 23);
+        assert_eq!(live.configs()["tun"]["mtu"], 1500);
+
+        // Changing requested tun.mtu in raw YAML must require reconnect despite host override.
+        let changed_mtu = "mode: rule\nipv6: true\ntun: {mtu: 1400}\nrules: ['MATCH,REJECT']\n";
+        assert!(matches!(
+            live.apply_update(
+                ConfigUpdate::Replace(changed_mtu.into()),
+                CancellationToken::new()
+            )
+            .await,
+            Err(ApplyError::RestartRequired)
+        ));
         live.shutdown().await;
     }
 }

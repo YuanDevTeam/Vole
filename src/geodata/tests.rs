@@ -8,46 +8,60 @@ use crate::{
     routing::normalize_domain_name,
 };
 
-#[cfg(windows)]
 #[test]
-fn windows_dat_reader_rewinds_without_moving_file_cursor() {
+fn dat_reader_rewinds_in_buffer_and_tracks_partial_reads() {
     let dir = tempdir().unwrap();
     let kind = GeoDataKind::GeoSite;
-    let mut asset = vec![0; 2 * DAT_READ_BUFFER];
+    let mut asset = vec![0; 2 * DAT_READ_BUFFER_BYTES];
     asset[3] = 11;
     asset[10] = 22;
-    asset[DAT_READ_BUFFER + 7] = 33;
+    asset[11..21].fill(0xff);
+    asset[DAT_READ_BUFFER_BYTES - 1] = 0x80;
+    asset[DAT_READ_BUFFER_BYTES] = 0x01;
+    asset[DAT_READ_BUFFER_BYTES + 7] = 33;
     fs::write(dir.path().join(kind.file_name()), asset).unwrap();
-    let (mut reader, len) = open_asset(dir.path(), kind).unwrap();
+    let (mut reader, len) = DatReader::open(dir.path(), kind).unwrap();
 
     let mut byte = [0];
     reader.read_exact(&mut byte).unwrap();
     let physical_position = reader.reader.get_mut().stream_position().unwrap();
     assert!(physical_position > 10);
-    assert_eq!(position(&mut reader, kind).unwrap(), 1);
+    assert_eq!(reader.position, 1);
 
-    seek(&mut reader, 10, kind).unwrap();
-    reader.read_exact(&mut byte).unwrap();
-    assert_eq!(byte, [22]);
-    seek(&mut reader, 3, kind).unwrap();
+    reader.seek_to(10, kind).unwrap();
+    assert!(matches!(
+        read_varint(&mut reader, 10, kind),
+        Err(GeoDataError::Malformed { .. })
+    ));
+    assert_eq!(read_varint(&mut reader, 11, kind).unwrap(), 22);
+    assert!(matches!(
+        read_varint(&mut reader, len, kind),
+        Err(GeoDataError::Malformed { .. })
+    ));
+    reader.seek_to(3, kind).unwrap();
     reader.read_exact(&mut byte).unwrap();
     assert_eq!(byte, [11]);
-    assert_eq!(position(&mut reader, kind).unwrap(), 4);
+    assert_eq!(reader.position, 4);
     assert_eq!(
         reader.reader.get_mut().stream_position().unwrap(),
         physical_position
     );
 
-    let outside_buffer = (DAT_READ_BUFFER + 7) as u64;
-    seek(&mut reader, outside_buffer, kind).unwrap();
+    let boundary = DAT_READ_BUFFER_BYTES as u64;
+    reader.seek_to(boundary - 1, kind).unwrap();
+    assert_eq!(read_varint(&mut reader, len, kind).unwrap(), 128);
+    assert_eq!(reader.position, boundary + 1);
+
+    let outside_buffer = (DAT_READ_BUFFER_BYTES + 7) as u64;
+    reader.seek_to(outside_buffer, kind).unwrap();
     reader.read_exact(&mut byte).unwrap();
     assert_eq!(byte, [33]);
-    assert_eq!(position(&mut reader, kind).unwrap(), outside_buffer + 1);
+    assert_eq!(reader.position, outside_buffer + 1);
 
-    seek(&mut reader, len - 1, kind).unwrap();
+    reader.seek_to(len - 1, kind).unwrap();
     let error = reader.read_exact(&mut [0; 2]).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-    assert_eq!(position(&mut reader, kind).unwrap(), len);
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert_eq!(reader.position, len);
 }
 
 fn varint(mut value: u64) -> Vec<u8> {
@@ -308,6 +322,31 @@ fn attribute_filtered_load_skips_unselected_invalid_regex_and_shares_record_unio
     assert!(!data.matches_geosite("cn@b", "a.example"));
     assert!(data.matches_geosite("cn@b", "b.example"));
     assert!(data.matches_geosite("!cn@a", "b.example"));
+}
+
+#[test]
+fn geosite_revisits_values_across_large_fields_without_reading_into_the_next_record() {
+    let dir = tempdir().unwrap();
+    let mut record = domain(3, "first.example");
+    record.extend(field_bytes(42, &vec![0; 96 * 1024]));
+    record.extend(field_bytes(3, &field_bytes(1, b"ads")));
+    let next = attributed_domain(3, "second.example", &[("ads", 2, 1)]);
+    let rules = [rule(RuleKind::GeoSite("cn@ads".into()))];
+    let load = |first: Vec<u8>| {
+        write_asset(
+            dir.path(),
+            GEOSITE_FILE_NAME,
+            &site_list(&[site("cn", &[first, next.clone()])]),
+        );
+        GeoData::load(dir.path(), &rules)
+    };
+    let data = load(record.clone()).unwrap();
+    assert!(data.matches_geosite("cn@ads", "first.example"));
+    assert!(data.matches_geosite("cn@ads", "second.example"));
+
+    // The next field is readable but cannot complete this record's varint.
+    record.push(0x80);
+    assert!(matches!(load(record), Err(GeoDataError::Malformed { .. })));
 }
 
 #[test]

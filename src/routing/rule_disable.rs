@@ -36,6 +36,14 @@ impl RuleDisable {
             updates: Mutex::new(()),
         }
     }
+    #[cfg(any(feature = "invoke", test))]
+    pub(super) fn fork(&self) -> Self {
+        Self {
+            count: self.count,
+            current: ArcSwapOption::new(self.current.load_full()),
+            updates: Mutex::new(()),
+        }
+    }
     pub(super) fn snapshot(&self) -> Snapshot {
         Snapshot(self.current.load_full())
     }

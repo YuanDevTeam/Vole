@@ -205,7 +205,7 @@ stopped -> preparing -> prepared -> starting -> running
 
 `asn` 使用相同的 `required`、`available`、`updating`、`lastSuccess`、`nextCheck`、
 `lastError`、`etag` 和 `hash` 字段。
-时间使用 Unix 秒，hash 为小写 SHA-256。调用不会创建实例、联网或改变更新调度。
+时间使用 Unix 秒，hash 为小写 SHA-256。活动会话只报告所引用类型及当前下载来源的状态，不合并其他来源的记录。调用不会创建实例、联网或改变更新调度。
 
 ### `createInstance`
 
@@ -255,7 +255,17 @@ stopped -> preparing -> prepared -> starting -> running
 }
 ```
 
-`sourceYaml` 与 `profileName` 必填。`globalOverrides` 和 `profileOverrides` 分别对应继承的全局覆写、当前配置（订阅或本地配置）的覆写。两个作用域及其列表皆可省略，含义为空。每个作用域接受 `subscriptions`、`local` 两个列表。调用方以界面的顺序传入每项的唯一 `id` 和整份 `yaml` 文本，最高优先级在首项。关闭全局继承时，调用方省略 `globalOverrides`。
+`sourceYaml` 与 `profileName` 必填。`sourceYaml` 既可以是标准 Mihomo/Vole YAML 映射，也可以是纯代理 URI 列表或其 Base64 编码文本（复用 Core 的有界节点订阅转换器，自动归一化为 `proxies` 列表）。当来源配置为**纯节点配置**（存在至少一个受支持的非 `rematch` 节点或非空 `proxy-providers`，且未声明 `proxy-groups`、`rules` 和 `sub-rules`）时，Core 会在执行覆写前自动补齐缺失的默认运行段：
+
+- `mode`: `rule`（未声明时补齐）
+- `proxy-groups`: `PROXY`（`select`，成员 `[AUTO?, <受支持节点...>, DIRECT]`；存在 `proxy-providers` 时附加 `include-all-providers: true`），当存在 2 个及以上节点或 `proxy-providers` 时同时生成 `AUTO`（`url-test`，300 秒间隔、50 ms 容差，含 `proxy-providers` 时附加 `include-all-providers: true` 与 `empty-fallback: DIRECT`）；若 `PROXY`/`AUTO` 与源节点或覆写中声明的名称冲突，自动避让为 `Vole-PROXY`/`Vole-AUTO`（及数字后缀）
+- `rules`: `["MATCH,<PROXY>"]`，供后续全局智能覆写与自定义覆写前置分流规则
+- `dns`（未声明时补齐）: `enable: true`、`enhanced-mode: redir-host`、`respect-rules: true`，配齐 `default-nameserver`、`proxy-server-nameserver`（IP DoH）、`direct-nameserver` 与 `nameserver`（`https://1.1.1.1/dns-query`、`https://8.8.8.8/dns-query`）
+- `sniffer`（未声明时补齐）: `enable: true`，开启 `HTTP`（80, 8080-8880）、`TLS`（443, 8443）与 `QUIC`（443, 8443）嗅探并覆盖目标域名
+
+完整配置（已含 `proxy-groups`、`rules` 或 `sub-rules`）或空映射 `{}` 不会触发自动补齐，在无覆写或空操作时仍逐字节返回原 `sourceYaml`。
+
+`globalOverrides` 和 `profileOverrides` 分别对应继承的全局覆写、当前配置（订阅或本地配置）的覆写。两个作用域及其列表皆可省略，含义为空。每个作用域接受 `subscriptions`、`local` 两个列表。调用方以界面的顺序传入每项的唯一 `id` 和整份 `yaml` 文本，最高优先级在首项。关闭全局继承时，调用方省略 `globalOverrides`。
 
 Core 从来源开始，依次求值全局订阅、全局本地、当前配置订阅、当前配置本地。各列表从末项向首项执行。每个文件为单个 UTF-8 YAML 映射，可含非空白的显示名 `name`，至少提供 `merge` 映射或 `js: {source: …}` 其中一项。根和 `js` 内的未知字段、空脚本、重复键或多文档均失败。`merge: {}` 合法。逐份处理时固定先合并 `merge`，再执行同一文件的 `js.source`，字段书写顺序无关。下一份文件可读到上一份的完整结果，所有文件完成后统一核对引用。
 
@@ -275,7 +285,7 @@ Apple 由系统 JavaScriptCore 执行，其他平台由 QuickJS-NG 执行。两�
 
 单次最多 64 步，声明、脚本各计一步，混合文件计两步。文档 ID 由 1–96 个 ASCII 字母、数字、点、下划线或连字符组成，跨两个作用域唯一。源及最终 YAML 各至多 8 MiB。整份覆写文件至多 2 MiB，其中脚本解码后的 UTF-8 文本至多 64 KiB。来源和所有文件的 UTF-8 正文合计至多 16 MiB。单步 JS 默认 500 ms，链的总时限为 5 秒，在文档、脚本与输出边界检查。QuickJS-NG 的每步引擎堆上限为 48 MiB，使用 VM 中断回调。JavaScriptCore 使用公开 API、受限语法、循环检查点和有界数据操作。虚拟机在当前调用返回前释放。
 
-所有覆写完成后，宿主在候选上写入或移除本平台接管的字段，例如实际的 TUN 文件描述符、MTU 和本地 Controller，得到最终 YAML。宿主用 `validateConfig` 校验这份最终 YAML，将相同文本传给 `start` 或 `updateConfig`。两者只接收已经求值的主配置。预览、来源刷新和成功快照由调用方管理。
+所有覆写完成后，宿主既可以直接将纯组合 YAML 配合 `runtimeOverrides`（TUN fd/MTU/auto-route、IPv6、本地 Controller、初始 mode）交给 `start`，也可以在 YAML 中写入对应字段；宿主使用 `validateConfig` 校验主配置并直接读取其返回的 `summary` 摘要（`ipv6`、`tunMtu`、`dnsEnabled`、`configDigest`），无需在宿主侧重复解析或改写 YAML。预览、来源刷新和成功快照由调用方管理。
 
 ### `validateConfig`
 
@@ -288,7 +298,7 @@ Apple 由系统 JavaScriptCore 执行，其他平台由 QuickJS-NG 执行。两�
 }
 ```
 
-无需 `initialize`，使用与 `start` 相同的主 YAML 读取规则。Core 忽略未知或已移除的字段，跳过不支持的代理协议，再删除不存在的代理组成员。其余内容仍执行大小、YAML、结构、共享 route-target 命名空间、引用和字段组合校验。节点的 `dialer-proxy` 可指定 DIRECT 或引用节点、组，保留的上游和组成员边（包括未选成员）统一做无环校验。不创建实例、不解析远端域名、不联网，也不读取 GeoData。资产缺失不影响纯配置校验。显式引用的客户端证书与密钥文件在校验时读取，相对路径使用已初始化的 dataDir，未初始化时使用当前工作目录。
+无需 `initialize`，使用与 `start` 相同的主 YAML 读取规则。Core 忽略未知或已移除的字段，跳过不支持的代理协议，再删除不存在的代理组成员。其余内容仍执行大小、YAML、结构、共享 route-target 命名空间、引用和字段组合校验。节点的 `dialer-proxy` 可指定 DIRECT 或引用节点、组，保留的上游和组成员边（包括未选成员）统一做无环校验。不创建实例、不解析远端域名、不联网，也不读取 GeoData。资产缺失不影响纯配置校验。显式引用的客户端证书与密钥文件在校验时读取，相对路径使用已初始化的 dataDir，未初始化时使用当前工作目录。成功时另返回 `summary: {ipv6, tunMtu, dnsEnabled, configDigest}` 只读摘要（`tunMtu` 为原始声明的 MTU 或 `null`，`configDigest` 为原始 `configYaml` UTF-8 字节的 SHA-256 十六进制）。
 
 ### AGE
 
@@ -317,17 +327,18 @@ Apple 由系统 JavaScriptCore 执行，其他平台由 QuickJS-NG 执行。两�
 }
 ```
 
-`prepare` 方法、`tunFd` 与 `tunFraming` payload 已删除，提交这些旧输入会失败。
-TUN 资源参数来自 YAML 的 `tun`，平台包格式由内核选择。
+`prepare` 方法、`tunFd` 与 `tunFraming` 旧顶层 payload 已删除，提交这些旧输入会失败。
+宿主既可在 YAML 的 `tun` 中声明资源参数，也可通过可选的 `runtimeOverrides`（`mode`、`ipv6`、`tun: {enable, fileDescriptor, mtu, autoRoute}`、`controller: {http, tls, unix, secret}`）在启动时以结构化方式覆写，避免在扩展进程内解析与回写 YAML；其中除 `mode` 外的宿主绑定会在后续在线 `PUT /configs` 热更新时自动重放，且启动前原始声明的 `tun.mtu` 仍作为热更新兼容基线参与校验。平台包格式由内核选择。
 
 同一命令内先准备配置，再获取平台资源并启动：
 
-- 读取当时可用的本地 GeoData，不启动或等待下载。
+- 每次启动为本次会话加载 TLS 信任根，同时准备路由并读取规则引用的本地 GeoData。
+  两项工作都结束后才启动引擎。准备阶段不启动或等待 GeoData 下载。
 - 准备阶段只构建并校验代理图；实际建立物理首跳时，通过运行时节点 resolver 解析服务器及独立 VLESS 下载端点。未选中的备用节点不会因 DNS 故障阻塞启动。仅经代理访问的域名交给下一跳；系统解析仅用于 DNS 关闭的配置。
 - 按当前资源构建代理组。`profile.store-selected` 开启时优先恢复仍有效的缓存选择，否则使用有效的 `default-selected` 或首成员；动态空组使用 `empty-fallback`。自动组随后依据健康探测选择成员。
 - 含 TUN 的配置从内部 preparing 阶段起持有运行时本地的 TUN/protect 租约，直到停止或销毁。Android 必须在 `start` 前注册 protect controller。
 - 所有监听器和关键数据面成功后才进入 running。准备、资源获取或启动失败均清理本次临时资源并回到 stopped；重试需要再次提交完整 `configYaml`。
-- GeoData 更新只在启动后按需后台运行，不属于启动关键路径。
+- GeoData 在启动后按需后台更新。在线应用首次引入 Geo 规则时自动检查并下载缺少的资产，具体见 [GeoData 缓存](geodata.md#缓存与本地预置)。
 
 `tun.file-descriptor > 0` 时，Core 优先借用当前进程已设为 nonblocking 的 TUN fd。
 借用失败直接返回启动错误。
@@ -723,9 +734,19 @@ Core 验证原文摘要、已有参数声明及权限范围，并逐实例应用
 
 `validateConfig` 的 `httpPlugins` 输出每份文档的名称、说明、类型化参数声明及固定的跨源上游。`httpTargets` 输出规则路径、ID、内容摘要、请求／响应阶段的原生动作、正文及 JS 正文模式，以及可静态确定的客户端重定向目标。规则摘要用于比较版本，授权校验使用整个插件原文的摘要。原文未获准执行时仍可校验并预览。
 
+### `generateCertificateAuthority`
+
+运行时级离线操作，省略 `instanceId`。`payload` 可传 `commonName`（默认 `Vole VPN`，去除首尾空白后为 1–128 个 UTF-8 字节，不含控制字符）和 `validityDays`（1–3650，默认 3650）。
+
+成功返回 `certificatePem`、`certificateDerBase64`、`privateKeyPem` 和按 Unix 秒表示的 `createdAt`、`expiresAt`。私钥仅交给调用方保存，请勿写入日志、分享配置或发送至服务端。
+
+### `issueTrustCheckLeaf`
+
+运行时级离线操作，省略 `instanceId`。`payload` 要求匹配的 `certificatePem` 与 `privateKeyPem`，每项最多 32 KiB，以及 DNS 主机名 `hostname`。不接受 IP 地址。成功返回临时服务端证书 `certificateDerBase64`，供宿主调用系统信任评估。此操作不安装证书，也不代表系统已经信任对应 CA。
+
 ### `reconnect`
 
-实例级、只允许 running，payload 与 start 相同。省略 HTTP 输入时继承活动会话的插件原文、本机设置与 CA。显式传 `httpPlugins: []` 或 `httpConfigYamls: []` 清除 HTTP 插件。先准备新候选，再经过停止屏障切换。准备失败保留旧会话，切换后启动失败则尝试恢复旧主配置和 HTTP 快照。普通 Stop 释放私密材料。
+实例级、只允许 running，payload 与 start 相同。省略 HTTP 输入时继承活动会话的插件原文、本机设置与 CA。显式传 `httpPlugins: []` 或 `httpConfigYamls: []` 清除 HTTP 插件。先准备新候选，再经过停止屏障切换。准备失败保留旧会话，切换后启动失败则尝试恢复停止前最后一次快照中的配置、Provider 内容、已编译分流规则、GeoData 需求、临时规则开关、组选择和 HTTP 策略。快照与 Controller 写入串行，快照之后对旧会话的修改不进入回退。成功发布新规则会重置临时规则开关。普通 Stop 释放私密材料。
 
 ### `testHttp`
 

@@ -755,32 +755,30 @@ async fn apple_ascii_utf8_input_keeps_full_workspace_and_cancel_deadline_boundar
         assert!(optimized.0.is_ok());
         assert_eq!(optimized.1, body.as_bytes());
     }
-    for force_utf16 in [false, true] {
-        let _constructor = force_utf16.then(apple::force_utf16_input_for_test);
-        let budget = Budget::default();
-        let mut output = BudgetedBytes::empty(&budget);
-        let body = vec![b'q'; 65536];
-        let cancelled = CancellationToken::new();
-        cancelled.cancel();
-        let error = evaluate(&code, &input("text"), Some(&body), &mut output, &cancelled)
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-        let error = evaluate_until(
-            &code,
-            &input("text"),
-            Some(&body),
-            &mut output,
-            None,
-            &CancellationToken::new(),
-            std::time::Instant::now() - std::time::Duration::from_millis(1),
-        )
+    // Both failures occur before the JS string constructor is selected.
+    let budget = Budget::default();
+    let mut output = BudgetedBytes::empty(&budget);
+    let body = vec![b'q'; 65536];
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let error = evaluate(&code, &input("text"), Some(&body), &mut output, &cancelled)
         .await
         .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(output.as_ref().is_empty());
-        assert_eq!(budget.used(), 0);
-    }
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    let error = evaluate_until(
+        &code,
+        &input("text"),
+        Some(&body),
+        &mut output,
+        None,
+        &CancellationToken::new(),
+        std::time::Instant::now() - std::time::Duration::from_millis(1),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(output.as_ref().is_empty());
+    assert_eq!(budget.used(), 0);
 }
 
 #[tokio::test(flavor = "current_thread")]

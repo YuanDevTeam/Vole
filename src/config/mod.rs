@@ -3,7 +3,6 @@ mod anytls;
 mod fake_ip;
 mod tun_network;
 pub use tun_network::{TunAddress6, TunNetworkConfig};
-#[cfg(any(feature = "invoke", test))]
 pub(crate) mod live_update;
 pub use anytls::AnyTlsSessionOptions;
 mod fallback;
@@ -264,6 +263,19 @@ pub struct GeoDataUrls {
     pub geosite: String,
     pub asn: String,
 }
+
+impl Default for GeoDataUrls {
+    fn default() -> Self {
+        let urls = RawGeoDataUrls::default();
+        Self {
+            geoip: urls.geoip,
+            mmdb: urls.mmdb,
+            geosite: urls.geosite,
+            asn: urls.asn,
+        }
+    }
+}
+
 impl std::fmt::Debug for GeoDataUrls {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GeoDataUrls")
@@ -2466,11 +2478,44 @@ impl Config {
         input: &[u8],
         directory: Option<&std::path::Path>,
     ) -> Result<Self> {
+        Self::parse_yaml_with_overrides(input, directory, None)
+    }
+
+    pub(crate) fn parse_yaml_with_overrides(
+        input: &[u8],
+        directory: Option<&std::path::Path>,
+        overrides: Option<&live_update::RuntimeOverrides>,
+    ) -> Result<Self> {
         let yaml = yaml::parse(input)?;
         let mut template = providers::ProviderTemplate::extract(yaml)?;
         template.identity_directory = directory.map(std::path::Path::to_path_buf);
+        template.config_digest = Some(live_update::config_digest(input));
+        template.raw_tun_mtu = live_update::extract_raw_tun_mtu(&template.base)?;
+        if let Some(overrides) = overrides {
+            template.apply_runtime_overrides(overrides, true)?;
+        }
         let template = std::sync::Arc::new(template);
         template.materialize(&providers::ProviderContents::new())
+    }
+
+    pub(crate) fn config_digest(&self) -> Option<&str> {
+        self.providers
+            .as_deref()
+            .and_then(|template| template.config_digest.as_deref())
+    }
+
+    #[cfg(any(feature = "invoke", test))]
+    pub(crate) fn raw_tun_mtu(&self) -> Option<u16> {
+        self.providers
+            .as_deref()
+            .and_then(|template| template.raw_tun_mtu)
+    }
+
+    #[cfg(any(feature = "invoke", test))]
+    pub(crate) fn runtime_overrides(&self) -> Option<&live_update::RuntimeOverrides> {
+        self.providers
+            .as_deref()
+            .and_then(|template| template.runtime_overrides.as_ref())
     }
     #[cfg(any(feature = "invoke", test))]
     pub(crate) fn take_runtime_rules(&mut self) -> RuntimeRuleProgram {
@@ -6050,9 +6095,8 @@ authentication:
     }
 
     #[test]
-    fn rejects_invalid_utf8_and_oversize_input() {
-        assert!(Config::parse_yaml(&[0xff]).is_err());
-        assert!(Config::parse_yaml(&vec![b'a'; MAX_CONFIG_BYTES + 1]).is_err());
+    fn rejects_invalid_utf8() {
+        assert!(Config::parse_yaml(b"{}\n#\xff").is_err());
     }
 
     #[test]

@@ -682,6 +682,7 @@
     {
       "id": "tcp-buffer",
       "value": 32768,
+      "platform_values": { "android": 65536 },
       "unit": "bytes",
       "owner": "ResourceLimits::tcp_buffer_per_direction",
       "saturation": "retain existing per-object queue/cache/buffer policy in docs/runtime-resource-policy.md",

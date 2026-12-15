@@ -479,6 +479,16 @@ async fn handle_request<S: ControllerIo>(
         return write_error(&mut stream, 400, "Bad request", &[]).await;
     }
 
+    if request.target == "/configs/geo" && request.method == "GET" {
+        let Some(value) = resources
+            .as_ref()
+            .and_then(|resources| resources.geodata_state())
+        else {
+            return write_error(&mut stream, 404, "Resource not found", &[]).await;
+        };
+        return write_json(&mut stream, 200, &value, &[]).await;
+    }
+
     #[cfg(any(feature = "invoke", test))]
     if matches!(
         request.target.as_str(),

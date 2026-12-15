@@ -129,10 +129,14 @@ mod tests {
 
     #[test]
     fn measurement_rejects_oversized_documents() {
-        assert!(
-            super::MeasureConfig::parse_yaml(&vec![b'x'; super::super::MAX_CONFIG_BYTES + 1])
-                .is_err()
-        );
+        let mut yaml = b"proxies: [{name: local, type: direct}]\n#".to_vec();
+        yaml.resize(super::super::MAX_CONFIG_BYTES, b'x');
+        MeasureConfig::parse_yaml(&yaml).unwrap();
+        yaml.push(b'x');
+        assert!(matches!(
+            MeasureConfig::parse_yaml(&yaml),
+            Err(VoleError::InvalidConfig(_))
+        ));
     }
 
     #[test]

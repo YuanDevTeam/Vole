@@ -529,6 +529,30 @@ mod tests {
     #[tokio::test]
     async fn bound_http_revocation_invalidates_keys_and_wakes_both_halves() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_pending<F>(operation: F) -> tokio::task::JoinHandle<F::Output>
+        where
+            F: Future + Send + 'static,
+            F::Output: Send,
+        {
+            let (ready, registered) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                tokio::pin!(operation);
+                let mut ready = Some(ready);
+                std::future::poll_fn(|cx| {
+                    let result = operation.as_mut().poll(cx);
+                    if let Some(ready) = ready.take() {
+                        assert!(result.is_pending());
+                        ready.send(()).unwrap();
+                    }
+                    result
+                })
+                .await
+            });
+            registered.await.unwrap();
+            task
+        }
+
         let (dialer, revoked) = memory_dialer();
         let lease = dialer
             .windows_route_lease("192.0.2.10:443".parse().unwrap())
@@ -541,10 +565,8 @@ mod tests {
             .unwrap();
         stream.write_all(b"x").await.unwrap();
         let (mut reader, mut writer) = tokio::io::split(stream);
-        let read = tokio::spawn(async move { reader.read_u8().await });
-        let write = tokio::spawn(async move { writer.write_all(b"y").await });
-        tokio::task::yield_now().await;
-        assert!(!read.is_finished() && !write.is_finished());
+        let read = spawn_pending(async move { reader.read_u8().await }).await;
+        let write = spawn_pending(async move { writer.write_all(b"y").await }).await;
         revoked.cancel();
         assert!(!key.same(&lease.http_reuse_key()));
         let (read, write) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
