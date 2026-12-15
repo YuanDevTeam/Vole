@@ -1833,6 +1833,7 @@ pub(crate) struct RunningCore {
     cancellation: CancellationToken,
     tasks: Vec<JoinHandle<io::Result<()>>>,
     traffic_stats: Option<Arc<TunTrafficStats>>,
+    controller_http: Option<SocketAddr>,
     proxy_graph: Arc<BuiltProxyGraph>,
     resources: Option<Arc<ProviderRuntime>>,
     _geodata_registration: GeoDataRegistration,
@@ -1855,6 +1856,11 @@ impl RunningCore {
         self.resources
             .as_ref()
             .map(|resources| resources.config_apply_handle())
+    }
+
+    #[must_use]
+    pub(crate) fn controller_http_addr(&self) -> Option<SocketAddr> {
+        self.controller_http
     }
 
     // Runtime construction keeps ownership transfers explicit; grouping these
@@ -1936,6 +1942,13 @@ impl RunningCore {
         }
 
         #[cfg(any(feature = "inbound-http", feature = "inbound-socks5"))]
+        let controller_http = controller
+            .as_ref()
+            .and_then(|controller| controller.http_local_addr().ok().flatten());
+        #[cfg(not(any(feature = "inbound-http", feature = "inbound-socks5")))]
+        let controller_http = None;
+
+        #[cfg(any(feature = "inbound-http", feature = "inbound-socks5"))]
         if let Some(controller) = controller {
             let child = cancellation.clone();
             tasks.push(crate::resources::observation::spawn(
@@ -1966,6 +1979,7 @@ impl RunningCore {
             cancellation,
             tasks,
             traffic_stats,
+            controller_http,
             proxy_graph,
             _geodata_registration: geodata_registration,
         })

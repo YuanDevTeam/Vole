@@ -176,6 +176,13 @@ impl RuntimeController {
         self
     }
 
+    pub(crate) fn http_local_addr(&self) -> io::Result<Option<SocketAddr>> {
+        self.listener
+            .as_ref()
+            .map(TcpListener::local_addr)
+            .transpose()
+    }
+
     #[cfg(test)]
     pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener

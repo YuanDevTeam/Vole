@@ -273,7 +273,7 @@ App 通过运行时级 [`updateDnsNetwork`](invoke-api.md#updatednsnetwork) 提�
 
 Linux CLI 无宿主快照时仅调用已有 `/usr/bin/busctl`，读取 systemd-resolved 的物理 link DNS 或 NetworkManager 已激活接口的 DHCP4 `domain_name_servers`；原生 DHCP 还需现有 resolved link 的加密策略，无法确认策略时不可用。不启动服务、不读 VPN stub、不发送 DHCP DISCOVER，也不读取其他接口的租约。发现仅在后续 DNS miss 按需刷新，元数据缓存 20 秒；到期本身不主动清结果缓存。重新发现的 endpoint、加密要求或绑定变化时，原子推进共享 epoch/source generation 并清 cache/hints，连接池不能复用旧来源 key。整体发现期限 3 秒，stdout/stderr 各限 64 KiB；取消会关闭并等待子进程。缺服务、无可靠租约或加密要求无法满足时来源不可用。被接管的 TUN 接口、回环/stub 地址和自身网关被排除。与 Mihomo 主动 DISCOVER/DHCPOFFER 的 DHCP 来源机制不同。
 
-Apple 使用宿主快照和 `IP_BOUND_IF`/`IPV6_BOUND_IF`；App 负责取得真实物理 DNS 数据。Android 保持 protect，显式 system/DHCP 来源不可用。Wintun 仅在已确定物理接口时按 GUID 发现系统 DNS，UWP 只使用 Session Host 获准的物理接口。前台 Invoke registry 不是 IPC，不能通过它更新另一个进程的 VPN 会话。DHCP 租约 metadata 不可靠时保持不可用。来源要求加密但当前 UDP/TCP 路径无法满足时失败关闭，不降级为明文，也不补充公共 DNS。
+Apple 使用宿主快照和 `IP_BOUND_IF`/`IPV6_BOUND_IF`；App 负责取得真实物理 DNS 数据。Android 在宿主通过 `nativeRegisterBoundProtectController` 绑定物理网络时，接受宿主通过 `updateDnsNetwork` 提交的物理网络 DNS 快照，并在每个出站 DNS socket 上先 `protect` 再 `android_setsocknetwork` 绑定到当前物理网络（支持通过 `nativeUpdateBoundNetwork` 动态切换）；仅注册普通 protect 回调时显式 system/DHCP 来源仍不可用。Wintun 仅在已确定物理接口时按 GUID 发现系统 DNS，UWP 只使用 Session Host 获准的物理接口。前台 Invoke registry 不是 IPC，不能通过它更新另一个进程的 VPN 会话。DHCP 租约 metadata 不可靠时保持不可用。来源要求加密但当前 UDP/TCP 路径无法满足时失败关闭，不降级为明文，也不补充公共 DNS。
 
 
 ## Fallback

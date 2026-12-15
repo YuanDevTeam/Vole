@@ -153,6 +153,12 @@ struct Engine {
     thread: Option<thread::JoinHandle<io::Result<()>>>,
     completion: tokio::sync::watch::Receiver<bool>,
     config_apply: Option<ConfigApplyHandle>,
+    controller_http: Option<String>,
+}
+
+struct StartedEngine {
+    config_apply: Option<ConfigApplyHandle>,
+    controller_http: Option<String>,
 }
 
 struct EngineCompletion(tokio::sync::watch::Sender<bool>);
@@ -660,7 +666,7 @@ impl RuntimeRegistry {
     ) -> Result<(), String> {
         let mut platform = lock(&self.platform);
         ensure_android_protector_replaceable(platform.tun_owner)?;
-        if let Some((_, revoked)) = platform
+        if let Some((_, _, revoked)) = platform
             .android_protector
             .as_ref()
             .and_then(|protector| protector.bound_android_network())
@@ -678,6 +684,18 @@ impl RuntimeRegistry {
             .android_protector
             .as_ref()
             .is_some_and(|protector| protector.invalidate_bound_android_network(registration_id))
+    }
+
+    #[cfg(target_os = "android")]
+    fn update_bound_android_socket_protector(
+        &self,
+        registration_id: i64,
+        new_network_handle: u64,
+    ) -> Option<i64> {
+        let platform = lock(&self.platform);
+        platform.android_protector.as_ref().and_then(|protector| {
+            protector.update_bound_android_network(registration_id, new_network_handle)
+        })
     }
 }
 
@@ -703,7 +721,7 @@ fn select_android_protector(
     #[cfg(target_os = "android")]
     if registered
         .and_then(|protector| protector.bound_android_network())
-        .is_some_and(|(_, revoked)| revoked.is_cancelled())
+        .is_some_and(|(_, _, revoked)| revoked.is_cancelled())
     {
         return Err(InvokeFailure::new(
             "platform operation failed: Android network binding is revoked",
@@ -746,6 +764,8 @@ pub fn invoke_owned_bytes(request: Vec<u8>) -> Vec<u8> {
     }
     #[cfg(target_vendor = "apple")]
     let _logging = crate::platform::apple_logging::enter();
+    #[cfg(target_os = "android")]
+    let _logging = crate::platform::android_logging::enter();
     invoke_guarded(move || {
         let decoded = decode_request(&request)?;
         drop(request);
@@ -759,6 +779,8 @@ pub fn invoke_owned_bytes(request: Vec<u8>) -> Vec<u8> {
 pub(crate) fn invoke_bytes_admitted(request: &[u8]) -> Vec<u8> {
     #[cfg(target_vendor = "apple")]
     let _logging = crate::platform::apple_logging::enter();
+    #[cfg(target_os = "android")]
+    let _logging = crate::platform::android_logging::enter();
     invoke_guarded(|| dispatch_bytes(request))
 }
 
@@ -902,7 +924,7 @@ fn dispatch_config(
             } else {
                 controller.start_locked(StartupConfig::Input(Box::new(payload)))?;
             }
-            return Ok(InvokeResponse::success(json!({})));
+            return Ok(InvokeResponse::success(controller.started_data()));
         }
         let apply = {
             let mut inner = lock(&controller.inner);
@@ -1706,11 +1728,13 @@ impl CoreController {
             thread: Some(runtime_thread),
             completion: completed_rx,
             config_apply: None,
+            controller_http: None,
         };
 
         match startup_rx.recv_timeout(Duration::from_secs(10)) {
-            Ok(Ok(config_apply)) => {
-                engine.config_apply = config_apply;
+            Ok(Ok(started)) => {
+                engine.config_apply = started.config_apply;
+                engine.controller_http = started.controller_http;
                 let mut inner = lock(&self.inner);
                 if let Err(error) = inner
                     .lifecycle
@@ -1814,6 +1838,22 @@ impl CoreController {
         transitioned.and(stopped)
     }
 
+    fn started_data(&self) -> Value {
+        let inner = lock(&self.inner);
+        let mut data = serde_json::Map::new();
+        if let Some(controller_http) = inner
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.controller_http.as_deref())
+        {
+            data.insert(
+                "controllerHttp".to_owned(),
+                Value::String(controller_http.to_owned()),
+            );
+        }
+        Value::Object(data)
+    }
+
     fn state_data(&self) -> Result<Value, InvokeFailure> {
         // Reads participate in the same per-instance admission as lifecycle
         // mutations. Besides making the public fail-fast contract uniform,
@@ -1822,10 +1862,27 @@ impl CoreController {
         let _command = self.try_command()?;
         let mut inner = lock(&self.inner);
         refresh_runtime_status(&mut inner);
-        Ok(json!({
-            "state": inner.lifecycle.state().as_str(),
-            "lastError": inner.last_error,
-        }))
+        let mut data = serde_json::Map::new();
+        data.insert(
+            "state".to_owned(),
+            Value::String(inner.lifecycle.state().as_str().to_owned()),
+        );
+        data.insert(
+            "lastError".to_owned(),
+            Value::String(inner.last_error.clone()),
+        );
+        if inner.lifecycle.state() == LifecycleState::Running
+            && let Some(controller_http) = inner
+                .engine
+                .as_ref()
+                .and_then(|engine| engine.controller_http.as_deref())
+        {
+            data.insert(
+                "controllerHttp".to_owned(),
+                Value::String(controller_http.to_owned()),
+            );
+        }
+        Ok(Value::Object(data))
     }
 
     // Foreground owns this lifecycle and must wait for an already admitted
@@ -1914,6 +1971,14 @@ pub(crate) fn replace_android_socket_protector(
 #[cfg(target_os = "android")]
 pub(crate) fn invalidate_bound_android_socket_protector(registration_id: i64) -> bool {
     registry().invalidate_bound_android_socket_protector(registration_id)
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn update_bound_android_socket_protector(
+    registration_id: i64,
+    new_network_handle: u64,
+) -> Option<i64> {
+    registry().update_bound_android_socket_protector(registration_id, new_network_handle)
 }
 
 fn parse_config_yaml(config_yaml: &str) -> Result<Config, InvokeFailure> {
@@ -2009,7 +2074,7 @@ fn run_engine(
     tun: Option<InvokeTun>,
     dialer: Dialer,
     stop: oneshot::Receiver<()>,
-    startup: SyncSender<Result<Option<ConfigApplyHandle>, InvokeFailure>>,
+    startup: SyncSender<Result<StartedEngine, InvokeFailure>>,
 ) -> io::Result<()> {
     let EngineContext {
         instance_id,
@@ -2043,7 +2108,7 @@ fn run_engine_inner(
     tun: Option<InvokeTun>,
     dialer: Dialer,
     stop: oneshot::Receiver<()>,
-    startup: SyncSender<Result<Option<ConfigApplyHandle>, InvokeFailure>>,
+    startup: SyncSender<Result<StartedEngine, InvokeFailure>>,
 ) -> io::Result<()> {
     let runtime = match engine_runtime_builder().enable_io().enable_time().build() {
         Ok(runtime) => runtime,
@@ -2112,7 +2177,11 @@ fn run_engine_inner(
             }
         };
         tracing::info!(instance_id, has_tun, "Vole runtime engine started");
-        if startup.send(Ok(running.config_apply_handle())).is_err() {
+        let started_engine = StartedEngine {
+            config_apply: running.config_apply_handle(),
+            controller_http: running.controller_http_addr().map(|addr| addr.to_string()),
+        };
+        if startup.send(Ok(started_engine)).is_err() {
             return running.stop().await;
         }
         running
@@ -2830,6 +2899,7 @@ rules:
                 thread: None,
                 completion,
                 config_apply: Some(handle.clone()),
+                controller_http: None,
             });
         }
         let occupied = handle.try_admit().unwrap();
@@ -3540,31 +3610,59 @@ rules:
     #[cfg(target_os = "android")]
     #[test]
     fn android_bound_registration_survives_tun_lease_turnover() {
+        use std::sync::RwLock;
         use tokio_util::sync::CancellationToken;
 
-        struct BoundProtector(CancellationToken);
+        struct BoundProtector(RwLock<(i64, u64, CancellationToken)>);
         impl SocketProtector for BoundProtector {
             fn protect(&self, _: i32) -> io::Result<()> {
                 unreachable!("memory-only test");
             }
 
-            fn bound_android_network(&self) -> Option<(u64, &CancellationToken)> {
-                Some((7, &self.0))
+            fn bound_android_network(&self) -> Option<(i64, u64, CancellationToken)> {
+                let guard = self.0.read().unwrap();
+                Some((guard.0, guard.1, guard.2.clone()))
             }
 
             fn invalidate_bound_android_network(&self, registration_id: i64) -> bool {
-                if registration_id != 1 {
+                let guard = self.0.read().unwrap();
+                if guard.0 != registration_id {
                     return false;
                 }
-                self.0.cancel();
+                guard.2.cancel();
                 true
+            }
+
+            fn update_bound_android_network(
+                &self,
+                registration_id: i64,
+                new_network_handle: u64,
+            ) -> Option<i64> {
+                if new_network_handle == 0 {
+                    return None;
+                }
+                let mut guard = self.0.write().unwrap();
+                if guard.0 != registration_id {
+                    return None;
+                }
+                let next_id = guard.0 + 1;
+                let previous = std::mem::replace(
+                    &mut *guard,
+                    (next_id, new_network_handle, CancellationToken::new()),
+                );
+                previous.2.cancel();
+                Some(next_id)
             }
         }
 
         let _guard = TEST_LOCK.lock().unwrap();
         reset_registry();
         let registry = registry();
-        let registration = Arc::new(BoundProtector(CancellationToken::new()));
+        let registration = Arc::new(BoundProtector(RwLock::new((
+            1,
+            7,
+            CancellationToken::new(),
+        ))));
         registry
             .replace_android_socket_protector(Some(registration.clone()))
             .unwrap();
@@ -3617,7 +3715,7 @@ rules:
         generation.begin_shutdown();
         drop(first.tun_lease);
         assert!(other_flow.is_cancelled());
-        assert!(!registration.0.is_cancelled());
+        assert!(!registration.0.read().unwrap().2.is_cancelled());
 
         let next = registry.acquire_platform_resources(1, true).unwrap();
         let dialer = Dialer::default()
@@ -3631,15 +3729,90 @@ rules:
         let dns_pool_stop = dialer.dns_udp_network_revocation().unwrap().child_token();
         assert!(!dns_pool_stop.is_cancelled());
         assert!(!Dialer::default().permits_dns_udp_reuse());
-        assert!(!registry.invalidate_bound_android_socket_protector(2));
-        assert!(!revoked.is_cancelled());
-        assert!(registry.invalidate_bound_android_socket_protector(1));
+        #[cfg(all(feature = "inbound-http", feature = "tun"))]
+        let key_before_rotation = dialer.http_network_registration().unwrap().0;
+
+        // Dynamic rotation succeeds while the TUN lease is active, cancels old
+        // flow/DNS tokens, and switches new lookups to the replacement handle.
+        assert_eq!(registry.update_bound_android_socket_protector(2, 99), None);
+        assert_eq!(registry.update_bound_android_socket_protector(1, 0), None);
+        let rotated_id = registry.update_bound_android_socket_protector(1, 42).unwrap();
+        assert_eq!(rotated_id, 2);
         assert!(revoked.is_cancelled());
         assert!(dns_pool_stop.is_cancelled());
+        let (new_handle, new_revoked) = dialer.bound_android_network().unwrap();
+        assert_eq!(new_handle, 42);
+        assert!(!new_revoked.is_cancelled());
+        assert!(
+            !dialer
+                .dns_udp_network_revocation()
+                .unwrap()
+                .is_cancelled()
+        );
+        #[cfg(all(feature = "inbound-http", feature = "tun"))]
+        {
+            let key_after_rotation = dialer.http_network_registration().unwrap().0;
+            assert!(!key_before_rotation.same(&key_after_rotation));
+        }
+
+        // Invalidation revokes the active registration, and a subsequent
+        // rotation can recover after a temporary offline gap.
+        assert!(!registry.invalidate_bound_android_socket_protector(1));
+        assert!(!new_revoked.is_cancelled());
+        assert!(registry.invalidate_bound_android_socket_protector(rotated_id));
+        assert!(new_revoked.is_cancelled());
         assert!(dialer.permits_dns_udp_reuse());
+        let recovered_id = registry
+            .update_bound_android_socket_protector(rotated_id, 84)
+            .unwrap();
+        assert_eq!(recovered_id, 3);
+        let (recovered_handle, recovered_revoked) = dialer.bound_android_network().unwrap();
+        assert_eq!(recovered_handle, 84);
+        assert!(!recovered_revoked.is_cancelled());
+
+        assert!(registry.invalidate_bound_android_socket_protector(recovered_id));
+        assert!(recovered_revoked.is_cancelled());
         drop(next.tun_lease);
         assert!(registry.acquire_platform_resources(1, true).is_err());
         registry.replace_android_socket_protector(None).unwrap();
+    }
+
+    #[test]
+    fn start_and_get_state_report_ephemeral_controller_http_address() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_registry();
+        let _directory = initialize_test_data_directory();
+        let instance_id = create_instance();
+
+        let started = request(
+            "start",
+            Some(&instance_id),
+            json!({
+                "configYaml": "external-controller: 127.0.0.1:0\nrules:\n  - MATCH,DIRECT\n"
+            }),
+        );
+        assert_eq!(started["success"], true, "start failed: {started}");
+        let addr_str = started["data"]["controllerHttp"]
+            .as_str()
+            .expect("start should report bound controllerHttp");
+        let addr: std::net::SocketAddr = addr_str.parse().expect("valid SocketAddr");
+        assert!(addr.ip().is_loopback());
+        assert_ne!(addr.port(), 0);
+
+        let current_state = state(&instance_id);
+        assert_eq!(current_state["success"], true);
+        assert_eq!(current_state["data"]["state"], "running");
+        assert_eq!(current_state["data"]["controllerHttp"], addr_str);
+
+        assert_eq!(request("stop", Some(&instance_id), json!({}))["success"], true);
+        let stopped = state(&instance_id);
+        assert_eq!(stopped["data"]["state"], "stopped");
+        assert!(stopped["data"].get("controllerHttp").is_none());
+
+        assert_eq!(
+            request("destroyInstance", Some(&instance_id), json!({}))["success"],
+            true
+        );
     }
 
     #[test]
@@ -3837,6 +4010,7 @@ rules:
                 thread: Some(worker),
                 completion,
                 config_apply: None,
+                controller_http: None,
             });
         }
         let result = invoke_instance_guarded(&controller, || {
@@ -3894,6 +4068,7 @@ rules:
             thread: Some(worker),
             completion: received,
             config_apply: None,
+            controller_http: None,
         };
         assert!(engine.stop().is_err());
     }

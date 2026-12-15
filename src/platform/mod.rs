@@ -1,3 +1,5 @@
+#[cfg(all(feature = "invoke", target_os = "android"))]
+pub(crate) mod android_logging;
 #[cfg(all(feature = "invoke", target_vendor = "apple"))]
 pub(crate) mod apple_logging;
 #[cfg(all(feature = "invoke", target_vendor = "apple"))]

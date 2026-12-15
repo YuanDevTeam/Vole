@@ -328,7 +328,7 @@ Apple 由系统 JavaScriptCore 执行，其他平台由 QuickJS-NG 执行。两�
 ```
 
 `prepare` 方法、`tunFd` 与 `tunFraming` 旧顶层 payload 已删除，提交这些旧输入会失败。
-宿主既可在 YAML 的 `tun` 中声明资源参数，也可通过可选的 `runtimeOverrides`（`mode`、`ipv6`、`tun: {enable, fileDescriptor, mtu, autoRoute}`、`controller: {http, tls, unix, secret}`）在启动时以结构化方式覆写，避免在扩展进程内解析与回写 YAML；其中除 `mode` 外的宿主绑定会在后续在线 `PUT /configs` 热更新时自动重放，且启动前原始声明的 `tun.mtu` 仍作为热更新兼容基线参与校验。平台包格式由内核选择。
+宿主既可在 YAML 的 `tun` 中声明资源参数，也可通过可选的 `runtimeOverrides`（`mode`、`ipv6`、`tun: {enable, fileDescriptor, mtu, autoRoute}`、`controller: {http, tls, unix, secret}`）在启动时以结构化方式覆写，避免在扩展进程内解析与回写 YAML；其中除 `mode` 外的宿主绑定会在后续在线 `PUT /configs` 热更新时自动重放，且启动前原始声明的 `tun.mtu` 仍作为热更新兼容基线参与校验。平台包格式由内核选择。配置了 HTTP `external-controller`（含 `127.0.0.1:0` 临时端口）时，`start` 与 `reconnect` 成功响应的 `data` 中包含实际绑定的 `"controllerHttp": "<ip>:<port>"` 字段；未配置时返回 `{}`。
 
 同一命令内先准备配置，再获取平台资源并启动：
 
@@ -489,10 +489,10 @@ reconnect required 的本地摘要并保留当前会话，HUP 不自动 Stop/sta
 返回：
 
 ```json
-{"state":"running","lastError":""}
+{"state":"running","lastError":"","controllerHttp":"127.0.0.1:54321"}
 ```
 
-异步数据面失败时状态为 `failed`，`lastError` 只包含有界且脱敏的摘要。
+仅在 `running` 状态且已启动 HTTP `external-controller` 时返回 `controllerHttp` 字段。异步数据面失败时状态为 `failed`，`lastError` 只包含有界且脱敏的摘要。
 
 ### `measureDelay`
 
@@ -549,6 +549,7 @@ public final class NativeVole {
     public static native byte[] nativeInvoke(byte[] request);
     public static native boolean nativeRegisterProtectController(Object controller);
     public static native long nativeRegisterBoundProtectController(Object controller, long networkHandle);
+    public static native long nativeUpdateBoundNetwork(long registrationId, long newNetworkHandle);
     public static native boolean nativeInvalidateBoundProtectController(long registrationId);
     public static native boolean nativeUnregisterProtectController();
 }
@@ -578,15 +579,13 @@ ProtectFd(fd) -> bool
 
 宿主可用 `nativeRegisterBoundProtectController` 为 TUN 选择固定物理
 `Network`。传入已核验的非 VPN `Network.getNetworkHandle()` 和相同的 protect controller。
-注册成功返回正数，失败返回 0。Core 在 DIRECT TCP、符合条件的固定代理物理 TCP／UDP 及显式启用 `udp-reuse=true` 的[私网 DIRECT DNS](tun-icmp-dns.md#上游参数)上，先保护 fd，再将同一未连接 fd 绑定到该 Network。普通 DIRECT 业务 UDP 保留原路径。保护、绑定或租约失效使对应拨号失败。TUN 的同源业务 HTTP 按本次路由、完整连接器身份和有效注册复用，协议节点继续管理自己的载体和认证。具体准入及退役边界见[业务上游复用](http-processing.md#业务上游复用)。
+注册成功返回正数，失败返回 0。Core 在 DIRECT TCP、符合条件的固定代理物理 TCP／UDP、显式 `system` 物理 DNS 来源及显式启用 `udp-reuse=true` 的[私网 DIRECT DNS](tun-icmp-dns.md#上游参数)上，先保护 fd，再将同一未连接 fd 绑定到该 Network。普通 DIRECT 业务 UDP 保留原路径。保护、绑定或租约失效使对应拨号失败。TUN 的同源业务 HTTP 按本次路由、完整连接器身份和有效注册复用，协议节点继续管理自己的载体和认证。具体准入及退役边界见[业务上游复用](http-processing.md#业务上游复用)。
 
-宿主负责监听物理 Network 丢失、路径变化及 VPN 撤销。发生变化时用本次注册 ID
-同步调用 `nativeInvalidateBoundProtectController`，随后执行正常 Stop。失效关闭新的
-已绑定建链和已保留业务流、代理物理载体的后续 I/O，并取消该网络上的共享 DNS UDP 查询。
-失效后须重新注册才能启动 TUN。
-正常 Stop 只结束当前会话的绑定和连接复用。物理路径保持有效时，`reconnect`、恢复前一
-会话或再次启动 TUN 均可使用同一注册。替换或注销 controller 会使旧登记永久失效。
-宿主不再使用 controller 时，通过原注销接口释放。旧 ID 对后续注册无效。
+宿主负责监听物理 Network 丢失、路径变化及 VPN 撤销：
+
+- **物理网络平滑切换**（如 Wi-Fi ↔ 5G）：可在 TUN 租约存活期间用当前 `registrationId` 和新的非 VPN `Network.getNetworkHandle()` 调用 `nativeUpdateBoundNetwork`。成功返回新的正数 `registrationId`（失败返回 0），Core 原子取消旧网络的撤销令牌（立即排空旧网络上的长连接、HTTP 复用和共享 DNS UDP 套接字），并将后续新连接与 DNS 查询平滑绑定到新网络，无需重启 TUN。即使此前因短暂离线已调用过 `nativeInvalidateBoundProtectController`，仍可用该旧 `registrationId` 轮换到新网络恢复。
+- **物理网络丢失或 VPN 撤销**：用当前 `registrationId` 同步调用 `nativeInvalidateBoundProtectController`；若不恢复则执行正常 Stop。失效关闭新的已绑定建链和已保留业务流、代理物理载体的后续 I/O，并使共享 DNS UDP 查询失败关闭。
+- 正常 Stop 只结束当前会话的绑定和连接复用。物理路径保持有效时，`reconnect`、恢复前一会话或再次启动 TUN 均可使用同一注册。替换或注销 controller 会使旧登记永久失效。宿主不再使用 controller 时，通过原注销接口释放。旧 ID 对后续注册无效。
 
 ### Android HTTP 脚本
 
@@ -686,6 +685,7 @@ Android 发行工具默认启用 `http-js-quickjs`，HTTP 脚本复用 Core 进�
 - Invoke 不额外记录完整配置或凭据；CLI 与 Controller 不对已生成的日志消息或字段进行二次脱敏。
 - Apple Unified Logging 的 subsystem 固定为 `io.github.yuandevteam.vole`，category 为
   `vole`，不继承宿主应用的 bundle identifier；Console 或 `log stream` 应按该标识筛选。
+- Android Logcat 的 tag 固定为 `Vole`，直连 `liblog.so` (`__android_log_write`)，对单条日志限制 2 KiB 并对高频 debug 日志限速。
 
 
 ## HTTP 插件与本机设置
