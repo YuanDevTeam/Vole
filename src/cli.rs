@@ -565,6 +565,45 @@ fn compose_cli(
     }
 }
 
+fn explain_route_cli(
+    input: impl Read,
+    output: &mut impl Write,
+    diagnostics: &mut impl Write,
+) -> io::Result<u8> {
+    let limit = vole::invoke::MAX_EXPLAIN_ROUTE_PAYLOAD_BYTES;
+    let mut payload = zeroize::Zeroizing::new(Vec::new());
+    input.take(limit as u64 + 1).read_to_end(&mut payload)?;
+    if payload.len() > limit {
+        writeln!(diagnostics, "vole: explainRoute payload exceeds limit")?;
+        return Ok(1);
+    }
+    let raw: &serde_json::value::RawValue = match serde_json::from_slice(&payload) {
+        Ok(raw) => raw,
+        Err(_) => {
+            writeln!(diagnostics, "vole: invalid explainRoute JSON payload")?;
+            return Ok(1);
+        }
+    };
+    let mut envelope = Vec::with_capacity(raw.get().len() + 48);
+    envelope.extend_from_slice(br#"{"method":"explainRoute","payload":"#);
+    envelope.extend_from_slice(raw.get().as_bytes());
+    envelope.push(b'}');
+    drop(payload);
+    let bytes = zeroize::Zeroizing::new(invoke_owned_bytes(envelope));
+    let response: Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if response["success"] == true {
+        serde_json::to_writer(output, &response["data"]).map_err(io::Error::other)?;
+        Ok(0)
+    } else {
+        writeln!(
+            diagnostics,
+            "vole: {}",
+            response["error"].as_str().unwrap_or("explainRoute failed")
+        )?;
+        Ok(1)
+    }
+}
+
 pub(crate) fn entry() -> ExitCode {
     let mut output = io::stdout();
     let mut diagnostics = io::stderr();
@@ -577,6 +616,16 @@ pub(crate) fn entry() -> ExitCode {
         }
         return ExitCode::from(
             compose_cli(io::stdin().lock(), &mut output, &mut diagnostics).unwrap_or(1),
+        );
+    }
+    if args.peek().is_some_and(|arg| arg == "explain-route") {
+        args.next();
+        if args.next().is_some() {
+            let _ = writeln!(diagnostics, "Usage: vole explain-route < payload.json");
+            return ExitCode::from(2);
+        }
+        return ExitCode::from(
+            explain_route_cli(io::stdin().lock(), &mut output, &mut diagnostics).unwrap_or(1),
         );
     }
     let options = match Options::parse(args, None, None) {
@@ -862,5 +911,33 @@ mod tests {
             request(parse(&["-http-config", "extra.yaml", "-v"]).unwrap()),
             json!({"method":"version","payload":{}})
         );
+    }
+
+    #[test]
+    fn explain_route_cli_evaluates_json_payload_and_rejects_invalid_host() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = explain_route_cli(
+            br#"{"host":"sub.example.com","configYaml":"rules: ['DOMAIN-SUFFIX,example.com,DIRECT','MATCH,REJECT']"}"#.as_slice(),
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["host"], "sub.example.com");
+        assert_eq!(parsed["ruleIndex"], 0);
+        assert_eq!(parsed["path"], json!(["DIRECT"]));
+
+        out.clear();
+        err.clear();
+        let bad = explain_route_cli(
+            br#"{"host":"127.1","configYaml":"rules: ['MATCH,DIRECT']"}"#.as_slice(),
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(bad, 1);
+        assert!(String::from_utf8_lossy(&err).contains("invalid route lookup host"));
     }
 }

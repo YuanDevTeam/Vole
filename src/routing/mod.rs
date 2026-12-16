@@ -988,7 +988,7 @@ fn matches_geoip(geo: &dyn GeoMatcher, code: &str, ip: IpAddr) -> bool {
     crate::geodata::matches_lan(code, ip).unwrap_or_else(|| geo.matches_geoip(code, ip))
 }
 
-fn wildcard_matches(pattern: &str, value: &str) -> bool {
+pub(crate) fn wildcard_matches(pattern: &str, value: &str) -> bool {
     let (pattern, value) = (pattern.as_bytes(), value.as_bytes());
     let (mut p, mut v) = (0, 0);
     let mut retry = None;
@@ -1046,7 +1046,7 @@ fn valid_cidr(cidr: &IpCidr) -> bool {
     }
 }
 
-fn cidr_contains(cidr: &IpCidr, address: IpAddr) -> bool {
+pub(crate) fn cidr_contains(cidr: &IpCidr, address: IpAddr) -> bool {
     match (cidr.network, address) {
         (IpAddr::V4(network), IpAddr::V4(address)) => {
             let prefix = cidr.prefix_len;
@@ -1070,7 +1070,7 @@ fn cidr_contains(cidr: &IpCidr, address: IpAddr) -> bool {
     }
 }
 
-fn domain_suffix_matches(domain: &str, suffix: &str) -> bool {
+pub(crate) fn domain_suffix_matches(domain: &str, suffix: &str) -> bool {
     domain == suffix
         || (domain.len() > suffix.len()
             && domain.ends_with(suffix)

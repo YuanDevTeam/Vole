@@ -48,6 +48,9 @@ mod ca;
 mod compose;
 /// Maximum JSON transport size of a composition payload, including escaped inline strings.
 pub const MAX_COMPOSE_PAYLOAD_BYTES: usize = compose::MAX_PAYLOAD;
+mod explain_route;
+/// Maximum JSON transport size of an explainRoute payload.
+pub const MAX_EXPLAIN_ROUTE_PAYLOAD_BYTES: usize = explain_route::MAX_PAYLOAD;
 mod foreground;
 pub(crate) mod http;
 mod measure_delay;
@@ -1260,6 +1263,13 @@ fn dispatch_request(request: DecodedRequest) -> Result<InvokeResponse, InvokeFai
             let payload: measure_delay::MeasureDelayPayload = decode_payload(envelope.payload)?;
             let results = measure_delay::measure_delay(payload)?;
             json!({"results": results})
+        }
+        "explainRoute" => {
+            require_instance_omitted(&envelope)?;
+            let payload: explain_route::ExplainRoutePayload = decode_payload(envelope.payload)?;
+            let result = explain_route::explain_route(payload)?;
+            serde_json::to_value(result)
+                .map_err(|_| InvokeFailure::new("route explanation encoding failed"))?
         }
         "testHttp" => {
             require_instance_omitted(&envelope)?;

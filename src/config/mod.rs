@@ -616,6 +616,10 @@ impl SubRuleId {
     pub const fn index(self) -> usize {
         self.0
     }
+
+    pub(crate) const fn from_index(index: usize) -> Self {
+        Self(index)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

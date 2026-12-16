@@ -122,7 +122,7 @@ pub(super) fn parse_rule(input: &str, targets: &RouteTargetsByName) -> Result<Ru
 
 type ResolveAction<'a> = dyn Fn(&str) -> Result<RuleAction> + 'a;
 
-pub(super) fn parse_program_rule(
+pub(crate) fn parse_program_rule(
     input: &str,
     resolve: &ResolveAction<'_>,
     sub_rules: &HashMap<String, SubRuleId>,
