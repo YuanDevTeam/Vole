@@ -1428,3 +1428,74 @@ fn ingress_source_geoip_and_builtin_lan_avoid_destination_resolution() {
     .unwrap();
     assert!(GeoRequirements::for_config(&only_lan).unwrap().is_empty());
 }
+
+#[test]
+fn geosite_exact_preallocation_avoids_power_of_two_growth_peaks_and_shrink_slack() {
+    let dir = tempdir().unwrap();
+    let mut records = Vec::with_capacity(4_100);
+    for index in 0..4_000 {
+        let attrs: &[(&str, u32, u64)] = if index % 3 == 0 {
+            &[("ads", 2, 1)]
+        } else {
+            &[]
+        };
+        records.push(attributed_domain(
+            2,
+            &format!("host-{index:05}.sub.example.invalid."),
+            attrs,
+        ));
+    }
+    records.push(attributed_domain(0, "TRACKER-TOKEN", &[("ads", 2, 1)]));
+    records.push(attributed_domain(3, "bücher.example.", &[("ads", 2, 1)]));
+    records.push(attributed_domain(
+        1,
+        r"^ad[0-9]+\.example\.invalid$",
+        &[("ads", 2, 1)],
+    ));
+    write_asset(
+        dir.path(),
+        GEOSITE_FILE_NAME,
+        &site_list(&[site("bulk", &records)]),
+    );
+
+    let rules = [
+        rule(RuleKind::GeoSite("bulk".into())),
+        rule(RuleKind::GeoSite("bulk@ads".into())),
+    ];
+    let data = GeoData::load(dir.path(), &rules).unwrap();
+    let site = &data.sites[0];
+    assert_eq!(site.patterns.len(), 4_002);
+    assert_eq!(site.patterns.capacity(), site.patterns.len());
+    assert_eq!(site.values.capacity(), site.values.len());
+    assert_eq!(site.regexes.len(), 1);
+    assert_eq!(site.regexes.capacity(), site.regexes.len());
+    assert_eq!(site.filters.len(), 1);
+    assert_eq!(site.filters[0].patterns.len(), 1_336);
+    assert_eq!(
+        site.filters[0].patterns.capacity(),
+        site.filters[0].patterns.len()
+    );
+    assert_eq!(site.filters[0].regex_indices, [0]);
+    assert_eq!(
+        site.filters[0].regex_indices.capacity(),
+        site.filters[0].regex_indices.len()
+    );
+
+    // Without power-of-two Vec growth or shrink_to_fit overlap, the accounted
+    // peak stays within the transient read buffer + tiny scratch/regex source
+    // above retained capacity (well below a 2x doubling spike).
+    let transient = data.peak_allocation_capacity() - data.allocation_capacity();
+    assert!(
+        transient <= DAT_READ_BUFFER_BYTES + 4 * 1024,
+        "unexpected transient peak overhead: {transient} bytes (retained={}, peak={})",
+        data.allocation_capacity(),
+        data.peak_allocation_capacity()
+    );
+
+    assert!(data.matches_geosite("bulk", "host-03999.sub.example.invalid"));
+    assert!(data.matches_geosite("bulk@ads", "host-00003.sub.example.invalid"));
+    assert!(!data.matches_geosite("bulk@ads", "host-00004.sub.example.invalid"));
+    assert!(data.matches_geosite("bulk@ads", "my-tracker-token.test"));
+    assert!(data.matches_geosite("bulk@ads", "xn--bcher-kva.example"));
+    assert!(data.matches_geosite("bulk@ads", "ad42.example.invalid"));
+}
