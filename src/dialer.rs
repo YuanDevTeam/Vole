@@ -485,12 +485,16 @@ impl SocketInitialization {
             tokio::task::spawn_blocking(crate::resources::observation::inherit_thread(move || {
                 job.run()
             }));
-        let _abort = tokio_util::task::AbortOnDropHandle::new(task);
-        tokio::select! {
+        let abort = tokio_util::task::AbortOnDropHandle::new(task);
+        let result = tokio::select! {
             biased;
-            () = self.cancellation.cancelled() => Err(socket_initialization_cancelled()),
+            () = self.cancellation.cancelled() => return Err(socket_initialization_cancelled()),
             result = receiver => result.map_err(|_| io::Error::other("socket initialization task failed"))?,
-        }
+        };
+        // Wait for the blocking job epilogue to release SocketAdmission before
+        // returning so callers do not overlap a finished init guard with new tasks.
+        let _ = abort.await;
+        result
     }
 
     fn begin_shutdown(&self) {

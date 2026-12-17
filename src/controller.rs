@@ -1614,6 +1614,14 @@ mod tests {
             ),
             (
                 "GET /group/%2F HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n",
+                404,
+            ),
+            (
+                "GET /group/a/b HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n",
+                400,
+            ),
+            (
+                "GET /group/%ZZ HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n",
                 400,
             ),
             ("GET /group/missing HTTP/1.1\r\n\r\n", 401),

@@ -50,7 +50,8 @@ async fn twenty_quic_lifetimes_return_owned_resources_to_zero_then_remain_quiet(
         assert!(probe.snapshot().is_idle());
     }
     let stopped = probe.snapshot();
-    assert_eq!(stopped.peak(ResourceKind::Task), 1);
+    // 1 DatagramDriver task plus 1 transient Dialer SocketAdmission task during lazy first-send bind.
+    assert_eq!(stopped.peak(ResourceKind::Task), 2);
     assert_eq!(stopped.peak(ResourceKind::Socket), 1);
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(probe.snapshot(), stopped);

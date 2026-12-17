@@ -738,6 +738,12 @@ impl PreparedCore {
                 format!("start_tun requires exactly one TUN listener, found {tun_count}"),
             ));
         }
+        if self.tun_config().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "start_tun requires an enabled TUN configuration",
+            ));
+        }
         let BuiltRuntimeParts {
             dispatcher,
             dns,
@@ -3483,6 +3489,24 @@ rules:
         let mut prepared = PreparedCore::prepare(CONFIG.as_bytes(), ResourceLimits::default())
             .await
             .unwrap();
+        prepared
+            .config
+            .inbounds
+            .push(InboundConfig::Tun(TunInboundConfig {
+                tag: "tun".to_owned(),
+                mtu: 1_500,
+            }));
+        let (tun, _peer) = test_tun();
+        let error = prepared
+            .start_tun(tun, Dialer::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+        let mut prepared = PreparedCore::prepare(CONFIG.as_bytes(), ResourceLimits::default())
+            .await
+            .unwrap();
+        prepared.config.tun.enable = true;
         prepared
             .config
             .inbounds
