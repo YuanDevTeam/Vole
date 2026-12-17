@@ -217,7 +217,7 @@ fn ech_is_standard_tls_only_with_explicit_download_clear_and_dns_inner_name() {
     for download in [
         json!({"tls":false}),
         json!({"servername":"127.0.0.1"}),
-        json!({"reality-opts":{"public-key":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"}}),
+        json!({"client-fingerprint":"chrome","reality-opts":{"public-key":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"}}),
         json!({"jls-opts":{"username":"user","password":"password"}}),
     ] {
         let mut input = node();

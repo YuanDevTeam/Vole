@@ -159,7 +159,6 @@ async fn vmess_field_boundaries_and_normalized_transport_values() {
         json!({"network":"h2","h2-opts":{"host":["cover.example:"]}}),
         json!({"network":"http","http-opts":{"headers":{"Host":["cover.example:65536"]}}}),
         json!({"network":"ws","ws-opts":{"path":"/","headers":{"host":"a.example","Host":"b.example"}}}),
-        json!({"network":"ws","ws-opts":{"path":"/q?x=1","max-early-data":1,"early-data-header-name":""}}),
         json!({"tls":true,"fingerprint":"secret-not-a-fingerprint"}),
         json!({"tls":true,"alpn":[""]}),
         json!({"network":"http","http-opts":{"path":["relative"]}}),
@@ -175,6 +174,13 @@ async fn vmess_field_boundaries_and_normalized_transport_values() {
                 .contains("secret-not-a-fingerprint")
         );
     }
+    assert!(
+        Config::parse_yaml(&document(json!({
+            "network":"ws",
+            "ws-opts":{"path":"/q?x=1","max-early-data":1,"early-data-header-name":""}
+        })))
+        .is_ok()
+    );
     for key in [
         "server",
         "uuid",
@@ -283,17 +289,14 @@ async fn vmess_normalized_websocket_fields_preserve_headers_and_early_data_order
                     if maximum == 0 {
                         assert_eq!(path, "/edge/");
                         assert!(!request.headers().contains_key("sec-websocket-protocol"));
-                    } else if header == Some("") {
+                    } else if header.is_none_or(str::is_empty) {
                         early = URL_SAFE_NO_PAD
                             .decode(path.strip_prefix("/edge/").unwrap())
                             .unwrap();
                     } else {
                         assert_eq!(path, "/edge/");
                         early = URL_SAFE_NO_PAD
-                            .decode(
-                                request.headers()[header.unwrap_or("sec-websocket-protocol")]
-                                    .as_bytes(),
-                            )
+                            .decode(request.headers()[header.unwrap()].as_bytes())
                             .unwrap();
                     }
                     assert_eq!(early.len(), maximum);

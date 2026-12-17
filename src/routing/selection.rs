@@ -153,6 +153,10 @@ impl GroupSelection {
         self.urgent.swap(false, Ordering::Relaxed)
     }
     pub fn outcome(&self, success: bool) {
+        let maximum = self.maximum.load(Ordering::Relaxed);
+        if maximum == 0 {
+            return;
+        }
         let mut failures = self.failures.lock().unwrap();
         if success {
             failures.1 = 0;
@@ -164,7 +168,7 @@ impl GroupSelection {
             *failures = (Instant::now(), 0);
         }
         failures.1 = failures.1.saturating_add(1);
-        if failures.1 >= self.maximum.load(Ordering::Relaxed) {
+        if failures.1 >= maximum {
             self.urgent.store(true, Ordering::Relaxed);
             failures.1 = 0;
         }

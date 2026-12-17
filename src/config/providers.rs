@@ -26,6 +26,7 @@ pub enum RuleBehavior {
 #[serde(rename_all = "lowercase")]
 pub enum RuleFormat {
     #[default]
+    #[serde(alias = "")]
     Yaml,
     Text,
     Mrs,
@@ -633,6 +634,7 @@ impl ProviderTemplate {
                 ))
             })
             .collect::<Result<HashMap<_, _>>>()?;
+        let mut use_only_groups = HashMap::new();
         let group_values = base
             .get_mut("proxy-groups")
             .and_then(Value::as_sequence_mut);
@@ -641,13 +643,20 @@ impl ProviderTemplate {
                 let map = group.as_mapping_mut().ok_or_else(|| {
                     VoleError::InvalidConfig("proxy group must be a mapping".into())
                 })?;
+                let group_name = map
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
                 let declared: Vec<String> = take_or(map, "proxies", Vec::new())?;
                 let mut used: Vec<String> = take_or(map, "use", Vec::new())?;
                 let all = take_or(map, "include-all", false)?;
                 let all_proxies = take_or(map, "include-all-proxies", false)? || all;
                 let all_providers = take_or(map, "include-all-providers", false)? || all;
-                let explicit_fallback = map.contains_key("empty-fallback");
-                let fallback: String = take_or(map, "empty-fallback", "COMPATIBLE".to_owned())?;
+                let raw_fallback: Option<String> = take_or(map, "empty-fallback", None)?;
+                let raw_fallback = raw_fallback.filter(|value| !value.is_empty());
+                let explicit_fallback = raw_fallback.is_some();
+                let fallback = raw_fallback.unwrap_or_else(|| "COMPATIBLE".to_owned());
                 let filter = Filter::new(
                     &take_or(map, "filter", String::new())?,
                     &take_or(map, "exclude-filter", String::new())?,
@@ -657,17 +666,40 @@ impl ProviderTemplate {
                 if all_providers {
                     used = self.proxies.iter().map(|(name, _)| name.clone()).collect();
                 }
-                if map
+                let had_static_proxies =
+                    !declared.is_empty() || (all_proxies && !static_names.is_empty());
+                let use_only = !had_static_proxies && !used.is_empty();
+                let explicit_url = map
                     .get("url")
                     .and_then(Value::as_str)
-                    .is_none_or(str::is_empty)
-                    && let Some(url) = used
+                    .is_some_and(|url| !url.is_empty());
+                if !explicit_url
+                    && let Some((_, spec)) = used
                         .iter()
                         .filter_map(|name| self.proxies.iter().find(|(n, _)| n == name))
-                        .map(|(_, spec)| &spec.health_check.url)
-                        .find(|url| !url.is_empty())
+                        .find(|(_, spec)| !spec.health_check.url.is_empty())
                 {
-                    map.insert("url".into(), url.clone().into());
+                    map.insert("url".into(), spec.health_check.url.clone().into());
+                    if use_only
+                        && !spec.health_check.expected_status.is_empty()
+                        && map.get("expected-status").is_none_or(|value| {
+                            value.is_null() || value.as_str().is_some_and(str::is_empty)
+                        })
+                    {
+                        map.insert(
+                            "expected-status".into(),
+                            spec.health_check.expected_status.clone().into(),
+                        );
+                    }
+                }
+                if use_only && !group_name.is_empty() {
+                    let provider_hc_active = used
+                        .iter()
+                        .filter_map(|name| self.proxies.iter().find(|(n, _)| n == name))
+                        .any(|(_, spec)| {
+                            spec.health_check.enable && !spec.health_check.url.is_empty()
+                        });
+                    use_only_groups.insert(group_name, explicit_url || provider_hc_active);
                 }
                 let dynamic = !used.is_empty() || all_proxies || all_providers;
                 if declared.is_empty() && !dynamic {
@@ -772,7 +804,16 @@ impl ProviderTemplate {
                 VoleError::InvalidConfig(error.to_string())
             }
         })?;
-        let mut config = raw.normalize(&omitted_nodes).map_err(|error| {
+        let provider_proxy_names: HashSet<String> = providers
+            .values()
+            .flat_map(|names| names.iter().cloned())
+            .collect();
+        let normalize_context = ProviderNormalizeContext {
+            omitted_nodes: &omitted_nodes,
+            provider_proxy_names: &provider_proxy_names,
+            use_only_groups: &use_only_groups,
+        };
+        let mut config = raw.normalize(&normalize_context).map_err(|error| {
             if has_expressions {
                 VoleError::InvalidConfig("invalid provider override candidate graph".into())
             } else {

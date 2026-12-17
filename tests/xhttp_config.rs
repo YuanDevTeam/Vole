@@ -401,7 +401,7 @@ fn empty_http_authority_falls_back_to_each_legs_authentication_name() {
 fn download_security_changes_do_not_silently_discard_inherited_certificate_policy() {
     for download in [
         json!({"tls":false}),
-        json!({"reality-opts":{"public-key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}),
+        json!({"client-fingerprint":"chrome","reality-opts":{"public-key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}),
     ] {
         for clear in [false, true] {
             let mut down = download.clone();
@@ -666,6 +666,7 @@ fn download_reality_object_replaces_inherits_or_clears_without_merging_keys() {
             json!({"mode":"packet-up","download-settings":download}),
         ))
         .unwrap();
+        value["proxies"][0]["client-fingerprint"] = json!("chrome");
         value["proxies"][0]["reality-opts"] = json!({"public-key":key,"short-id":"aa"});
         let parsed = Config::parse_yaml(&serde_json::to_vec(&value).unwrap()).unwrap();
         let ProxyProtocol::Vless(node) = &parsed.proxies[0].protocol else {

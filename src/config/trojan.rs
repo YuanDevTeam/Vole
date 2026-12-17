@@ -317,9 +317,13 @@ impl RawTrojan {
                     )?,
                     headers: ws.headers,
                     max_early_data: ws.max_early_data,
-                    early_data_header_name: ws
-                        .early_data_header_name
-                        .unwrap_or_else(|| "Sec-WebSocket-Protocol".into()),
+                    early_data_header_name: ws.early_data_header_name.unwrap_or_else(|| {
+                        if ws.http_upgrade && ws.max_early_data > 0 {
+                            "Sec-WebSocket-Protocol".into()
+                        } else {
+                            String::new()
+                        }
+                    }),
                 };
                 #[cfg(feature = "stream-transport")]
                 if transport.websocket_options().is_err() {

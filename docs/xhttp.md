@@ -36,7 +36,7 @@ Windows 的 TUN 直接选中 VLESS XHTTP/H2 `stream-one` 时，上行 TCP 中继
 | `uplink-data-key` | header/cookie payload 必填，body 不接受 |
 | `uplink-chunk-size` | header/cookie 默认 `"0"` 自适应；非零区间小于64归一到64，上限8192。自适应 header 3072–4096、cookie 2048–3072 |
 | `sc-max-each-post-bytes` | packet-up，`"1000000"`，1–16 MiB；这是 POST 上限，不是预分配缓冲大小 |
-| `sc-min-posts-interval-ms` | packet-up，`"10"`，0–60000 且最大值须为正；允许 `"0-N"`，不允许纯零 |
+| `sc-min-posts-interval-ms` | packet-up，`"30"`，0–60000 且最大值须为正；允许 `"0-N"`，不允许纯零 |
 
 session/sequence 均支持 path/query/header/cookie。键使用至多 64 字节的 HTTP 安全 token，禁止互相冲突以及覆盖 padding、payload 或既有 query/header。字符表预定义值包括 `ALPHABET`、`Alphabet`、`alphabet`、`BASE36`、`base36`、`Base62`、`HEX`、`hex`、`number`。
 

@@ -68,7 +68,7 @@ async fn public_hybrid_reality_preserves_real_shares_on_both_transport_legs() {
         security::SecurityClient,
     };
 
-    for profile in ["none", "chrome", "firefox", "safari", "ios", "edge", "qq"] {
+    for profile in ["chrome", "firefox", "safari", "ios", "edge", "qq"] {
         let yaml = serde_json::to_vec(&json!({
             "mixed-port": 1080,
             "proxies": [{

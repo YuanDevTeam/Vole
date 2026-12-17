@@ -7,6 +7,7 @@ fn proxy() -> Value {
     json!({
         "name": "edge", "type": "vless", "server": "example.invalid", "port": 443,
         "uuid": "07070707-0707-0707-0707-070707070707", "tls": true,
+        "client-fingerprint": "chrome",
         "reality-opts": {
             "public-key": "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08",
             "support-x25519mlkem768": true
@@ -25,24 +26,27 @@ fn parse(proxy: Value) -> vole::Result<Config> {
 
 #[test]
 fn public_reality_accepts_explicit_hybrid_without_replacing_the_fingerprint() {
-    for profile in [
-        None,
-        Some("none"),
-        Some(""),
-        Some("chrome"),
-        Some("firefox"),
-        Some("safari"),
-        Some("ios"),
-        Some("edge"),
-        Some("qq"),
-    ] {
+    for profile in ["chrome", "firefox", "safari", "ios", "edge", "qq"] {
         let mut node = proxy();
-        if let Some(profile) = profile {
-            node["client-fingerprint"] = json!(profile);
-        }
+        node["client-fingerprint"] = json!(profile);
         assert!(
             parse(node).is_ok(),
             "hybrid REALITY rejected for {profile:?}"
+        );
+    }
+    for profile in [None, Some("none"), Some("")] {
+        let mut node = proxy();
+        match profile {
+            Some(profile) => {
+                node["client-fingerprint"] = json!(profile);
+            }
+            None => {
+                node.as_object_mut().unwrap().remove("client-fingerprint");
+            }
+        }
+        assert!(
+            parse(node).is_err(),
+            "REALITY must reject omitted/empty/none profile {profile:?}"
         );
     }
 }
@@ -86,7 +90,10 @@ fn download_inherits_or_replaces_the_entire_reality_object_without_leaf_merging(
         panic!()
     };
     assert!(inherited.support_x25519mlkem768);
-    assert_eq!(inherited.client_fingerprint, None);
+    assert_eq!(
+        inherited.client_fingerprint,
+        Some(ClientFingerprint::Chrome155)
+    );
 
     let mut replacement = node.clone();
     replacement["client-fingerprint"] = json!("chrome");
@@ -135,9 +142,7 @@ fn hybrid_flag_is_a_strict_nonnullable_boolean_on_both_legs() {
 
 #[test]
 fn classic_default_and_explicit_false_preserve_all_existing_profiles() {
-    for profile in [
-        "none", "chrome", "firefox", "safari", "ios", "edge", "qq", "random",
-    ] {
+    for profile in ["chrome", "firefox", "safari", "ios", "edge", "qq", "random"] {
         for explicit in [false, true] {
             let mut node = split_proxy();
             node["client-fingerprint"] = json!(profile);

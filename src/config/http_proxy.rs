@@ -94,7 +94,7 @@ impl RawHttp {
             let identity = normalize_client_identity(self.certificate, self.private_key)?;
             Some(TlsConfig {
                 server_name: name,
-                alpn: vec![b"http/1.1".to_vec()],
+                alpn: Vec::new(),
                 tls13_only: false,
                 required_alpn: None,
                 ech: None,

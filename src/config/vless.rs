@@ -11,7 +11,10 @@ pub struct VlessStreamOptions {
 }
 
 pub(crate) fn vless_ws_early_data_header_supported(maximum: u16, header: Option<&str>) -> bool {
-    maximum == 0 || header.is_none_or(|name| name.eq_ignore_ascii_case("Sec-WebSocket-Protocol"))
+    maximum == 0
+        || header.is_none_or(|name| {
+            name.is_empty() || name.eq_ignore_ascii_case("Sec-WebSocket-Protocol")
+        })
 }
 
 #[derive(Deserialize)]
@@ -224,7 +227,14 @@ impl RawVless {
                     path: ws.path,
                     headers: ws.headers,
                     max_early_data: ws.max_early_data,
-                    early_data_header_name: ws.early_data_header_name,
+                    early_data_header_name: if ws.http_upgrade && ws.max_early_data > 0 {
+                        Some(
+                            ws.early_data_header_name
+                                .unwrap_or_else(|| "Sec-WebSocket-Protocol".into()),
+                        )
+                    } else {
+                        ws.early_data_header_name
+                    },
                 })
             })
             .transpose()?;
@@ -305,12 +315,26 @@ impl RawVless {
         {
             return invalid("client-fingerprint is not supported on HTTP/3");
         }
+        let browser_default_alpn = self.tls
+            && network == "tcp"
+            && (self.reality_opts.is_some()
+                || self.jls_opts.is_some()
+                || self.shadow_tls_opts.is_some()
+                || client_fingerprint.is_some());
         let alpn: Vec<Vec<u8>> = if network == "xhttp" {
             vec![xhttp_version.alpn().to_vec()]
         } else {
             self.alpn
                 .map(|values| values.into_iter().map(String::into_bytes).collect())
-                .unwrap_or_else(|| default_alpn.into_iter().map(<[u8]>::to_vec).collect())
+                .unwrap_or_else(|| {
+                    if let Some(required) = default_alpn {
+                        vec![required.to_vec()]
+                    } else if browser_default_alpn {
+                        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+                    } else {
+                        Vec::new()
+                    }
+                })
         };
         if alpn.iter().any(|p| p.is_empty() || p.len() > 255)
             || alpn.iter().map(|p| 1 + p.len()).sum::<usize>() > 65533

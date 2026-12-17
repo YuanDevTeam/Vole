@@ -550,3 +550,19 @@ fn parse_dscp_payload(payload: &str) -> Result<String> {
     }
     Ok(trimmed.to_owned())
 }
+
+pub(crate) fn dscp_matches(payload: &str, value: u8) -> bool {
+    let trimmed = payload.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    trimmed.split(['/', ',']).any(|part| {
+        let part = part.trim();
+        let (start, end) = part.split_once('-').unwrap_or((part, part));
+        let parse = |s: &str| s.trim_matches(['[', ']', ' ']).parse::<u8>().ok();
+        match (parse(start), parse(end)) {
+            (Some(start), Some(end)) => start <= value && value <= end,
+            _ => false,
+        }
+    })
+}

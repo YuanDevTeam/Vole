@@ -13,7 +13,7 @@ impl TryFrom<String> for IpVersion {
     type Error = &'static str;
     fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
         match value.to_ascii_lowercase().as_str() {
-            "dual" => Ok(Self::Dual),
+            "" | "dual" => Ok(Self::Dual),
             "ipv4" => Ok(Self::Ipv4),
             "ipv6" => Ok(Self::Ipv6),
             "ipv4-prefer" => Ok(Self::Ipv4Prefer),

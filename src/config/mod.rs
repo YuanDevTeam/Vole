@@ -1173,6 +1173,9 @@ pub struct RealityConfig {
 
 impl RealityConfig {
     pub(crate) fn validate_fingerprint(&self) -> Result<()> {
+        if self.client_fingerprint.is_none() {
+            return invalid("REALITY requires a named client-fingerprint");
+        }
         validate_tls13_fingerprint(self.client_fingerprint)?;
         Ok(())
     }
@@ -1281,11 +1284,23 @@ struct RawVoleConfig {
     tls: TlsTrustConfig,
     #[serde(rename = "bind-address", default)]
     bind_address: Option<String>,
-    #[serde(rename = "lan-allowed-ips", default)]
+    #[serde(
+        rename = "lan-allowed-ips",
+        default,
+        deserialize_with = "deserialize_nullable_present_vec"
+    )]
     lan_allowed_ips: Option<Vec<String>>,
-    #[serde(rename = "lan-disallowed-ips", default)]
+    #[serde(
+        rename = "lan-disallowed-ips",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     lan_disallowed_ips: Vec<String>,
-    #[serde(rename = "skip-auth-prefixes", default)]
+    #[serde(
+        rename = "skip-auth-prefixes",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     skip_auth_prefixes: Vec<String>,
 
     #[serde(default)]
@@ -1312,7 +1327,7 @@ struct RawVoleConfig {
     global_ua: String,
     #[serde(rename = "etag-support", default = "default_true")]
     etag_support: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     hosts: std::collections::BTreeMap<String, RawPolicyNameservers>,
     #[serde(default = "default_true")]
     ipv6: bool,
@@ -1384,9 +1399,13 @@ struct RawVoleConfig {
     proxy_groups: Vec<RawProxyGroup>,
     #[serde(default, deserialize_with = "deserialize_present_option")]
     dns: Option<RawDnsConfig>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     rules: Vec<String>,
-    #[serde(rename = "sub-rules", default)]
+    #[serde(
+        rename = "sub-rules",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     sub_rules: std::collections::BTreeMap<String, Vec<String>>,
 }
 
@@ -1495,20 +1514,44 @@ struct RawTunConfig {
     #[serde(
         rename = "inet6-address",
         default,
-        deserialize_with = "deserialize_present_option"
+        deserialize_with = "deserialize_nullable_present_vec"
     )]
     inet6_address: Option<Vec<String>>,
-    #[serde(rename = "route-address", default)]
+    #[serde(
+        rename = "route-address",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     route_address: Vec<String>,
-    #[serde(rename = "inet4-route-address", default)]
+    #[serde(
+        rename = "inet4-route-address",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     inet4_route_address: Vec<String>,
-    #[serde(rename = "inet6-route-address", default)]
+    #[serde(
+        rename = "inet6-route-address",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     inet6_route_address: Vec<String>,
-    #[serde(rename = "route-exclude-address", default)]
+    #[serde(
+        rename = "route-exclude-address",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     route_exclude_address: Vec<String>,
-    #[serde(rename = "inet4-route-exclude-address", default)]
+    #[serde(
+        rename = "inet4-route-exclude-address",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     inet4_route_exclude_address: Vec<String>,
-    #[serde(rename = "inet6-route-exclude-address", default)]
+    #[serde(
+        rename = "inet6-route-exclude-address",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     inet6_route_exclude_address: Vec<String>,
     #[serde(rename = "iproute2-table-index", default)]
     table_index: u32,
@@ -1516,25 +1559,65 @@ struct RawTunConfig {
     rule_index: u32,
     #[serde(rename = "strict-route", default)]
     strict_route: bool,
-    #[serde(rename = "include-interface", default)]
+    #[serde(
+        rename = "include-interface",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     include_interface: Vec<String>,
-    #[serde(rename = "exclude-interface", default)]
+    #[serde(
+        rename = "exclude-interface",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     exclude_interface: Vec<String>,
-    #[serde(rename = "include-uid", default)]
+    #[serde(
+        rename = "include-uid",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     include_uid: Vec<u32>,
-    #[serde(rename = "include-uid-range", default)]
+    #[serde(
+        rename = "include-uid-range",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     include_uid_range: Vec<String>,
-    #[serde(rename = "exclude-uid", default)]
+    #[serde(
+        rename = "exclude-uid",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     exclude_uid: Vec<u32>,
-    #[serde(rename = "exclude-uid-range", default)]
+    #[serde(
+        rename = "exclude-uid-range",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     exclude_uid_range: Vec<String>,
-    #[serde(rename = "exclude-src-port", default)]
+    #[serde(
+        rename = "exclude-src-port",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     exclude_src_port: Vec<u16>,
-    #[serde(rename = "exclude-src-port-range", default)]
+    #[serde(
+        rename = "exclude-src-port-range",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     exclude_src_port_range: Vec<String>,
-    #[serde(rename = "exclude-dst-port", default)]
+    #[serde(
+        rename = "exclude-dst-port",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     exclude_dst_port: Vec<u16>,
-    #[serde(rename = "exclude-dst-port-range", default)]
+    #[serde(
+        rename = "exclude-dst-port-range",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     exclude_dst_port_range: Vec<String>,
     #[serde(rename = "auto-route", default)]
     auto_route: Option<bool>,
@@ -1636,9 +1719,11 @@ impl RawTunConfig {
             }
             .normalize()?,
             auto_route: self.auto_route.unwrap_or(cfg!(target_os = "linux")),
-            auto_detect_interface: self
-                .auto_detect_interface
-                .unwrap_or(cfg!(target_os = "linux")),
+            auto_detect_interface: self.auto_detect_interface.unwrap_or(
+                cfg!(target_os = "linux")
+                    || (cfg!(target_os = "windows")
+                        && self.auto_route.unwrap_or(cfg!(target_os = "linux"))),
+            ),
             enable: self.enable,
             mtu,
             file_descriptor: self.file_descriptor,
@@ -1661,13 +1746,29 @@ struct RawSnifferConfig {
     force_dns_mapping: bool,
     #[serde(rename = "parse-pure-ip", default = "default_true")]
     parse_pure_ip: bool,
-    #[serde(rename = "force-domain", default)]
+    #[serde(
+        rename = "force-domain",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     force_domain: Vec<String>,
-    #[serde(rename = "skip-domain", default)]
+    #[serde(
+        rename = "skip-domain",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     skip_domain: Vec<String>,
-    #[serde(rename = "skip-src-address", default)]
+    #[serde(
+        rename = "skip-src-address",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     skip_src_address: Vec<String>,
-    #[serde(rename = "skip-dst-address", default)]
+    #[serde(
+        rename = "skip-dst-address",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     skip_dst_address: Vec<String>,
     #[serde(rename = "override-destination", default = "default_true")]
     override_destination: bool,
@@ -1705,7 +1806,7 @@ impl<'de> Deserialize<'de> for RawSniffConfig {
 struct RawSniffProtocolConfig {
     #[serde(rename = "override-destination", default)]
     override_destination: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     ports: Option<Vec<RawSnifferPort>>,
 }
 
@@ -1718,7 +1819,7 @@ enum RawSnifferPort {
 
 #[derive(Debug, Deserialize)]
 struct RawDnsConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     fallback: Vec<String>,
     #[serde(rename = "fallback-filter", default)]
     fallback_filter: fallback::RawFallbackFilter,
@@ -1728,7 +1829,11 @@ struct RawDnsConfig {
     fake_ip_range: String,
     #[serde(rename = "fake-ip-range6", default)]
     fake_ip_range6: String,
-    #[serde(rename = "fake-ip-filter", default = "fake_ip::default_fake_filter")]
+    #[serde(
+        rename = "fake-ip-filter",
+        default = "fake_ip::default_fake_filter",
+        deserialize_with = "deserialize_null_default"
+    )]
     fake_ip_filter: Vec<String>,
     #[serde(rename = "fake-ip-filter-mode", default)]
     fake_ip_filter_mode: FakeIpFilterMode,
@@ -1754,9 +1859,17 @@ struct RawDnsConfig {
     nameserver: Vec<String>,
     #[serde(rename = "default-nameserver", default = "dns::default_bootstrap")]
     default_nameserver: Vec<String>,
-    #[serde(rename = "proxy-server-nameserver", default)]
+    #[serde(
+        rename = "proxy-server-nameserver",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     proxy_nameserver: Vec<String>,
-    #[serde(rename = "direct-nameserver", default)]
+    #[serde(
+        rename = "direct-nameserver",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     direct_nameserver: Vec<String>,
     #[serde(rename = "direct-nameserver-follow-policy", default)]
     direct_follow_policy: bool,
@@ -1833,7 +1946,38 @@ where
         }
     }
 
-    deserializer.deserialize_map(OrderedPoliciesVisitor)
+    struct NullablePoliciesVisitor;
+
+    impl<'de> Visitor<'de> for NullablePoliciesVisitor {
+        type Value = Vec<RawDnsNameserverPolicy>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an ordered nameserver-policy mapping or null")
+        }
+
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Vec::new())
+        }
+
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Vec::new())
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> std::result::Result<Self::Value, D2::Error>
+        where
+            D2: Deserializer<'de>,
+        {
+            deserializer.deserialize_map(OrderedPoliciesVisitor)
+        }
+    }
+
+    deserializer.deserialize_option(NullablePoliciesVisitor)
 }
 
 #[derive(Debug)]
@@ -2323,6 +2467,28 @@ where
         .map(Some)
 }
 
+pub(super) fn deserialize_null_default<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
+fn deserialize_nullable_present_vec<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(
+        Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default(),
+    ))
+}
+
 fn deserialize_non_null_vec<'de, D, T>(deserializer: D) -> std::result::Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -2436,8 +2602,14 @@ impl Config {
     }
 }
 
+pub(super) struct ProviderNormalizeContext<'a> {
+    pub(super) omitted_nodes: &'a OmittedNodeNames,
+    pub(super) provider_proxy_names: &'a HashSet<String>,
+    pub(super) use_only_groups: &'a HashMap<String, bool>,
+}
+
 impl RawVoleConfig {
-    fn normalize(self, omitted_nodes: &OmittedNodeNames) -> Result<Config> {
+    fn normalize(self, context: &ProviderNormalizeContext<'_>) -> Result<Config> {
         if self.global_ua.len() > 1024
             || !self
                 .global_ua
@@ -2516,11 +2688,16 @@ impl RawVoleConfig {
             normalize_proxy_group_declarations(raw_groups)?;
         let (proxies, proxy_ids) =
             normalize_proxy_graph_with_groups(self.proxies, &proxy_group_ids)?;
-        // The generated GLOBAL selector lists built-ins, nodes, then declared groups.
+        // The generated GLOBAL selector lists built-ins, static proxies, then declared groups.
         if generated_global {
             let last = raw_proxy_groups.len() - 1;
             let mut members = vec!["DIRECT".into(), "REJECT".into()];
-            members.extend(proxies.iter().map(|proxy| proxy.tag.clone()));
+            members.extend(
+                proxies
+                    .iter()
+                    .filter(|proxy| !context.provider_proxy_names.contains(&proxy.tag))
+                    .map(|proxy| proxy.tag.clone()),
+            );
             members.extend(
                 raw_proxy_groups[..last]
                     .iter()
@@ -2529,7 +2706,12 @@ impl RawVoleConfig {
             raw_proxy_groups[last].proxies = members;
         }
         let route_targets = collect_route_targets(&proxy_ids, &proxy_group_ids);
-        let proxy_groups = normalize_proxy_groups(raw_proxy_groups, &route_targets)?;
+        let proxy_groups = normalize_proxy_groups(
+            raw_proxy_groups,
+            &route_targets,
+            generated_global,
+            context.use_only_groups,
+        )?;
         proxy_graph_order(&proxies, &proxy_groups)?;
         let unix_path = normalize_controller_unix(self.external_controller_unix)?;
         let routing_mark = normalize_controller_mark(self.external_controller_routing_mark)?;
@@ -2560,11 +2742,14 @@ impl RawVoleConfig {
 
         let lookup = RouteTargetLookup {
             active: &route_targets,
-            omitted: omitted_nodes,
+            omitted: context.omitted_nodes,
         };
-        let mut dns = self
-            .dns
-            .map_or_else(DnsConfig::disabled, |dns| dns.normalize(lookup, allow_lan))?;
+        let mut dns = self.dns.map_or_else(DnsConfig::disabled, |mut dns| {
+            if !self.ipv6 {
+                dns.fake_ip_range6.clear();
+            }
+            dns.normalize(lookup, allow_lan)
+        })?;
         dns.ipv6 &= self.ipv6;
         dns.hosts = dns::normalize_hosts(self.hosts)?;
         let (rules, sub_rules) = normalize_rule_program(self.rules, self.sub_rules, lookup)?;
@@ -2613,7 +2798,7 @@ impl RawVoleConfig {
                 tcp_concurrent: self.tcp_concurrent,
                 keep_alive_idle: self.keep_alive_idle,
                 keep_alive_interval: self.keep_alive_interval,
-                disable_keep_alive: self.disable_keep_alive,
+                disable_keep_alive: self.disable_keep_alive || cfg!(target_os = "android"),
             },
             profile: self.profile,
             geodata_update,
@@ -3004,10 +3189,14 @@ fn collect_route_targets(
 fn normalize_proxy_groups(
     raw_groups: Vec<RawProxyGroup>,
     route_targets: &RouteTargetsByName,
+    generated_global: bool,
+    use_only_groups: &HashMap<String, bool>,
 ) -> Result<Vec<SelectProxyGroupConfig>> {
+    let last_index = raw_groups.len().saturating_sub(1);
     let groups = raw_groups
         .into_iter()
-        .map(|group| {
+        .enumerate()
+        .map(|(index, group)| {
             if group.hash_key != BalanceHashKey::Default
                 && (group.kind != GroupKind::LoadBalance || group.strategy == BalanceStrategy::RoundRobin)
             {
@@ -3043,10 +3232,25 @@ fn normalize_proxy_groups(
                 .as_deref()
                 .and_then(|default| members.iter().position(|member| member.name == default))
                 .unwrap_or(0);
+            let generated_global_group = generated_global && index == last_index;
+            let (enable, interval) = if group.kind == GroupKind::Select {
+                (false, 0)
+            } else if let Some(&hc_enabled) = use_only_groups.get(&group.name) {
+                (group.interval > 0 || hc_enabled, group.interval)
+            } else {
+                (true, if group.interval == 0 { 300 } else { group.interval })
+            };
+            let url = if !group.url.is_empty() {
+                group.url
+            } else if generated_global_group {
+                String::new()
+            } else {
+                "https://www.gstatic.com/generate_204".into()
+            };
             let health = HealthCheckConfig {
-                enable: true,
-                url: if group.url.is_empty() { "https://www.gstatic.com/generate_204".into() } else { group.url },
-                interval: if group.interval == 0 && group.kind != GroupKind::Select { 300 } else { group.interval },
+                enable,
+                url,
+                interval,
                 timeout: if group.timeout == 0 { 5000 } else { group.timeout },
                 lazy: group.lazy,
                 expected_status: group.expected_status,
@@ -3241,6 +3445,7 @@ impl RawOutbound {
                     || name_cert_verify.is_some()
                     || certificate.is_some()
                     || private_key.is_some();
+                let explicit_alpn = alpn.is_some();
                 let mut config = normalize_anytls(
                     server,
                     port,
@@ -3256,6 +3461,13 @@ impl RawOutbound {
                 tls.certificate.verification_name = normalize_verification_name(name_cert_verify)?;
                 tls.identity = normalize_client_identity(certificate, private_key)?;
                 tls.client_fingerprint = parse_client_fingerprint(client_fingerprint.as_deref())?;
+                if !explicit_alpn
+                    && (tls.client_fingerprint.is_some()
+                        || shadow_tls_opts.is_some()
+                        || jls_opts.is_some())
+                {
+                    tls.alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+                }
                 config.session = AnyTlsSessionOptions::normalize(
                     idle_session_check_interval,
                     idle_session_timeout,
@@ -4664,7 +4876,7 @@ proxies:
         CURRENT_TLS.replace(
             "    servername: example.com\n",
             &format!(
-                "    servername: example.com\n    reality-opts:\n      public-key: {key}\n      short-id: 01a2\n"
+                "    servername: example.com\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: {key}\n      short-id: 01a2\n"
             ),
         )
     }
@@ -5151,7 +5363,7 @@ geo-update-interval: 24"#,
         let tls_to_reality = with_xhttp_download(
             CURRENT_TLS,
             &format!(
-                "server: download.example.com\nport: 8443\ntls: true\nservername: reality-download.example.com\nalpn: [h2]\npath: /down\nhost: cdn.example.com\nreality-opts:\n  public-key: {download_reality_key}\n  short-id: 02a3"
+                "server: download.example.com\nport: 8443\ntls: true\nservername: reality-download.example.com\nclient-fingerprint: chrome\nalpn: [h2]\npath: /down\nhost: cdn.example.com\nreality-opts:\n  public-key: {download_reality_key}\n  short-id: 02a3"
             ),
         );
         let tls_to_reality_without_explicit_tls = tls_to_reality.replace("        tls: true\n", "");
@@ -7804,6 +8016,327 @@ proxies:
 rules: ['MATCH,bad']
 "#;
         assert!(Config::parse_yaml(bad_vision).is_err());
+    }
+
+    #[test]
+    fn mihomo_default_values_align_for_null_collections_groups_and_transports() {
+        // 1. lan-allowed-ips: null denies all (does not fall back to allow-all); common empty YAML keys accept null.
+        let nullable_yaml = br#"
+mixed-port: 1080
+lan-allowed-ips: null
+lan-disallowed-ips: null
+skip-auth-prefixes: null
+external-controller-cors:
+  allow-origins: null
+hosts: null
+rules: null
+sub-rules: null
+dns:
+  enable: true
+  fallback: null
+  fallback-filter:
+    ipcidr: null
+    domain: null
+  nameserver-policy: null
+  proxy-server-nameserver: null
+  proxy-server-nameserver-policy: null
+  direct-nameserver: null
+  fake-ip-filter: null
+tun:
+  enable: true
+  inet6-address: null
+  route-address: null
+  include-interface: null
+  exclude-interface: null
+sniffer:
+  enable: true
+  force-domain: null
+  skip-domain: null
+  skip-src-address: null
+  skip-dst-address: null
+  sniff:
+    HTTP:
+      ports: null
+"#;
+        let nullable = Config::parse_yaml(nullable_yaml).unwrap();
+        let mixed = nullable
+            .inbounds
+            .iter()
+            .find_map(|inbound| match inbound {
+                InboundConfig::Mixed(mixed) => Some(mixed),
+                _ => None,
+            })
+            .unwrap();
+        assert!(mixed.access_rules.allowed.is_empty());
+        assert!(nullable.dns.fake_ip.filter.is_empty());
+        assert!(nullable.tun.network.inet6_address.is_empty());
+        assert!(nullable.sniffer.matches_http_port(80));
+        assert!(nullable.rules.is_empty());
+
+        // 2. ipv6: false clears fake-ip-range6 before validation.
+        let v6_only_fake_ip_disabled = br#"
+ipv6: false
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: ""
+  fake-ip-range6: "fc00::/18"
+"#;
+        assert!(Config::parse_yaml(v6_only_fake_ip_disabled).is_err());
+
+        // 3. rule-providers[].format: "", proxy-groups[].empty-fallback: "", ip-version: "",
+        //    auto-generated GLOBAL excludes provider nodes, and pure use: groups keep interval 0.
+        let providers_yaml = br#"
+proxies:
+  - name: static-node
+    type: socks5
+    server: 192.0.2.1
+    port: 1080
+    ip-version: ""
+proxy-providers:
+  sub:
+    type: inline
+    payload:
+      - name: prov-node
+        type: socks5
+        server: 192.0.2.2
+        port: 1080
+    health-check:
+      enable: true
+      url: http://example.test/hc
+      interval: 600
+      expected-status: 204
+  quiet:
+    type: inline
+    payload:
+      - name: quiet-node
+        type: socks5
+        server: 192.0.2.3
+        port: 1080
+    health-check:
+      enable: false
+rule-providers:
+  empty-format:
+    type: inline
+    behavior: domain
+    format: ""
+    payload:
+      - example.test
+proxy-groups:
+  - name: filtered
+    type: select
+    use: [sub]
+    filter: "^no-match$"
+    empty-fallback: ""
+  - name: auto-sub
+    type: url-test
+    use: [sub]
+  - name: auto-quiet
+    type: fallback
+    use: [quiet]
+rules:
+  - RULE-SET,empty-format,auto-sub
+  - MATCH,filtered
+"#;
+        let pcfg = Config::parse_yaml(providers_yaml).unwrap();
+        assert_eq!(pcfg.proxies[0].ip_version, IpVersion::Dual);
+        let filtered = pcfg
+            .proxy_groups
+            .iter()
+            .find(|g| g.name == "filtered")
+            .unwrap();
+        assert_eq!(filtered.members.len(), 1);
+        assert_eq!(filtered.members[0].name, "COMPATIBLE");
+        assert!(!filtered.health.enable);
+        let auto_sub = pcfg
+            .proxy_groups
+            .iter()
+            .find(|g| g.name == "auto-sub")
+            .unwrap();
+        assert_eq!(auto_sub.health.interval, 0);
+        assert!(auto_sub.health.enable);
+        assert_eq!(auto_sub.health.url, "http://example.test/hc");
+        assert_eq!(auto_sub.health.expected_status, "204");
+        let auto_quiet = pcfg
+            .proxy_groups
+            .iter()
+            .find(|g| g.name == "auto-quiet")
+            .unwrap();
+        assert_eq!(auto_quiet.health.interval, 0);
+        assert!(!auto_quiet.health.enable);
+        let global = pcfg
+            .proxy_groups
+            .iter()
+            .find(|g| g.name == "GLOBAL")
+            .unwrap();
+        assert!(!global.health.enable);
+        assert!(global.health.url.is_empty());
+        let global_names: Vec<&str> = global.members.iter().map(|m| m.name.as_str()).collect();
+        assert!(global_names.contains(&"static-node"));
+        assert!(!global_names.contains(&"prov-node"));
+        assert!(!global_names.contains(&"quiet-node"));
+        assert!(global_names.contains(&"auto-sub"));
+
+        // 4. WS/HTTP default Host without :port, WS omitted early-data-header-name -> "",
+        //    ShadowTLS/JLS/REALITY/fingerprinted TLS default ALPN ["h2", "http/1.1"], HTTP TLS ALPN [].
+        let key = URL_SAFE_NO_PAD.encode([7_u8; 32]);
+        let transport_yaml = format!(
+            r#"
+proxies:
+  - name: vless-ws
+    type: vless
+    server: ws.example.test
+    port: 8443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    network: ws
+    ws-opts:
+      path: /ws
+      max-early-data: 2048
+  - name: vless-ws-ed
+    type: vless
+    server: ws.example.test
+    port: 8443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    network: ws
+    ws-opts:
+      path: /ws?ed=2048
+  - name: vless-fp
+    type: vless
+    server: fp.example.test
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    client-fingerprint: chrome
+  - name: vless-fp-empty-alpn
+    type: vless
+    server: fp.example.test
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    client-fingerprint: chrome
+    alpn: []
+  - name: vless-reality
+    type: vless
+    server: real.example.test
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: {key}
+  - name: vmess-shadowtls
+    type: vmess
+    server: stls.example.test
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    shadow-tls-opts:
+      version: 3
+      password: secret
+  - name: anytls-jls
+    type: anytls
+    server: jls.example.test
+    port: 443
+    password: secret
+    jls-opts:
+      username: jls-user
+      password: jls-password
+  - name: anytls-plain
+    type: anytls
+    server: plain.example.test
+    port: 443
+    password: secret
+  - name: http-tls
+    type: http
+    server: proxy.example.test
+    port: 8443
+    tls: true
+rules:
+  - MATCH,DIRECT
+"#
+        );
+        let tcfg = Config::parse_yaml(transport_yaml.as_bytes()).unwrap();
+        let ProxyProtocol::Vless(vless_ws) = &tcfg.proxies[0].protocol else {
+            panic!("vless-ws");
+        };
+        let VlessTransport::Stream(vmess::StreamTransport::WebSocket {
+            uri,
+            early_data_header_name,
+            ..
+        }) = &vless_ws.transport
+        else {
+            panic!("ws");
+        };
+        assert_eq!(uri, "wss://ws.example.test/ws");
+        assert!(early_data_header_name.is_empty());
+
+        let ProxyProtocol::Vless(vless_ws_ed) = &tcfg.proxies[1].protocol else {
+            panic!("vless-ws-ed");
+        };
+        let VlessTransport::Stream(vmess::StreamTransport::WebSocket {
+            early_data_header_name,
+            ..
+        }) = &vless_ws_ed.transport
+        else {
+            panic!("ws-ed");
+        };
+        assert_eq!(early_data_header_name, "Sec-WebSocket-Protocol");
+
+        let expected_browser_alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let ProxyProtocol::Vless(vless_fp) = &tcfg.proxies[2].protocol else {
+            panic!("vless-fp");
+        };
+        let SecurityConfig::Tls(tls) = &vless_fp.security else {
+            panic!("tls");
+        };
+        assert_eq!(tls.alpn, expected_browser_alpn);
+
+        let ProxyProtocol::Vless(vless_fp_empty) = &tcfg.proxies[3].protocol else {
+            panic!("vless-fp-empty");
+        };
+        let SecurityConfig::Tls(tls) = &vless_fp_empty.security else {
+            panic!("tls");
+        };
+        assert!(tls.alpn.is_empty());
+
+        let ProxyProtocol::Vless(vless_reality) = &tcfg.proxies[4].protocol else {
+            panic!("vless-reality");
+        };
+        let SecurityConfig::Reality(reality) = &vless_reality.security else {
+            panic!("reality");
+        };
+        assert_eq!(reality.alpn, expected_browser_alpn);
+
+        let ProxyProtocol::Vmess(vmess_stls) = &tcfg.proxies[5].protocol else {
+            panic!("vmess-stls");
+        };
+        let SecurityConfig::ShadowTls(stls) = &vmess_stls.security else {
+            panic!("shadowtls");
+        };
+        assert_eq!(stls.alpn, expected_browser_alpn);
+
+        let ProxyProtocol::AnyTls(anytls_jls) = &tcfg.proxies[6].protocol else {
+            panic!("anytls-jls");
+        };
+        let SecurityConfig::Jls(jls) = &anytls_jls.security else {
+            panic!("jls");
+        };
+        assert_eq!(jls.tls.alpn, expected_browser_alpn);
+
+        let ProxyProtocol::AnyTls(anytls_plain) = &tcfg.proxies[7].protocol else {
+            panic!("anytls-plain");
+        };
+        let SecurityConfig::Tls(tls) = &anytls_plain.security else {
+            panic!("tls");
+        };
+        assert!(tls.alpn.is_empty());
+
+        let ProxyProtocol::Http(http_tls) = &tcfg.proxies[8].protocol else {
+            panic!("http-tls");
+        };
+        assert!(http_tls.tls.as_ref().unwrap().alpn.is_empty());
     }
 }
 

@@ -17,7 +17,7 @@ async fn shared_identity_handshakes_cancel_without_retaining_io_or_reusing_hello
             password: "synthetic-shared-password".into(),
         }),
         SecurityConfig::Reality(RealityConfig {
-            client_fingerprint: None,
+            client_fingerprint: Some(crate::config::ClientFingerprint::Chrome155),
             support_x25519mlkem768: false,
             server_name: "cover.invalid".into(),
             public_key: [7; 32],

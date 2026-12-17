@@ -240,17 +240,14 @@ fn download_fingerprint_inherits_and_can_be_cleared_independently() {
 
 #[test]
 fn reality_accepts_named_profile_without_admitting_certificate_policy() {
+    let key = URL_SAFE_NO_PAD.encode([7; 32]);
     for (name, expected) in [
         ("chrome", Some(ClientFingerprint::Chrome155)),
         ("firefox", Some(ClientFingerprint::Firefox148)),
         ("safari", Some(ClientFingerprint::Safari263)),
-        ("none", None),
-        ("\"\"", None),
     ] {
-        let fields = format!(
-            "client-fingerprint: {name}\n    reality-opts:\n      public-key: {}",
-            URL_SAFE_NO_PAD.encode([7; 32])
-        );
+        let fields =
+            format!("client-fingerprint: {name}\n    reality-opts:\n      public-key: {key}");
         let config = Config::parse_yaml(yaml("vless", &fields).as_bytes()).unwrap();
         assert_eq!(profile(&config), expected);
         assert!(
@@ -258,6 +255,16 @@ fn reality_accepts_named_profile_without_admitting_certificate_policy() {
                 yaml("vless", &format!("skip-cert-verify: true\n    {fields}")).as_bytes()
             )
             .is_err()
+        );
+    }
+    for fields in [
+        format!("reality-opts:\n      public-key: {key}"),
+        format!("client-fingerprint: none\n    reality-opts:\n      public-key: {key}"),
+        format!("client-fingerprint: \"\"\n    reality-opts:\n      public-key: {key}"),
+    ] {
+        assert!(
+            Config::parse_yaml(yaml("vless", &fields).as_bytes()).is_err(),
+            "VLESS REALITY must reject omitted/empty/none client-fingerprint: {fields}"
         );
     }
 }

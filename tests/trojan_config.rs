@@ -278,7 +278,6 @@ fn trojan_transport_boundaries_fail_before_runtime_io() {
         json!({"max-early-data":1,"early-data-header-name":"Host"}),
         json!({"max-early-data":1,"early-data-header-name":"Connection"}),
         json!({"max-early-data":1,"early-data-header-name":"x-ed","headers":{"X-ED":"duplicate"}}),
-        json!({"max-early-data":1,"early-data-header-name":"","path":"/edge?q=1"}),
         json!({"v2ray-http-upgrade":null}),
     ] {
         assert!(
@@ -298,6 +297,13 @@ fn trojan_transport_boundaries_fail_before_runtime_io() {
             assert!(Config::parse_yaml(&document(json!({"network":"ws","ws-opts":opts}))).is_ok());
         }
     }
+    assert!(
+        Config::parse_yaml(&document(json!({
+            "network":"ws",
+            "ws-opts":{"max-early-data":1,"early-data-header-name":"","path":"/edge?q=1"}
+        })))
+        .is_ok()
+    );
     for host in ["cover.example:443", "[::1]:443"] {
         assert!(
             Config::parse_yaml(&document(

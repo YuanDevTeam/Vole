@@ -313,17 +313,25 @@ fn legacy_h2_is_rejected_with_or_without_options() {
 #[test]
 fn websocket_early_data_uses_the_standard_header_after_query_normalization() {
     use vole::config::{ProxyProtocol, StreamTransport, VlessTransport};
-    for (options, path, maximum) in [
-        (json!({"path":"/edge","max-early-data":64}), "/edge", 64),
+    for (options, path, maximum, expected_header) in [
+        (json!({"path":"/edge","max-early-data":64}), "/edge", 64, ""),
+        (
+            json!({"path":"/edge","max-early-data":64,"early-data-header-name":""}),
+            "/edge",
+            64,
+            "",
+        ),
         (
             json!({"path":"/edge","max-early-data":64,"early-data-header-name":"sEc-WeBsOcKeT-pRoToCoL"}),
             "/edge",
             64,
+            "Sec-WebSocket-Protocol",
         ),
         (
             json!({"path":"/edge?keep=yes&ed=4096","max-early-data":1,"early-data-header-name":"X-Explicit-Unused"}),
             "/edge?keep=yes",
             4096,
+            "Sec-WebSocket-Protocol",
         ),
     ] {
         let config =
@@ -340,23 +348,21 @@ fn websocket_early_data_uses_the_standard_header_after_query_normalization() {
         else {
             unreachable!()
         };
-        assert_eq!(uri, &format!("ws://example.com:443{path}"));
+        assert_eq!(uri, &format!("ws://example.com{path}"));
         assert_eq!(*max_early_data, maximum);
-        assert!(early_data_header_name.eq_ignore_ascii_case("Sec-WebSocket-Protocol"));
+        assert!(early_data_header_name.eq_ignore_ascii_case(expected_header));
     }
-    for header in ["X-Interop-Early-Data", ""] {
-        let error = Config::parse_yaml(&document(json!({
-            "network":"ws",
-            "ws-opts":{"path":"/edge/","max-early-data":256,"early-data-header-name":header},
-        })))
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("VLESS WebSocket early data requires Sec-WebSocket-Protocol"),
-            "{error}"
-        );
-    }
+    let error = Config::parse_yaml(&document(json!({
+        "network":"ws",
+        "ws-opts":{"path":"/edge/","max-early-data":256,"early-data-header-name":"X-Interop-Early-Data"},
+    })))
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("VLESS WebSocket early data requires Sec-WebSocket-Protocol"),
+        "{error}"
+    );
 }
 
 #[test]

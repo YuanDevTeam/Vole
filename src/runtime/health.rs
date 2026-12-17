@@ -863,4 +863,57 @@ proxy-groups:
             task.await.unwrap();
         }
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn select_and_use_only_disabled_provider_groups_never_auto_probe() {
+        let config = Config::parse_yaml(
+            br#"
+mixed-port: 1080
+proxies:
+  - {name: a, type: socks5, server: 192.0.2.1, port: 1080}
+proxy-providers:
+  quiet:
+    type: inline
+    payload:
+      - {name: p1, type: socks5, server: 192.0.2.2, port: 1080}
+    health-check:
+      enable: false
+proxy-groups:
+  - {name: manual, type: select, proxies: [a]}
+  - {name: auto-quiet, type: url-test, use: [quiet]}
+"#,
+        )
+        .unwrap();
+        let nodes = [0, 1].map(|_| {
+            Arc::new(MemoryProbe {
+                status: 204,
+                peers: Mutex::new(Vec::new()),
+            })
+        });
+        let proxies: Vec<Arc<dyn Dispatcher>> = vec![nodes[0].clone(), nodes[1].clone()];
+        let groups =
+            ProxyGroups::new(&config.proxy_groups, proxies.clone(), nodes[0].clone()).unwrap();
+        let targets = RouteTargetDispatchers::with_proxy_groups(proxies, &groups).unwrap();
+        let runtime = HealthRuntime::new(
+            &config,
+            groups.clone(),
+            targets,
+            nodes[0].clone(),
+            vec![],
+            None,
+            SecurityContext::new(),
+        );
+        // Simulate 10 dial failures on `manual` (select) group: must not trigger urgent probe.
+        for _ in 0..10 {
+            groups.selection(0).outcome(false);
+        }
+        assert!(!groups.selection(0).take_urgent());
+        let cancel = CancellationToken::new();
+        runtime.tick(&cancel).await;
+        tokio::time::advance(Duration::from_secs(600)).await;
+        runtime.tick(&cancel).await;
+        for node in &nodes {
+            assert!(node.peers.lock().unwrap().is_empty());
+        }
+    }
 }

@@ -204,7 +204,12 @@ impl ProxyGroups {
                 .iter()
                 .zip(selections)
                 .map(|(config, selection)| {
-                    selection.configure(config.max_failed_times, config.health.timeout);
+                    let max_failed_times = if config.kind == crate::config::GroupKind::Select {
+                        0
+                    } else {
+                        config.max_failed_times
+                    };
+                    selection.configure(max_failed_times, config.health.timeout);
                     selection.configure_balance(config);
                     SelectProxyGroup {
                         config: config.clone(),
