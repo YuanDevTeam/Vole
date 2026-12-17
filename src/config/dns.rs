@@ -77,6 +77,9 @@ fn is_self_dns_listen(
     let Some(configured) = configured else {
         return false;
     };
+    if !matches!(server.route, DnsRoute::Direct | DnsRoute::Rules) {
+        return false;
+    }
     if !matches!(server.transport, DnsTransport::Udp | DnsTransport::Tcp) {
         return false;
     }
@@ -922,6 +925,38 @@ dns:
             config.dns.nameservers[0].address,
             DnsAddress::Ip(Ipv4Addr::new(223, 5, 5, 5).into())
         );
+
+        // Proxied loopback upstream targets the proxy's remote network, not Vole's local listener.
+        let proxied_loopback = r#"
+proxies:
+  - {name: remote-socks, type: socks5, server: 198.51.100.1, port: 1080}
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  default-nameserver: [223.5.5.5]
+  nameserver:
+    - tcp://127.0.0.1:1053#remote-socks
+    - tcp://127.0.0.1:1053#DIRECT
+  nameserver-policy:
+    corp.example: tcp://127.0.0.1:1053#remote-socks
+"#;
+        let config = Config::parse_yaml(proxied_loopback.as_bytes()).unwrap();
+        assert_eq!(config.dns.nameservers.len(), 1);
+        assert_eq!(
+            config.dns.nameservers[0].address,
+            DnsAddress::Ip(Ipv4Addr::LOCALHOST.into())
+        );
+        assert_eq!(config.dns.nameservers[0].port, 1053);
+        assert!(matches!(
+            config.dns.nameservers[0].route,
+            DnsRoute::Route(_)
+        ));
+        assert_eq!(config.dns.nameserver_policies.len(), 1);
+        assert_eq!(config.dns.nameserver_policies[0].nameservers.len(), 1);
+        assert!(matches!(
+            config.dns.nameserver_policies[0].nameservers[0].route,
+            DnsRoute::Route(_)
+        ));
 
         // IPv6-only wildcard `[::]` must not strip an independent IPv4 loopback upstream on the same port.
         let v6_wildcard = r#"

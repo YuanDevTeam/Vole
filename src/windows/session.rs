@@ -421,13 +421,8 @@ async fn run_async(
         Some(processes) => processes.terminate_and_wait(PROCESS_STOP_TIMEOUT).await,
         None => Ok(()),
     };
-    let result = match (result, process_stop) {
-        (Err(error), _) => Err(error),
-        (Ok(()), Err(error)) => Err(error),
-        (Ok(()), Ok(())) => Ok(()),
-    };
-    let final_receipt =
-        RuntimeStateReceipt::finished(token, result.is_ok(), result.is_ok(), config_digest);
+    let (result, final_receipt) =
+        finish_session_outcome(token, result, process_stop, config_digest);
     if let Err(error) = runtime_state::publish(local_folder, &final_receipt) {
         log::append(
             local_folder,
@@ -1135,6 +1130,22 @@ async fn wait_for_managed_process_exit(processes: Option<&ManagedProcessSet>) ->
     }
 }
 
+fn finish_session_outcome(
+    token: String,
+    session_result: io::Result<()>,
+    process_stop: io::Result<()>,
+    config_digest: Option<String>,
+) -> (io::Result<()>, RuntimeStateReceipt) {
+    let cleaned_up = process_stop.is_ok();
+    let result = match (session_result, process_stop) {
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    };
+    let receipt = RuntimeStateReceipt::finished(token, result.is_ok(), cleaned_up, config_digest);
+    (result, receipt)
+}
+
 fn is_pipe_closed(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -1261,5 +1272,39 @@ mod tests {
             schedule.next(retry + PENDING_WAKE_GRACE, 1, false, 2),
             WakeAction::Wait(None)
         );
+    }
+
+    #[test]
+    fn finish_session_outcome_tracks_cleanup_independently_of_session_failure() {
+        let token =
+            "vole-session-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        let (result, receipt) = finish_session_outcome(
+            token.to_owned(),
+            Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "managed Windows session process exited",
+            )),
+            Ok(()),
+            None,
+        );
+        assert!(result.is_err());
+        assert_eq!(receipt.phase, runtime_state::RuntimePhase::Failed);
+        assert!(receipt.cleaned_up);
+
+        let (result, receipt) = finish_session_outcome(
+            token.to_owned(),
+            Ok(()),
+            Err(io::Error::new(io::ErrorKind::TimedOut, "stop timed out")),
+            None,
+        );
+        assert!(result.is_err());
+        assert_eq!(receipt.phase, runtime_state::RuntimePhase::Failed);
+        assert!(!receipt.cleaned_up);
+
+        let (result, receipt) = finish_session_outcome(token.to_owned(), Ok(()), Ok(()), None);
+        assert!(result.is_ok());
+        assert_eq!(receipt.phase, runtime_state::RuntimePhase::Stopped);
+        assert!(receipt.cleaned_up);
     }
 }

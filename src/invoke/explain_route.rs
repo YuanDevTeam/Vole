@@ -1108,7 +1108,8 @@ fn extract_static_groups(
                         .collect()
                 })
                 .unwrap_or_default();
-            let all_proxies = item.get("include-all").and_then(YamlValue::as_bool) == Some(true)
+            let include_all = item.get("include-all").and_then(YamlValue::as_bool) == Some(true);
+            let all_proxies = include_all
                 || item.get("include-all-proxies").and_then(YamlValue::as_bool) == Some(true);
             if all_proxies {
                 for node in nodes {
@@ -1123,6 +1124,7 @@ fn extract_static_groups(
                     .get("exclude-type")
                     .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
                 || item.get("use").is_some()
+                || (include_all && proxy_providers_present)
                 || item
                     .get("include-all-providers")
                     .and_then(YamlValue::as_bool)
@@ -1620,5 +1622,21 @@ rules:
         );
         assert_eq!(provider_shadow.path, ["selector"]);
         assert_eq!(provider_shadow.reason, Some("dynamic"));
+
+        // include-all pulls in proxy-providers too, so it must resolve dynamically when providers exist.
+        let include_all_provider = eval(
+            "example.com",
+            "proxy-providers:\n  sub:\n    type: inline\n    payload:\n      - {name: remote, type: ss}\nproxy-groups:\n  - {name: pick, type: select, include-all: true}\nrules: ['MATCH,pick']",
+        );
+        assert_eq!(include_all_provider.path, ["pick"]);
+        assert_eq!(include_all_provider.reason, Some("dynamic"));
+
+        // Without proxy-providers, include-all still resolves statically from declared proxies.
+        let include_all_static = eval(
+            "example.com",
+            "proxies:\n  - {name: local, type: ss}\nproxy-groups:\n  - {name: pick, type: select, include-all: true}\nrules: ['MATCH,pick']",
+        );
+        assert_eq!(include_all_static.path, ["pick", "local"]);
+        assert_eq!(include_all_static.reason, None);
     }
 }
