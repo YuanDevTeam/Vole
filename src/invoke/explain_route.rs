@@ -680,6 +680,9 @@ impl Evaluator<'_> {
         SubOutcome::Fallthrough
     }
 
+    // Compare rule predicates across TCP and UDP so explicit NETWORK rules remain
+    // flagged as unsupported, while target resolution explains standard TCP routing
+    // instead of degrading default `udp: false` nodes or HTTP proxies on host lookups.
     fn match_spec(&self, spec: &RuleSpec) -> TriMatch {
         let tcp = self.match_predicate(spec, Network::Tcp);
         let udp = self.match_predicate(spec, Network::Udp);

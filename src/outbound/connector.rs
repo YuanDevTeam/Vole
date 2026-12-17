@@ -878,6 +878,12 @@ async fn connect_direct_server(
     endpoint: &ResolvedEndpoint,
     context: &EstablishContext,
 ) -> Result<ConnectedStream, DispatchError> {
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    let (pinned_dialer, revoked) = dialer
+        .pin_proxy_network()
+        .map_err(|_| DispatchError::NetworkUnreachable)?;
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    let dialer = &pinned_dialer;
     let stream = context
         .run_io("physical proxy-server connect", async {
             #[cfg(all(target_os = "linux", feature = "sing-mux"))]
@@ -897,8 +903,13 @@ async fn connect_direct_server(
     }
     let io = stream.io;
     #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
-    let io = match dialer.proxy_network_revocation() {
-        Some(revoked) => android_network::stream(io, &revoked),
+    let io = match revoked {
+        Some(revoked) => {
+            if revoked.is_cancelled() {
+                return Err(DispatchError::NetworkUnreachable);
+            }
+            android_network::stream(io, &revoked)
+        }
         None => io,
     };
     Ok(ConnectedStream {
@@ -1267,10 +1278,16 @@ impl UpstreamPath {
         }
         match self.resolve(context)? {
             ResolvedUpstream::Direct(_, dialer) | ResolvedUpstream::LazyDirect(dialer) => {
-                let direct = DirectOutbound::new(dialer.clone());
+                #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+                let (dialer, revoked) = dialer
+                    .pin_proxy_network()
+                    .map_err(|_| DispatchError::NetworkUnreachable)?;
+                #[cfg(not(all(target_os = "android", feature = "inbound-http", feature = "tun")))]
+                let dialer = dialer.clone();
+                let direct = DirectOutbound::new(dialer);
                 let transport = OutboundConnector::open_datagram(&direct, request, context).await?;
                 #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
-                if let Some(revoked) = dialer.proxy_network_revocation() {
+                if let Some(revoked) = revoked {
                     return android_network::datagram(transport, &revoked);
                 }
                 Ok(transport)
