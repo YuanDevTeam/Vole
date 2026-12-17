@@ -481,7 +481,11 @@ fn verify_country_mmdb_slice(bytes: &[u8]) -> Result<(), GeoDataError> {
 trait MmdbSource {
     fn len(&self) -> usize;
     fn read_exact_at(&mut self, offset: usize, dst: &mut [u8]) -> Result<(), GeoDataError>;
-    fn read_node(&mut self, layout: MmdbLayout, node: usize) -> Result<(usize, usize), GeoDataError>;
+    fn read_node(
+        &mut self,
+        layout: MmdbLayout,
+        node: usize,
+    ) -> Result<(usize, usize), GeoDataError>;
 }
 
 struct SliceMmdbSource<'a>(&'a [u8]);
@@ -500,7 +504,11 @@ impl MmdbSource for SliceMmdbSource<'_> {
         Ok(())
     }
 
-    fn read_node(&mut self, layout: MmdbLayout, node: usize) -> Result<(usize, usize), GeoDataError> {
+    fn read_node(
+        &mut self,
+        layout: MmdbLayout,
+        node: usize,
+    ) -> Result<(usize, usize), GeoDataError> {
         let offset = node
             .checked_mul(layout.node_byte_size)
             .ok_or_else(|| invalid("country MMDB node offset overflow"))?;
@@ -643,7 +651,11 @@ impl MmdbSource for FileMmdbSource<'_> {
             })
     }
 
-    fn read_node(&mut self, layout: MmdbLayout, node: usize) -> Result<(usize, usize), GeoDataError> {
+    fn read_node(
+        &mut self,
+        layout: MmdbLayout,
+        node: usize,
+    ) -> Result<(usize, usize), GeoDataError> {
         let offset = node
             .checked_mul(layout.node_byte_size)
             .ok_or_else(|| invalid("country MMDB node offset overflow"))?;
@@ -808,6 +820,8 @@ enum DecodedRecord {
     Many(Vec<usize>),
 }
 
+type ProjectedMmdb = (Vec<IpCategory>, Vec<V4Alias>, usize);
+
 /// Single-pass streaming DFS over the MMDB search tree.
 ///
 /// When `verify` is true, validates every reachable tree edge, cycle bound,
@@ -820,7 +834,7 @@ fn walk_tree<S: MmdbSource>(
     data_section: &[u8],
     verify: bool,
     mut categories: Option<&mut Vec<IpCategory>>,
-) -> Result<Option<(Vec<IpCategory>, Vec<V4Alias>, usize)>, GeoDataError> {
+) -> Result<Option<ProjectedMmdb>, GeoDataError> {
     let bit_count: u8 = if layout.ipv6 { 128 } else { 32 };
     let (has_ipv4_subtree, ipv4_start) = if layout.ipv6 {
         find_ipv4_start(source, layout)?
@@ -830,7 +844,9 @@ fn walk_tree<S: MmdbSource>(
 
     let mut ledger = AllocationLedger::default();
     if let Some(cats) = categories.as_deref() {
-        let initial = cats.capacity().saturating_mul(std::mem::size_of::<IpCategory>());
+        let initial = cats
+            .capacity()
+            .saturating_mul(std::mem::size_of::<IpCategory>());
         ledger.reserve(initial)?;
     }
     let mut projecting = categories.is_some() && ledger.used < layout.file_len;
@@ -894,7 +910,9 @@ fn walk_tree<S: MmdbSource>(
                 .checked_sub(layout.node_count + DATA_SECTION_SEPARATOR_SIZE)
                 .ok_or_else(|| invalid("country MMDB invalid data section pointer"))?;
             if data_offset >= data_section.len() {
-                return Err(invalid("country MMDB data pointer extends beyond data section"));
+                return Err(invalid(
+                    "country MMDB data pointer extends beyond data section",
+                ));
             }
             if let Some(state) = verify_state.as_mut() {
                 verify_value_at(data_section, data_offset, state)?;
@@ -906,11 +924,14 @@ fn walk_tree<S: MmdbSource>(
                     projecting = false;
                     continue;
                 }
-                let cats = categories.as_deref_mut().expect("projecting implies categories");
+                let cats = categories
+                    .as_deref_mut()
+                    .expect("projecting implies categories");
                 let decoded = match decoded_cache.entry(data_offset) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(slot) => {
-                        let value = decode_record_matches(data_section, data_offset, layout.format, cats);
+                        let value =
+                            decode_record_matches(data_section, data_offset, layout.format, cats);
                         slot.insert(value)
                     }
                 };
@@ -1000,20 +1021,22 @@ fn push_projected_network(
     ledger: &mut AllocationLedger,
     file_len: usize,
 ) -> Result<bool, GeoDataError> {
-    let reserve_v4 = |cat: &mut IpCategory, ledger: &mut AllocationLedger| -> Result<bool, GeoDataError> {
-        match ensure_vec_capacity(&mut cat.v4, 1, ledger) {
-            Ok(()) => Ok(true),
-            Err(GeoDataError::AllocationFailed { .. }) => Ok(false),
-            Err(err) => Err(err),
-        }
-    };
-    let reserve_v6 = |cat: &mut IpCategory, ledger: &mut AllocationLedger| -> Result<bool, GeoDataError> {
-        match ensure_vec_capacity(&mut cat.v6, 1, ledger) {
-            Ok(()) => Ok(true),
-            Err(GeoDataError::AllocationFailed { .. }) => Ok(false),
-            Err(err) => Err(err),
-        }
-    };
+    let reserve_v4 =
+        |cat: &mut IpCategory, ledger: &mut AllocationLedger| -> Result<bool, GeoDataError> {
+            match ensure_vec_capacity(&mut cat.v4, 1, ledger) {
+                Ok(()) => Ok(true),
+                Err(GeoDataError::AllocationFailed { .. }) => Ok(false),
+                Err(err) => Err(err),
+            }
+        };
+    let reserve_v6 =
+        |cat: &mut IpCategory, ledger: &mut AllocationLedger| -> Result<bool, GeoDataError> {
+            match ensure_vec_capacity(&mut cat.v6, 1, ledger) {
+                Ok(()) => Ok(true),
+                Err(GeoDataError::AllocationFailed { .. }) => Ok(false),
+                Err(err) => Err(err),
+            }
+        };
 
     if !ipv6 {
         if !reserve_v4(category, ledger)? {
@@ -1294,7 +1317,9 @@ fn skip_uint(cursor: &mut WireCursor<'_>, size: usize, max: usize) -> Result<(),
 
 fn next_depth(depth: u16) -> Result<u16, GeoDataError> {
     if depth >= MAX_SKIP_DEPTH {
-        return Err(invalid("country MMDB exceeded maximum data structure depth"));
+        return Err(invalid(
+            "country MMDB exceeded maximum data structure depth",
+        ));
     }
     Ok(depth + 1)
 }
