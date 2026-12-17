@@ -54,9 +54,11 @@ pub const MAX_EXPLAIN_ROUTE_PAYLOAD_BYTES: usize = explain_route::MAX_PAYLOAD;
 mod foreground;
 pub(crate) mod http;
 mod measure_delay;
-/// Maximum JSON transport size of a measureDelay payload.
+const MEASURE_DELAY_ENVELOPE_OVERHEAD: usize = br#"{"method":"measureDelay","payload":}"#.len();
+/// Maximum JSON transport size of a measureDelay payload, including escaped inline strings.
 pub const MAX_MEASURE_DELAY_PAYLOAD_BYTES: usize =
-    measure_delay::MAX_MEASURE_CONFIGS * crate::config::MAX_CONFIG_BYTES + 64 * 1024;
+    6 * measure_delay::MAX_MEASURE_CONFIGS * crate::config::MAX_CONFIG_BYTES + 64 * 1024
+        - MEASURE_DELAY_ENVELOPE_OVERHEAD;
 pub use foreground::InvokePath;
 
 // Five YAML documents, worst-case JSON escaping, and a bounded envelope.
@@ -3150,16 +3152,28 @@ rules:
         reset_registry();
         let _directory = initialize_test_data_directory();
         let config_yaml = "\\".repeat(crate::config::MAX_CONFIG_BYTES);
-        let request = serde_json::to_vec(&json!({
-            "method": "measureDelay",
-            "payload": {
-                "configYamls": vec![config_yaml; measure_delay::MAX_MEASURE_CONFIGS],
-                "timeout": 5,
-                "url": "https://example.com/",
-            },
+        let payload = serde_json::to_vec(&json!({
+            "configYamls": vec![config_yaml; measure_delay::MAX_MEASURE_CONFIGS],
+            "timeout": 5,
+            "url": "https://example.com/",
         }))
         .unwrap();
-        assert!(request.len() > 1024 * 1024);
+        assert!(
+            payload.len()
+                > measure_delay::MAX_MEASURE_CONFIGS * crate::config::MAX_CONFIG_BYTES + 64 * 1024
+        );
+        assert!(payload.len() <= MAX_MEASURE_DELAY_PAYLOAD_BYTES);
+        const {
+            assert!(
+                MAX_MEASURE_DELAY_PAYLOAD_BYTES + MEASURE_DELAY_ENVELOPE_OVERHEAD
+                    <= MAX_INVOKE_BYTES
+            );
+        }
+
+        let mut request = Vec::with_capacity(payload.len() + MEASURE_DELAY_ENVELOPE_OVERHEAD);
+        request.extend_from_slice(br#"{"method":"measureDelay","payload":"#);
+        request.extend_from_slice(&payload);
+        request.push(b'}');
         assert!(request.len() <= MAX_INVOKE_BYTES);
 
         let response: Value = serde_json::from_slice(&invoke_bytes(&request)).unwrap();

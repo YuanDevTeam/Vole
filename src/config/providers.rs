@@ -673,12 +673,21 @@ impl ProviderTemplate {
                     .get("url")
                     .and_then(Value::as_str)
                     .is_some_and(|url| !url.is_empty());
-                if !explicit_url
-                    && let Some((_, spec)) = used
-                        .iter()
-                        .filter_map(|name| self.proxies.iter().find(|(n, _)| n == name))
-                        .find(|(_, spec)| !spec.health_check.url.is_empty())
-                {
+                let inherited_provider = (!explicit_url)
+                    .then(|| {
+                        used.iter()
+                            .filter_map(|name| self.proxies.iter().find(|(n, _)| n == name))
+                            .find(|(_, spec)| {
+                                spec.health_check.enable && !spec.health_check.url.is_empty()
+                            })
+                            .or_else(|| {
+                                used.iter()
+                                    .filter_map(|name| self.proxies.iter().find(|(n, _)| n == name))
+                                    .find(|(_, spec)| !spec.health_check.url.is_empty())
+                            })
+                    })
+                    .flatten();
+                if let Some((_, spec)) = inherited_provider {
                     map.insert("url".into(), spec.health_check.url.clone().into());
                     if use_only
                         && !spec.health_check.expected_status.is_empty()
@@ -693,17 +702,31 @@ impl ProviderTemplate {
                     }
                 }
                 if use_only && !group_name.is_empty() {
-                    let provider_hc_active = used
+                    let any_provider_health_check = used
                         .iter()
                         .filter_map(|name| self.proxies.iter().find(|(n, _)| n == name))
                         .any(|(_, spec)| {
                             spec.health_check.enable && !spec.health_check.url.is_empty()
                         });
+                    let inherited_url = inherited_provider
+                        .map(|(_, spec)| spec.health_check.url.as_str())
+                        .filter(|url| !url.is_empty());
+                    let all_providers_cover_url = !explicit_url
+                        && inherited_url.is_some_and(|url| {
+                            used.iter().all(|name| {
+                                self.proxies.iter().find(|(n, _)| n == name).is_some_and(
+                                    |(_, spec)| {
+                                        spec.health_check.enable && spec.health_check.url == url
+                                    },
+                                )
+                            })
+                        });
                     use_only_groups.insert(
                         group_name,
                         super::UseOnlyGroupHealth {
                             explicit_url,
-                            provider_health_check: provider_hc_active,
+                            any_provider_health_check,
+                            all_providers_cover_url,
                         },
                     );
                 }

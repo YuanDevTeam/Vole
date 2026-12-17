@@ -1034,16 +1034,14 @@ mod tests {
     #[test]
     fn measure_delay_cli_parses_data_dir_and_rejects_invalid_payloads() {
         assert_eq!(
-            parse_measure_delay_data_dir(
-                ["-d", "/etc/volevpn/core"].map(OsString::from).into_iter()
-            )
-            .unwrap(),
-            "/etc/volevpn/core"
+            parse_measure_delay_data_dir(["-d", "/etc/vole/core"].map(OsString::from).into_iter())
+                .unwrap(),
+            "/etc/vole/core"
         );
         assert_eq!(
-            parse_measure_delay_data_dir(["-d=/etc/volevpn/core"].map(OsString::from).into_iter())
+            parse_measure_delay_data_dir(["-d=/etc/vole/core"].map(OsString::from).into_iter())
                 .unwrap(),
-            "/etc/volevpn/core"
+            "/etc/vole/core"
         );
         assert!(parse_measure_delay_data_dir(std::iter::empty()).is_err());
         assert!(
@@ -1080,5 +1078,11 @@ mod tests {
         let parsed: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(parsed["results"].as_array().map(Vec::len), Some(1));
         assert_eq!(parsed["results"][0]["success"], Value::Bool(false));
+        const {
+            assert!(
+                vole::invoke::MAX_MEASURE_DELAY_PAYLOAD_BYTES
+                    >= 6 * 5 * vole::config::MAX_CONFIG_BYTES + 32 * 1024
+            );
+        }
     }
 }

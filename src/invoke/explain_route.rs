@@ -18,7 +18,7 @@ use url::{Host, Url};
 use crate::{
     config::{
         MAX_CONFIG_BYTES, Network, ProxyId, RouteTargetId, RuleAction, RuleControl, RuleDecision,
-        RuleKind, RuleSpec, SubRuleId, rules::parse_program_rule, yaml,
+        RuleKind, RuleSpec, SubRuleId, outbound_type_supported, rules::parse_program_rule, yaml,
     },
     geodata::{lan_selector, matches_lan},
     routing::{cidr_contains, domain_suffix_matches, normalize_domain_name, wildcard_matches},
@@ -308,7 +308,9 @@ pub(super) fn explain_route(
         return Ok(ExplainRouteResult::base(&host_text, &mode).with_reason("unsupported"));
     }
 
-    let (nodes, rematch_nodes) = extract_proxies(&root);
+    let declared_groups = collect_declared_group_names(&root);
+    let proxy_providers_present = has_proxy_providers(&root);
+    let extracted = extract_proxies(&root, &declared_groups);
     let runtime_groups_provided = payload.groups.is_some();
     let groups = match payload.groups {
         Some(groups) => groups
@@ -318,10 +320,17 @@ pub(super) fn explain_route(
                 (name, g)
             })
             .collect(),
-        None => extract_static_groups(&root, &nodes, &payload.choices),
+        None => extract_static_groups(
+            &root,
+            &extracted.nodes,
+            &declared_groups,
+            extracted.had_omissions,
+            proxy_providers_present,
+            &payload.choices,
+        ),
     };
 
-    let mut terminals: HashSet<String> = nodes.into_iter().collect();
+    let mut terminals: HashSet<String> = extracted.nodes.into_iter().collect();
     for builtin in [
         "DIRECT",
         "REJECT",
@@ -337,7 +346,9 @@ pub(super) fn explain_route(
     let resolver = TargetResolver {
         groups: &groups,
         terminals: &terminals,
-        rematch_nodes: &rematch_nodes,
+        rematch_nodes: &extracted.rematch_nodes,
+        omitted_nodes: &extracted.omitted_nodes,
+        proxy_providers_present,
         delays: &payload.delays,
         runtime_groups_provided,
     };
@@ -843,6 +854,8 @@ struct TargetResolver<'a> {
     groups: &'a HashMap<String, RuntimeGroup>,
     terminals: &'a HashSet<String>,
     rematch_nodes: &'a HashSet<String>,
+    omitted_nodes: &'a HashSet<String>,
+    proxy_providers_present: bool,
     delays: &'a HashMap<String, u64>,
     runtime_groups_provided: bool,
 }
@@ -922,6 +935,8 @@ impl TargetResolver<'_> {
             || (self.runtime_groups_provided && !result.path.is_empty())
         {
             result.path.push(current);
+        } else if !self.proxy_providers_present && self.omitted_nodes.contains(&current) {
+            result.path.push("REJECT".to_owned());
         } else {
             result.reason = Some("dynamic");
         }
@@ -929,34 +944,151 @@ impl TargetResolver<'_> {
     }
 }
 
-fn extract_proxies(root: &serde_yaml_ng::Mapping) -> (Vec<String>, HashSet<String>) {
-    let mut nodes = Vec::new();
-    let mut rematch = HashSet::new();
-    if let Some(YamlValue::Sequence(items)) = root.get("proxies") {
+fn is_builtin_group_member(name: &str) -> bool {
+    matches!(
+        name,
+        "DIRECT" | "COMPATIBLE" | "REJECT" | "REJECT-DROP" | "PASS" | "PASS-RULE"
+    )
+}
+
+fn collect_declared_group_names(root: &serde_yaml_ng::Mapping) -> HashSet<String> {
+    let mut names = HashSet::new();
+    if let Some(YamlValue::Sequence(items)) = root.get("proxy-groups") {
         for item in items {
-            let Some(name) = item.get("name").and_then(YamlValue::as_str) else {
-                continue;
-            };
-            nodes.push(name.to_owned());
-            if item
-                .get("type")
-                .and_then(YamlValue::as_str)
-                .is_some_and(|t| t.eq_ignore_ascii_case("rematch"))
-            {
-                rematch.insert(name.to_owned());
+            if let Some(name) = item.get("name").and_then(YamlValue::as_str) {
+                names.insert(name.to_owned());
             }
         }
     }
-    (nodes, rematch)
+    names
+}
+
+fn has_proxy_providers(root: &serde_yaml_ng::Mapping) -> bool {
+    root.get("proxy-providers")
+        .and_then(YamlValue::as_mapping)
+        .is_some_and(|map| !map.is_empty())
+}
+
+struct ExtractedProxies {
+    nodes: Vec<String>,
+    rematch_nodes: HashSet<String>,
+    omitted_nodes: HashSet<String>,
+    had_omissions: bool,
+}
+
+fn extract_proxies(
+    root: &serde_yaml_ng::Mapping,
+    group_names: &HashSet<String>,
+) -> ExtractedProxies {
+    let mut kept: Vec<&YamlValue> = Vec::new();
+    let mut omitted = HashSet::new();
+    let mut had_omissions = false;
+    if let Some(YamlValue::Sequence(items)) = root.get("proxies") {
+        for item in items {
+            if item
+                .get("type")
+                .and_then(YamlValue::as_str)
+                .is_some_and(|kind| !outbound_type_supported(kind))
+            {
+                had_omissions = true;
+                if let Some(name) = item
+                    .get("name")
+                    .and_then(YamlValue::as_str)
+                    .filter(|v| !v.is_empty())
+                {
+                    omitted.insert(name.to_owned());
+                }
+                continue;
+            }
+            kept.push(item);
+        }
+    }
+
+    // Transitively omit nodes whose dialer-proxy was omitted, matching ProviderTemplate.
+    let mut omitted_indexes = HashSet::new();
+    if !omitted.is_empty() {
+        let mut remaining_names = HashMap::<&str, usize>::new();
+        let mut dependents = HashMap::<&str, Vec<usize>>::new();
+        for (index, node) in kept.iter().enumerate() {
+            if let Some(name) = node
+                .get("name")
+                .and_then(YamlValue::as_str)
+                .filter(|v| !v.is_empty())
+            {
+                *remaining_names.entry(name).or_default() += 1;
+            }
+            let kind = node.get("type").and_then(YamlValue::as_str);
+            if kind.is_some_and(|kind| !matches!(kind, "direct" | "dns" | "reject" | "rematch"))
+                && let Some(dialer) = node.get("dialer-proxy").and_then(YamlValue::as_str)
+                && !dialer.is_empty()
+            {
+                dependents.entry(dialer).or_default().push(index);
+            }
+        }
+        let can_be_omitted =
+            |name: &str| !is_builtin_group_member(name) && !group_names.contains(name);
+        omitted.retain(|name| can_be_omitted(name) && !remaining_names.contains_key(name.as_str()));
+        let mut pending: Vec<String> = omitted.iter().cloned().collect();
+        while let Some(omitted_dialer) = pending.pop() {
+            for index in dependents
+                .remove(omitted_dialer.as_str())
+                .into_iter()
+                .flatten()
+            {
+                omitted_indexes.insert(index);
+                if let Some(name) = kept[index]
+                    .get("name")
+                    .and_then(YamlValue::as_str)
+                    .filter(|v| !v.is_empty())
+                {
+                    let remaining = remaining_names.get_mut(name).expect("counted proxy name");
+                    *remaining -= 1;
+                    if *remaining == 0 && can_be_omitted(name) && omitted.insert(name.to_owned()) {
+                        pending.push(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut nodes = Vec::new();
+    let mut rematch_nodes = HashSet::new();
+    for (index, item) in kept.into_iter().enumerate() {
+        if omitted_indexes.contains(&index) {
+            continue;
+        }
+        let Some(name) = item.get("name").and_then(YamlValue::as_str) else {
+            continue;
+        };
+        nodes.push(name.to_owned());
+        if item
+            .get("type")
+            .and_then(YamlValue::as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("rematch"))
+        {
+            rematch_nodes.insert(name.to_owned());
+        }
+    }
+
+    ExtractedProxies {
+        nodes,
+        rematch_nodes,
+        omitted_nodes: omitted,
+        had_omissions,
+    }
 }
 
 fn extract_static_groups(
     root: &serde_yaml_ng::Mapping,
     nodes: &[String],
+    declared_groups: &HashSet<String>,
+    had_omissions: bool,
+    proxy_providers_present: bool,
     choices: &HashMap<String, String>,
 ) -> HashMap<String, RuntimeGroup> {
     let mut groups = HashMap::new();
     let mut declarations = Vec::new();
+    let node_set: HashSet<&str> = nodes.iter().map(String::as_str).collect();
     if let Some(YamlValue::Sequence(items)) = root.get("proxy-groups") {
         for item in items {
             let (Some(name), Some(kind)) = (
@@ -966,7 +1098,7 @@ fn extract_static_groups(
                 continue;
             };
             declarations.push(name.to_owned());
-            let mut members: Vec<String> = item
+            let mut raw_members: Vec<String> = item
                 .get("proxies")
                 .and_then(YamlValue::as_sequence)
                 .map(|seq| {
@@ -976,16 +1108,16 @@ fn extract_static_groups(
                         .collect()
                 })
                 .unwrap_or_default();
-            if item.get("include-all").and_then(YamlValue::as_bool) == Some(true)
-                || item.get("include-all-proxies").and_then(YamlValue::as_bool) == Some(true)
-            {
+            let all_proxies = item.get("include-all").and_then(YamlValue::as_bool) == Some(true)
+                || item.get("include-all-proxies").and_then(YamlValue::as_bool) == Some(true);
+            if all_proxies {
                 for node in nodes {
-                    if !members.contains(node) {
-                        members.push(node.clone());
+                    if !raw_members.contains(node) {
+                        raw_members.push(node.clone());
                     }
                 }
             }
-            let filtered = item.get("filter").is_some()
+            let mut filtered = item.get("filter").is_some()
                 || item.get("exclude-filter").is_some()
                 || item
                     .get("exclude-type")
@@ -995,6 +1127,43 @@ fn extract_static_groups(
                     .get("include-all-providers")
                     .and_then(YamlValue::as_bool)
                     == Some(true);
+            let mut members = Vec::with_capacity(raw_members.len());
+            if !filtered {
+                let mut missing_member = false;
+                for member in raw_members {
+                    if node_set.contains(member.as_str())
+                        || declared_groups.contains(member.as_str())
+                        || is_builtin_group_member(&member)
+                    {
+                        members.push(member);
+                    } else if proxy_providers_present {
+                        // A member absent from static proxies may still come from a proxy-provider.
+                        filtered = true;
+                        members.clear();
+                        break;
+                    } else {
+                        missing_member = true;
+                    }
+                }
+                if !filtered && members.is_empty() {
+                    let raw_fallback = item
+                        .get("empty-fallback")
+                        .and_then(YamlValue::as_str)
+                        .filter(|value| !value.is_empty());
+                    let explicit_fallback = raw_fallback.is_some();
+                    let fallback = raw_fallback.unwrap_or("COMPATIBLE");
+                    let valid_fallback =
+                        is_builtin_group_member(fallback) || node_set.contains(fallback);
+                    if !missing_member && !explicit_fallback && all_proxies && had_omissions {
+                        missing_member = true;
+                    }
+                    if valid_fallback && (explicit_fallback || !missing_member) {
+                        members.push(fallback.to_owned());
+                    } else {
+                        members.push("REJECT".to_owned());
+                    }
+                }
+            }
             let selected = choices.get(name).cloned().or_else(|| {
                 item.get("default-selected")
                     .and_then(YamlValue::as_str)
@@ -1005,7 +1174,7 @@ fn extract_static_groups(
                 name.to_owned(),
                 RuntimeGroup {
                     kind: kind.to_ascii_lowercase(),
-                    members: if filtered { Vec::new() } else { members },
+                    members,
                     selected,
                     hidden,
                     has_providers: filtered,
@@ -1420,5 +1589,36 @@ rules:
         );
         assert_eq!(excluded_type.path, ["Pick"]);
         assert_eq!(excluded_type.reason, Some("dynamic"));
+
+        // Unsupported proxy protocols and their dialer-proxy dependents are omitted before resolving groups.
+        let omitted_member = eval(
+            "example.com",
+            "proxies:\n  - {name: legacy, type: ssr}\n  - {name: chained, type: ss, dialer-proxy: legacy}\nproxy-groups:\n  - {name: selector, type: select, proxies: [legacy, chained, DIRECT]}\nrules: ['MATCH,selector']",
+        );
+        assert_eq!(omitted_member.path, ["selector", "DIRECT"]);
+        assert_eq!(omitted_member.reason, None);
+
+        // Groups whose only members were omitted fall back to REJECT unless empty-fallback is explicit.
+        let omitted_only = eval(
+            "example.com",
+            "proxies:\n  - {name: legacy, type: ssr}\nproxy-groups:\n  - {name: selector, type: select, proxies: [legacy]}\nrules: ['MATCH,selector']",
+        );
+        assert_eq!(omitted_only.path, ["selector", "REJECT"]);
+        assert_eq!(omitted_only.reason, None);
+
+        let omitted_direct_rule = eval(
+            "example.com",
+            "proxies:\n  - {name: legacy, type: ssr}\nrules: ['MATCH,legacy']",
+        );
+        assert_eq!(omitted_direct_rule.path, ["REJECT"]);
+        assert_eq!(omitted_direct_rule.reason, None);
+
+        // When proxy-providers are declared, an unresolved static member may come from a provider.
+        let provider_shadow = eval(
+            "example.com",
+            "proxies:\n  - {name: legacy, type: ssr}\nproxy-providers:\n  sub: {type: inline, payload: []}\nproxy-groups:\n  - {name: selector, type: select, proxies: [legacy, DIRECT]}\nrules: ['MATCH,selector']",
+        );
+        assert_eq!(provider_shadow.path, ["selector"]);
+        assert_eq!(provider_shadow.reason, Some("dynamic"));
     }
 }
