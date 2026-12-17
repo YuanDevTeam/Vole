@@ -328,13 +328,25 @@ fn fit_udp_response(classified: &ClassifiedDnsQuery, response: DnsWireResponse) 
 }
 
 fn is_transient_udp_error(error: &io::Error) -> bool {
-    matches!(
+    if matches!(
         error.kind(),
         io::ErrorKind::WouldBlock
             | io::ErrorKind::Interrupted
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionAborted
-    )
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // Winsock reports datagrams exceeding the receive buffer as WSAEMSGSIZE
+        // while discarding the oversized packet; drop it without stopping DNS.
+        const WSAEMSGSIZE: i32 = 10040;
+        if error.raw_os_error() == Some(WSAEMSGSIZE) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -630,5 +642,25 @@ rules:
         running.stop().await.unwrap();
         up_cancel.cancel();
         let _ = up_task.await;
+    }
+
+    #[test]
+    fn transient_udp_errors_ignore_recoverable_and_windows_oversized_datagrams() {
+        assert!(is_transient_udp_error(&io::Error::from(
+            io::ErrorKind::WouldBlock
+        )));
+        assert!(is_transient_udp_error(&io::Error::from(
+            io::ErrorKind::ConnectionReset
+        )));
+        assert!(!is_transient_udp_error(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        #[cfg(windows)]
+        {
+            const WSAEMSGSIZE: i32 = 10040;
+            assert!(is_transient_udp_error(&io::Error::from_raw_os_error(
+                WSAEMSGSIZE
+            )));
+        }
     }
 }

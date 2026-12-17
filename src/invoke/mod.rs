@@ -49,7 +49,7 @@ mod compose;
 /// Maximum JSON transport size of a composition payload, including escaped inline strings.
 pub const MAX_COMPOSE_PAYLOAD_BYTES: usize = compose::MAX_PAYLOAD;
 mod explain_route;
-/// Maximum JSON transport size of an explainRoute payload.
+/// Maximum JSON transport size of an explainRoute payload, including escaped inline strings.
 pub const MAX_EXPLAIN_ROUTE_PAYLOAD_BYTES: usize = explain_route::MAX_PAYLOAD;
 mod foreground;
 pub(crate) mod http;
@@ -3166,6 +3166,10 @@ rules:
         const {
             assert!(
                 MAX_MEASURE_DELAY_PAYLOAD_BYTES + MEASURE_DELAY_ENVELOPE_OVERHEAD
+                    <= MAX_INVOKE_BYTES
+            );
+            assert!(
+                MAX_EXPLAIN_ROUTE_PAYLOAD_BYTES + br#"{"method":"explainRoute","payload":}"#.len()
                     <= MAX_INVOKE_BYTES
             );
         }

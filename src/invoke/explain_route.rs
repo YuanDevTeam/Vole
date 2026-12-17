@@ -26,7 +26,9 @@ use crate::{
 
 use super::InvokeFailure;
 
-pub const MAX_PAYLOAD: usize = 2 * MAX_CONFIG_BYTES + 256 * 1024;
+// Two YAML documents (configYaml + activeConfigYaml), worst-case 6x JSON escaping,
+// plus bounded metadata fields.
+pub const MAX_PAYLOAD: usize = 6 * 2 * MAX_CONFIG_BYTES + 256 * 1024;
 const MAX_SUBRULE_DEPTH: usize = 32;
 const MAX_GROUP_HOPS: usize = 64;
 

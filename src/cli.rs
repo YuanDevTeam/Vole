@@ -1029,6 +1029,12 @@ mod tests {
         .unwrap();
         assert_eq!(bad, 1);
         assert!(String::from_utf8_lossy(&err).contains("invalid route lookup host"));
+        const {
+            assert!(
+                vole::invoke::MAX_EXPLAIN_ROUTE_PAYLOAD_BYTES
+                    >= 6 * 2 * vole::config::MAX_CONFIG_BYTES + 256 * 1024
+            );
+        }
     }
 
     #[test]
