@@ -14,7 +14,7 @@ pub enum VmessPacketEncoding {
     Raw,
     #[serde(rename = "xudp")]
     Xudp,
-    #[serde(rename = "packetaddr")]
+    #[serde(rename = "packetaddr", alias = "packet")]
     PacketAddr,
 }
 
@@ -127,17 +127,13 @@ pub(super) struct RawWs {
     pub(super) http_upgrade: bool,
     #[serde(rename = "v2ray-http-upgrade-fast-open", default)]
     pub(super) fast_open: bool,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     pub(super) path: Option<String>,
     #[serde(default)]
     pub(super) headers: BTreeMap<String, String>,
     #[serde(rename = "max-early-data", default)]
     pub(super) max_early_data: u16,
-    #[serde(
-        rename = "early-data-header-name",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "early-data-header-name", default)]
     pub(super) early_data_header_name: Option<String>,
 }
 
@@ -221,7 +217,7 @@ mod websocket_query_tests {
 }
 #[derive(Default, Deserialize)]
 pub(super) struct RawHttp {
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     method: Option<String>,
     #[serde(default)]
     path: Vec<String>,
@@ -232,7 +228,7 @@ pub(super) struct RawHttp {
 pub(super) struct RawH2 {
     #[serde(default)]
     host: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     path: Option<String>,
 }
 
@@ -341,16 +337,16 @@ pub(super) struct RawVmess {
     #[serde(rename = "alterId", default)]
     alter_id: u16,
     #[serde(default)]
-    cipher: VmessCipher,
+    cipher: Option<VmessCipher>,
     #[serde(default)]
     udp: bool,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     network: Option<String>,
     #[serde(default)]
     tls: bool,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     servername: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     alpn: Option<Vec<String>>,
     #[serde(
         rename = "skip-cert-verify",
@@ -358,27 +354,15 @@ pub(super) struct RawVmess {
         deserialize_with = "deserialize_present_option"
     )]
     skip_cert_verify: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     fingerprint: Option<String>,
-    #[serde(
-        rename = "name-cert-verify",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "name-cert-verify", default)]
     name_cert_verify: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     certificate: Option<String>,
-    #[serde(
-        rename = "private-key",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "private-key", default)]
     private_key: Option<String>,
-    #[serde(
-        rename = "client-fingerprint",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "client-fingerprint", default)]
     client_fingerprint: Option<String>,
     #[serde(
         rename = "ech-opts",
@@ -409,7 +393,11 @@ pub(super) struct RawVmess {
     #[serde(rename = "authenticated-length", default)]
     authenticated_length: bool,
     #[serde(rename = "packet-encoding", default)]
-    packet_encoding: VmessPacketEncoding,
+    packet_encoding: Option<VmessPacketEncoding>,
+    #[serde(default)]
+    xudp: bool,
+    #[serde(rename = "packet-addr", default)]
+    packet_addr: bool,
     #[serde(
         rename = "ws-opts",
         default,
@@ -434,11 +422,7 @@ pub(super) struct RawVmess {
         deserialize_with = "deserialize_present_option"
     )]
     h2: Option<RawH2>,
-    #[serde(
-        rename = "dialer-proxy",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "dialer-proxy", default)]
     dialer_proxy: Option<String>,
 }
 impl std::fmt::Debug for RawVmess {
@@ -456,7 +440,8 @@ impl RawVmess {
         if self.alter_id != 0 {
             return invalid("VMess requires AEAD alterId=0");
         }
-        if self.cipher == VmessCipher::None && (self.global_padding || self.authenticated_length) {
+        let cipher = self.cipher.unwrap_or_default();
+        if cipher == VmessCipher::None && (self.global_padding || self.authenticated_length) {
             return invalid("VMess none cannot enable padding or authenticated length");
         }
         if !self.tls
@@ -574,10 +559,22 @@ impl RawVmess {
                 address: self.server,
                 port: self.port,
                 id: parse_client_uuid(&self.uuid),
-                cipher: self.cipher,
+                cipher,
                 global_padding: self.global_padding,
                 authenticated_length: self.authenticated_length,
-                packet_encoding: self.packet_encoding,
+                packet_encoding: match self.packet_encoding {
+                    Some(VmessPacketEncoding::Xudp) => VmessPacketEncoding::Xudp,
+                    Some(VmessPacketEncoding::PacketAddr) => VmessPacketEncoding::PacketAddr,
+                    None | Some(VmessPacketEncoding::Raw) => {
+                        if self.xudp {
+                            VmessPacketEncoding::Xudp
+                        } else if self.packet_addr {
+                            VmessPacketEncoding::PacketAddr
+                        } else {
+                            VmessPacketEncoding::Raw
+                        }
+                    }
+                },
                 server_name,
                 security,
                 transport,

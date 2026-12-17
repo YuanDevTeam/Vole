@@ -73,13 +73,16 @@ pub(crate) fn status_ranges(value: &str) -> Result<Vec<(u16, u16)>> {
         return Ok(Vec::new());
     }
     value
-        .split('/')
+        .split(['/', ','])
         .map(|part| {
+            let part = part.trim();
             let (first, last) = part.split_once('-').unwrap_or((part, part));
             let start = first
+                .trim()
                 .parse::<u16>()
                 .map_err(|_| VoleError::InvalidConfig("invalid expected-status".into()))?;
             let end = last
+                .trim()
                 .parse::<u16>()
                 .map_err(|_| VoleError::InvalidConfig("invalid expected-status".into()))?;
             if start > end {

@@ -115,7 +115,7 @@ pub(crate) struct PreparedCore {
     #[cfg(windows)]
     tun_tcp_receive_buffer: Option<usize>,
     rules: RuleSet,
-    restored_groups: Option<Vec<usize>>,
+    restored_groups: Option<Vec<(usize, RestoredForced)>>,
     geodata_manager: Arc<GeoDataManager>,
     geodata_registration: GeoDataRegistration,
     // Shared TUN startup uses this in FFI, Windows CLI, and memory tests.
@@ -138,10 +138,16 @@ pub(crate) struct ResolvedResources {
     recovery: Option<RecoveredRouting>,
 }
 
+#[derive(Debug)]
+enum RestoredForced {
+    Active(usize),
+    Pending(String),
+}
+
 struct RecoveredRouting {
     rules: RuleSet,
     requirements: GeoRequirements,
-    forced_groups: Vec<usize>,
+    forced_groups: Vec<(usize, RestoredForced)>,
 }
 
 impl ResolvedResources {
@@ -885,6 +891,7 @@ impl GraphBuilder {
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let rules = self.rules.clone();
         let redir_host_entries = if self.config.dns.enable
+            && !(self.config.dns.fake_ip.enabled && self.config.dns.fake_ip.disable_mapping)
             && (self.rules.uses_domain_routing() || self.config.sniffer.enable)
         {
             self.limits.dns_redir_host_entries
@@ -914,31 +921,7 @@ impl GraphBuilder {
                         (self.config.tun.enable && !self.config.tun.device.is_empty())
                             .then(|| self.config.tun.device.as_str().into())
                     }),
-                    addresses: if self.config.tun.enable {
-                        vec![
-                            self.config
-                                .dns
-                                .fake_ip
-                                .range
-                                .map(|range| range.interface_address)
-                                .unwrap_or_else(|| "198.18.0.1".parse().unwrap()),
-                            self.config
-                                .dns
-                                .fake_ip
-                                .range
-                                .map(|range| match range.interface_address {
-                                    std::net::IpAddr::V4(ip) => std::net::IpAddr::V4(
-                                        std::net::Ipv4Addr::from(u32::from(ip).saturating_add(1)),
-                                    ),
-                                    ip => ip,
-                                })
-                                .unwrap_or_else(|| "198.18.0.2".parse().unwrap()),
-                            "fdfe:dcba:9876::1".parse().unwrap(),
-                            "fdfe:dcba:9876::2".parse().unwrap(),
-                        ]
-                    } else {
-                        Vec::new()
-                    },
+                    addresses: tun_dns_excluded_addresses(&self.config),
                 },
             )
             .with_mapping_from(self.previous_dns.as_deref())
@@ -1130,6 +1113,35 @@ impl PreparedMeasurement {
             _ech_dns: ech_dns,
         })
     }
+}
+
+fn tun_dns_excluded_addresses(config: &Config) -> Vec<std::net::IpAddr> {
+    if !config.tun.enable {
+        return Vec::new();
+    }
+    let ipv4 = config
+        .dns
+        .fake_ip
+        .range
+        .map(|range| range.interface_address)
+        .unwrap_or_else(|| "198.18.0.1".parse().unwrap());
+    let ipv4_peer = match ipv4 {
+        std::net::IpAddr::V4(ip) => {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::from(u32::from(ip).saturating_add(1)))
+        }
+        ip => ip,
+    };
+    let mut addresses = Vec::with_capacity(2 + config.tun.network.inet6_address.len() * 2);
+    addresses.push(ipv4);
+    addresses.push(ipv4_peer);
+    for address6 in &config.tun.network.inet6_address {
+        let ip = address6.address;
+        addresses.push(std::net::IpAddr::V6(ip));
+        addresses.push(std::net::IpAddr::V6(std::net::Ipv6Addr::from(
+            u128::from(ip).saturating_add(1),
+        )));
+    }
+    addresses
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3694,5 +3706,34 @@ rules:
         host.set_nonblocking(true).unwrap();
         let fd = crate::platform::TunFd::duplicate_mock(host.as_raw_fd()).unwrap();
         (TunIo::new_mock(fd, crate::TunFraming::RawIp).unwrap(), peer)
+    }
+
+    #[test]
+    fn tun_dns_excluded_addresses_follow_configured_inet6_address() {
+        let custom = Config::parse_yaml(
+            br#"
+tun:
+  enable: true
+  inet6-address: ["fd12:3456:789a::1/126"]
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .unwrap();
+        let excluded = tun_dns_excluded_addresses(&custom);
+        assert!(excluded.contains(&"fd12:3456:789a::1".parse().unwrap()));
+        assert!(excluded.contains(&"fd12:3456:789a::2".parse().unwrap()));
+        assert!(!excluded.contains(&"fdfe:dcba:9876::1".parse().unwrap()));
+
+        let disabled_v6 = Config::parse_yaml(
+            br#"
+tun:
+  enable: true
+  inet6-address: []
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .unwrap();
+        let excluded = tun_dns_excluded_addresses(&disabled_v6);
+        assert!(excluded.iter().all(IpAddr::is_ipv4));
     }
 }

@@ -58,26 +58,22 @@ impl std::fmt::Debug for Hysteria2OutboundConfig {
 pub(super) struct RawHysteria2 {
     name: String,
     server: String,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     port: Option<u16>,
     #[serde(default)]
-    password: String,
+    password: Option<String>,
     // Accepted for compatibility; Mihomo always advertises UDP for this protocol.
     #[serde(rename = "udp", default)]
     _udp: bool,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     sni: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     alpn: Option<Vec<String>>,
     #[serde(rename = "skip-cert-verify", default)]
     skip_cert_verify: bool,
-    #[serde(
-        rename = "name-cert-verify",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "name-cert-verify", default)]
     name_cert_verify: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     fingerprint: Option<String>,
     #[serde(
         rename = "ech-opts",
@@ -85,37 +81,21 @@ pub(super) struct RawHysteria2 {
         deserialize_with = "super::ech::deserialize"
     )]
     ech_opts: Option<super::ech::RawEch>,
-    #[serde(
-        rename = "certificate",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "certificate", default)]
     certificate: Option<String>,
-    #[serde(
-        rename = "private-key",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "private-key", default)]
     private_key: Option<String>,
-    #[serde(
-        rename = "dialer-proxy",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "dialer-proxy", default)]
     dialer_proxy: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     up: Option<NumberOrText>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     down: Option<NumberOrText>,
     #[serde(rename = "udp-mtu", default)]
     udp_mtu: u16,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     obfs: Option<String>,
-    #[serde(
-        rename = "obfs-password",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "obfs-password", default)]
     obfs_password: Option<String>,
     #[serde(rename = "obfs-min-packet-size", default)]
     obfs_min_packet_size: i64,
@@ -137,13 +117,9 @@ pub(super) struct RawHysteria2 {
     max_connection_receive_window: u64,
     #[serde(rename = "handshake-timeout", default)]
     handshake_timeout: i64,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
-    ports: Option<String>,
-    #[serde(
-        rename = "hop-interval",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(default)]
+    ports: Option<NumberOrText>,
+    #[serde(rename = "hop-interval", default)]
     hop_interval: Option<NumberOrText>,
 }
 
@@ -168,8 +144,10 @@ impl RawHysteria2 {
         validate_host(&self.server, "Hysteria2 server")?;
         let hopping = self
             .ports
-            .filter(|ports| !ports.is_empty())
-            .map(|ports| parse_ports(&ports))
+            .map(|ports| match ports {
+                NumberOrText::Number(port) => parse_ports(&port.to_string()),
+                NumberOrText::Text(text) => parse_ports(&text),
+            })
             .transpose()?
             .filter(|ports| !ports.is_empty())
             .map(|ports| {
@@ -193,9 +171,8 @@ impl RawHysteria2 {
         validate_port(port, "Hysteria2")?;
         // The complete auth header section is bounded to 16 KiB. Validate the
         // raw value, without trimming credentials or printing them on failure.
-        if self.password.len() > 8192
-            || http::HeaderValue::from_bytes(self.password.as_bytes()).is_err()
-        {
+        let password = self.password.unwrap_or_default();
+        if password.len() > 8192 || http::HeaderValue::from_bytes(password.as_bytes()).is_err() {
             return invalid("invalid or over-limit Hysteria2 authentication header");
         }
         let realm = self.realm.map(|raw| raw.normalize()).transpose()?.flatten();
@@ -280,7 +257,7 @@ impl RawHysteria2 {
             ProxyProtocol::Hysteria2(Box::new(Hysteria2OutboundConfig {
                 address: self.server,
                 port,
-                password: self.password,
+                password,
                 tls: TlsConfig {
                     ech,
                     client_fingerprint: None,

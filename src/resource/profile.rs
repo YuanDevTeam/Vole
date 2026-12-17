@@ -35,7 +35,9 @@ impl SelectionStore {
     }
     pub fn restore(&self, groups: &crate::routing::ProxyGroups) {
         for (name, member) in self.values.lock().unwrap().iter() {
-            let _ = groups.select(name, member);
+            if !member.is_empty() {
+                let _ = groups.restore_selection(name, member);
+            }
         }
     }
     pub fn save(&self, name: &str, member: &str) -> io::Result<()> {

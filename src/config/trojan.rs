@@ -152,17 +152,13 @@ struct RawWebSocket {
     http_upgrade: bool,
     #[serde(rename = "v2ray-http-upgrade-fast-open", default)]
     fast_open: bool,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     path: Option<String>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
     #[serde(rename = "max-early-data", default)]
     max_early_data: u16,
-    #[serde(
-        rename = "early-data-header-name",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "early-data-header-name", default)]
     early_data_header_name: Option<String>,
 }
 
@@ -203,7 +199,7 @@ pub(super) struct RawTrojan {
     password: String,
     #[serde(default)]
     udp: bool,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     network: Option<String>,
     #[serde(
         rename = "ws-opts",
@@ -217,9 +213,9 @@ pub(super) struct RawTrojan {
         deserialize_with = "deserialize_present_option"
     )]
     grpc: Option<RawGrpc>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     sni: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     alpn: Option<Vec<String>>,
     #[serde(
         rename = "skip-cert-verify",
@@ -227,27 +223,15 @@ pub(super) struct RawTrojan {
         deserialize_with = "deserialize_present_option"
     )]
     skip_cert_verify: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     fingerprint: Option<String>,
-    #[serde(
-        rename = "name-cert-verify",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "name-cert-verify", default)]
     name_cert_verify: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     certificate: Option<String>,
-    #[serde(
-        rename = "private-key",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "private-key", default)]
     private_key: Option<String>,
-    #[serde(
-        rename = "client-fingerprint",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "client-fingerprint", default)]
     client_fingerprint: Option<String>,
     #[serde(
         rename = "ech-opts",
@@ -273,11 +257,7 @@ pub(super) struct RawTrojan {
         deserialize_with = "super::deserialize_present_map"
     )]
     reality_opts: Option<super::RawRealitySettings>,
-    #[serde(
-        rename = "dialer-proxy",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "dialer-proxy", default)]
     dialer_proxy: Option<String>,
 }
 
@@ -362,7 +342,7 @@ impl RawTrojan {
                 transport
                     .required_alpn()
                     .map(|value| vec![String::from_utf8(value.to_vec()).unwrap()])
-                    .unwrap_or_default()
+                    .unwrap_or_else(|| vec!["h2".into(), "http/1.1".into()])
             })
             .into_iter()
             .map(String::into_bytes)

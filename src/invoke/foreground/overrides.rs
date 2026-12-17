@@ -12,6 +12,7 @@ pub(in crate::invoke) struct ControllerOverrides {
     unix: Option<String>,
     mark: u32,
     secret: Option<Zeroizing<String>>,
+    age_identities: Option<crate::resource::age_provider::Identities>,
 }
 impl ControllerOverrides {
     pub(in crate::invoke) fn read(
@@ -58,6 +59,7 @@ impl ControllerOverrides {
             unix: None,
             mark: 0,
             secret: secret.filter(|value| !value.is_empty()),
+            age_identities: None,
         })
     }
     fn with_unix(mut self, value: Option<Zeroizing<String>>) -> Result<Self, InvokeFailure> {
@@ -72,6 +74,13 @@ impl ControllerOverrides {
             .map_err(|_| failure("invalid foreground Controller routing mark"))?;
         Ok(self)
     }
+    pub(in crate::invoke) fn with_age_identities(
+        mut self,
+        identities: Option<crate::resource::age_provider::Identities>,
+    ) -> Self {
+        self.age_identities = identities;
+        self
+    }
     pub(in crate::invoke) fn apply_template(
         &self,
         template: &mut crate::config::providers::ProviderTemplate,
@@ -83,6 +92,9 @@ impl ControllerOverrides {
             (self.mark != 0).then_some(self.mark),
             self.secret.as_ref().map(|value| value.as_str()),
         );
+        if let Some(identities) = &self.age_identities {
+            template.global_age_identities = Some(identities.clone());
+        }
     }
     pub(in crate::invoke) fn apply(&self, config: &mut Config) {
         if let Some(template) = &mut config.providers {
@@ -363,5 +375,26 @@ rules: ['MATCH,DIRECT']
                 .is_err()
         );
         assert!(ControllerOverrides::from_values(None, text("127.0.0.1:65536"), None).is_err());
+    }
+    #[test]
+    fn global_age_identities_override_attaches_to_provider_template() {
+        let key = include_str!("../../../tests/fixtures/provider-age/x25519.key").trim_end();
+        let encrypted = include_bytes!("../../../tests/fixtures/provider-age/x25519.age");
+        let identities = crate::resource::age_provider::Identities::parse(key).unwrap();
+        let mut config = Config::parse_yaml(
+            b"proxy-providers: {nodes: {type: inline}}\nproxy-groups: [{name: g, type: select, use: [nodes]}]\nrules: ['MATCH,g']\n",
+        )
+        .unwrap();
+        ControllerOverrides::default()
+            .with_age_identities(Some(identities))
+            .apply(&mut config);
+        let template = config.providers.unwrap();
+        let crate::config::providers::ProviderContent::Proxies(nodes) = template
+            .parse_content(&template.proxies[0].1, encrypted)
+            .unwrap()
+        else {
+            panic!("expected decrypted proxy provider");
+        };
+        assert_eq!(nodes[0]["name"].as_str(), Some("age-node"));
     }
 }

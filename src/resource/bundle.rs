@@ -15,13 +15,30 @@ pub(crate) fn valid_member(name: &str) -> bool {
         && name.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
+fn discover_bundle_name(root: &Path) -> io::Result<String> {
+    let mut selected: Option<String> = None;
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else { continue };
+        if text.eq_ignore_ascii_case("BundleMRS.7z")
+            && !entry.file_type()?.is_dir()
+            && selected.as_deref().is_none_or(|old| text < old)
+        {
+            selected = Some(text.to_owned());
+        }
+    }
+    Ok(selected.unwrap_or_else(|| "BundleMRS.7z".to_owned()))
+}
+
 pub(crate) fn read_member(
     root: &Path,
     name: &str,
     configured_limit: u64,
     cancellation: &CancellationToken,
 ) -> io::Result<Vec<u8>> {
-    let path = super::cache::resource_path(root, "BundleMRS.7z", false)?;
+    let bundle_name = discover_bundle_name(root)?;
+    let path = super::cache::resource_path(root, &bundle_name, false)?;
     let file = std::fs::File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("rule bundle must be a regular file"));

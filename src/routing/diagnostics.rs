@@ -251,6 +251,7 @@ fn rule_description(rule: &RuleKind) -> (&'static str, String) {
             }
             .into(),
         ),
+        RuleKind::Dscp(value) => ("DSCP", value.clone()),
         RuleKind::Match => ("Match", String::new()),
         RuleKind::And(rules) | RuleKind::Or(rules) => (
             if matches!(rule, RuleKind::And(_)) {

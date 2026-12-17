@@ -85,7 +85,6 @@ fn vmess_transport_and_security_combinations_are_strict() {
         json!({"tls":false,"servername":"secret.invalid"}),
         json!({"tls":false,"skip-cert-verify":false}),
         json!({"tls":false,"alpn":[]}),
-        json!({"packet-encoding":"packet"}),
         json!({"ws-opts":{}}),
         json!({"http-opts":{}}),
         json!({"network":"http","http-opts":{"method":"GET\r\n"}}),
@@ -99,6 +98,7 @@ fn vmess_transport_and_security_combinations_are_strict() {
             "accepted {fields}"
         );
     }
+    assert!(Config::parse_yaml(&document(json!({"packet-encoding":"packet"}))).is_ok());
     for key in [
         "name",
         "type",
@@ -106,18 +106,11 @@ fn vmess_transport_and_security_combinations_are_strict() {
         "port",
         "uuid",
         "alterId",
-        "cipher",
         "udp",
-        "network",
         "tls",
-        "servername",
-        "alpn",
-        "fingerprint",
         "skip-cert-verify",
-        "packet-encoding",
         "global-padding",
         "authenticated-length",
-        "dialer-proxy",
         "ws-opts",
         "grpc-opts",
         "http-opts",
@@ -126,6 +119,20 @@ fn vmess_transport_and_security_combinations_are_strict() {
         assert!(
             Config::parse_yaml(&document(json!({key:null}))).is_err(),
             "accepted null {key}"
+        );
+    }
+    for key in [
+        "cipher",
+        "network",
+        "servername",
+        "alpn",
+        "fingerprint",
+        "packet-encoding",
+        "dialer-proxy",
+    ] {
+        assert!(
+            Config::parse_yaml(&document(json!({key:null}))).is_ok(),
+            "rejected optional null {key}"
         );
     }
 }
@@ -156,7 +163,6 @@ async fn vmess_field_boundaries_and_normalized_transport_values() {
         json!({"tls":true,"fingerprint":"secret-not-a-fingerprint"}),
         json!({"tls":true,"alpn":[""]}),
         json!({"network":"http","http-opts":{"path":["relative"]}}),
-        json!({"network":"grpc","grpc-opts":{"grpc-service-name":null}}),
         json!({"network":"h2","h2-opts":{"host":null}}),
         json!({"network":"http","http-opts":{"headers":{"X-Foo":["value\r\nInjected:1"]}}}),
     ] {
@@ -379,5 +385,60 @@ fn stream_defaults_and_grpc_authority_match_the_reference() {
         json!({"network":"http","http-opts":{"method":""}}),
     ] {
         Config::parse_yaml(&document(fields)).unwrap();
+    }
+}
+
+#[test]
+fn legacy_xudp_and_packet_addr_booleans_follow_mihomo_precedence() {
+    use vole::config::{ProxyProtocol, VmessPacketEncoding};
+    let parse_encoding = |fields: Value| {
+        let config = Config::parse_yaml(&document(fields)).unwrap();
+        let ProxyProtocol::Vmess(node) = &config.proxies[0].protocol else {
+            unreachable!()
+        };
+        node.packet_encoding
+    };
+    assert_eq!(parse_encoding(json!({})), VmessPacketEncoding::Raw);
+    assert_eq!(
+        parse_encoding(json!({"packet-addr":true})),
+        VmessPacketEncoding::PacketAddr
+    );
+    assert_eq!(
+        parse_encoding(json!({"xudp":true})),
+        VmessPacketEncoding::Xudp
+    );
+    assert_eq!(
+        parse_encoding(json!({"xudp":true,"packet-addr":true})),
+        VmessPacketEncoding::Xudp
+    );
+    assert_eq!(
+        parse_encoding(json!({"packet-encoding":"","packet-addr":true})),
+        VmessPacketEncoding::PacketAddr
+    );
+    assert_eq!(
+        parse_encoding(json!({"packet-encoding":"","xudp":true,"packet-addr":true})),
+        VmessPacketEncoding::Xudp
+    );
+    assert_eq!(
+        parse_encoding(json!({"packet-encoding":"xudp","packet-addr":true})),
+        VmessPacketEncoding::Xudp
+    );
+    assert_eq!(
+        parse_encoding(json!({"packet-encoding":"packetaddr","xudp":true})),
+        VmessPacketEncoding::PacketAddr
+    );
+    assert_eq!(
+        parse_encoding(json!({"packet-encoding":"packet","xudp":true})),
+        VmessPacketEncoding::PacketAddr
+    );
+    for bad in [
+        json!({"xudp":null}),
+        json!({"xudp":"true"}),
+        json!({"xudp":1}),
+        json!({"packet-addr":null}),
+        json!({"packet-addr":"true"}),
+        json!({"packet-addr":1}),
+    ] {
+        assert!(Config::parse_yaml(&document(bad.clone())).is_err(), "{bad}");
     }
 }

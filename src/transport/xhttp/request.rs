@@ -134,6 +134,9 @@ pub(super) fn apply_padding(
     padding: &XHttpPadding,
 ) -> io::Result<()> {
     let length = padding.bytes.sample();
+    if length == 0 {
+        return Ok(());
+    }
     let value = if padding.tokenish {
         tokenish(length)
     } else {
@@ -243,5 +246,18 @@ mod tests {
         drop(batch);
         assert_eq!(payload.len(), count);
         assert!(payload.iter().all(|byte| *byte == 7));
+    }
+
+    #[test]
+    fn padding_zero_emits_no_padding_headers_or_query() {
+        let mut request = Request::new(());
+        let base: Uri = "https://example.com/path".parse().unwrap();
+        let padding = XHttpPadding {
+            bytes: crate::config::xhttp::IntegerRange { min: 0, max: 0 },
+            ..Default::default()
+        };
+        apply_padding(&mut request, &base, &padding).unwrap();
+        assert!(request.headers().is_empty());
+        assert_eq!(request.uri().query(), None);
     }
 }

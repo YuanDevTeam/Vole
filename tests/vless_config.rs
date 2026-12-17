@@ -50,10 +50,19 @@ fn vision_requires_tcp_tls13_and_xudp_before_any_io() {
         json!({"flow":"xtls-rprx-vision","tls":true,"network":"ws"}),
         json!({"flow":"xtls-rprx-vision","tls":true,"network":"grpc","grpc-opts":{"grpc-service-name":"test"}}),
         json!({"flow":"xtls-rprx-vision","tls":true,"network":"xhttp"}),
-        json!({"flow":"xtls-rprx-vision-udp443","tls":true}),
+        json!({"flow":"xtls-rprx-vision-udp443"}),
+        json!({"flow":"xtls-rprx-vision-udp443","tls":true,"network":"ws"}),
     ] {
         assert!(Config::parse_yaml(&document(fields)).is_err());
     }
+    let udp443 = Config::parse_yaml(&document(
+        json!({"flow":"xtls-rprx-vision-udp443","tls":true}),
+    ))
+    .unwrap();
+    let ProxyProtocol::Vless(udp443_node) = &udp443.proxies[0].protocol else {
+        unreachable!()
+    };
+    assert_eq!(udp443_node.flow, "xtls-rprx-vision");
 }
 
 #[test]
@@ -130,20 +139,27 @@ fn tcp_and_existing_xhttp_reject_mismatched_and_future_options() {
         "server",
         "port",
         "uuid",
-        "network",
         "tls",
         "udp",
-        "encryption",
-        "packet-encoding",
-        "servername",
-        "alpn",
-        "dialer-proxy",
         "xhttp-opts",
         "reality-opts",
     ] {
         assert!(
             Config::parse_yaml(&document(json!({key:null}))).is_err(),
             "null {key}"
+        );
+    }
+    for key in [
+        "network",
+        "encryption",
+        "packet-encoding",
+        "servername",
+        "alpn",
+        "dialer-proxy",
+    ] {
+        assert!(
+            Config::parse_yaml(&document(json!({key:null}))).is_ok(),
+            "optional null {key}"
         );
     }
     Config::parse_yaml(&document(
@@ -170,17 +186,16 @@ fn stream_transports_and_explicit_tls_policy_validate_supported_fields() {
             Config::parse_yaml(&document(fields)).expect("shared transport and TLS policy");
         }
     }
+    for field in ["skip-cert-verify", "ws-opts", "grpc-opts", "http-opts"] {
+        assert!(Config::parse_yaml(&document(json!({"tls":true,field:null}))).is_err());
+    }
     for field in [
-        "skip-cert-verify",
         "fingerprint",
         "name-cert-verify",
         "certificate",
         "private-key",
-        "ws-opts",
-        "grpc-opts",
-        "http-opts",
     ] {
-        assert!(Config::parse_yaml(&document(json!({"tls":true,field:null}))).is_err());
+        assert!(Config::parse_yaml(&document(json!({"tls":true,field:null}))).is_ok());
     }
     for fields in [
         json!({"skip-cert-verify":false}),
@@ -341,5 +356,65 @@ fn websocket_early_data_uses_the_standard_header_after_query_normalization() {
                 .contains("VLESS WebSocket early data requires Sec-WebSocket-Protocol"),
             "{error}"
         );
+    }
+}
+
+#[test]
+fn legacy_xudp_and_packet_addr_booleans_follow_mihomo_precedence() {
+    use vole::config::{ProxyProtocol, VlessPacketEncoding};
+    let parse_encoding = |fields: Value| {
+        let config = Config::parse_yaml(&document(fields)).unwrap();
+        let ProxyProtocol::Vless(node) = &config.proxies[0].protocol else {
+            unreachable!()
+        };
+        node.packet_encoding
+    };
+    assert_eq!(parse_encoding(json!({})), VlessPacketEncoding::Xudp);
+    assert_eq!(
+        parse_encoding(json!({"packet-addr":true})),
+        VlessPacketEncoding::PacketAddr
+    );
+    assert_eq!(
+        parse_encoding(json!({"xudp":true,"packet-addr":true})),
+        VlessPacketEncoding::Xudp
+    );
+    assert_eq!(
+        parse_encoding(json!({"packet-encoding":"none","packet-addr":true})),
+        VlessPacketEncoding::PacketAddr
+    );
+    assert_eq!(
+        parse_encoding(json!({"packet-encoding":"xudp","packet-addr":true})),
+        VlessPacketEncoding::Xudp
+    );
+    assert_eq!(
+        parse_encoding(json!({"packet-encoding":"packetaddr","xudp":true})),
+        VlessPacketEncoding::PacketAddr
+    );
+    assert_eq!(
+        parse_encoding(json!({"packet-encoding":"packet","xudp":true})),
+        VlessPacketEncoding::PacketAddr
+    );
+    // Vision rejects packetaddr even when enabled through legacy packet-addr.
+    assert!(
+        Config::parse_yaml(&document(
+            json!({"flow":"xtls-rprx-vision","tls":true,"packet-addr":true})
+        ))
+        .is_err()
+    );
+    assert_eq!(
+        parse_encoding(
+            json!({"flow":"xtls-rprx-vision","tls":true,"xudp":true,"packet-addr":true})
+        ),
+        VlessPacketEncoding::Xudp
+    );
+    for bad in [
+        json!({"xudp":null}),
+        json!({"xudp":"true"}),
+        json!({"xudp":1}),
+        json!({"packet-addr":null}),
+        json!({"packet-addr":"true"}),
+        json!({"packet-addr":1}),
+    ] {
+        assert!(Config::parse_yaml(&document(bad.clone())).is_err(), "{bad}");
     }
 }

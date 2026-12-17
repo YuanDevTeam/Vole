@@ -91,12 +91,12 @@ impl ProviderRuntime {
                         continue;
                     }
                     let selection = current.groups.selection(index);
-                    group.initial_member = if let Some(member) = selection.forced() {
-                        forced_groups.push(index);
-                        member
-                    } else {
-                        selection.load(std::sync::atomic::Ordering::Acquire)
-                    };
+                    group.initial_member = selection.load(std::sync::atomic::Ordering::Acquire);
+                    if let Some(member) = selection.forced() {
+                        forced_groups.push((index, RestoredForced::Active(member)));
+                    } else if let Some(name) = selection.pending_forced() {
+                        forced_groups.push((index, RestoredForced::Pending(name)));
+                    }
                 }
                 let snapshot = Box::new(ResolvedConfig {
                     config,
@@ -219,6 +219,10 @@ impl ProviderRuntime {
             if let Some(previous_template) = &previous.config.providers {
                 let template_mut = Arc::make_mut(&mut template);
                 template_mut.resource_paths = previous_template.resource_paths.clone();
+                if template_mut.global_age_identities.is_none() {
+                    template_mut.global_age_identities =
+                        previous_template.global_age_identities.clone();
+                }
                 if !patch && let Some(overrides) = &previous_template.runtime_overrides {
                     template_mut
                         .apply_runtime_overrides(overrides, false)
@@ -348,12 +352,7 @@ impl ProviderRuntime {
             if cancel.is_cancelled() || self.cancellation.is_cancelled() {
                 Err(ApplyError::Stopped)
             } else {
-                for (index, state) in current.groups.list_states().into_iter().enumerate() {
-                    let forced = current.groups.selection(index).forced().is_some();
-                    let _ = next
-                        .groups
-                        .inherit_selection(&state.name, &state.now, forced);
-                }
+                next.groups.inherit_from(&current.groups);
                 if let Some(dns) = &current.dns {
                     dns.retire_configuration_hints();
                 }

@@ -29,10 +29,30 @@ fn profile(config: &Config) -> Option<ClientFingerprint> {
 #[test]
 fn named_fingerprint_is_strict_and_independent_of_certificate_pins() {
     for protocol in ["anytls", "trojan", "vmess", "vless"] {
+        let selected_random = process_random_fingerprint();
         for (value, expected) in [
             ("chrome", Some(ClientFingerprint::Chrome155)),
+            ("Chrome", Some(ClientFingerprint::Chrome155)),
+            ("chrome120", Some(ClientFingerprint::Chrome155)),
+            ("Chrome120", Some(ClientFingerprint::Chrome155)),
+            ("chrome_psk", Some(ClientFingerprint::Chrome155)),
+            ("chrome_psk_shuffle", Some(ClientFingerprint::Chrome155)),
+            (
+                "chrome_padding_psk_shuffle",
+                Some(ClientFingerprint::Chrome155),
+            ),
+            ("chrome_pq", Some(ClientFingerprint::Chrome155)),
+            ("chrome_pq_psk", Some(ClientFingerprint::Chrome155)),
+            ("firefox120", Some(ClientFingerprint::Firefox148)),
+            ("Firefox", Some(ClientFingerprint::Firefox148)),
+            ("safari16", Some(ClientFingerprint::Safari263)),
+            ("Safari", Some(ClientFingerprint::Safari263)),
+            ("randomized", Some(selected_random)),
+            ("Randomized", Some(selected_random)),
             ("none", None),
+            ("NONE", None),
             ("\"\"", None),
+            ("null", None),
         ] {
             let config = Config::parse_yaml(
                 yaml(
@@ -52,22 +72,12 @@ fn named_fingerprint_is_strict_and_independent_of_certificate_pins() {
             None
         );
         for value in [
-            "chrome120",
-            "firefox120",
-            "safari16",
-            "Chrome120",
-            "Chrome",
-            "NONE",
             "chrome133",
             "safari16.0",
             "android11",
             "edge85",
             "3607.5",
             "qq11.1",
-            "randomized",
-            "chrome_psk",
-            "chrome_pq",
-            "null",
             "1",
             "{}",
             "[]",
@@ -139,10 +149,24 @@ fn download_fingerprint_inherits_and_can_be_cleared_independently() {
         );
         for (extra, expected) in [
             ("", Some(template)),
+            ("\n        client-fingerprint: null", Some(template)),
             ("\n        client-fingerprint: \"\"", None),
             ("\n        client-fingerprint: none", None),
+            ("\n        client-fingerprint: NONE", None),
             (
                 "\n        client-fingerprint: chrome",
+                Some(ClientFingerprint::Chrome155),
+            ),
+            (
+                "\n        client-fingerprint: Chrome",
+                Some(ClientFingerprint::Chrome155),
+            ),
+            (
+                "\n        client-fingerprint: chrome120",
+                Some(ClientFingerprint::Chrome155),
+            ),
+            (
+                "\n        client-fingerprint: chrome_pq_psk",
                 Some(ClientFingerprint::Chrome155),
             ),
             (
@@ -150,8 +174,20 @@ fn download_fingerprint_inherits_and_can_be_cleared_independently() {
                 Some(ClientFingerprint::Firefox148),
             ),
             (
+                "\n        client-fingerprint: firefox120",
+                Some(ClientFingerprint::Firefox148),
+            ),
+            (
                 "\n        client-fingerprint: safari",
                 Some(ClientFingerprint::Safari263),
+            ),
+            (
+                "\n        client-fingerprint: safari16",
+                Some(ClientFingerprint::Safari263),
+            ),
+            (
+                "\n        client-fingerprint: randomized",
+                Some(process_random_fingerprint()),
             ),
         ] {
             let text = format!("{}{extra}\n", base.trim_end());
@@ -179,7 +215,7 @@ fn download_fingerprint_inherits_and_can_be_cleared_independently() {
             .is_err()
         );
         assert!(Config::parse_yaml(format!("{}        alpn: [h3]\n", base).as_bytes()).is_err());
-        for clear in ["none", "\"\""] {
+        for clear in ["none", "NONE", "\"\""] {
             for security in ["alpn: [h3]", "tls: false"] {
                 assert!(
                     Config::parse_yaml(
@@ -190,19 +226,7 @@ fn download_fingerprint_inherits_and_can_be_cleared_independently() {
                 );
             }
         }
-        for value in [
-            "null",
-            "true",
-            "1",
-            "[]",
-            "{}",
-            "Chrome",
-            "chrome120",
-            "firefox120",
-            "safari16",
-            "chrome133",
-            "safari16.0",
-        ] {
+        for value in ["true", "1", "[]", "{}", "chrome133", "safari16.0"] {
             assert!(
                 Config::parse_yaml(
                     format!("{base}        client-fingerprint: {value}\n").as_bytes()
@@ -242,7 +266,12 @@ fn reality_accepts_named_profile_without_admitting_certificate_policy() {
 fn ios_and_process_random_fingerprint_use_the_shared_entries() {
     let selected = process_random_fingerprint();
     for protocol in ["anytls", "trojan", "vmess", "vless"] {
-        for (value, expected) in [("ios", ClientFingerprint::Ios14), ("random", selected)] {
+        for (value, expected) in [
+            ("ios", ClientFingerprint::Ios14),
+            ("random", selected),
+            ("randomized", selected),
+            ("Randomized", selected),
+        ] {
             let config = Config::parse_yaml(
                 yaml(protocol, &format!("client-fingerprint: {value}")).as_bytes(),
             )

@@ -5,7 +5,7 @@
 
 ## 配置与传输
 
-`type: vless`，`server`、非零 `port` 和字符串 `uuid` 必填。UUID 接受标准、紧凑、花括号或 URN 表示；其他字符串按 UUIDv5(nil, 原始 UTF-8) 映射，不 trim，与 VMess 共用转换。`udp` 默认 false；`network` 默认 `tcp`，`tls` 默认 false。`encryption` 省略、空或 `none` 关闭该层；其他值见下文。`flow` 省略、null 或空串时关闭，也接受 `xtls-rprx-vision`。未知 YAML 字段会被忽略。已支持字段的错型、不允许的 null 和不匹配的传输选项仍使校验失败。
+`type: vless`，`server`、非零 `port` 和字符串 `uuid` 必填。UUID 接受标准、紧凑、花括号或 URN 表示；其他字符串按 UUIDv5(nil, 原始 UTF-8) 映射，不 trim，与 VMess 共用转换。`udp` 默认 false；`network` 默认 `tcp`，`tls` 默认 false。`encryption` 省略、空或 `none` 关闭该层；其他值见下文。`flow` 省略、null 或空串时关闭，接受 `xtls-rprx-vision`（`xtls-rprx-vision-udp443` 归一为 `xtls-rprx-vision`）。未知 YAML 字段会被忽略。可选节点标量/列表字段的显式 `null` 按省略处理；已支持字段的错型、布尔/子对象或必填字段上的不允许 `null` 及不匹配的传输选项仍使校验失败。
 
 - `tcp`、`ws`、`grpc` 和 `http`（首包伪装）可用明文或标准 TLS。TLS 支持 1.2/1.3，TCP 默认不发送 ALPN，WS 默认 `[http/1.1]`，gRPC 默认 `[h2]`。有序 ALPN 保留且必须包含传输要求值；标准 TLS 检查协商结果。`servername` 优先显式值、WS Host 去端口、server；不会改变拨号地址。TLS 关闭时禁止安全选项。VLESS 拒绝旧的 `network: h2` 取值，并忽略已移除的 `h2-opts` 字段。
 - 标准 TLS 支持 `skip-cert-verify`、SHA-256 `fingerprint`、独立 `name-cert-verify`；沿用共享证书验证器的叶 pin / 非叶信任锚优先级。`certificate` / `private-key` 接受配对的内联 PEM 或文件路径，相对路径从数据目录解析，解析或密钥不匹配在网络 IO 前失败。REALITY 不能混用这些标准证书策略。
@@ -18,7 +18,7 @@
 - gRPC authority 使用非空显式 `servername`，否则使用 server:port；`name-cert-verify` 只改变证书验证名称。
 - `network: xhttp` 支持 H1/H2 明文、TLS1.3、REALITY、JLS 或 ShadowTLS v3，H3 仅标准 TLS1.3。请求字段、独立下载腿、池与版本选择见 [XHTTP](xhttp.md)。H3 的物理 UDP 仍由原 Dialer/上游图创建。
 - 公共节点 `smux` 以独立的 h2mux/smux v1/yamux 承载逻辑 TCP/UDP；VLESS 只提供正常 TCP 到约定目标，不拥有第二个 mux 池。它不是 XUDP；only-tcp、调度及关闭边界见 [通用 sing-mux](xhttp.md#通用-sing-mux)。
-- Vision 仅允许 `network: tcp`，要求 TLS 1.3/REALITY 或 Encryption；UDP 仅 XUDP，`packet-encoding: none` 同样归一为 XUDP。启用 Encryption 后外层 TLS 可省略，存在时仍保持独立认证。配置阶段拒绝 WS/gRPC/HTTP/XHTTP、packetaddr、sing-mux 与 Vision 的组合，包括未启用业务 UDP 但显式选错编码。ECH 和附加安全封装仍拒绝。
+- Vision 仅允许 `network: tcp`，要求 TLS 1.3/REALITY 或 Encryption；UDP 仅 XUDP，`packet-encoding: none` 同样归一为 XUDP。启用 Encryption 后外层 TLS 可省略，存在时仍保持独立认证。配置阶段拒绝 WS/gRPC/HTTP/XHTTP、packetaddr（含旧布尔 `packet-addr: true`）、sing-mux 与 Vision 的组合，包括未启用业务 UDP 但显式选错编码。ECH 和附加安全封装仍拒绝。
 - Vision 请求不自动降级；对端用户不支持 Vision 时业务失败。Mihomo 服务端允许为 Vision 用户显式配置空 flow，这属于普通 VLESS 模式，不是错误 flow 的拒绝用例。
 
 ## REALITY
@@ -39,7 +39,7 @@
 - 必须 `tls: true`。同一腿不能混用 REALITY、标准证书策略或客户端证书；
   ECH、其他安全封装、Vision 和 HTTP/3 也不属于此组合。
 - `servername`、有序 ALPN、传输必需 ALPN 与具备 TLS1.3 能力的命名模板
-  `client-fingerprint` 沿用共享配置，不增加全局默认或别名。
+  `client-fingerprint` 沿用共享配置，不增加全局默认。
 - `download-settings.jls-opts` 缺省继承整个身份。未指定 username/password 的对象（如 `{}`）清除身份，
   否则必须完整替换两项。其他下载字段独立覆盖。
 - 切换下载安全模式须显式清除旧身份及冲突证书策略；设置新对象不会自动删除旧对象。
@@ -69,7 +69,7 @@ Encryption 位于外层传输内，身份彼此独立，不能由单层成功推
 ## ECH
 
 静态 ECHConfigList 或运行时 HTTPS 记录来源保护内层 ClientHello 名称，
-不隐藏 IP、外层名称或流量形态。VMess/Trojan/AnyTLS/Hysteria2 共用此配置和失败契约。
+不隐藏 IP、外层名称或流量形态。VMess/Trojan/AnyTLS/Hysteria2/TUIC v5 共用此配置和失败契约。
 
 ### 配置
 
@@ -176,7 +176,7 @@ Vision padding、TLS 记录过滤和读写切换状态独立管理。内层非 T
 
 ## UDP
 
-`packet-encoding` 默认 **xudp**，`none` 与 `xudp` 使用相同编码：
+`packet-encoding` 默认 **xudp**，`none` 与 `xudp` 使用相同编码；未显式指定 `packet-encoding`（或为 `none`）时兼容旧布尔 `xudp`/`packet-addr`（`xudp: true` 优先于 `packet-addr: true`）：
 
 | 配置 | 线上语义 | 目标 |
 | --- | --- | --- |

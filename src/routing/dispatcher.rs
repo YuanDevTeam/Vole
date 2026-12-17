@@ -2973,6 +2973,7 @@ mod tests {
                 })
                 .collect(),
             initial_member: 0,
+            default_selected: None,
         }
     }
 

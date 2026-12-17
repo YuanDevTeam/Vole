@@ -1,7 +1,5 @@
 //! MASQUE's mode-specific Mihomo fields and dedicated ECDSA key policy.
-use super::{
-    DnsNameserver, ProxyProtocol, deserialize_present_option, invalid, validate_host, validate_port,
-};
+use super::{DnsNameserver, ProxyProtocol, invalid, validate_host, validate_port};
 use crate::Result;
 use serde::Deserialize;
 
@@ -66,15 +64,15 @@ struct RawIpStack {
 
 impl RawIpStack {
     fn normalize(self) -> Result<MasqueIpStackOptions> {
-        let mode = self.mode.to_lowercase();
-        let mode = if mode.is_empty() { "auto".into() } else { mode };
-        let congestion_controller = self.congestion_controller.to_lowercase();
-        if mode != "auto" {
-            return invalid("MASQUE IP stack mode is not supported");
-        }
-        if !matches!(congestion_controller.as_str(), "" | "cubic") {
-            return invalid("MASQUE IP stack congestion controller is not supported");
-        }
+        let mode = match self.mode.to_lowercase().as_str() {
+            "" | "auto" | "mips" | "gvisor" => "auto".into(),
+            _ => return invalid("MASQUE IP stack mode is not supported"),
+        };
+        let congestion_controller = match self.congestion_controller.to_lowercase().as_str() {
+            "" => String::new(),
+            "cubic" | "reno" | "bbr" | "bbr3" => "cubic".into(),
+            _ => return invalid("MASQUE IP stack congestion controller is not supported"),
+        };
         Ok(MasqueIpStackOptions {
             mode,
             congestion_controller,
@@ -118,7 +116,7 @@ pub(super) struct RawMasque {
     remote_dns_resolve: bool,
     #[serde(default)]
     dns: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     dialer_proxy: Option<String>,
 }
 
@@ -145,8 +143,8 @@ impl RawMasque {
         if self.handshake_timeout < 0 {
             return invalid("MASQUE handshake timeout must be non-negative");
         }
-        // The reference validates this object even when L4 does not create an
-        // IP stack. Unsupported stacks are not aliases for Vole's stack.
+        // Validate Mihomo IP stack fields even when L4 does not create an
+        // IP stack; valid Mihomo values normalize onto Vole's built-in stack.
         let ip_stack = self.ip_stack.normalize()?;
         #[cfg(feature = "outbound-masque")]
         crate::security::masque::validate_keys(&self.private_key, &self.public_key)
@@ -404,13 +402,21 @@ mod tests {
         assert_eq!(options(&parse(raw).unwrap()).dns.len(), 1);
         for (field, value) in [
             ("handshake-timeout", json!(-1)),
-            ("ip-stack", json!({"mode": "mips"})),
-            ("ip-stack", json!({"congestion-controller": "bbr3"})),
+            ("ip-stack", json!({"mode": "unknown-mode"})),
+            ("ip-stack", json!({"congestion-controller": "unknown-cc"})),
             ("private-key", json!("invalid-private-key")),
         ] {
             let mut raw = node();
             raw[field] = value;
             assert!(parse(raw).is_err());
+        }
+        for (mode, cc) in [("mips", "bbr3"), ("gvisor", "reno"), ("auto", "bbr")] {
+            let mut raw = node();
+            raw["ip-stack"] = json!({"mode": mode, "congestion-controller": cc});
+            let parsed = parse(raw).unwrap();
+            let ip_stack = &options(&parsed).ip_stack;
+            assert_eq!(ip_stack.mode, "auto");
+            assert_eq!(ip_stack.congestion_controller, "cubic");
         }
         let mut raw = node();
         raw["certificate"] = json!("unknown TLS identity field for MASQUE");

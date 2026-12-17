@@ -35,7 +35,7 @@ Usage: vole compose < payload.json  (write composed YAML to stdout)\n\
   -d <data-dir>     Data directory (default: home/.config/vole)\n\
   -f <config-file>  Configuration file; - reads stdin (default: <data-dir>/config.yaml)\n\
   -config <base64>  Base64-encoded configuration; nonempty text takes priority\n\
-  -age-secret-key <key>  AGE identity for an encrypted configuration\n\
+  -age-secret-key <key>  AGE identity for an encrypted configuration and proxy providers\n\
   -ext-ctl <address>  Override the HTTP Controller address when nonempty\n\
   -ext-ctl-tls <address>  Override the TLS Controller address when nonempty\n\
   -ext-ctl-unix <path>  Override the Linux Unix Controller path when nonempty\n\
@@ -316,7 +316,8 @@ pub(super) fn execute(payload: ForegroundPayload) -> Result<Value, InvokeFailure
         payload.external_controller_unix,
         payload.external_controller_routing_mark,
         payload.secret,
-    )?;
+    )?
+    .with_age_identities(input.age_identities());
     let mut provider_paths = crate::resource::paths::ProviderPaths::from_os_value(
         std::env::var_os("VOLE_SAFE_PATHS"),
         &cwd,

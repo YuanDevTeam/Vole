@@ -785,6 +785,9 @@ fn normalize_rule(
         RuleKind::Flow { predicate, .. } | RuleKind::SubRule { predicate, .. } => {
             normalize_rule(predicate, index, depth, bytes, domain)?
         }
+        RuleKind::Dscp(value) => {
+            *bytes = checked_text_bytes(*bytes, value.len())?;
+        }
         RuleKind::Network(_) | RuleKind::Match => {}
     }
     Ok(())
@@ -953,6 +956,7 @@ pub(crate) fn matches_rule(
         RuleKind::InPorts(ranges) => port_matches(ranges, context.metadata.local_port),
         RuleKind::DstPorts(ranges) => port_matches(ranges, context.destination_port),
         RuleKind::Network(network) => *network == context.network,
+        RuleKind::Dscp(_) => false,
         RuleKind::And(children) => {
             for child in children {
                 if !matches_rule(child, context, geo)? {
@@ -1138,6 +1142,21 @@ mod tests {
             crate::config::Config::parse_yaml(b"rules: ['IN-NAME,DEFAULT-TUN / ,DIRECT']\n")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn dscp_rule_parses_and_never_matches_at_runtime() {
+        let mut config = crate::config::Config::parse_yaml(
+            b"rules: ['DSCP,0/8-15/46,DIRECT', 'DSCP,*,DIRECT', 'MATCH,REJECT']\n",
+        )
+        .unwrap();
+        let rules = RuleSet::compile_config(&mut config).unwrap();
+        let destination = Destination::domain("example.test", 443).unwrap();
+        let context = RoutingContext::new(Network::Tcp, &destination).unwrap();
+        assert!(matches!(
+            rules.evaluate(&context),
+            RuleEvaluation::Matched(found) if found.action == RuleAction::Reject
+        ));
     }
 
     #[test]

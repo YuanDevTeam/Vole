@@ -11,6 +11,7 @@ pub enum FakeIpFilterMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeIpConfig {
     pub enabled: bool,
+    pub disable_mapping: bool,
     pub range: Option<FakeIpRange>,
     pub range6: Option<FakeIpRange>,
     pub ttl: u32,
@@ -72,8 +73,8 @@ pub(super) fn default_fake_ttl() -> i64 {
 }
 pub(super) fn default_fake_filter() -> Vec<String> {
     [
-        "dns.msftnsci.com",
-        "www.msftnsci.com",
+        "dns.msftncsi.com",
+        "www.msftncsi.com",
         "www.msftconnecttest.com",
     ]
     .map(str::to_owned)
@@ -81,10 +82,10 @@ pub(super) fn default_fake_filter() -> Vec<String> {
 }
 impl RawDnsConfig {
     pub(super) fn fake_ip(&self) -> Result<FakeIpConfig> {
-        let enabled = match self.enhanced_mode.as_str() {
-            "redir-host" => false,
+        let enabled = match self.enhanced_mode.to_ascii_lowercase().as_str() {
+            "redir-host" | "normal" => false,
             "fake-ip" => true,
-            _ => return invalid("dns.enhanced-mode must be redir-host or fake-ip"),
+            _ => return invalid("dns.enhanced-mode must be redir-host, normal, or fake-ip"),
         };
         let range = FakeIpRange::parse(&self.fake_ip_range, false)?;
         let range6 = FakeIpRange::parse(&self.fake_ip_range6, true)?;
@@ -127,6 +128,7 @@ impl RawDnsConfig {
         }
         Ok(FakeIpConfig {
             enabled,
+            disable_mapping: self.fake_ip_disable_mapping,
             range,
             range6,
             ttl: self.fake_ip_ttl.clamp(1, u32::MAX.into()) as u32,

@@ -167,6 +167,8 @@ impl ProviderCache {
             if spec.kind != ProviderType::Inline {
                 let cache_identity = if spec.kind == ProviderType::Http && spec.path.is_empty() {
                     source_key(spec, &user_agent)?
+                } else if spec.kind == ProviderType::File && spec.path.is_empty() {
+                    format!("bundle:{}", spec.path_in_bundle)
                 } else {
                     spec.url.clone()
                 };
@@ -176,7 +178,7 @@ impl ProviderCache {
                     hex(&Sha256::digest(cache_identity.as_bytes()))
                 );
                 let access = match spec.kind {
-                    ProviderType::File => Access::FileRead,
+                    ProviderType::File if !spec.path.is_empty() => Access::FileRead,
                     _ if persist_bundle => Access::CacheWrite,
                     _ => Access::CacheRead,
                 };

@@ -1,5 +1,5 @@
 //! Shared Mihomo gRPC options for stream protocols.
-use super::{deserialize_present_option, invalid};
+use super::invalid;
 use crate::Result;
 use serde::Deserialize;
 
@@ -32,11 +32,7 @@ impl Default for GrpcOptions {
 pub(super) struct RawGrpc {
     #[serde(rename = "grpc-service-name", default)]
     service: String,
-    #[serde(
-        rename = "grpc-user-agent",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "grpc-user-agent", default)]
     user_agent: Option<String>,
     #[serde(rename = "ping-interval", default)]
     ping_interval: isize,

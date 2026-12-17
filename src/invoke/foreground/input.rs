@@ -80,6 +80,9 @@ impl Decoder {
             None => Self::default(),
         }
     }
+    fn identities(&self) -> Option<age_provider::Identities> {
+        self.identities.clone()
+    }
     fn decode(
         &self,
         bytes: Zeroizing<Vec<u8>>,
@@ -149,6 +152,9 @@ impl ReloadInput {
 impl MainInput {
     pub(super) fn source_file(&self) -> Option<&Path> {
         self.file.as_deref()
+    }
+    pub(super) fn age_identities(&self) -> Option<age_provider::Identities> {
+        self.decoder.identities()
     }
     pub(super) fn read(
         config: Option<Zeroizing<String>>,

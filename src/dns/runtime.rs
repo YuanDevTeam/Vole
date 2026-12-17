@@ -1031,7 +1031,9 @@ impl RuntimeDns {
     }
     pub(crate) fn with_mapping_from(mut self, previous: Option<&Self>) -> Self {
         if let Some(previous) = previous {
-            if previous.hints.is_some() {
+            if previous.hints.is_some()
+                && !(self.fake_config.enabled && self.fake_config.disable_mapping)
+            {
                 self.hints = previous.hints.clone();
             }
             self.sources = previous.sources.clone();
@@ -1866,11 +1868,13 @@ impl RuntimeDns {
             sources,
             source_dialer: None,
             source_exclusions: super::source::SourceExclusions::default(),
-            hints: (redir_host_entries != 0).then(|| {
-                Arc::new(StdMutex::new(RedirHostHints::with_max_entries(
-                    redir_host_entries,
-                )))
-            }),
+            hints: (redir_host_entries != 0
+                && !(config.fake_ip.enabled && config.fake_ip.disable_mapping))
+                .then(|| {
+                    Arc::new(StdMutex::new(RedirHostHints::with_max_entries(
+                        redir_host_entries,
+                    )))
+                }),
             hints_writable: AtomicBool::new(true),
             singleflight: SingleflightRegistry::new(resource_stats.clone()),
             tcp_pool: TcpConnectionPool::new(security),
@@ -6060,6 +6064,7 @@ sub-rules: {child: ['MATCH,gate', 'MATCH,pool']}
                     },
                 ],
                 initial_member: 0,
+                default_selected: None,
             }],
             proxy_dispatchers.clone(),
             direct.clone(),
@@ -9340,5 +9345,87 @@ dns:
         ));
         let resolver = RuntimeDns::new(&config.dns, dispatcher);
         assert_eq!(resolver.resolve("empty.example").await.unwrap(), [accepted]);
+    }
+
+    #[tokio::test]
+    async fn fake_ip_disable_mapping_suppresses_redir_host_hints_and_reload_inheritance() {
+        let real: IpAddr = "203.0.113.77".parse().unwrap();
+        let parse_dns = |mode: &str, disable_mapping: bool| {
+            crate::config::Config::parse_yaml(
+                format!(
+                    "mixed-port: 1080\ndns:\n  enable: true\n  use-system-hosts: false\n  enhanced-mode: {mode}\n  fake-ip-disable-mapping: {disable_mapping}\n  fake-ip-filter: [real.example]\n  nameserver: [192.0.2.1]\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap()
+            .dns
+        };
+
+        // Invalid types are rejected.
+        for bad in ["null", "\"true\"", "1"] {
+            assert!(
+                crate::config::Config::parse_yaml(
+                    format!(
+                        "mixed-port: 1080\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-disable-mapping: {bad}\n  nameserver: [192.0.2.1]\n"
+                    )
+                    .as_bytes(),
+                )
+                .is_err(),
+                "expected invalid fake-ip-disable-mapping={bad}"
+            );
+        }
+
+        // Default fake-ip (disable_mapping: false) records redir-host hints for bypassed real IPs.
+        let dispatcher_enabled = Arc::new(MockDispatcher::with_replies(
+            vec![MockReply::Response(ResponseSpec::answer(real))],
+            vec![],
+        ));
+        let with_mapping = RuntimeDns::new(&parse_dns("fake-ip", false), dispatcher_enabled);
+        assert!(with_mapping.hints.is_some());
+        with_mapping
+            .exchange(&build_query(21, "real.example", QueryType::A).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            with_mapping.domain_hint(real).await.as_deref(),
+            Some("real.example")
+        );
+
+        // fake-ip + fake-ip-disable-mapping: true disables hints AND does not inherit previous hints.
+        let dispatcher_disabled = Arc::new(MockDispatcher::with_replies(
+            vec![MockReply::Response(ResponseSpec::answer(real))],
+            vec![],
+        ));
+        let without_mapping = RuntimeDns::new(&parse_dns("fake-ip", true), dispatcher_disabled)
+            .with_mapping_from(Some(&with_mapping));
+        assert!(without_mapping.hints.is_none());
+        assert_eq!(without_mapping.domain_hint(real).await, None);
+        let wire = without_mapping
+            .exchange(&build_query(22, "real.example", QueryType::A).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            matching_answer_set(&parse_response(&wire).unwrap())
+                .unwrap()
+                .addresses,
+            [real]
+        );
+        assert_eq!(without_mapping.domain_hint(real).await, None);
+
+        // redir-host mode ignores fake-ip-disable-mapping and keeps hints enabled.
+        let dispatcher_redir = Arc::new(MockDispatcher::with_replies(
+            vec![MockReply::Response(ResponseSpec::answer(real))],
+            vec![],
+        ));
+        let redir_host = RuntimeDns::new(&parse_dns("redir-host", true), dispatcher_redir);
+        assert!(redir_host.hints.is_some());
+        redir_host
+            .exchange(&build_query(23, "real.example", QueryType::A).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            redir_host.domain_hint(real).await.as_deref(),
+            Some("real.example")
+        );
     }
 }

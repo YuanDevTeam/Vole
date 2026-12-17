@@ -38,6 +38,8 @@ fn ss_uot_is_opt_in_and_accepts_only_explicit_or_default_v2() {
             enabled,
             "only enabled v2 accepts a version"
         );
+        n["udp-over-tcp-version"] = json!(null);
+        assert!(parse(n.clone()).is_ok());
         for bad in [
             json!(0),
             json!(1),
@@ -46,7 +48,6 @@ fn ss_uot_is_opt_in_and_accepts_only_explicit_or_default_v2() {
             json!(-1),
             json!(2.0),
             json!("2"),
-            json!(null),
             json!(true),
             json!({}),
         ] {

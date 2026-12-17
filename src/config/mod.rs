@@ -685,6 +685,7 @@ pub enum RuleKind {
     IpSuffix(IpSuffix),
     DstPorts(Vec<PortRange>),
     Network(Network),
+    Dscp(String),
     Match,
 }
 
@@ -777,6 +778,7 @@ pub struct SelectProxyGroupConfig {
     pub name: String,
     pub members: Vec<ProxyGroupMemberConfig>,
     pub initial_member: usize,
+    pub default_selected: Option<String>,
     pub disable_udp: bool,
     pub hidden: bool,
     pub icon: String,
@@ -998,21 +1000,33 @@ fn weighted_fingerprint(value: u8) -> ClientFingerprint {
 }
 
 fn parse_client_fingerprint(value: Option<&str>) -> Result<Option<ClientFingerprint>> {
-    match value {
-        None | Some("" | "none") => Ok(None),
-        Some(_) if !cfg!(feature = "tls-fingerprint") => {
-            invalid("client-fingerprint is not compiled in")
-        }
-        Some("chrome") => Ok(Some(ClientFingerprint::Chrome155)),
-        Some("firefox") => Ok(Some(ClientFingerprint::Firefox148)),
-        Some("safari") => Ok(Some(ClientFingerprint::Safari263)),
-        Some("ios") => Ok(Some(ClientFingerprint::Ios14)),
-        Some("android") => Ok(Some(ClientFingerprint::Android11)),
-        Some("edge") => Ok(Some(ClientFingerprint::Edge85)),
-        Some("360") => Ok(Some(ClientFingerprint::ThreeSixty75)),
-        Some("qq") => Ok(Some(ClientFingerprint::Qq111)),
-        Some("random") => Ok(Some(process_random_fingerprint())),
-        Some(_) => invalid("unsupported client-fingerprint"),
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let normalized = value.to_ascii_lowercase();
+    if matches!(normalized.as_str(), "" | "none") {
+        return Ok(None);
+    }
+    if !cfg!(feature = "tls-fingerprint") {
+        return invalid("client-fingerprint is not compiled in");
+    }
+    match normalized.as_str() {
+        "chrome"
+        | "chrome120"
+        | "chrome_psk"
+        | "chrome_psk_shuffle"
+        | "chrome_padding_psk_shuffle"
+        | "chrome_pq"
+        | "chrome_pq_psk" => Ok(Some(ClientFingerprint::Chrome155)),
+        "firefox" | "firefox120" => Ok(Some(ClientFingerprint::Firefox148)),
+        "safari" | "safari16" => Ok(Some(ClientFingerprint::Safari263)),
+        "ios" => Ok(Some(ClientFingerprint::Ios14)),
+        "android" => Ok(Some(ClientFingerprint::Android11)),
+        "edge" => Ok(Some(ClientFingerprint::Edge85)),
+        "360" => Ok(Some(ClientFingerprint::ThreeSixty75)),
+        "qq" => Ok(Some(ClientFingerprint::Qq111)),
+        "random" | "randomized" => Ok(Some(process_random_fingerprint())),
+        _ => invalid("unsupported client-fingerprint"),
     }
 }
 
@@ -1486,8 +1500,16 @@ struct RawTunConfig {
     inet6_address: Option<Vec<String>>,
     #[serde(rename = "route-address", default)]
     route_address: Vec<String>,
+    #[serde(rename = "inet4-route-address", default)]
+    inet4_route_address: Vec<String>,
+    #[serde(rename = "inet6-route-address", default)]
+    inet6_route_address: Vec<String>,
     #[serde(rename = "route-exclude-address", default)]
     route_exclude_address: Vec<String>,
+    #[serde(rename = "inet4-route-exclude-address", default)]
+    inet4_route_exclude_address: Vec<String>,
+    #[serde(rename = "inet6-route-exclude-address", default)]
+    inet6_route_exclude_address: Vec<String>,
     #[serde(rename = "iproute2-table-index", default)]
     table_index: u32,
     #[serde(rename = "iproute2-rule-index", default)]
@@ -1593,7 +1615,11 @@ impl RawTunConfig {
             network: tun_network::RawTunNetworkConfig {
                 inet6_address: self.inet6_address,
                 route_address: self.route_address,
+                inet4_route_address: self.inet4_route_address,
+                inet6_route_address: self.inet6_route_address,
                 route_exclude_address: self.route_exclude_address,
+                inet4_route_exclude_address: self.inet4_route_exclude_address,
+                inet6_route_exclude_address: self.inet6_route_exclude_address,
                 table_index: self.table_index,
                 rule_index: self.rule_index,
                 strict_route: self.strict_route,
@@ -1708,6 +1734,8 @@ struct RawDnsConfig {
     fake_ip_filter_mode: FakeIpFilterMode,
     #[serde(rename = "fake-ip-ttl", default = "fake_ip::default_fake_ttl")]
     fake_ip_ttl: i64,
+    #[serde(rename = "fake-ip-disable-mapping", default)]
+    fake_ip_disable_mapping: bool,
     #[serde(default)]
     enable: bool,
     #[serde(default)]
@@ -1928,7 +1956,7 @@ enum RawProtocol {
         port: u16,
         cipher: String,
         password: String,
-        #[serde(default, deserialize_with = "deserialize_present_option")]
+        #[serde(default)]
         plugin: Option<String>,
         #[serde(
             rename = "plugin-opts",
@@ -1936,27 +1964,15 @@ enum RawProtocol {
             deserialize_with = "shadowsocks_plugin::deserialize"
         )]
         plugin_opts: Option<serde_yaml_ng::Value>,
-        #[serde(
-            rename = "client-fingerprint",
-            default,
-            deserialize_with = "deserialize_present_option"
-        )]
+        #[serde(rename = "client-fingerprint", default)]
         client_fingerprint: Option<String>,
         #[serde(rename = "udp-over-tcp", default)]
         udp_over_tcp: bool,
-        #[serde(
-            rename = "udp-over-tcp-version",
-            default,
-            deserialize_with = "deserialize_present_option"
-        )]
+        #[serde(rename = "udp-over-tcp-version", default)]
         udp_over_tcp_version: Option<u8>,
         #[serde(default)]
         udp: bool,
-        #[serde(
-            rename = "dialer-proxy",
-            default,
-            deserialize_with = "deserialize_present_option"
-        )]
+        #[serde(rename = "dialer-proxy", default)]
         dialer_proxy: Option<String>,
     },
     #[serde(rename = "vless")]
@@ -1976,31 +1992,19 @@ enum RawProtocol {
             deserialize_with = "deserialize_present_option"
         )]
         skip_cert_verify: Option<bool>,
-        #[serde(
-            rename = "name-cert-verify",
-            default,
-            deserialize_with = "deserialize_present_option"
-        )]
+        #[serde(rename = "name-cert-verify", default)]
         name_cert_verify: Option<String>,
-        #[serde(default, deserialize_with = "deserialize_present_option")]
+        #[serde(default)]
         fingerprint: Option<String>,
-        #[serde(default, deserialize_with = "deserialize_present_option")]
+        #[serde(default)]
         certificate: Option<String>,
-        #[serde(
-            rename = "private-key",
-            default,
-            deserialize_with = "deserialize_present_option"
-        )]
+        #[serde(rename = "private-key", default)]
         private_key: Option<String>,
-        #[serde(default, deserialize_with = "deserialize_present_option")]
+        #[serde(default)]
         username: Option<String>,
-        #[serde(default, deserialize_with = "deserialize_present_option")]
+        #[serde(default)]
         password: Option<String>,
-        #[serde(
-            rename = "dialer-proxy",
-            default,
-            deserialize_with = "deserialize_present_option"
-        )]
+        #[serde(rename = "dialer-proxy", default)]
         dialer_proxy: Option<String>,
     },
     #[serde(rename = "anytls")]
@@ -2021,9 +2025,9 @@ enum RawProtocol {
         client_metadata: String,
         #[serde(default)]
         udp: bool,
-        #[serde(default, deserialize_with = "deserialize_present_option")]
+        #[serde(default)]
         sni: Option<String>,
-        #[serde(default, deserialize_with = "deserialize_present_option")]
+        #[serde(default)]
         alpn: Option<Vec<String>>,
         #[serde(
             rename = "skip-cert-verify",
@@ -2031,27 +2035,15 @@ enum RawProtocol {
             deserialize_with = "deserialize_present_option"
         )]
         skip_cert_verify: Option<bool>,
-        #[serde(default, deserialize_with = "deserialize_present_option")]
+        #[serde(default)]
         fingerprint: Option<String>,
-        #[serde(
-            rename = "name-cert-verify",
-            default,
-            deserialize_with = "deserialize_present_option"
-        )]
+        #[serde(rename = "name-cert-verify", default)]
         name_cert_verify: Option<String>,
-        #[serde(default, deserialize_with = "deserialize_present_option")]
+        #[serde(default)]
         certificate: Option<String>,
-        #[serde(
-            rename = "private-key",
-            default,
-            deserialize_with = "deserialize_present_option"
-        )]
+        #[serde(rename = "private-key", default)]
         private_key: Option<String>,
-        #[serde(
-            rename = "client-fingerprint",
-            default,
-            deserialize_with = "deserialize_present_option"
-        )]
+        #[serde(rename = "client-fingerprint", default)]
         client_fingerprint: Option<String>,
         #[serde(
             rename = "shadow-tls-opts",
@@ -2063,11 +2055,7 @@ enum RawProtocol {
         jls_opts: Option<jls::RawJls>,
         #[serde(rename = "ech-opts", default, deserialize_with = "ech::deserialize")]
         ech_opts: Option<ech::RawEch>,
-        #[serde(
-            rename = "dialer-proxy",
-            default,
-            deserialize_with = "deserialize_present_option"
-        )]
+        #[serde(rename = "dialer-proxy", default)]
         dialer_proxy: Option<String>,
     },
 }
@@ -2108,7 +2096,7 @@ pub(crate) fn outbound_type_supported(kind: &str) -> bool {
     SUPPORTED.contains(&kind)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct RawXHttpSettings {
     #[serde(
         rename = "reuse-settings",
@@ -2116,12 +2104,12 @@ struct RawXHttpSettings {
         deserialize_with = "deserialize_present_map"
     )]
     reuse_settings: Option<xhttp::RawReuseConfig>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     host: Option<String>,
-    #[serde(default = "default_path")]
-    path: String,
-    #[serde(default = "default_xhttp_mode")]
-    mode: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
     #[serde(default)]
     headers: std::collections::BTreeMap<String, String>,
     #[serde(rename = "no-grpc-header", default)]
@@ -2129,105 +2117,53 @@ struct RawXHttpSettings {
     #[serde(
         rename = "x-padding-bytes",
         default,
-        deserialize_with = "deserialize_present_option"
+        deserialize_with = "scalar::nullable_string_or_integer"
     )]
     x_padding_bytes: Option<String>,
     #[serde(rename = "x-padding-obfs-mode", default)]
     x_padding_obfs_mode: bool,
-    #[serde(
-        rename = "x-padding-key",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "x-padding-key", default)]
     x_padding_key: Option<String>,
-    #[serde(
-        rename = "x-padding-header",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "x-padding-header", default)]
     x_padding_header: Option<String>,
-    #[serde(
-        rename = "x-padding-placement",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "x-padding-placement", default)]
     x_padding_placement: Option<String>,
-    #[serde(
-        rename = "x-padding-method",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "x-padding-method", default)]
     x_padding_method: Option<String>,
-    #[serde(
-        rename = "uplink-http-method",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "uplink-http-method", default)]
     uplink_http_method: Option<String>,
-    #[serde(
-        rename = "session-placement",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "session-placement", default)]
     session_placement: Option<String>,
-    #[serde(
-        rename = "session-key",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "session-key", default)]
     session_key: Option<String>,
-    #[serde(
-        rename = "session-table",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "session-table", default)]
     session_table: Option<String>,
-    #[serde(
-        rename = "session-length",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "session-length", default)]
     session_length: Option<String>,
-    #[serde(
-        rename = "seq-placement",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "seq-placement", default)]
     seq_placement: Option<String>,
-    #[serde(
-        rename = "seq-key",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "seq-key", default)]
     seq_key: Option<String>,
-    #[serde(
-        rename = "uplink-data-placement",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "uplink-data-placement", default)]
     uplink_data_placement: Option<String>,
-    #[serde(
-        rename = "uplink-data-key",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "uplink-data-key", default)]
     uplink_data_key: Option<String>,
     #[serde(
         rename = "uplink-chunk-size",
         default,
-        deserialize_with = "scalar::optional_string_or_integer"
+        deserialize_with = "scalar::nullable_string_or_integer"
     )]
     uplink_chunk_size: Option<String>,
     #[serde(
         rename = "sc-max-each-post-bytes",
         default,
-        deserialize_with = "scalar::optional_string_or_integer"
+        deserialize_with = "scalar::nullable_string_or_integer"
     )]
     sc_max_each_post_bytes: Option<String>,
     #[serde(
         rename = "sc-min-posts-interval-ms",
         default,
-        deserialize_with = "scalar::optional_string_or_integer"
+        deserialize_with = "scalar::nullable_string_or_integer"
     )]
     sc_min_posts_interval_ms: Option<String>,
     #[serde(
@@ -2238,45 +2174,9 @@ struct RawXHttpSettings {
     download_settings: Option<RawXHttpDownloadSettings>,
 }
 
-impl Default for RawXHttpSettings {
-    fn default() -> Self {
-        Self {
-            reuse_settings: None,
-            host: None,
-            path: default_path(),
-            mode: default_xhttp_mode(),
-            headers: Default::default(),
-            no_grpc_header: false,
-            x_padding_bytes: None,
-            x_padding_obfs_mode: false,
-            x_padding_key: None,
-            x_padding_header: None,
-            x_padding_placement: None,
-            x_padding_method: None,
-            uplink_http_method: None,
-            session_placement: None,
-            session_key: None,
-            session_table: None,
-            session_length: None,
-            seq_placement: None,
-            seq_key: None,
-            uplink_data_placement: None,
-            uplink_data_key: None,
-            uplink_chunk_size: None,
-            sc_max_each_post_bytes: None,
-            sc_min_posts_interval_ms: None,
-            download_settings: None,
-        }
-    }
-}
-
 #[derive(Debug, Deserialize)]
 struct RawXHttpDownloadSettings {
-    #[serde(
-        rename = "client-fingerprint",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "client-fingerprint", default)]
     client_fingerprint: Option<String>,
     #[serde(
         rename = "reuse-settings",
@@ -2290,9 +2190,9 @@ struct RawXHttpDownloadSettings {
     port: Option<u16>,
     #[serde(default, deserialize_with = "deserialize_present_option")]
     tls: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     servername: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     alpn: Option<Vec<String>>,
     #[serde(
         rename = "skip-cert-verify",
@@ -2300,21 +2200,13 @@ struct RawXHttpDownloadSettings {
         deserialize_with = "deserialize_present_option"
     )]
     skip_cert_verify: Option<bool>,
-    #[serde(
-        rename = "name-cert-verify",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "name-cert-verify", default)]
     name_cert_verify: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     fingerprint: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     certificate: Option<String>,
-    #[serde(
-        rename = "private-key",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "private-key", default)]
     private_key: Option<String>,
     #[serde(
         rename = "reality-opts",
@@ -2332,9 +2224,9 @@ struct RawXHttpDownloadSettings {
     jls_opts: Option<jls::RawJls>,
     #[serde(rename = "ech-opts", default, deserialize_with = "ech::deserialize")]
     ech_opts: Option<ech::RawEch>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     path: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     host: Option<String>,
     #[serde(default, deserialize_with = "deserialize_present_option")]
     headers: Option<std::collections::BTreeMap<String, String>>,
@@ -2395,14 +2287,6 @@ fn default_dns_hijack() -> Vec<String> {
 
 fn default_true() -> bool {
     true
-}
-
-fn default_path() -> String {
-    "/".to_owned()
-}
-
-fn default_xhttp_mode() -> String {
-    "auto".to_owned()
 }
 
 fn deserialize_present_option<'de, D, T>(
@@ -2860,6 +2744,18 @@ impl RawSnifferConfig {
     }
 }
 
+fn default_sniffer_ports(protocol: &str) -> Vec<PortRange> {
+    let port = match protocol {
+        "HTTP" => 80,
+        "TLS" | "QUIC" => 443,
+        _ => return Vec::new(),
+    };
+    vec![PortRange {
+        start: port,
+        end: port,
+    }]
+}
+
 fn normalize_sniffer_protocol(
     raw: Option<Option<RawSniffProtocolConfig>>,
     protocol: &str,
@@ -2869,19 +2765,10 @@ fn normalize_sniffer_protocol(
     };
     let raw = raw.unwrap_or_default();
     let ranges = match raw.ports {
-        None => vec![PortRange {
-            start: 0,
-            end: u16::MAX,
-        }],
+        None => default_sniffer_ports(protocol),
         Some(items) => {
             if items.is_empty() {
-                return Ok(Some(
-                    vec![PortRange {
-                        start: 0,
-                        end: u16::MAX,
-                    }]
-                    .into_boxed_slice(),
-                ));
+                return Ok(Some(default_sniffer_ports(protocol).into_boxed_slice()));
             }
             if items.len() > MAX_SNIFFER_PORT_ITEMS {
                 return invalid(format!(
@@ -3151,8 +3038,9 @@ fn normalize_proxy_groups(
                     Ok(ProxyGroupMemberConfig { name, target })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let initial_member = group
-                .default_selected
+            let default_selected = group.default_selected.filter(|value| !value.is_empty());
+            let initial_member = default_selected
+                .as_deref()
                 .and_then(|default| members.iter().position(|member| member.name == default))
                 .unwrap_or(0);
             let health = HealthCheckConfig {
@@ -3170,6 +3058,7 @@ fn normalize_proxy_groups(
                 name: group.name,
                 members,
                 initial_member,
+                default_selected,
                 disable_udp: group.disable_udp,
                 hidden: group.hidden,
                 icon: group.icon,
@@ -3601,7 +3490,7 @@ impl RawXHttpSettings {
         }
         let headers = XHttpHeaders::normalize(self.headers.clone())?;
         let has_download = self.download_settings.is_some();
-        let mode = match self.mode.as_str() {
+        let mode = match self.mode.as_deref().unwrap_or("") {
             "" | "auto" if matches!(security, SecurityConfig::Reality(_)) && has_download => {
                 XHttpMode::StreamUp
             }
@@ -3627,7 +3516,9 @@ impl RawXHttpSettings {
             ..
         } = self;
         let host = host.filter(|value| !value.is_empty());
-        let path = if path.is_empty() { "/".into() } else { path };
+        let path = path
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "/".into());
         if path.len() > 2_048
             || !path.starts_with('/')
             || path.parse::<http::uri::PathAndQuery>().is_err()
@@ -4021,7 +3912,8 @@ fn normalize_dns_policy_selector(input: &str) -> Result<DnsPolicySelector> {
             .collect::<Result<Vec<_>>>()?;
         return Ok(DnsPolicySelector::GeoSite(codes.into_boxed_slice()));
     }
-    if let Some(selector) = input.strip_prefix("rule-set:") {
+    if lower.starts_with("rule-set:") {
+        let selector = &input[9..];
         let names = selector.split(',').map(str::to_owned).collect::<Vec<_>>();
         if names.iter().any(|name| name.is_empty()) {
             return invalid("DNS policy rule-set requires provider names");
@@ -5040,10 +4932,7 @@ geo-update-interval: 24"#,
         assert!(config.sniffer.enable);
         assert_eq!(
             config.sniffer.http_ports.as_ref(),
-            &[PortRange {
-                start: 0,
-                end: u16::MAX
-            }]
+            &[PortRange { start: 80, end: 80 }]
         );
         assert_eq!(
             config.sniffer.tls_ports.as_ref(),
@@ -5059,18 +4948,18 @@ geo-update-interval: 24"#,
             ]
         );
         assert!(config.sniffer.matches_http_port(80));
-        assert!(config.sniffer.matches_http_port(8080));
+        assert!(!config.sniffer.matches_http_port(8080));
         assert!(config.sniffer.matches_tls_port(8445));
         assert!(!config.sniffer.matches_tls_port(8448));
         assert_eq!(
             config.sniffer.quic_ports.as_ref(),
             &[PortRange {
-                start: 0,
-                end: u16::MAX
+                start: 443,
+                end: 443
             }]
         );
         assert!(config.sniffer.matches_quic_port(443));
-        assert!(config.sniffer.matches_quic_port(8443));
+        assert!(!config.sniffer.matches_quic_port(8443));
 
         let http_only =
             Config::parse_yaml(with_sniffer("  enable: true\n  sniff:\n    HTTP: {}").as_bytes())
@@ -5381,18 +5270,13 @@ geo-update-interval: 24"#,
         );
         assert!(Config::parse_yaml(download_null.as_bytes()).is_err());
 
-        for field in [
-            "server",
-            "port",
-            "tls",
-            "servername",
-            "alpn",
-            "reality-opts",
-            "path",
-            "host",
-        ] {
+        for field in ["server", "port", "tls", "reality-opts"] {
             let yaml = with_xhttp_download(CURRENT_TLS, &format!("{field}: null"));
             assert!(Config::parse_yaml(yaml.as_bytes()).is_err(), "{field}");
+        }
+        for field in ["servername", "alpn", "path", "host"] {
+            let yaml = with_xhttp_download(CURRENT_TLS, &format!("{field}: null"));
+            assert!(Config::parse_yaml(yaml.as_bytes()).is_ok(), "{field}");
         }
 
         for fields in [
@@ -5917,15 +5801,22 @@ authentication:
             ),
             CURRENT_ANYTLS.replace(
                 "password: private-anytls-password",
-                "password: private-anytls-password\n    sni: null",
-            ),
-            CURRENT_ANYTLS.replace(
-                "password: private-anytls-password",
                 &format!("password: {}", "p".repeat(MAX_ANYTLS_PASSWORD_BYTES + 1)),
             ),
         ] {
             assert!(Config::parse_yaml(yaml.as_bytes()).is_err(), "{yaml}");
         }
+        assert!(
+            Config::parse_yaml(
+                CURRENT_ANYTLS
+                    .replace(
+                        "password: private-anytls-password",
+                        "password: private-anytls-password\n    sni: null",
+                    )
+                    .as_bytes()
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -5948,7 +5839,13 @@ authentication:
                 &format!("    password: private-anytls-password\n    {fields}"),
             )
         };
-        for fields in ["alpn: []", "skip-cert-verify: false", "fingerprint: ''"] {
+        for fields in [
+            "alpn: []",
+            "alpn: null",
+            "skip-cert-verify: false",
+            "fingerprint: ''",
+            "fingerprint: null",
+        ] {
             let config = Config::parse_yaml(configured(fields).as_bytes()).unwrap();
             let ProxyProtocol::AnyTls(anytls) = &config.proxies[0].protocol else {
                 panic!()
@@ -5991,12 +5888,10 @@ authentication:
             );
         }
         for fields in [
-            "alpn: null",
             "alpn: h2",
             "alpn: ['']",
             "skip-cert-verify: null",
             "skip-cert-verify: 'true'",
-            "fingerprint: null",
             "fingerprint: chrome",
             "fingerprint: aa:bb",
         ] {
@@ -6067,10 +5962,17 @@ authentication:
             ),
             CURRENT_TLS.replace("path: /x", "path: '/bad path'"),
             CURRENT_TLS.replace("host: example.com", "host: '[broken'"),
-            CURRENT_TLS.replace("host: example.com", "host: null"),
         ] {
             assert!(Config::parse_yaml(yaml.as_bytes()).is_err());
         }
+        assert!(
+            Config::parse_yaml(
+                CURRENT_TLS
+                    .replace("host: example.com", "host: null")
+                    .as_bytes()
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -7007,7 +6909,23 @@ authentication:
         );
         assert!(Config::parse_yaml(unknown.as_bytes()).is_err());
 
-        for invalid_reference in ["null", "'bad#name'"] {
+        let null_dialer = two_proxy_yaml(
+            "mixed-port: 1080
+authentication:
+  - measure:secret",
+        )
+        .replacen(
+            "    server: edge.example.com\n",
+            "    dialer-proxy: null\n    server: edge.example.com\n",
+            1,
+        );
+        assert!(
+            Config::parse_yaml(null_dialer.as_bytes()).unwrap().proxies[0]
+                .dialer_proxy
+                .is_none()
+        );
+
+        for invalid_reference in ["'bad#name'"] {
             let yaml = two_proxy_yaml(
                 "mixed-port: 1080
 authentication:
@@ -7533,7 +7451,7 @@ authentication:
         for fields in [
             "mixed-port: 1080
 authentication:
-  - measure:secret\ndns:\n  enable: true\n  enhanced-mode: normal\n  nameserver: [1.1.1.1]",
+  - measure:secret\ndns:\n  enable: true\n  enhanced-mode: invalid-mode\n  nameserver: [1.1.1.1]",
             "mixed-port: 1080
 authentication:
   - measure:secret\ndns:\n  enable: true\n  respect-rules: true\n  nameserver: [1.1.1.1]",
@@ -7541,6 +7459,23 @@ authentication:
             let yaml = current_yaml(fields);
             assert!(Config::parse_yaml(yaml.as_bytes()).is_err(), "{yaml}");
         }
+        for mode in ["normal", "NORMAL", "redir-host", "REDIR-HOST"] {
+            let yaml = current_yaml(&format!(
+                "mixed-port: 1080\nauthentication:\n  - measure:secret\ndns:\n  enable: true\n  enhanced-mode: {mode}\n  nameserver: [1.1.1.1]"
+            ));
+            let config = Config::parse_yaml(yaml.as_bytes()).unwrap();
+            assert!(!config.dns.fake_ip.enabled, "{mode}");
+        }
+        let fake_ip = current_yaml(
+            "mixed-port: 1080\nauthentication:\n  - measure:secret\ndns:\n  enable: true\n  enhanced-mode: FAKE-IP\n  nameserver: [1.1.1.1]",
+        );
+        assert!(
+            Config::parse_yaml(fake_ip.as_bytes())
+                .unwrap()
+                .dns
+                .fake_ip
+                .enabled
+        );
     }
 
     #[test]
@@ -7611,6 +7546,264 @@ authentication:
   - measure:secret\nrules:\n{many_rules}  - MATCH,proxy"
         ));
         assert!(Config::parse_yaml(yaml.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn default_fake_ip_filter_uses_msftncsi_spelling() {
+        let config = Config::parse_yaml(
+            br#"
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver: [1.1.1.1]
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .unwrap();
+        let rendered: Vec<&str> = config
+            .dns
+            .fake_ip
+            .filter
+            .iter()
+            .filter_map(|selector| match selector {
+                DnsPolicySelector::Domains(domains) => Some(domains.as_ref()),
+                _ => None,
+            })
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            rendered,
+            [
+                "dns.msftncsi.com",
+                "www.msftncsi.com",
+                "www.msftconnecttest.com",
+            ]
+        );
+    }
+
+    #[test]
+    fn sniffer_empty_ports_lists_default_to_protocol_standard_ports() {
+        let config = Config::parse_yaml(
+            with_sniffer(
+                "  enable: true\n  sniff:\n    HTTP:\n      ports: []\n    TLS:\n      ports: []\n    QUIC:\n      ports: []",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            config.sniffer.http_ports.as_ref(),
+            &[PortRange { start: 80, end: 80 }]
+        );
+        assert_eq!(
+            config.sniffer.tls_ports.as_ref(),
+            &[PortRange {
+                start: 443,
+                end: 443
+            }]
+        );
+        assert_eq!(
+            config.sniffer.quic_ports.as_ref(),
+            &[PortRange {
+                start: 443,
+                end: 443
+            }]
+        );
+    }
+
+    #[test]
+    fn rule_set_prefix_is_case_insensitive_in_dns_policy_fake_ip_and_sniffer() {
+        let config = Config::parse_yaml(
+            br#"
+rule-providers:
+  cn: {type: inline, behavior: domain, payload: ['+.example.cn']}
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver: [1.1.1.1]
+  nameserver-policy:
+    'RULE-SET:cn': 223.5.5.5
+  fake-ip-filter:
+    - 'Rule-Set:cn'
+sniffer:
+  enable: true
+  force-domain: ['RULE-SET:cn']
+  sniff:
+    TLS: {}
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            &config.dns.nameserver_policies[0].selector,
+            DnsPolicySelector::RuleSets { names, .. } if names.as_ref() == ["cn"]
+        ));
+        assert!(matches!(
+            &config.dns.fake_ip.filter[0],
+            DnsPolicySelector::RuleSets { names, .. } if names.as_ref() == ["cn"]
+        ));
+        assert!(matches!(
+            &config.sniffer.force_domain[0],
+            DnsPolicySelector::RuleSets { names, .. } if names.as_ref() == ["cn"]
+        ));
+    }
+
+    #[test]
+    fn compatibility_aliases_and_nullable_optional_node_scalars_normalize() {
+        let config = Config::parse_yaml(
+            br#"
+proxies:
+  - name: vless-vision
+    type: vless
+    server: vless.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    flow: xtls-rprx-vision-udp443
+    servername: null
+    alpn: null
+    fingerprint: null
+  - name: vmess-packet
+    type: vmess
+    server: vmess.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000002
+    alterId: 0
+    cipher: auto
+    udp: true
+    packet-encoding: packet
+    servername: null
+  - name: tuic-meta-v1
+    type: tuic
+    server: tuic.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000003
+    congestion-controller: bbr_meta_v1
+    sni: null
+  - name: tuic-meta-v2
+    type: tuic
+    server: tuic.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000004
+    congestion-controller: bbr_meta_v2
+  - name: hy2-int-port
+    type: hysteria2
+    server: hy2.example.com
+    ports: 8443
+    password: secret
+    sni: null
+    obfs: null
+  - name: socks-null-auth
+    type: socks5
+    server: socks.example.com
+    port: 1080
+    username: null
+    password: null
+  - name: vless-xhttp-int-reuse
+    type: vless
+    server: xhttp.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000005
+    tls: true
+    network: xhttp
+    xhttp-opts:
+      mode: packet-up
+      x-padding-bytes: 0
+      reuse-settings:
+        max-concurrency: 8
+        max-connections: 0
+        c-max-reuse-times: null
+        h-max-request-times: 100
+        h-max-reusable-secs: 60
+rules:
+  - PROCESS-NAME-REGEX,foo,bar,PASS
+  - PROCESS-PATH-REGEX,/a,b/app,PASS-RULE
+  - DSCP,0/8-15/46,DIRECT
+  - DSCP,*,DIRECT
+  - MATCH,DIRECT
+"#,
+        )
+        .unwrap();
+        let ProxyProtocol::Vless(vless) = &config.proxies[0].protocol else {
+            panic!("expected vless")
+        };
+        assert_eq!(vless.flow, "xtls-rprx-vision");
+        let ProxyProtocol::Vmess(vmess) = &config.proxies[1].protocol else {
+            panic!("expected vmess")
+        };
+        assert_eq!(vmess.packet_encoding, VmessPacketEncoding::PacketAddr);
+        for index in [2, 3] {
+            let ProxyProtocol::Tuic(tuic) = &config.proxies[index].protocol else {
+                panic!("expected tuic")
+            };
+            assert_eq!(tuic.congestion, TuicCongestion::Bbr);
+        }
+        let ProxyProtocol::Hysteria2(hy2) = &config.proxies[4].protocol else {
+            panic!("expected hysteria2")
+        };
+        assert_eq!(hy2.port, 8443);
+        let ProxyProtocol::Socks5(socks) = &config.proxies[5].protocol else {
+            panic!("expected socks5")
+        };
+        assert!(socks.username.is_none() && socks.password.is_none());
+        let ProxyProtocol::Vless(xhttp_vless) = &config.proxies[6].protocol else {
+            panic!("expected vless xhttp")
+        };
+        let VlessTransport::Xhttp(xhttp) = &xhttp_vless.transport else {
+            panic!("expected xhttp")
+        };
+        assert_eq!(xhttp.request.padding.bytes.min, 0);
+        assert_eq!(xhttp.request.padding.bytes.max, 0);
+        let reuse = xhttp.reuse.as_ref().expect("reuse settings");
+        assert_eq!(reuse.concurrency, xhttp::IntegerRange { min: 8, max: 8 });
+        assert_eq!(reuse.requests, xhttp::IntegerRange { min: 100, max: 100 });
+        assert_eq!(reuse.age_seconds, xhttp::IntegerRange { min: 60, max: 60 });
+        assert_eq!(reuse.reuse_times, xhttp::IntegerRange { min: 0, max: 0 });
+
+        assert!(matches!(
+            &config.rules[0].kind,
+            RuleKind::Flow { predicate, control: RuleControl::Pass }
+                if matches!(
+                    &predicate.kind,
+                    RuleKind::Process(rule)
+                        if rule.field == process::ProcessField::Name && rule.pattern == "foo,bar"
+                )
+        ));
+        assert!(matches!(
+            &config.rules[1].kind,
+            RuleKind::Flow { predicate, control: RuleControl::PassRule }
+                if matches!(
+                    &predicate.kind,
+                    RuleKind::Process(rule)
+                        if rule.field == process::ProcessField::Path && rule.pattern == "/a,b/app"
+                )
+        ));
+        assert!(matches!(
+            &config.rules[2].kind,
+            RuleKind::Dscp(value) if value == "0/8-15/46"
+        ));
+        assert!(matches!(
+            &config.rules[3].kind,
+            RuleKind::Dscp(value) if value == "*"
+        ));
+        for bad_dscp in ["DSCP,64,DIRECT", "DSCP,,DIRECT", "DSCP,abc,DIRECT"] {
+            let yaml = format!("rules: ['{bad_dscp}', 'MATCH,DIRECT']\n");
+            assert!(Config::parse_yaml(yaml.as_bytes()).is_err(), "{bad_dscp}");
+        }
+        // Vision udp443 still enforces Vision transport constraints (rejects WS/XHTTP).
+        let bad_vision = br#"
+proxies:
+  - name: bad
+    type: vless
+    server: vless.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    network: ws
+    flow: xtls-rprx-vision-udp443
+rules: ['MATCH,bad']
+"#;
+        assert!(Config::parse_yaml(bad_vision).is_err());
     }
 }
 

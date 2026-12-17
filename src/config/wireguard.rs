@@ -116,7 +116,7 @@ pub(super) struct RawWireGuard {
     refresh_server_ip_interval: i64,
     #[serde(default)]
     udp: bool,
-    #[serde(default, deserialize_with = "super::deserialize_present_option")]
+    #[serde(default)]
     dialer_proxy: Option<String>,
 }
 impl std::fmt::Debug for RawWireGuard {

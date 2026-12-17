@@ -15,13 +15,13 @@ Windows 的 TUN 直接选中 VLESS XHTTP/H2 `stream-one` 时，上行 TCP 中继
 
 ## 请求字段
 
-区间字段接受字符串 `"N"` 或 `"N-M"`；`uplink-chunk-size`、`sc-max-each-post-bytes`、`sc-min-posts-interval-ms` 还接受 YAML 整数，使用相同的范围与配套校验。空串或纯空白使用字段默认，字符串中的数字及区间两端允许外围空白和正号。其他区间字段不接受数字类型；所有字段均拒绝 null、浮点数、布尔值、负数、倒置区间或溢出。每次采样保持在闭区间内。
+区间字段接受字符串 `"N"` 或 `"N-M"`；`x-padding-bytes`、`uplink-chunk-size`、`sc-max-each-post-bytes`、`sc-min-posts-interval-ms` 以及 `reuse-settings` 中的各区间字段还接受 YAML 整数与显式 `null`（按省略处理），使用相同的范围与配套校验。空串或纯空白使用字段默认，字符串中的数字及区间两端允许外围空白和正号。所有字段均拒绝浮点数、布尔值、负数、倒置区间或溢出。每次采样保持在闭区间内。
 
 | 字段 | 默认及约束 |
 | --- | --- |
 | `headers` | 字符串 map；最多 100 项 / 8 KiB。禁止 Host、定界/逐跳头、CRLF、大小写重复及与生成字段冲突。值不进入 Debug |
 | `no-grpc-header` | false；true 关闭流式请求的 application/grpc，packet-up 不接受 true |
-| `x-padding-bytes` | `"100-1000"`，1–4096 |
+| `x-padding-bytes` | `"100-1000"`，0–4096；`"0"` 或 `0` 关闭填充 |
 | `x-padding-obfs-mode` | false：固定 Referer 中的 `x_padding`、queryInHeader、repeat-x |
 | `x-padding-placement` | 混淆开启时必填：queryInHeader/header/query/cookie |
 | `x-padding-key` | 混淆 queryInHeader/query/cookie 时必填；header 不使用此字段 |

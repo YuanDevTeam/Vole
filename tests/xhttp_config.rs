@@ -52,14 +52,18 @@ fn xhttp_authorities_reject_userinfo_on_both_legs_without_echoing_it() {
 
 #[test]
 fn xhttp_fields_reject_wrong_types_null_and_every_range_boundary_before_io() {
-    let fields = [
+    let strict_null_fields = [
+        "headers",
+        "no-grpc-header",
+        "x-padding-obfs-mode",
+        "reuse-settings",
+        "download-settings",
+    ];
+    let nullable_scalar_fields = [
         "host",
         "path",
         "mode",
-        "headers",
-        "no-grpc-header",
         "x-padding-bytes",
-        "x-padding-obfs-mode",
         "x-padding-key",
         "x-padding-header",
         "x-padding-placement",
@@ -76,11 +80,21 @@ fn xhttp_fields_reject_wrong_types_null_and_every_range_boundary_before_io() {
         "uplink-chunk-size",
         "sc-max-each-post-bytes",
         "sc-min-posts-interval-ms",
-        "reuse-settings",
-        "download-settings",
     ];
-    for field in fields {
+    for field in strict_null_fields {
         for value in [Value::Null, json!([]), json!(42.5)] {
+            assert!(
+                Config::parse_yaml(&document(json!({field:value}))).is_err(),
+                "accepted invalid type for {field}: {value}"
+            );
+        }
+    }
+    for field in nullable_scalar_fields {
+        assert!(
+            Config::parse_yaml(&document(json!({field:Value::Null}))).is_ok(),
+            "rejected null for optional scalar {field}"
+        );
+        for value in [json!([]), json!(42.5)] {
             assert!(
                 Config::parse_yaml(&document(json!({field:value}))).is_err(),
                 "accepted invalid type for {field}: {value}"
@@ -91,15 +105,7 @@ fn xhttp_fields_reject_wrong_types_null_and_every_range_boundary_before_io() {
         "server",
         "port",
         "tls",
-        "servername",
-        "alpn",
         "skip-cert-verify",
-        "name-cert-verify",
-        "fingerprint",
-        "certificate",
-        "private-key",
-        "path",
-        "host",
         "headers",
         "reality-opts",
         "reuse-settings",
@@ -111,11 +117,30 @@ fn xhttp_fields_reject_wrong_types_null_and_every_range_boundary_before_io() {
             );
         }
     }
+    for field in [
+        "servername",
+        "alpn",
+        "name-cert-verify",
+        "fingerprint",
+        "certificate",
+        "private-key",
+        "path",
+        "host",
+    ] {
+        assert!(
+            Config::parse_yaml(&document(json!({"download-settings":{field:Value::Null}}))).is_ok(),
+            "download optional null {field}"
+        );
+        assert!(
+            Config::parse_yaml(&document(json!({"download-settings":{field:42.5}}))).is_err(),
+            "download invalid {field}"
+        );
+    }
     for field in ["reuse-settings", "reality-opts"] {
         assert!(Config::parse_yaml(&document(json!({"download-settings":{field:[]}}))).is_err());
     }
     for (field, low, high, extra) in [
-        ("x-padding-bytes", 1u64, 4096, json!({})),
+        ("x-padding-bytes", 0u64, 4096, json!({})),
         ("sc-max-each-post-bytes", 1, 16777216, json!({})),
         ("sc-min-posts-interval-ms", 1, 60000, json!({})),
         (
@@ -162,7 +187,7 @@ fn xhttp_fields_reject_wrong_types_null_and_every_range_boundary_before_io() {
         "h-max-request-times",
         "h-max-reusable-secs",
     ] {
-        for value in [json!(null), json!(0), json!("-1"), json!("2147483648")] {
+        for value in [json!(42.5), json!(true), json!("-1"), json!("2147483648")] {
             for download in [false, true] {
                 let mut options = json!({"reuse-settings":{field:value}});
                 if download {
@@ -171,9 +196,15 @@ fn xhttp_fields_reject_wrong_types_null_and_every_range_boundary_before_io() {
                 assert!(Config::parse_yaml(&document(options)).is_err());
             }
         }
-        assert!(
-            Config::parse_yaml(&document(json!({"reuse-settings":{field:"0-2147483647"}}))).is_ok()
-        );
+        for value in [json!(null), json!(0), json!(4), json!("0-2147483647")] {
+            for download in [false, true] {
+                let mut options = json!({"reuse-settings":{field:value}});
+                if download {
+                    options = json!({"download-settings":options});
+                }
+                assert!(Config::parse_yaml(&document(options)).is_ok());
+            }
+        }
     }
     for download in [false, true] {
         for value in [
@@ -606,10 +637,15 @@ fn download_mtls_identity_is_inherited_or_replaced_and_cleared_as_a_pair() {
         json!({"private-key":private_key}),
         json!({"certificate":certificate,"private-key":other_key}),
         json!({"certificate":"","private-key":private_key}),
-        json!({"certificate":null,"private-key":null}),
     ] {
         assert!(Config::parse_yaml(&document(json!({"download-settings":fields}))).is_err());
     }
+    assert!(
+        Config::parse_yaml(&document(json!({
+            "download-settings":{"certificate":null,"private-key":null}
+        })))
+        .is_ok()
+    );
 }
 
 #[test]
@@ -689,11 +725,12 @@ fn reuse_object_presence_and_download_whole_object_replacement_are_preserved() {
     assert_ne!(node.xhttp().unwrap().reuse, node.download().unwrap().reuse);
     for value in [
         json!(null),
-        json!({"max-connections":1}),
+        json!({"max-connections":true}),
         json!({"max-concurrency":"1-0"}),
         json!({"h-max-request-times":"-1"}),
         json!({"h-keep-alive-period":1.5}),
     ] {
         assert!(Config::parse_yaml(&document(json!({"reuse-settings":value}))).is_err());
     }
+    assert!(Config::parse_yaml(&document(json!({"reuse-settings":{"max-connections":1}}))).is_ok());
 }

@@ -106,7 +106,7 @@ TLS/QUIC 识别 ClientHello，检测到 ECH 时不使用外层 SNI。
 
 ## Fake-IP
 
-`enhanced-mode: fake-ip` 在 TUN DNS 回答 A/AAAA 时分配合成地址；hosts 优先。
+`enhanced-mode` 支持 `redir-host`、`normal`（与 `redir-host` 等价）和 `fake-ip`（不区分大小写）。`enhanced-mode: fake-ip` 在 TUN DNS 回答 A/AAAA 时分配合成地址；hosts 优先。
 TCP 和 UDP 的 TUN / mixed 入口恢复域名后选路，节点、DIRECT 与必须 IP 的出站通过内部解析器取得真实地址。
 SVCB/HTTPS 在选择 fake-IP 时返回空回答；过滤到真实地址的查询仍转发。
 
@@ -118,6 +118,9 @@ IPv4 池默认 `198.18.0.1/16`，IPv6 池默认关闭。每个池从网络地址
 `fake-ip-filter-mode` 支持 blacklist、whitelist 和 rule。前两种使用域名通配、GeoSite 或
 域名规则集合；rule 按声明顺序匹配域名规则并使用 `real-ip` / `fake-ip` 动作，未匹配时分配。
 默认 blacklist 只包含三个 Microsoft 连通性探测域名，详见配置示例。
+`fake-ip-disable-mapping` 默认 `false`；在 `enhanced-mode: fake-ip` 下设为 `true` 时，
+关闭绕过 fake-IP 的真实 IP 查询所维护的 redir-host 反向域名映射（与 Mihomo 一致），
+热重载开启时也不会继承旧映射；非 fake-IP 模式下不生效。
 
 `profile.store-fake-ip: true` 将双向映射和分配位置写入 `dataDir/fake-ip.redb`，
 写入完成后才返回地址。磁盘存储的缓存有界，映射不受内存模式的 1,000 项限制。
@@ -242,7 +245,7 @@ DoQ/H3 都沿用原 DNS 路由、bootstrap、证书政策与查询包装，不�
   `code`、`code@attr@attr` 或前置 `!` 的反选，属性为 key 存在性 AND。与业务规则共享分类和记录，
   `@!cn` 是字面属性 key，不是属性排除；
 - GeoSite 项隔开域名区块，区块与 GeoSite 项按声明顺序匹配；重复 GeoSite selector 也按此顺序处理；
-- value 接受单个 nameserver 字符串或非空数组；`rule-set:` 引用 domain/classical 集合。
+- value 接受单个 nameserver 字符串或非空数组；`rule-set:` 前缀不区分大小写，引用 domain/classical 集合。
   classical 以域名和其余零值元数据执行完整逻辑；不继承触发查询的业务端口、来源或入口身份；
 - 命中后只在所选列表内并发查询，列表耗尽不查询其他 policy 或主组；
 - GeoSite 资产或分类不可用时该 policy 不命中，不能因反选变成全匹配；

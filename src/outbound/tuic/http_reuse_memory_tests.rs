@@ -248,3 +248,38 @@ fn an_actual_static_tcp_chain_inherits_tuic_proof_and_stop_revokes_it() {
         }
     }
 }
+
+#[cfg(feature = "ech")]
+#[test]
+fn tuic_static_ech_permits_http_reuse_while_dynamic_ech_excludes_it() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut content = vec![7, 0, 32, 0, 32];
+    content.extend_from_slice(&[7; 32]);
+    content.extend_from_slice(&[0, 4, 0, 1, 0, 1, 0, 14]);
+    content.extend_from_slice(b"public.invalid");
+    content.extend_from_slice(&[0, 0]);
+    let mut list = ((content.len() + 4) as u16).to_be_bytes().to_vec();
+    list.extend_from_slice(&[0xfe, 0x0d]);
+    list.extend_from_slice(&(content.len() as u16).to_be_bytes());
+    list.extend_from_slice(&content);
+    let encoded = STANDARD.encode(&list);
+
+    let parse_tuic = |ech_yaml: &str| {
+        let parsed = Config::parse_yaml(
+            format!(
+                "proxies:\n  - name: memory\n    type: tuic\n    server: 192.0.2.10\n    port: 443\n    uuid: 00000000-0000-0000-0000-000000000007\n    password: synthetic\n    sni: tuic.memory.invalid\n    ech-opts: {ech_yaml}\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let crate::config::ProxyProtocol::Tuic(config) = &parsed.proxies[0].protocol else {
+            panic!("TUIC")
+        };
+        config.clone()
+    };
+
+    let static_cfg = parse_tuic(&format!("{{enable: true, config: \"{encoded}\"}}"));
+    let dynamic_cfg = parse_tuic("{enable: true}");
+    assert!(node(&static_cfg, lazy(Dialer::default())).permits_http_tcp_reuse());
+    assert!(!node(&dynamic_cfg, lazy(Dialer::default())).permits_http_tcp_reuse());
+}

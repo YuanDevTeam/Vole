@@ -1224,6 +1224,7 @@ mod tests {
                     },
                 ],
                 initial_member: 0,
+                default_selected: None,
             }],
             vec![dispatcher.clone(), dispatcher.clone()],
             dispatcher,

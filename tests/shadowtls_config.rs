@@ -140,22 +140,25 @@ fn shadowtls_rejects_invalid_types_bounds_and_nulls_without_secrets() {
         let error = parse(n).expect_err(case).to_string();
         assert!(!error.contains("synthetic-private-marker"), "{error}");
     };
-    for key in ["plugin", "plugin-opts", "client-fingerprint"] {
+    for key in ["plugin", "plugin-opts"] {
         let mut n = node();
         n[key] = Value::Null;
         assert_rejected(n, &format!("{key}: null must reject before IO"));
     }
-    for key in [
-        "version",
-        "host",
-        "password",
-        "skip-cert-verify",
-        "fingerprint",
-        "name-cert-verify",
-    ] {
+    {
+        let mut n = node();
+        n["client-fingerprint"] = Value::Null;
+        assert!(parse(n).is_ok());
+    }
+    for key in ["version", "host", "password", "skip-cert-verify"] {
         let mut n = node();
         n["plugin-opts"][key] = Value::Null;
         assert_rejected(n, &format!("plugin-opts.{key}: null must reject before IO"));
+    }
+    for key in ["fingerprint", "name-cert-verify"] {
+        let mut n = node();
+        n["plugin-opts"][key] = Value::Null;
+        assert!(parse(n).is_ok());
     }
     for (key, values) in [
         (
@@ -208,7 +211,7 @@ fn shadowtls_rejects_invalid_types_bounds_and_nulls_without_secrets() {
     }
     for value in [
         json!("chrome133"),
-        json!("randomized"),
+        json!("safari16.0"),
         json!(true),
         json!([]),
     ] {
@@ -216,6 +219,11 @@ fn shadowtls_rejects_invalid_types_bounds_and_nulls_without_secrets() {
         let case = format!("client-fingerprint: {value} must reject before IO");
         n["client-fingerprint"] = value;
         assert_rejected(n, &case);
+    }
+    for value in [json!("randomized"), json!("chrome120"), json!("Chrome")] {
+        let mut n = node();
+        n["client-fingerprint"] = value;
+        assert!(parse(n).is_ok());
     }
     for key in ["plugin", "plugin-opts"] {
         let mut n = node();

@@ -425,7 +425,7 @@ Windows Session Snapshot 不由此重建；Windows UWP 的活动 Provider 配置
 标准 Base64 解码（允许 CR/LF），优先于配置路径，因此即使路径为 `-` 也不打开或锁定标准输入。
 没有非空 Base64 时才使用明确选择的 `-`（含 `VOLE_CONFIG_FILE=-`）或文件，不探测输入。
 编码文本最多 11,184,812 字节，解码后的内容、主文件和标准输入均最多 8 MiB。
-输入以标准 AGE armor 开头时复用资源层的认证解密，身份最多 16 KiB，解密后 YAML 最多 8 MiB；
+输入以标准 AGE armor 开头时复用资源层的认证解密，身份最多 16 KiB，解密后 YAML 最多 8 MiB；运行模式下该全局身份同时注入为 `proxy-providers` 的回退解密身份（在单个 provider 自己的 `age-secret-key` 之后尝试），并沿 `SIGHUP`、`PUT /configs` 与恢复快照保留；
 解密受 30 秒处理期限约束，运行模式的退出信号取消并 join 解码工作器后返回。
 临时身份与私密请求缓冲清零，编码／密文在后续阶段及时释放。配置仍只解析一次后交给共享启动路径。
 运行模式可选 `externalController`、`externalControllerTls`、`externalControllerUnix` 和 `secret` 文本覆盖，

@@ -169,7 +169,9 @@ CLI 的进程启动、后台管理及用户授权仍由调用方负责。
 `fdfe:dcba:9876::1/126`；显式 `[]` 不配置 IPv6 捕获，顶层 `ipv6: false`
 也不配置该地址族。IPv4 地址仍从有效 fake-IP 范围导出 `/30`，不新增独立 IPv4 地址字段。
 
-`route-address` 与 `route-exclude-address` 接受统一的 IPv4/IPv6 CIDR。
+`route-address` 与 `route-exclude-address` 接受统一的 IPv4/IPv6 CIDR，同时支持按地址族拆分的
+`inet4-route-address`、`inet6-route-address`、`inet4-route-exclude-address` 与
+`inet6-route-exclude-address`（校验地址族并合并入同一项数预算）。
 每个可用地址族没有指定捕获网段时使用默认网段；排除网段优先，先做精确 CIDR 相减，
 再安装本会话独占表中的路由。保留 main 表的非默认路由；53 端口先尝试捕获表，
 排除网段仍可绕过。捕获作用域内的未标记流量进入规则，Core 的非零公开或私有出口 mark 不进入捕获。

@@ -255,7 +255,47 @@ impl ProxyGroups {
     }
 
     pub(crate) fn select(&self, group: &str, member: &str) -> Result<(), ProxyGroupError> {
-        self.inherit_selection(group, member, true)
+        let id = self
+            .ids_by_name
+            .get(group)
+            .copied()
+            .ok_or(ProxyGroupError::UnknownGroup)?;
+        let group = &self.groups[id.index()];
+        if group.config.kind == crate::config::GroupKind::LoadBalance {
+            return Err(ProxyGroupError::NotSelectable);
+        }
+        let selected = group
+            .members
+            .iter()
+            .position(|candidate| candidate.name == member)
+            .ok_or(ProxyGroupError::UnknownMember)?;
+        group.selected.force(selected);
+        Ok(())
+    }
+    pub(crate) fn restore_selection(
+        &self,
+        group: &str,
+        member: &str,
+    ) -> Result<(), ProxyGroupError> {
+        let id = self
+            .ids_by_name
+            .get(group)
+            .copied()
+            .ok_or(ProxyGroupError::UnknownGroup)?;
+        let group = &self.groups[id.index()];
+        if group.config.kind == crate::config::GroupKind::LoadBalance {
+            return Err(ProxyGroupError::NotSelectable);
+        }
+        if let Some(selected) = group
+            .members
+            .iter()
+            .position(|candidate| candidate.name == member)
+        {
+            group.selected.force(selected);
+        } else if !member.is_empty() {
+            group.selected.force_pending(member.to_owned());
+        }
+        Ok(())
     }
     pub(crate) fn clear_fixed(&self, name: &str) -> Result<(), ProxyGroupError> {
         let id = self
@@ -273,32 +313,56 @@ impl ProxyGroups {
         group.selected.clear_forced();
         Ok(())
     }
-    pub(crate) fn inherit_selection(
-        &self,
-        group: &str,
-        member: &str,
-        forced: bool,
-    ) -> Result<(), ProxyGroupError> {
-        let id = self
-            .ids_by_name
-            .get(group)
-            .copied()
-            .ok_or(ProxyGroupError::UnknownGroup)?;
-        let group = &self.groups[id.index()];
-        if group.config.kind == crate::config::GroupKind::LoadBalance {
-            return Err(ProxyGroupError::NotSelectable);
+    pub(crate) fn inherit_from(&self, previous: &Self) {
+        for next_group in &self.groups {
+            if next_group.config.kind == crate::config::GroupKind::LoadBalance {
+                continue;
+            }
+            let Some(&prev_id) = previous.ids_by_name.get(&next_group.name) else {
+                continue;
+            };
+            let prev_group = &previous.groups[prev_id.index()];
+            if prev_group.config.kind == crate::config::GroupKind::LoadBalance {
+                continue;
+            }
+            let prev_now = &prev_group.members[prev_group.selected.load(Ordering::Acquire)].name;
+            if let Some(forced_name) = prev_group.forced_name() {
+                let prev_forced_was_active = prev_group.selected.forced().is_some();
+                if let Some(forced_idx) = next_group
+                    .members
+                    .iter()
+                    .position(|member| member.name == forced_name)
+                {
+                    next_group.selected.force(forced_idx);
+                    if prev_forced_was_active
+                        && *prev_now != forced_name
+                        && let Some(now_idx) = next_group
+                            .members
+                            .iter()
+                            .position(|member| member.name == *prev_now)
+                    {
+                        next_group.selected.store(now_idx, Ordering::Release);
+                    }
+                } else {
+                    next_group.selected.force_pending(forced_name);
+                    if !next_group.has_matched_default_selected()
+                        && let Some(now_idx) = next_group
+                            .members
+                            .iter()
+                            .position(|member| member.name == *prev_now)
+                    {
+                        next_group.selected.store(now_idx, Ordering::Release);
+                    }
+                }
+            } else if !next_group.has_matched_default_selected()
+                && let Some(now_idx) = next_group
+                    .members
+                    .iter()
+                    .position(|member| member.name == *prev_now)
+            {
+                next_group.selected.store(now_idx, Ordering::Release);
+            }
         }
-        let selected = group
-            .members
-            .iter()
-            .position(|candidate| candidate.name == member)
-            .ok_or(ProxyGroupError::UnknownMember)?;
-        if forced {
-            group.selected.force(selected);
-        } else {
-            group.selected.store(selected, Ordering::Release);
-        }
-        Ok(())
     }
 
     #[cfg(test)]
@@ -518,7 +582,9 @@ impl ProxyGroups {
                 group.selected.store(forced, Ordering::Release);
                 return;
             }
-            group.selected.clear_forced();
+            if group.config.kind == crate::config::GroupKind::Fallback {
+                group.selected.clear_forced();
+            }
         }
         let old = group.selected.load(Ordering::Acquire);
         let next = if group.config.kind == crate::config::GroupKind::Fallback {
@@ -552,6 +618,22 @@ impl ProxyGroups {
 }
 
 impl SelectProxyGroup {
+    fn forced_name(&self) -> Option<String> {
+        self.selected
+            .forced_name(|index| self.members[index].name.clone())
+    }
+    fn has_matched_default_selected(&self) -> bool {
+        self.config.kind == crate::config::GroupKind::Select
+            && self
+                .config
+                .default_selected
+                .as_deref()
+                .is_some_and(|default| {
+                    self.members
+                        .get(self.config.initial_member)
+                        .is_some_and(|member| member.name == default)
+                })
+    }
     fn state(&self) -> ProxyGroupState {
         let selected = self.selected.load(Ordering::Acquire);
         ProxyGroupState {
@@ -573,11 +655,7 @@ impl SelectProxyGroup {
                 self.config.kind,
                 crate::config::GroupKind::UrlTest | crate::config::GroupKind::Fallback
             )
-            .then(|| {
-                self.selected
-                    .forced()
-                    .map_or_else(String::new, |index| self.members[index].name.clone())
-            }),
+            .then(|| self.forced_name().unwrap_or_default()),
         }
     }
 }
@@ -904,6 +982,7 @@ mod tests {
             name: name.to_owned(),
             members,
             initial_member,
+            default_selected: None,
         }
     }
 
@@ -1266,6 +1345,108 @@ proxy-groups:
         assert_eq!(
             groups.clear_fixed("missing"),
             Err(ProxyGroupError::UnknownGroup)
+        );
+    }
+
+    #[test]
+    fn url_test_preserves_forced_across_failure_and_selections_survive_transient_absence() {
+        let config = crate::config::Config::parse_yaml(
+            br#"
+proxies:
+  - {name: a, type: socks5, server: 192.0.2.1, port: 1080}
+  - {name: b, type: socks5, server: 192.0.2.2, port: 1080}
+proxy-groups:
+  - {name: fastest, type: url-test, proxies: [a, b]}
+  - {name: backup, type: fallback, proxies: [a, b]}
+  - {name: manual, type: select, proxies: [a, b], default-selected: b}
+rules: ['MATCH,manual']
+"#,
+        )
+        .unwrap();
+        let node: Arc<dyn Dispatcher> = Arc::new(FailingDispatcher);
+        let groups = ProxyGroups::new(
+            &config.proxy_groups,
+            vec![node.clone(), node.clone()],
+            node.clone(),
+        )
+        .unwrap();
+
+        // url-test retains forced choice when forced member fails, then restores it on recovery.
+        groups.select("fastest", "a").unwrap();
+        groups.apply_health(0, &[None, Some(40)]);
+        assert_eq!(groups.state("fastest").unwrap().now, "b");
+        assert_eq!(groups.state("fastest").unwrap().fixed.as_deref(), Some("a"));
+        groups.apply_health(0, &[Some(120), Some(40)]);
+        assert_eq!(groups.state("fastest").unwrap().now, "a");
+        assert_eq!(groups.state("fastest").unwrap().fixed.as_deref(), Some("a"));
+
+        // fallback clears forced choice when forced member fails.
+        groups.select("backup", "b").unwrap();
+        groups.apply_health(1, &[Some(30), None]);
+        assert_eq!(groups.state("backup").unwrap().now, "a");
+        assert_eq!(groups.state("backup").unwrap().fixed.as_deref(), Some(""));
+        groups.apply_health(1, &[Some(30), Some(10)]);
+        assert_eq!(groups.state("backup").unwrap().now, "a");
+
+        // default-selected takes effect when member arrives in a later generation.
+        let without_b = crate::config::Config::parse_yaml(
+            br#"
+proxies:
+  - {name: a, type: socks5, server: 192.0.2.1, port: 1080}
+proxy-groups:
+  - {name: manual, type: select, proxies: [a], default-selected: b}
+rules: ['MATCH,manual']
+"#,
+        )
+        .unwrap();
+        let gen1 =
+            ProxyGroups::new(&without_b.proxy_groups, vec![node.clone()], node.clone()).unwrap();
+        assert_eq!(gen1.state("manual").unwrap().now, "a");
+        let gen2 = ProxyGroups::new(
+            &config.proxy_groups,
+            vec![node.clone(), node.clone()],
+            node.clone(),
+        )
+        .unwrap();
+        gen2.inherit_from(&gen1);
+        assert_eq!(gen2.state("manual").unwrap().now, "b");
+
+        // Explicit selection survives transient member disappearance and restores when it returns.
+        gen2.select("manual", "a").unwrap();
+        let only_b = crate::config::Config::parse_yaml(
+            br#"
+proxies:
+  - {name: b, type: socks5, server: 192.0.2.2, port: 1080}
+proxy-groups:
+  - {name: manual, type: select, proxies: [b], default-selected: b}
+rules: ['MATCH,manual']
+"#,
+        )
+        .unwrap();
+        let gen3 =
+            ProxyGroups::new(&only_b.proxy_groups, vec![node.clone()], node.clone()).unwrap();
+        gen3.inherit_from(&gen2);
+        assert_eq!(gen3.state("manual").unwrap().now, "b");
+        let gen4 = ProxyGroups::new(
+            &config.proxy_groups,
+            vec![node.clone(), node.clone()],
+            node.clone(),
+        )
+        .unwrap();
+        gen4.inherit_from(&gen3);
+        assert_eq!(gen4.state("manual").unwrap().now, "a");
+
+        // UrlTest with fixed=a temporarily routing via now=b preserves both across generation swap.
+        groups.apply_health(0, &[None, Some(40)]);
+        assert_eq!(groups.state("fastest").unwrap().now, "b");
+        assert_eq!(groups.state("fastest").unwrap().fixed.as_deref(), Some("a"));
+        let swapped =
+            ProxyGroups::new(&config.proxy_groups, vec![node.clone(), node.clone()], node).unwrap();
+        swapped.inherit_from(&groups);
+        assert_eq!(swapped.state("fastest").unwrap().now, "b");
+        assert_eq!(
+            swapped.state("fastest").unwrap().fixed.as_deref(),
+            Some("a")
         );
     }
 }

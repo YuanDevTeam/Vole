@@ -60,7 +60,6 @@ fn ech_options_validate_types_and_static_configuration_takes_priority() {
         json!({"enable":"true"}),
         json!({"enable":true,"config":42}),
         json!({"enable":true,"config":"private-config"}),
-        json!({"enable":true,"query-server-name":null}),
         json!({"enable":true,"query-server-name":42}),
         json!({"enable":true,"query-server-name":"invalid name"}),
     ] {
@@ -90,6 +89,7 @@ fn ech_options_validate_types_and_static_configuration_takes_priority() {
     for ech in [
         json!({"enable":true}),
         json!({"enable":true,"config":""}),
+        json!({"enable":true,"config":null,"query-server-name":null}),
         json!({"enable":true,"query-server-name":"query.invalid"}),
     ] {
         let mut input = node();
@@ -240,11 +240,12 @@ fn ech_is_standard_tls_only_with_explicit_download_clear_and_dns_inner_name() {
     feature = "outbound-anytls",
     feature = "outbound-trojan",
     feature = "outbound-vmess",
-    feature = "outbound-hysteria2"
+    feature = "outbound-hysteria2",
+    feature = "outbound-tuic"
 ))]
 #[test]
 fn ech_is_consumed_by_every_reference_protocol_without_changing_the_tls_name() {
-    for protocol in ["anytls", "trojan", "vmess", "hysteria2"] {
+    for protocol in ["anytls", "trojan", "vmess", "hysteria2", "tuic"] {
         for ech in [
             json!({"enable":true,"config":STANDARD.encode(ech_list())}),
             json!({"enable":true,"query-server-name":"query.invalid"}),
@@ -253,7 +254,9 @@ fn ech_is_consumed_by_every_reference_protocol_without_changing_the_tls_name() {
             input["type"] = json!(protocol);
             input["password"] = json!("fixture");
             input["ech-opts"] = ech;
-            input.as_object_mut().unwrap().remove("uuid");
+            if protocol != "tuic" {
+                input.as_object_mut().unwrap().remove("uuid");
+            }
             if protocol == "vmess" {
                 input.as_object_mut().unwrap().remove("password");
                 input["uuid"] = json!("07070707-0707-0707-0707-070707070707");
@@ -281,6 +284,10 @@ fn ech_is_consumed_by_every_reference_protocol_without_changing_the_tls_name() {
                     assert_eq!(p.server_name, "example.invalid");
                 }
                 ProxyProtocol::Hysteria2(p) => {
+                    assert!(p.tls.ech.is_some());
+                    assert_eq!(p.tls.server_name, "example.invalid");
+                }
+                ProxyProtocol::Tuic(p) => {
                     assert!(p.tls.ech.is_some());
                     assert_eq!(p.tls.server_name, "example.invalid");
                 }

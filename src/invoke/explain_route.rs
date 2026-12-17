@@ -266,7 +266,11 @@ pub(super) fn explain_route(
 
     let root = match yaml::parse(payload.config_yaml.as_bytes()) {
         Ok(YamlValue::Mapping(map)) => map,
-        _ => return Ok(ExplainRouteResult::base(&host_text, &fallback_mode).with_reason("unsupported")),
+        _ => {
+            return Ok(
+                ExplainRouteResult::base(&host_text, &fallback_mode).with_reason("unsupported")
+            );
+        }
     };
 
     let declared_mode = root
@@ -281,7 +285,11 @@ pub(super) fn explain_route(
         }
         let active_mode = yaml::parse(active.as_bytes())
             .ok()
-            .and_then(|val| val.get("mode").and_then(YamlValue::as_str).map(str::to_ascii_lowercase))
+            .and_then(|val| {
+                val.get("mode")
+                    .and_then(YamlValue::as_str)
+                    .map(str::to_ascii_lowercase)
+            })
             .unwrap_or_else(|| "rule".to_owned());
         active_mode != declared_mode
     });
@@ -314,7 +322,14 @@ pub(super) fn explain_route(
     };
 
     let mut terminals: HashSet<String> = nodes.into_iter().collect();
-    for builtin in ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE", "COMPATIBLE"] {
+    for builtin in [
+        "DIRECT",
+        "REJECT",
+        "REJECT-DROP",
+        "PASS",
+        "PASS-RULE",
+        "COMPATIBLE",
+    ] {
         terminals.insert(builtin.to_owned());
     }
 
@@ -353,7 +368,9 @@ pub(super) fn explain_route(
             let mut out = Vec::with_capacity(seq.len());
             for item in seq {
                 let Some(line) = item.as_str() else {
-                    return Ok(ExplainRouteResult::base(&host_text, &mode).with_reason("unsupported"));
+                    return Ok(
+                        ExplainRouteResult::base(&host_text, &mode).with_reason("unsupported")
+                    );
                 };
                 out.push(line.to_owned());
             }
@@ -439,7 +456,7 @@ pub(super) fn explain_route(
             TriMatch::Yes => match &entry.spec.kind {
                 RuleKind::SubRule { target, .. } => {
                     match evaluator.eval_subrule(*target, index, 1) {
-                        SubOutcome::Matched(res) => return Ok(res),
+                        SubOutcome::Matched(res) => return Ok(*res),
                         SubOutcome::Escaped | SubOutcome::Fallthrough => continue,
                     }
                 }
@@ -493,7 +510,7 @@ struct ParsedLine {
 }
 
 enum SubOutcome {
-    Matched(ExplainRouteResult),
+    Matched(Box<ExplainRouteResult>),
     Escaped,
     Fallthrough,
 }
@@ -529,7 +546,9 @@ impl Evaluator<'_> {
         let resolve = |raw: &str| -> crate::Result<RuleAction> {
             let trimmed = raw.trim();
             if trimmed.is_empty() || trimmed == "MATCH" {
-                return Err(crate::VoleError::InvalidConfig("invalid rule target".into()));
+                return Err(crate::VoleError::InvalidConfig(
+                    "invalid rule target".into(),
+                ));
             }
             match trimmed {
                 "DIRECT" | "COMPATIBLE" => Ok(RuleAction::Direct),
@@ -580,38 +599,42 @@ impl Evaluator<'_> {
             .cloned()
             .unwrap_or_default();
         if depth > MAX_SUBRULE_DEPTH {
-            return SubOutcome::Matched(
+            return SubOutcome::Matched(Box::new(
                 ExplainRouteResult::base(self.host_text, self.mode)
                     .with_rule(outer_index, "SUB-RULE".to_owned(), name)
                     .with_reason("unsupported"),
-            );
+            ));
         }
-        let Some(program) = self.sub_rule_programs.get(id.index()).and_then(Clone::clone) else {
-            return SubOutcome::Matched(
+        let Some(program) = self
+            .sub_rule_programs
+            .get(id.index())
+            .and_then(Clone::clone)
+        else {
+            return SubOutcome::Matched(Box::new(
                 ExplainRouteResult::base(self.host_text, self.mode)
                     .with_rule(outer_index, "SUB-RULE".to_owned(), name)
                     .with_reason("unsupported"),
-            );
+            ));
         };
         for child_line in &program {
             let entry = match self.parse_line(child_line) {
                 Ok(entry) => entry,
                 Err((kind, raw_payload)) => {
-                    return SubOutcome::Matched(
+                    return SubOutcome::Matched(Box::new(
                         ExplainRouteResult::base(self.host_text, self.mode)
                             .with_rule(outer_index, kind, raw_payload)
                             .with_reason("unsupported"),
-                    );
+                    ));
                 }
             };
             match self.match_spec(&entry.spec) {
                 TriMatch::No => continue,
                 TriMatch::Uncertain(reason) => {
-                    return SubOutcome::Matched(
+                    return SubOutcome::Matched(Box::new(
                         ExplainRouteResult::base(self.host_text, self.mode)
                             .with_rule(outer_index, entry.kind, entry.payload)
                             .with_reason(reason),
-                    );
+                    ));
                 }
                 TriMatch::Yes => match &entry.spec.kind {
                     RuleKind::SubRule { target, .. } => {
@@ -637,7 +660,7 @@ impl Evaluator<'_> {
                         match res.path.last().map(String::as_str) {
                             Some("PASS") => return SubOutcome::Escaped,
                             Some("PASS-RULE") => continue,
-                            _ => return SubOutcome::Matched(res),
+                            _ => return SubOutcome::Matched(Box::new(res)),
                         }
                     }
                 },
@@ -810,6 +833,7 @@ impl Evaluator<'_> {
             | RuleKind::InUsers(_)
             | RuleKind::Process(_)
             | RuleKind::Uid(_)
+            | RuleKind::Dscp(_)
             | RuleKind::RematchNames(_) => TriMatch::Uncertain("unsupported"),
         }
     }
@@ -1024,8 +1048,7 @@ fn raw_rule_parts(line: &str) -> (String, String) {
             | "PROCESS-NAME-REGEX"
             | "PROCESS-PATH-REGEX"
     ) {
-        rest.rsplit_once(',')
-            .map_or(rest.trim(), |(p, _)| p.trim())
+        rest.rsplit_once(',').map_or(rest.trim(), |(p, _)| p.trim())
     } else {
         rest.split(',').next().unwrap_or("").trim()
     };
@@ -1146,10 +1169,19 @@ rules:
         })
         .unwrap();
         assert_eq!(disabled.rule_index, Some(2));
-        assert_eq!(eval("example.com", "rules: ['MATCH,PASS-RULE']").path, ["REJECT"]);
+        assert_eq!(
+            eval("example.com", "rules: ['MATCH,PASS-RULE']").path,
+            ["REJECT"]
+        );
         assert_eq!(eval("example.com", "rules: []").reason, Some("noMatch"));
-        assert_eq!(eval("example.com", "rules: malformed").reason, Some("unsupported"));
-        assert_eq!(eval("example.com", ": invalid: [").reason, Some("unsupported"));
+        assert_eq!(
+            eval("example.com", "rules: malformed").reason,
+            Some("unsupported")
+        );
+        assert_eq!(
+            eval("example.com", ": invalid: [").reason,
+            Some("unsupported")
+        );
         // Stale runtime targets rejected
         let stale = explain_route(ExplainRoutePayload {
             host: "example.com".into(),
@@ -1200,15 +1232,58 @@ rules:
         }
 
         // Built-in GEOIP,LAN & trailing dots & IDN & COMPATIBLE
-        assert_eq!(eval("192.168.1.5", "rules: ['GEOIP,LAN,DIRECT','MATCH,REJECT']").rule_index, Some(0));
-        assert_eq!(eval("::ffff:10.0.0.1", "rules: ['GEOIP,LAN,DIRECT','MATCH,REJECT']").rule_index, Some(0));
-        assert_eq!(eval("1.1.1.1", "rules: ['GEOIP,LAN,DIRECT','MATCH,REJECT']").rule_index, Some(1));
-        assert_eq!(eval("1.1.1.1", "rules: ['GEOIP,!LAN,REJECT','MATCH,DIRECT']").rule_index, Some(0));
-        assert_eq!(eval("example.com", "rules: ['GEOIP,LAN,DIRECT,no-resolve','MATCH,REJECT']").rule_index, Some(1));
-        assert_eq!(eval("example.com", "rules: ['GEOIP,LAN,DIRECT','MATCH,REJECT']").reason, Some("dns"));
-        assert_eq!(eval("example.com", "rules: ['DOMAIN,example.com.,REJECT','MATCH,DIRECT']").rule_index, Some(0));
-        assert_eq!(eval("例子.测试", "rules: ['DOMAIN,例子.测试,REJECT','MATCH,DIRECT']").rule_index, Some(0));
-        assert_eq!(eval("example.com", "rules: ['MATCH,COMPATIBLE']").path, ["DIRECT"]);
+        assert_eq!(
+            eval("192.168.1.5", "rules: ['GEOIP,LAN,DIRECT','MATCH,REJECT']").rule_index,
+            Some(0)
+        );
+        assert_eq!(
+            eval(
+                "::ffff:10.0.0.1",
+                "rules: ['GEOIP,LAN,DIRECT','MATCH,REJECT']"
+            )
+            .rule_index,
+            Some(0)
+        );
+        assert_eq!(
+            eval("1.1.1.1", "rules: ['GEOIP,LAN,DIRECT','MATCH,REJECT']").rule_index,
+            Some(1)
+        );
+        assert_eq!(
+            eval("1.1.1.1", "rules: ['GEOIP,!LAN,REJECT','MATCH,DIRECT']").rule_index,
+            Some(0)
+        );
+        assert_eq!(
+            eval(
+                "example.com",
+                "rules: ['GEOIP,LAN,DIRECT,no-resolve','MATCH,REJECT']"
+            )
+            .rule_index,
+            Some(1)
+        );
+        assert_eq!(
+            eval("example.com", "rules: ['GEOIP,LAN,DIRECT','MATCH,REJECT']").reason,
+            Some("dns")
+        );
+        assert_eq!(
+            eval(
+                "example.com",
+                "rules: ['DOMAIN,example.com.,REJECT','MATCH,DIRECT']"
+            )
+            .rule_index,
+            Some(0)
+        );
+        assert_eq!(
+            eval(
+                "例子.测试",
+                "rules: ['DOMAIN,例子.测试,REJECT','MATCH,DIRECT']"
+            )
+            .rule_index,
+            Some(0)
+        );
+        assert_eq!(
+            eval("example.com", "rules: ['MATCH,COMPATIBLE']").path,
+            ["DIRECT"]
+        );
     }
 
     #[test]

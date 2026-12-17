@@ -21,8 +21,11 @@
 | `random` | 进程首次按 Chrome155/Safari26.3/iOS14/Firefox148 = 6:3:2:1 选中一个模板 |
 
 节点省略时关闭，显式启用推荐 `chrome`；这是节点级选项，无全局默认。
-大小写敏感，未知名称、`null`、错型全部拒绝；不接受带版本号的名称、
-其它未列出名称、废弃的 `randomized` 或 PSK/PQ 专用名称。短名只随显式依赖升级和验收变更，不随 OS 自动选择。
+匹配不区分 ASCII 大小写，同时兼容 Mihomo 全部已定义别名：`randomized` 映射到 `random`，
+`chrome120`、`chrome_psk`、`chrome_psk_shuffle`、`chrome_padding_psk_shuffle`、`chrome_pq`、`chrome_pq_psk` 映射到 `chrome`（Chrome155），
+`firefox120` 映射到 `firefox`（Firefox148），`safari16` 映射到 `safari`（Safari26.3）。
+这些别名仅为配置兼容近似映射，不还原旧版 uTLS 模板、PSK/PQ 专有扩展或逐连接随机化。
+未知名称、`null`（下载腿显式 `null` 表示继承除外）与非字符串错型仍全部拒绝；短名只随显式依赖升级和验收变更，不随 OS 自动选择。
 `random` 仅共享不可变模板选择，后续连接、配置替换及 Stop/Start 不重抽，不共享 TLS 会话。
 兼容约束按实际选中模板检查，不能通过 random 绕过 TLS 版本或 H3 限制。
 
@@ -140,7 +143,7 @@ iOS 的 c024/c028/003d 与 Safari/iOS 的 c008 仅声明，对端选中会失败
 已有原生 RSA/AES-CBC/SHA256 实际协商，并保留 deprecated 标记，默认套件不启用。
 
 模板不模拟浏览器 HTTP/2 SETTINGS、QUIC 参数，也不会自动启用实际 ECH。
-VLESS/VMess/Trojan/AnyTLS/Hysteria2 可另行显式配置 [ECH](vless.md#ech)：具备 TLS1.3 能力的六种模板可使用，届时强制 TLS1.3、
+VLESS/VMess/Trojan/AnyTLS/Hysteria2/TUIC v5 可另行显式配置 [ECH](vless.md#ech)：具备 TLS1.3 能力的六种模板可使用，届时强制 TLS1.3、
 加入真实 ECH 并关闭恢复；不再声称与未启用 ECH 的历史浏览器模板逐字节相同。
 当前 HTTP 驱动不导入 TLS ALPS 中的应用设置，握手时不声明该可选扩展，
 由标准 SETTINGS/ACK 初始化。意外协商的非空 ALPS 仍失败，不能静默忽略设置。证书解压输出和原生证书消息上限均为 128 KiB；

@@ -354,7 +354,7 @@ Provider 旧 URL-only 身份须无条件刷新；旧内容可用与其 ETag/订�
 
 ## 离线规则 bundle
 
-`rule-providers.*.path-in-bundle` 使用 `dataDir/BundleMRS.7z` 中的精确成员名；
+`rule-providers.*.path-in-bundle` 使用 `dataDir` 中按 ASCII 大小写不敏感匹配到的 `BundleMRS.7z` 精确成员名（`type: file` 且配置了 `path-in-bundle` 时可省略 `path`）；
 不展开到目录、不预置资产、不对其他 Provider 生效。初始化依次尝试有效缓存、bundle、
 原 file/http 来源；缺失或无效 bundle 沿用原来源。有效成员按原格式解析，原始字节与
 无 ETag 的本地来源标识原子写入缓存；本地来源不算已完成 HTTP 获取，重启也保留这一语义。

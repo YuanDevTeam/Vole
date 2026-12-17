@@ -1,8 +1,7 @@
 //! Hysteria Realm control options; no server-side registration or event stream.
 use super::{
-    TlsCertificatePolicy, TlsConfig, deserialize_present_option, invalid,
-    normalize_certificate_fingerprint, normalize_client_identity, normalize_verification_name,
-    validate_host,
+    TlsCertificatePolicy, TlsConfig, invalid, normalize_certificate_fingerprint,
+    normalize_client_identity, normalize_verification_name, validate_host,
 };
 use crate::{Result, session::Destination};
 use serde::Deserialize;
@@ -34,19 +33,19 @@ pub(super) struct RawRealm {
     realm_id: String,
     #[serde(default)]
     stun_servers: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     sni: Option<String>,
     #[serde(default)]
     skip_cert_verify: bool,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     name_cert_verify: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     fingerprint: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     certificate: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     private_key: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     alpn: Option<Vec<String>>,
 }
 fn bad() -> crate::VoleError {
