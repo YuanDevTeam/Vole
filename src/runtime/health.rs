@@ -519,6 +519,21 @@ impl HealthRuntime {
                 job.last = Some(Instant::now());
                 for member in &job.members {
                     work.entry((member.clone(), job.spec.url.clone()))
+                        .and_modify(|existing: &mut HealthCheckConfig| {
+                            let current = if existing.timeout == 0 {
+                                5000
+                            } else {
+                                existing.timeout
+                            };
+                            let next = if job.spec.timeout == 0 {
+                                5000
+                            } else {
+                                job.spec.timeout
+                            };
+                            if next > current {
+                                existing.timeout = next;
+                            }
+                        })
                         .or_insert_with(|| job.spec.clone());
                 }
             }
@@ -1050,5 +1065,40 @@ proxy-groups:
         assert!(samples.contains_key(&("n1".into(), "http://198.51.100.1/check".into())));
         assert!(samples.contains_key(&("n2".into(), "http://198.51.100.1/check".into())));
         assert!(samples.contains_key(&("n4".into(), "http://198.51.100.1/check".into())));
+    }
+
+    #[test]
+    fn use_only_group_with_longer_explicit_timeout_retains_probes() {
+        let config = Config::parse_yaml(
+            br#"
+mixed-port: 1080
+proxy-providers:
+  short-timeout:
+    type: inline
+    payload:
+      - {name: n1, type: socks5, server: 192.0.2.1, port: 1080}
+    health-check:
+      enable: true
+      url: "http://198.51.100.1/check"
+      interval: 300
+      timeout: 1000
+proxy-groups:
+  - {name: auto-longer, type: fallback, use: [short-timeout], timeout: 5000}
+  - {name: auto-inherit, type: url-test, use: [short-timeout]}
+"#,
+        )
+        .unwrap();
+        let group = |name| {
+            config
+                .proxy_groups
+                .iter()
+                .find(|group| group.name == name)
+                .unwrap()
+        };
+        assert!(group("auto-longer").health.enable);
+        assert_eq!(group("auto-longer").health.interval, 300);
+        assert_eq!(group("auto-longer").health.timeout, 5000);
+        assert!(group("auto-inherit").health.enable);
+        assert_eq!(group("auto-inherit").health.interval, 0);
     }
 }

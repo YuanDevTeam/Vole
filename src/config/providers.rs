@@ -702,6 +702,10 @@ impl ProviderTemplate {
                     }
                 }
                 if use_only && !group_name.is_empty() {
+                    let explicit_timeout = map
+                        .get("timeout")
+                        .and_then(Value::as_u64)
+                        .filter(|&timeout| timeout > 0);
                     let any_provider_health_check = used
                         .iter()
                         .filter_map(|name| self.proxies.iter().find(|(n, _)| n == name))
@@ -711,12 +715,20 @@ impl ProviderTemplate {
                     let inherited_url = inherited_provider
                         .map(|(_, spec)| spec.health_check.url.as_str())
                         .filter(|url| !url.is_empty());
-                    let all_providers_cover_url = !explicit_url
+                    let all_providers_cover_group = !explicit_url
                         && inherited_url.is_some_and(|url| {
                             used.iter().all(|name| {
                                 self.proxies.iter().find(|(n, _)| n == name).is_some_and(
                                     |(_, spec)| {
-                                        spec.health_check.enable && spec.health_check.url == url
+                                        let provider_timeout = if spec.health_check.timeout == 0 {
+                                            5000
+                                        } else {
+                                            spec.health_check.timeout
+                                        };
+                                        spec.health_check.enable
+                                            && spec.health_check.url == url
+                                            && explicit_timeout
+                                                .is_none_or(|timeout| provider_timeout >= timeout)
                                     },
                                 )
                             })
@@ -726,7 +738,7 @@ impl ProviderTemplate {
                         super::UseOnlyGroupHealth {
                             explicit_url,
                             any_provider_health_check,
-                            all_providers_cover_url,
+                            all_providers_cover_group,
                         },
                     );
                 }

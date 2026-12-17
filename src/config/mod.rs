@@ -2606,7 +2606,7 @@ impl Config {
 pub(super) struct UseOnlyGroupHealth {
     pub(super) explicit_url: bool,
     pub(super) any_provider_health_check: bool,
-    pub(super) all_providers_cover_url: bool,
+    pub(super) all_providers_cover_group: bool,
 }
 
 pub(super) struct ProviderNormalizeContext<'a> {
@@ -3244,10 +3244,10 @@ fn normalize_proxy_groups(
                 (false, 0)
             } else if let Some(&info) = use_only_groups.get(&group.name) {
                 if info.explicit_url
-                    || (info.any_provider_health_check && !info.all_providers_cover_url)
+                    || (info.any_provider_health_check && !info.all_providers_cover_group)
                 {
                     (true, if group.interval == 0 { 300 } else { group.interval })
-                } else if info.all_providers_cover_url {
+                } else if info.all_providers_cover_group {
                     (true, group.interval)
                 } else {
                     (group.interval > 0, group.interval)
