@@ -664,3 +664,185 @@ fn country_meta_projection_retains_reader_for_invalid_records_or_larger_indexes(
         }
     }
 }
+
+fn maxmind_reader_matches(
+    reader: &maxminddb::Reader<&[u8]>,
+    selector: &str,
+    address: std::net::IpAddr,
+) -> bool {
+    let Ok(record) = reader.lookup(address) else {
+        return false;
+    };
+    let code = selector.strip_prefix('!').unwrap_or(selector);
+    let matched = match record.decode_path::<&str>(&maxminddb::path!["country", "iso_code"]) {
+        Ok(value) => value.is_some_and(|value| value.eq_ignore_ascii_case(code)),
+        Err(_) => return false,
+    };
+    matched != selector.starts_with('!')
+}
+
+fn sing_reader_matches(
+    reader: &maxminddb::Reader<&[u8]>,
+    selector: &str,
+    address: std::net::IpAddr,
+) -> bool {
+    let Ok(record) = reader.lookup(address) else {
+        return false;
+    };
+    let code = selector
+        .strip_prefix('!')
+        .unwrap_or(selector)
+        .to_ascii_lowercase();
+    let matched = match record.decode::<&str>() {
+        Ok(value) => value.is_some_and(|value| value == code),
+        Err(_) => return false,
+    };
+    matched != selector.starts_with('!')
+}
+
+#[test]
+fn country_streaming_projects_maxmind_and_sing_with_full_parity() {
+    let selectors = ["cn", "!cn", "us", "!us", "zz", "!zz"].map(String::from);
+    let mut addresses: Vec<std::net::IpAddr> = [
+        "1.2.3.4",
+        "1.2.3.255",
+        "8.8.8.8",
+        "0.0.0.0",
+        "::",
+        "::102:304",
+        "::ffff:102:304",
+        "2001:db8::1",
+        "8000::1",
+    ]
+    .into_iter()
+    .map(|v| v.parse().unwrap())
+    .collect();
+    let mut state = 0xfeed_face_cafe_beef_u64;
+    for _ in 0..256 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        addresses.push(std::net::Ipv4Addr::from(state as u32).into());
+        addresses.push(
+            std::net::Ipv6Addr::from((u128::from(state) << 64) | u128::from(state.rotate_left(19)))
+                .into(),
+        );
+    }
+
+    for (name, bytes, is_maxmind) in [("COUNTRY", COUNTRY, true), ("SING", SING, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("country.mmdb");
+        fs::write(&path, bytes).unwrap();
+        let reader = maxminddb::Reader::from_source(bytes).unwrap();
+        for db in [
+            country::CountryDb::load(&path, &selectors).unwrap(),
+            country::CountryCandidate::load(&path)
+                .unwrap()
+                .into_database(&selectors)
+                .unwrap(),
+        ] {
+            for &address in &addresses {
+                for selector in selectors.iter().map(String::as_str) {
+                    let expected = if is_maxmind {
+                        maxmind_reader_matches(&reader, selector, address)
+                    } else {
+                        sing_reader_matches(&reader, selector, address)
+                    };
+                    assert_eq!(
+                        db.matches(selector, address),
+                        expected,
+                        "{name} {selector} {address}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn country_streaming_handles_multiblock_tree_above_block_cache_size() {
+    // Build a > 96 KiB search tree (> 12 x 8 KiB blocks, exceeding the 8-slot 64 KiB cache)
+    // to exercise block eviction and boundary-straddling node reads.
+    let mut routes: Vec<(String, u8, usize)> = Vec::new();
+    for i in 0_u32..1600 {
+        let a = 10 + (i / 250) as u8;
+        let b = (i % 250) as u8;
+        let rec = usize::from(i % 2 == 0);
+        routes.push((format!("::{a}.{b}.1.0"), 120, rec));
+    }
+    let route_refs: Vec<(&str, u8, usize)> = routes
+        .iter()
+        .map(|(ip, prefix, rec)| (ip.as_str(), *prefix, *rec))
+        .collect();
+    let bytes = meta_projection_fixture(
+        true,
+        &route_refs,
+        &[b"\x42us", b"\x42cn"],
+        &[("::ffff:0:0", 96, "::", 96), ("2002::", 16, "::", 96)],
+    );
+    assert!(
+        bytes.len() > 72 * 1024,
+        "fixture must exceed 64 KiB block cache (actual {} B)",
+        bytes.len()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("geoip.metadb");
+    fs::write(&path, &bytes).unwrap();
+
+    let selectors = ["cn".into(), "!cn".into(), "us".into()];
+    let db = country::CountryDb::load(&path, &selectors).unwrap();
+    assert!(
+        db.capacity() < bytes.len() / 2,
+        "projected capacity {} must be much smaller than file {}",
+        db.capacity(),
+        bytes.len()
+    );
+    let reader = maxminddb::Reader::from_source(bytes.as_slice()).unwrap();
+    for i in (0_u32..1600).step_by(3) {
+        let a = 10 + (i / 250) as u8;
+        let b = (i % 250) as u8;
+        for addr in [
+            format!("{a}.{b}.1.42"),
+            format!("{a}.{b}.2.42"),
+            format!("::ffff:{a}.{b}.1.42"),
+            format!("2002:{:02x}{:02x}:012a::", a, b),
+        ] {
+            let ip: std::net::IpAddr = addr.parse().unwrap();
+            for selector in &selectors {
+                assert_eq!(
+                    db.matches(selector, ip),
+                    meta_reader_matches(&reader, selector, ip),
+                    "{selector} {ip}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn country_streaming_rejects_self_loop_inside_ipv4_subtree() {
+    // Construct an IPv6 MMDB whose ::/96 ipv4_start node loops back to itself
+    // on its right branch (ip = 0x8000_0000, inside ::/96). Alias skipping must
+    // NOT mask cycles inside ::/96.
+    let mut bytes = meta_projection_fixture(true, &[("::1.2.3.0", 120, 0)], &[b"\x42cn"], &[]);
+    // Find ipv4_start by following 96 left edges (24-bit records => 6 bytes/node).
+    let mut node = 0_usize;
+    for _ in 0..96 {
+        let off = node * 6;
+        node = ((bytes[off] as usize) << 16)
+            | ((bytes[off + 1] as usize) << 8)
+            | (bytes[off + 2] as usize);
+    }
+    let off = node * 6;
+    // Point right child of ipv4_start back to ipv4_start itself.
+    bytes[off + 3] = ((node >> 16) & 0xff) as u8;
+    bytes[off + 4] = ((node >> 8) & 0xff) as u8;
+    bytes[off + 5] = (node & 0xff) as u8;
+
+    assert!(country::verify_country_mmdb(&mut bytes).is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cyclic.metadb");
+    fs::write(&path, &bytes).unwrap();
+    assert!(country::CountryDb::load(&path, &["cn".into()]).is_err());
+    assert!(country::CountryCandidate::load(&path).is_err());
+}
