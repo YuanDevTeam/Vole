@@ -71,7 +71,7 @@ use super::{
     policy::{WindowsVpnCidr, WindowsVpnPolicy},
     profile::{WindowsNetworkSettings, WindowsProfileConfiguration},
     shared_packet_queue::ProviderWake,
-    snapshot::SessionReference,
+    snapshot::{SessionReference, SessionSnapshot},
 };
 #[cfg(feature = "interop-test")]
 use super::{packet_channel::TestIpv4EgressBinding, policy::TestIpv4EgressPolicy};
@@ -1187,6 +1187,25 @@ fn record_callback_packets(counter: &AtomicU64, count: u64, first: Option<usize>
     }
 }
 
+fn parse_provider_config(snapshot: &SessionSnapshot) -> Result<Config> {
+    parse_provider_config_parts(snapshot.config_yaml(), snapshot.runtime_overrides())
+}
+
+fn parse_provider_config_parts(
+    config_yaml: &str,
+    runtime_overrides: Option<&crate::config::live_update::RuntimeOverrides>,
+) -> Result<Config> {
+    let config = Config::parse_yaml_with_overrides(config_yaml.as_bytes(), None, runtime_overrides)
+        .map_err(|_| Error::new(E_FAIL, "invalid Vole configuration"))?;
+    if !config.tun.enable {
+        return Err(Error::new(
+            E_FAIL,
+            "Windows VPN configuration must enable TUN",
+        ));
+    }
+    Ok(config)
+}
+
 #[implement(IVpnPlugIn)]
 struct VpnProvider {
     operation: Mutex<()>,
@@ -1210,8 +1229,7 @@ impl VpnProvider {
         let installed_folder =
             PathBuf::from(Package::Current()?.InstalledLocation()?.Path()?.to_string());
         let snapshot = SessionReference::parse(&token)?.read(&local_folder, &installed_folder)?;
-        let config = Config::parse_yaml(snapshot.config_yaml().as_bytes())
-            .map_err(|_| Error::new(E_FAIL, "invalid Vole configuration"))?;
+        let config = parse_provider_config(&snapshot)?;
         if config.ipv6 != profile.ipv6_enabled() {
             return Err(Error::new(
                 E_FAIL,
@@ -2866,6 +2884,31 @@ mod tests {
             servers.GetAt(0).unwrap().DisplayName().unwrap(),
             "223.5.5.5"
         );
+    }
+
+    #[test]
+    fn provider_applies_snapshot_runtime_overrides() {
+        use crate::config::live_update::{RuntimeOverrides, TunRuntimeOverrides};
+
+        let overrides = RuntimeOverrides {
+            ipv6: Some(false),
+            tun: Some(TunRuntimeOverrides {
+                enable: Some(true),
+                mtu: Some(1400),
+                auto_route: Some(true),
+                ..TunRuntimeOverrides::default()
+            }),
+            ..RuntimeOverrides::default()
+        };
+        let config = parse_provider_config_parts(
+            "mode: rule\nipv6: true\nrules:\n  - MATCH,DIRECT\n",
+            Some(&overrides),
+        )
+        .unwrap();
+        assert!(!config.ipv6);
+        assert!(config.tun.enable);
+        assert!(config.tun.auto_route);
+        assert_eq!(validate_packet_channel_config(&config.tun).unwrap(), 1400);
     }
 
     #[test]

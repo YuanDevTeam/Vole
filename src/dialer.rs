@@ -324,11 +324,11 @@ impl Resolver for SystemResolver {
 pub trait SocketProtector: Send + Sync {
     fn protect(&self, socket: i32) -> io::Result<()>;
 
-    /// An explicitly selected physical network and its one-way revocation.
+    /// An explicitly selected physical network `(registration_id, handle, revoked)`.
     /// Legacy protect callbacks supply no route ownership proof.
     #[cfg(target_os = "android")]
     #[doc(hidden)]
-    fn bound_android_network(&self) -> Option<(u64, &CancellationToken)> {
+    fn bound_android_network(&self) -> Option<(i64, u64, CancellationToken)> {
         None
     }
 
@@ -336,6 +336,16 @@ pub trait SocketProtector: Send + Sync {
     #[doc(hidden)]
     fn invalidate_bound_android_network(&self, _registration_id: i64) -> bool {
         false
+    }
+
+    #[cfg(target_os = "android")]
+    #[doc(hidden)]
+    fn update_bound_android_network(
+        &self,
+        _registration_id: i64,
+        _new_network_handle: u64,
+    ) -> Option<i64> {
+        None
     }
 }
 
@@ -362,9 +372,11 @@ fn android_network_revoked() -> io::Error {
 struct SocketInitialization {
     closed: Mutex<bool>,
     cancellation: CancellationToken,
-    // A graph owns only this child of the host's network registration.
+    // A graph owns only this child of the host's current network registration.
+    // Synchronized on lookup so dynamic network rotation cancels the previous
+    // child token and issues a fresh child for the newly bound network.
     #[cfg(target_os = "android")]
-    android_network: Option<(u64, CancellationToken)>,
+    android_network: Mutex<Option<(i64, u64, CancellationToken)>>,
     tasks: TaskTracker,
     submissions: Arc<Semaphore>,
     process_submissions: Arc<Semaphore>,
@@ -376,7 +388,7 @@ impl Default for SocketInitialization {
             closed: Mutex::new(false),
             cancellation: CancellationToken::new(),
             #[cfg(target_os = "android")]
-            android_network: None,
+            android_network: Mutex::new(None),
             tasks: TaskTracker::new(),
             submissions: Arc::new(Semaphore::new(MAX_SOCKET_INITIALIZATIONS)),
             process_submissions: Arc::new(Semaphore::new(4)),
@@ -473,12 +485,16 @@ impl SocketInitialization {
             tokio::task::spawn_blocking(crate::resources::observation::inherit_thread(move || {
                 job.run()
             }));
-        let _abort = tokio_util::task::AbortOnDropHandle::new(task);
-        tokio::select! {
+        let abort = tokio_util::task::AbortOnDropHandle::new(task);
+        let result = tokio::select! {
             biased;
-            () = self.cancellation.cancelled() => Err(socket_initialization_cancelled()),
+            () = self.cancellation.cancelled() => return Err(socket_initialization_cancelled()),
             result = receiver => result.map_err(|_| io::Error::other("socket initialization task failed"))?,
-        }
+        };
+        // Wait for the blocking job epilogue to release SocketAdmission before
+        // returning so callers do not overlap a finished init guard with new tasks.
+        let _ = abort.await;
+        result
     }
 
     fn begin_shutdown(&self) {
@@ -489,7 +505,12 @@ impl SocketInitialization {
         *closed = true;
         self.cancellation.cancel();
         #[cfg(target_os = "android")]
-        if let Some((_, revoked)) = &self.android_network {
+        if let Some((_, _, revoked)) = self
+            .android_network
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
             revoked.cancel();
         }
         self.submissions.close();
@@ -564,6 +585,10 @@ pub struct Dialer {
     // Physical legs of a registered proxy graph bind both TCP and carrier UDP.
     #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
     bind_proxy_sockets: bool,
+    // One per-attempt registration snapshot so socket pinning and revocation
+    // wrappers always refer to the same Android network even across rotations.
+    #[cfg(target_os = "android")]
+    pinned_android_network: Option<(u64, CancellationToken)>,
     source_binding: Option<SourceBinding>,
     #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
     http_bound_interface: Option<u32>,
@@ -622,6 +647,8 @@ impl Default for Dialer {
             proxy_tcp_notsent_lowat: None,
             #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
             bind_proxy_sockets: false,
+            #[cfg(target_os = "android")]
+            pinned_android_network: None,
             source_binding: None,
             #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
             http_bound_interface: None,
@@ -698,6 +725,7 @@ impl Dialer {
     #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
     pub(crate) fn with_bound_proxy_sockets(&self, peer: SocketAddr) -> Self {
         let mut dialer = self.clone();
+        dialer.pinned_android_network = None;
         dialer.bind_proxy_sockets = !peer.ip().is_loopback()
             && self.egress.routing_mark == 0
             && !self.connections.dialer_ip4p_convert
@@ -707,21 +735,47 @@ impl Dialer {
     }
 
     #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
-    pub(crate) fn proxy_network_revocation(&self) -> Option<&CancellationToken> {
+    pub(crate) fn pin_proxy_network(&self) -> io::Result<(Self, Option<CancellationToken>)> {
+        if !self.bind_proxy_sockets {
+            return Ok((self.clone(), None));
+        }
+        let (handle, revoked) = match &self.pinned_android_network {
+            Some(pinned) => pinned.clone(),
+            None => self
+                .registered_android_network()
+                .ok_or_else(android_network_revoked)?,
+        };
+        if revoked.is_cancelled() {
+            return Err(android_network_revoked());
+        }
+        let mut dialer = self.clone();
+        dialer.pinned_android_network = Some((handle, revoked.clone()));
+        Ok((dialer, Some(revoked)))
+    }
+
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    pub(crate) fn proxy_network_revocation(&self) -> Option<CancellationToken> {
         self.bind_proxy_sockets
-            .then(|| self.registered_android_network())
+            .then(|| {
+                self.pinned_android_network
+                    .as_ref()
+                    .map(|(_, revoked)| revoked.clone())
+                    .or_else(|| {
+                        self.registered_android_network()
+                            .map(|(_, revoked)| revoked)
+                    })
+            })
             .flatten()
-            .map(|(_, revoked)| revoked)
     }
 
     #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
     pub(crate) fn http_network_registration(
         &self,
     ) -> Option<(crate::dispatch::HttpTcpReuseKey, CancellationToken)> {
-        let (handle, revoked) = self.registered_android_network()?;
-        let key = crate::dispatch::HttpTcpReuseKey::new(handle)
+        let (id, handle, revoked) = self.registered_android_network_with_id()?;
+        let key = crate::dispatch::HttpTcpReuseKey::new((id, handle))
             .with_generation(self.initialization.clone());
-        Some((key, revoked.clone()))
+        Some((key, revoked))
     }
 
     #[cfg(all(
@@ -863,19 +917,29 @@ impl Dialer {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let _ = endpoint;
-        #[cfg(any(
-            target_os = "android",
-            all(windows, not(any(feature = "windows-uwp", feature = "windows-wintun")))
-        ))]
+        #[cfg(all(windows, not(any(feature = "windows-uwp", feature = "windows-wintun"))))]
         let _ = binding;
-        #[cfg(any(
-            target_os = "android",
-            all(windows, not(any(feature = "windows-uwp", feature = "windows-wintun")))
-        ))]
+        #[cfg(all(windows, not(any(feature = "windows-uwp", feature = "windows-wintun"))))]
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "exact physical DNS interface binding is unavailable",
         ));
+        #[cfg(target_os = "android")]
+        {
+            let Some((_, revoked)) = self.registered_android_network() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "exact physical DNS interface binding is unavailable",
+                ));
+            };
+            if revoked.is_cancelled() {
+                return Err(android_network_revoked());
+            }
+            let mut dialer = self.clone();
+            dialer.bind_direct_tcp = true;
+            dialer.dns_binding = Some(binding);
+            Ok(dialer)
+        }
         #[cfg(not(any(
             target_os = "android",
             all(windows, not(any(feature = "windows-uwp", feature = "windows-wintun")))
@@ -1051,6 +1115,12 @@ impl Dialer {
         destination: SocketAddr,
     ) -> io::Result<()> {
         self.validate_egress()?;
+        #[cfg(target_os = "android")]
+        if self.dns_binding.is_some() {
+            // Android binds DNS source sockets to the host-selected physical
+            // Network via `android_setsocknetwork` in `protect_and_pin_android_socket`.
+            return Ok(());
+        }
         #[cfg(all(target_vendor = "apple", feature = "inbound-http", feature = "tun"))]
         if self.http_bound_interface.is_some()
             && (!destination.is_ipv4() || destination.ip().is_loopback())
@@ -1288,11 +1358,12 @@ impl Dialer {
         let initialization = SocketInitialization::default();
         #[cfg(target_os = "android")]
         let initialization = SocketInitialization {
-            android_network: self
-                .protector
-                .as_ref()
-                .and_then(|protector| protector.bound_android_network())
-                .map(|(handle, revoked)| (handle, revoked.child_token())),
+            android_network: Mutex::new(
+                self.protector
+                    .as_ref()
+                    .and_then(|protector| protector.bound_android_network())
+                    .map(|(id, handle, revoked)| (id, handle, revoked.child_token())),
+            ),
             ..initialization
         };
         self.initialization = Arc::new(initialization);
@@ -1357,7 +1428,12 @@ impl Dialer {
     #[must_use]
     pub fn with_protector(mut self, protector: Arc<dyn SocketProtector>) -> Self {
         #[cfg(target_os = "android")]
-        let changes_network_scope = self.initialization.android_network.is_some()
+        let changes_network_scope = self
+            .initialization
+            .android_network
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some()
             || protector.bound_android_network().is_some();
         self.protector = Some(protector);
         #[cfg(target_os = "android")]
@@ -1374,26 +1450,71 @@ impl Dialer {
     }
 
     #[cfg(target_os = "android")]
-    pub(crate) fn bound_android_network(&self) -> Option<(u64, &CancellationToken)> {
+    pub(crate) fn bound_android_network(&self) -> Option<(u64, CancellationToken)> {
         #[cfg(all(feature = "inbound-http", feature = "tun"))]
         if self.bind_proxy_sockets {
-            return self.registered_android_network();
+            return self
+                .pinned_android_network
+                .clone()
+                .or_else(|| self.registered_android_network());
         }
         self.bind_direct_tcp
-            .then(|| self.registered_android_network())
+            .then(|| {
+                self.pinned_android_network
+                    .clone()
+                    .or_else(|| self.registered_android_network())
+            })
             .flatten()
     }
 
     #[cfg(target_os = "android")]
-    fn registered_android_network(&self) -> Option<(u64, &CancellationToken)> {
-        self.initialization
+    fn registered_android_network_with_id(&self) -> Option<(i64, u64, CancellationToken)> {
+        let protector = self.protector.as_ref()?;
+        // Keep lock order consistent with `SocketInitialization::begin_shutdown`
+        // (`closed` -> `android_network`) and read the protector snapshot while
+        // holding `android_network` so concurrent rotations cannot replace a
+        // newer cached registration with an older snapshot.
+        let closed = self
+            .initialization
+            .closed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut cached = self
+            .initialization
             .android_network
-            .as_ref()
-            .map(|(handle, revoked)| (*handle, revoked))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (id, handle, parent_revoked) = protector.bound_android_network()?;
+        if *closed {
+            if let Some((cached_id, cached_handle, revoked)) = cached.as_ref() {
+                return Some((*cached_id, *cached_handle, revoked.clone()));
+            }
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            return Some((id, handle, cancelled));
+        }
+        if let Some((cached_id, cached_handle, cached_revoked)) = cached.as_ref()
+            && *cached_id == id
+            && *cached_handle == handle
+        {
+            return Some((*cached_id, *cached_handle, cached_revoked.clone()));
+        }
+        if let Some((_, _, previous)) = cached.take() {
+            previous.cancel();
+        }
+        let child = parent_revoked.child_token();
+        *cached = Some((id, handle, child.clone()));
+        Some((id, handle, child))
     }
 
     #[cfg(target_os = "android")]
-    pub(crate) fn dns_udp_network_revocation(&self) -> Option<&CancellationToken> {
+    fn registered_android_network(&self) -> Option<(u64, CancellationToken)> {
+        self.registered_android_network_with_id()
+            .map(|(_, handle, revoked)| (handle, revoked))
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn dns_udp_network_revocation(&self) -> Option<CancellationToken> {
         self.registered_android_network()
             .map(|(_, revoked)| revoked)
     }
@@ -1713,16 +1834,32 @@ impl Dialer {
         check()?;
         #[cfg(target_os = "android")]
         {
-            #[cfg(all(feature = "inbound-http", feature = "tun"))]
-            let bind_registered_dns_network =
-                bind_registered_dns_network || self.bind_proxy_sockets;
-            let network = if bind_registered_dns_network {
-                Some(
-                    self.registered_android_network()
-                        .ok_or_else(android_network_revoked)?,
-                )
-            } else {
-                None
+            let network = {
+                #[cfg(all(feature = "inbound-http", feature = "tun"))]
+                let pinned = self
+                    .bind_proxy_sockets
+                    .then(|| self.pinned_android_network.clone())
+                    .flatten();
+                #[cfg(not(all(feature = "inbound-http", feature = "tun")))]
+                let pinned: Option<(u64, CancellationToken)> = None;
+                if let Some(pinned) = pinned {
+                    Some(pinned)
+                } else {
+                    let mut bind_network =
+                        bind_registered_dns_network || self.dns_binding.is_some();
+                    #[cfg(all(feature = "inbound-http", feature = "tun"))]
+                    {
+                        bind_network |= self.bind_proxy_sockets;
+                    }
+                    if bind_network {
+                        Some(
+                            self.registered_android_network()
+                                .ok_or_else(android_network_revoked)?,
+                        )
+                    } else {
+                        None
+                    }
+                }
             };
             self.protect_and_pin_android_socket(&socket, network)?;
         }
@@ -1861,7 +1998,17 @@ impl Dialer {
     async fn connect_one(&self, address: SocketAddr) -> io::Result<PhysicalStream> {
         #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
         let pinned = self.pin_egress(self.connected_address(address)?)?;
-        #[cfg(not(all(feature = "tun", any(target_os = "linux", windows))))]
+        #[cfg(target_os = "android")]
+        let (pinned, android_network) = {
+            let network = self.bound_android_network();
+            let mut dialer = self.clone();
+            dialer.pinned_android_network = network.clone();
+            (dialer, network)
+        };
+        #[cfg(not(any(
+            target_os = "android",
+            all(feature = "tun", any(target_os = "linux", windows))
+        )))]
         let pinned = self;
         let operation = async {
             let (socket, guard, address) = pinned.prepare_tcp_socket(address).await?;
@@ -1877,7 +2024,7 @@ impl Dialer {
             Ok(stream)
         };
         #[cfg(target_os = "android")]
-        if let Some((_, revoked)) = self.bound_android_network() {
+        if let Some((_, revoked)) = android_network {
             return tokio::select! {
                 biased;
                 () = revoked.cancelled() => Err(android_network_revoked()),
@@ -1977,9 +2124,12 @@ impl Dialer {
     fn protect_and_pin_android_socket(
         &self,
         socket: &impl AsRawFd,
-        network: Option<(u64, &CancellationToken)>,
+        network: Option<(u64, CancellationToken)>,
     ) -> io::Result<()> {
-        if network.is_some_and(|(_, revoked)| revoked.is_cancelled()) {
+        if network
+            .as_ref()
+            .is_some_and(|(_, revoked)| revoked.is_cancelled())
+        {
             return Err(android_network_revoked());
         }
         self.protect_socket(socket)?;
@@ -2966,6 +3116,51 @@ mod tests {
         assert!(preserve_ip4p_loopback(original, actual, true).is_ok());
         assert!(preserve_ip4p_loopback(actual, actual, false).is_ok());
         assert!(preserve_ip4p_loopback(original, "192.0.2.1:443".parse().unwrap(), false).is_ok());
+    }
+
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    #[test]
+    fn pin_proxy_network_retains_original_registration_across_rotation() {
+        struct RotatingProtector {
+            current: std::sync::Mutex<(i64, u64, CancellationToken)>,
+        }
+        impl SocketProtector for RotatingProtector {
+            fn protect(&self, _socket: i32) -> io::Result<()> {
+                Ok(())
+            }
+            fn bound_android_network(&self) -> Option<(i64, u64, CancellationToken)> {
+                Some(self.current.lock().unwrap().clone())
+            }
+        }
+
+        let revoked_a = CancellationToken::new();
+        let protector = Arc::new(RotatingProtector {
+            current: std::sync::Mutex::new((1, 0x1111, revoked_a.clone())),
+        });
+        let peer: SocketAddr = "198.51.100.1:443".parse().unwrap();
+        let dialer = Dialer::default()
+            .with_protector(protector.clone())
+            .with_bound_proxy_sockets(peer);
+
+        let (pinned, pinned_revoked) = dialer.pin_proxy_network().unwrap();
+        let pinned_revoked = pinned_revoked.expect("pinned revocation token");
+        assert!(!pinned_revoked.is_cancelled());
+
+        // Rotate active registration A -> B and cancel A.
+        let revoked_b = CancellationToken::new();
+        *protector.current.lock().unwrap() = (2, 0x2222, revoked_b.clone());
+        revoked_a.cancel();
+
+        // Pinned dialer keeps A's handle and cancelled token; unpinned dialer sees B.
+        assert!(pinned_revoked.is_cancelled());
+        let (handle, bound_revoked) = pinned.bound_android_network().unwrap();
+        assert_eq!(handle, 0x1111);
+        assert!(bound_revoked.is_cancelled());
+        assert!(pinned.pin_proxy_network().is_err());
+
+        let latest_revoked = dialer.proxy_network_revocation().unwrap();
+        assert!(!latest_revoked.is_cancelled());
+        assert_eq!(dialer.bound_android_network().unwrap().0, 0x2222);
     }
 }
 

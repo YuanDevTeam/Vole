@@ -1527,6 +1527,7 @@ impl RequestTemplate {
         };
         let mut builder = Request::builder().method(method).uri(base.clone());
         *builder.headers_mut().expect("valid request") = self.headers.as_map().clone();
+        request::apply_default_headers(builder.headers_mut().expect("valid request"));
         if grpc_content_type && !self.options.no_grpc_header {
             builder = builder.header("content-type", "application/grpc");
         }

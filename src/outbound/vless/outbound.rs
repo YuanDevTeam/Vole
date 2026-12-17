@@ -2420,6 +2420,7 @@ mod active_h2_memory_tests {
     fn with_static_reality(mut raw: serde_json::Value, reality: bool) -> serde_json::Value {
         if reality {
             raw["proxies"][0]["servername"] = serde_json::json!("memory.invalid");
+            raw["proxies"][0]["client-fingerprint"] = serde_json::json!("chrome");
             raw["proxies"][0]["reality-opts"] = serde_json::json!({
                 "public-key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
                 "short-id": "00"

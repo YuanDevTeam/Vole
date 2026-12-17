@@ -1,7 +1,7 @@
 //! Startup resources are owned by the host; a live candidate only replaces graphs.
 use super::providers::ProviderTemplate;
 use crate::{Result, VoleError};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_yaml_ng::{Mapping, Value};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -22,23 +22,50 @@ where
     Option::<String>::deserialize(deserializer).map(|value| value.map(Zeroizing::new))
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+fn serialize_opt_zeroizing<S>(
+    value: &Option<Zeroizing<String>>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    match value {
+        Some(value) => serializer.serialize_str(value.as_str()),
+        None => serializer.serialize_none(),
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct TunRuntimeOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) enable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) file_descriptor: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mtu: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) auto_route: Option<bool>,
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct ControllerRuntimeOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) http: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tls: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) unix: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_opt_zeroizing")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_zeroizing",
+        serialize_with = "serialize_opt_zeroizing"
+    )]
     pub(crate) secret: Option<Zeroizing<String>>,
+    #[serde(skip)]
+    pub(crate) routing_mark: Option<u32>,
 }
 
 impl fmt::Debug for ControllerRuntimeOverrides {
@@ -48,16 +75,21 @@ impl fmt::Debug for ControllerRuntimeOverrides {
             .field("tls", &self.tls)
             .field("unix", &self.unix)
             .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .field("routing_mark", &self.routing_mark)
             .finish()
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct RuntimeOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ipv6: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tun: Option<TunRuntimeOverrides>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) controller: Option<ControllerRuntimeOverrides>,
 }
 
@@ -127,6 +159,12 @@ impl RuntimeOverrides {
                 {
                     old.zeroize();
                 }
+            }
+            if let Some(mark) = ctrl.routing_mark {
+                base.insert(
+                    "external-controller-routing-mark".into(),
+                    Value::Number(mark.into()),
+                );
             }
         }
         Ok(())
@@ -256,6 +294,8 @@ pub(crate) fn startup_compatible(current: &Config, next: &Config) -> bool {
         .and_then(|overrides| overrides.tun.as_ref())
         .and_then(|tun| tun.mtu)
         .is_some();
+    let active_dns_listen =
+        |config: &Config| config.dns.enable.then_some(config.dns.listen).flatten();
     current.tls == next.tls
         && current.ipv6 == next.ipv6
         && current.external_controller == next.external_controller
@@ -265,6 +305,7 @@ pub(crate) fn startup_compatible(current: &Config, next: &Config) -> bool {
         && (!host_overrides_mtu || current.raw_tun_mtu() == next.raw_tun_mtu())
         && current.profile == next.profile
         && current.geodata_update == next.geodata_update
+        && active_dns_listen(current) == active_dns_listen(next)
         && current.dns.fake_ip.enabled == next.dns.fake_ip.enabled
         && current.dns.fake_ip.range == next.dns.fake_ip.range
         && current.dns.fake_ip.range6 == next.dns.fake_ip.range6
@@ -298,6 +339,29 @@ mod tests {
         assert!(!next.sniffer.enable);
         assert!(next.connections.tcp_concurrent);
         assert_eq!(next.find_process_mode, FindProcessMode::Off);
+    }
+
+    #[test]
+    fn startup_compatible_requires_restart_when_active_dns_listen_changes() {
+        let base = Config::parse_yaml(
+            b"dns:\n  enable: true\n  listen: 127.0.0.1:7874\n  nameserver: [223.5.5.5]\nrules: ['MATCH,DIRECT']\n",
+        )
+        .unwrap();
+        let same = Config::parse_yaml(
+            b"dns:\n  enable: true\n  listen: 127.0.0.1:7874\n  nameserver: [119.29.29.29]\nrules: ['MATCH,DIRECT']\n",
+        )
+        .unwrap();
+        let moved = Config::parse_yaml(
+            b"dns:\n  enable: true\n  listen: 127.0.0.1:7875\n  nameserver: [223.5.5.5]\nrules: ['MATCH,DIRECT']\n",
+        )
+        .unwrap();
+        let removed = Config::parse_yaml(
+            b"dns:\n  enable: true\n  nameserver: [223.5.5.5]\nrules: ['MATCH,DIRECT']\n",
+        )
+        .unwrap();
+        assert!(startup_compatible(&base, &same));
+        assert!(!startup_compatible(&base, &moved));
+        assert!(!startup_compatible(&base, &removed));
     }
     #[test]
     fn live_candidates_reject_startup_resource_changes_but_allow_new_routes() {
@@ -333,6 +397,7 @@ mod tests {
                 tls: Some(String::new()),
                 unix: Some(String::new()),
                 secret: Some(Zeroizing::new("secret-token".into())),
+                routing_mark: None,
             }),
         };
         let started = Config::parse_yaml_with_overrides(yaml, None, Some(&overrides)).unwrap();

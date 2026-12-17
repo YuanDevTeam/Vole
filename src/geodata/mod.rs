@@ -1298,13 +1298,45 @@ fn parse_site_category<'a>(
         }
     }
     let mut present = Vec::new();
-    ensure_vec_capacity(&mut present, attribute_keys.len(), ledger)?;
+    reserve_exact_vec(&mut present, attribute_keys.len(), ledger)?;
     present.resize(attribute_keys.len(), false);
     let mut filter_matches = Vec::new();
-    ensure_vec_capacity(&mut filter_matches, filters.len(), ledger)?;
+    reserve_exact_vec(&mut filter_matches, filters.len(), ledger)?;
     filter_matches.resize(filters.len(), false);
+    let mut filter_counts = Vec::<(usize, usize)>::new();
+    reserve_exact_vec(&mut filter_counts, filters.len(), ledger)?;
+    filter_counts.resize(filters.len(), (0, 0));
 
     let result = (|| {
+        // Measure exact capacities for this selected category before reserving
+        // any retained buffer. This eliminates power-of-two Vec growth overlap
+        // and avoids post-load shrink_to_fit reallocations on large arenas.
+        let layout = measure_site_category(
+            file,
+            range,
+            end,
+            unfiltered,
+            &filters,
+            &attribute_keys,
+            &mut present,
+            &mut filter_matches,
+            &mut filter_counts,
+            &mut scratch,
+            ledger,
+        )?;
+        reserve_exact_vec(&mut patterns, layout.pattern_count, ledger)?;
+        reserve_exact_vec(&mut values, layout.value_bytes, ledger)?;
+        reserve_exact_vec(&mut regex_bytes, layout.regex_bytes, ledger)?;
+        reserve_exact_vec(&mut regex_ranges, layout.regex_count, ledger)?;
+        for (filter, &(pattern_count, regex_count)) in filters.iter_mut().zip(&filter_counts) {
+            if filter.all_records {
+                continue;
+            }
+            reserve_exact_vec(&mut filter.patterns, pattern_count, ledger)?;
+            reserve_exact_vec(&mut filter.regex_indices, regex_count, ledger)?;
+        }
+
+        file.seek_to(range.offset, kind)?;
         while file.position < end {
             let (field, wire) = read_key(file, end, kind)?;
             match field {
@@ -1331,25 +1363,17 @@ fn parse_site_category<'a>(
                     let start = file.position;
                     let record_end = checked_end(start, len, end, kind)?;
                     if !filters.is_empty() {
-                        present.fill(false);
-                        scan_domain_attributes(
+                        match_domain_attributes(
                             file,
+                            start,
                             record_end,
+                            &filters,
                             &attribute_keys,
                             &mut present,
+                            &mut filter_matches,
                             &mut scratch,
                             ledger,
                         )?;
-                        for (filter, matched) in filters.iter().zip(&mut filter_matches) {
-                            *matched = filter.attributes.split('@').all(|attribute| {
-                                let at = attribute_keys
-                                    .iter()
-                                    .position(|key| key == attribute)
-                                    .expect("collected selector attribute");
-                                present[at]
-                            });
-                        }
-                        file.seek_to(start, kind)?;
                     }
                     if unfiltered || filter_matches.iter().any(|matched| *matched) {
                         let pattern_start = patterns.len();
@@ -1402,6 +1426,7 @@ fn parse_site_category<'a>(
     release_vec(&attribute_keys, ledger);
     release_vec(&present, ledger);
     release_vec(&filter_matches, ledger);
+    release_vec(&filter_counts, ledger);
     match result {
         Ok(mut regexes) => {
             // In-place sort does not duplicate the arena or retain a second
@@ -1450,18 +1475,197 @@ fn parse_site_category<'a>(
     }
 }
 
+#[derive(Default)]
+struct SiteCategoryLayout {
+    pattern_count: usize,
+    value_bytes: usize,
+    regex_count: usize,
+    regex_bytes: usize,
+}
+
+enum DecodedDomain {
+    Literal {
+        kind: SitePatternKind,
+        normalized: Option<String>,
+        len: usize,
+    },
+    Regex {
+        len: usize,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
-fn parse_domain_record(
+fn match_domain_attributes(
     file: &mut DatReader,
-    end: u64,
-    code: Code,
-    patterns: &mut Vec<SitePattern>,
-    values: &mut Vec<u8>,
-    regex_bytes: &mut Vec<u8>,
-    regex_ranges: &mut Vec<ValueRange>,
+    start: u64,
+    record_end: u64,
+    filters: &[SiteFilter],
+    attribute_keys: &[String],
+    present: &mut [bool],
+    filter_matches: &mut [bool],
     scratch: &mut Vec<u8>,
     ledger: &mut AllocationLedger,
 ) -> Result<(), GeoDataError> {
+    present.fill(false);
+    scan_domain_attributes(file, record_end, attribute_keys, present, scratch, ledger)?;
+    for (filter, matched) in filters.iter().zip(filter_matches.iter_mut()) {
+        *matched = filter.attributes.split('@').all(|attribute| {
+            let at = attribute_keys
+                .iter()
+                .position(|key| key == attribute)
+                .expect("collected selector attribute");
+            present[at]
+        });
+    }
+    file.seek_to(start, GeoDataKind::GeoSite)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_site_category(
+    file: &mut DatReader,
+    range: SelectedRange,
+    end: u64,
+    unfiltered: bool,
+    filters: &[SiteFilter],
+    attribute_keys: &[String],
+    present: &mut [bool],
+    filter_matches: &mut [bool],
+    filter_counts: &mut [(usize, usize)],
+    scratch: &mut Vec<u8>,
+    ledger: &mut AllocationLedger,
+) -> Result<SiteCategoryLayout, GeoDataError> {
+    let kind = GeoDataKind::GeoSite;
+    let mut layout = SiteCategoryLayout::default();
+    let mut seen_code = false;
+    let mut remaining_records = range.record_count;
+    while file.position < end {
+        let (field, wire) = read_key(file, end, kind)?;
+        match field {
+            1 => {
+                require_wire(kind, wire, 2, "GeoSite code")?;
+                if seen_code {
+                    return malformed(kind, "GeoSite contains code more than once");
+                }
+                let code = read_code(file, end, kind)?;
+                if code != range.code {
+                    return malformed(kind, "GeoSite code changed between scan passes");
+                }
+                seen_code = true;
+            }
+            2 => {
+                require_wire(kind, wire, 2, "Domain")?;
+                remaining_records =
+                    remaining_records
+                        .checked_sub(1)
+                        .ok_or_else(|| GeoDataError::Malformed {
+                            kind,
+                            detail: "GeoSite record count changed between scan passes".to_owned(),
+                        })?;
+                let len = read_length(file, end, kind)?;
+                let start = file.position;
+                let record_end = checked_end(start, len, end, kind)?;
+                if !filters.is_empty() {
+                    match_domain_attributes(
+                        file,
+                        start,
+                        record_end,
+                        filters,
+                        attribute_keys,
+                        present,
+                        filter_matches,
+                        scratch,
+                        ledger,
+                    )?;
+                }
+                if unfiltered || filter_matches.iter().any(|matched| *matched) {
+                    match decode_domain_record(
+                        file, record_end, range.code, scratch, ledger, false,
+                    )? {
+                        DecodedDomain::Literal { len, .. } => {
+                            let _ = u32::try_from(layout.value_bytes).map_err(|_| {
+                                GeoDataError::ResourceLimit {
+                                    resource: "GeoSite compact value offset",
+                                    actual: layout.value_bytes,
+                                    maximum: u32::MAX as usize,
+                                }
+                            })?;
+                            let _ =
+                                u32::try_from(len).map_err(|_| GeoDataError::ResourceLimit {
+                                    resource: "GeoSite compact value length",
+                                    actual: len,
+                                    maximum: u32::MAX as usize,
+                                })?;
+                            layout.pattern_count = layout
+                                .pattern_count
+                                .checked_add(1)
+                                .ok_or(GeoDataError::AllocationFailed { bytes: usize::MAX })?;
+                            layout.value_bytes = layout
+                                .value_bytes
+                                .checked_add(len)
+                                .ok_or(GeoDataError::AllocationFailed { bytes: usize::MAX })?;
+                            for ((filter, &matched), counts) in filters
+                                .iter()
+                                .zip(filter_matches.iter())
+                                .zip(filter_counts.iter_mut())
+                            {
+                                if matched && !filter.all_records {
+                                    counts.0 = counts.0.checked_add(1).ok_or(
+                                        GeoDataError::AllocationFailed { bytes: usize::MAX },
+                                    )?;
+                                }
+                            }
+                        }
+                        DecodedDomain::Regex { len } => {
+                            let _ = u32::try_from(layout.regex_bytes).map_err(|_| {
+                                invalid_domain_error(range.code, "Regex source offset overflow")
+                            })?;
+                            let _ = u32::try_from(len).map_err(|_| {
+                                invalid_domain_error(range.code, "Regex source length overflow")
+                            })?;
+                            layout.regex_count = layout
+                                .regex_count
+                                .checked_add(1)
+                                .ok_or(GeoDataError::AllocationFailed { bytes: usize::MAX })?;
+                            layout.regex_bytes = layout
+                                .regex_bytes
+                                .checked_add(len)
+                                .ok_or(GeoDataError::AllocationFailed { bytes: usize::MAX })?;
+                            for ((filter, &matched), counts) in filters
+                                .iter()
+                                .zip(filter_matches.iter())
+                                .zip(filter_counts.iter_mut())
+                            {
+                                if matched && !filter.all_records {
+                                    counts.1 = counts.1.checked_add(1).ok_or(
+                                        GeoDataError::AllocationFailed { bytes: usize::MAX },
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                }
+                file.seek_to(record_end, kind)?;
+            }
+            _ => skip_field_payload(file, wire, end, kind)?,
+        }
+    }
+    if !seen_code {
+        return malformed(kind, "GeoSite is missing code");
+    }
+    if remaining_records != 0 {
+        return malformed(kind, "GeoSite record count changed between scan passes");
+    }
+    Ok(layout)
+}
+
+fn decode_domain_record(
+    file: &mut DatReader,
+    end: u64,
+    code: Code,
+    scratch: &mut Vec<u8>,
+    ledger: &mut AllocationLedger,
+    lowercase_ascii: bool,
+) -> Result<DecodedDomain, GeoDataError> {
     let kind = GeoDataKind::GeoSite;
     let mut domain_type = 0_u64;
     let mut seen_type = false;
@@ -1512,21 +1716,18 @@ fn parse_domain_record(
             if raw.is_empty() || !raw.is_ascii() {
                 return invalid_domain(code, "Substr value must be non-empty ASCII");
             }
-            scratch.make_ascii_lowercase();
-            append_site_value(SitePatternKind::Substr, scratch, patterns, values, ledger)?;
+            if lowercase_ascii {
+                scratch.make_ascii_lowercase();
+            }
+            Ok(DecodedDomain::Literal {
+                kind: SitePatternKind::Substr,
+                normalized: None,
+                len: scratch.len(),
+            })
         }
         1 => {
             validate_regex_source(&code, raw)?;
-            let start = u32::try_from(regex_bytes.len())
-                .map_err(|_| invalid_domain_error(code, "Regex source offset overflow"))?;
-            ensure_vec_capacity(regex_bytes, scratch.len(), ledger)?;
-            regex_bytes.extend_from_slice(scratch);
-            ensure_vec_capacity(regex_ranges, 1, ledger)?;
-            regex_ranges.push(ValueRange {
-                start,
-                len: u32::try_from(scratch.len())
-                    .map_err(|_| invalid_domain_error(code, "Regex source length overflow"))?,
-            });
+            Ok(DecodedDomain::Regex { len: scratch.len() })
         }
         2 | 3 => {
             // These are static literal match values, not DNS lookup targets.
@@ -1537,37 +1738,77 @@ fn parse_domain_record(
             if raw.is_empty() {
                 return invalid_domain(code, "Domain/Full value must be non-empty");
             }
-            let normalized = (!raw.is_ascii()).then(|| {
-                idna::domain_to_ascii(raw)
+            let pattern_kind = if domain_type == 2 {
+                SitePatternKind::Domain
+            } else {
+                SitePatternKind::Full
+            };
+            if raw.is_ascii() {
+                let len = raw.len();
+                if lowercase_ascii {
+                    scratch.truncate(len);
+                    scratch.make_ascii_lowercase();
+                }
+                Ok(DecodedDomain::Literal {
+                    kind: pattern_kind,
+                    normalized: None,
+                    len,
+                })
+            } else {
+                let normalized = idna::domain_to_ascii(raw)
                     .ok()
                     .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| raw.to_lowercase())
-            });
+                    .unwrap_or_else(|| raw.to_lowercase());
+                let len = normalized.len();
+                Ok(DecodedDomain::Literal {
+                    kind: pattern_kind,
+                    normalized: Some(normalized),
+                    len,
+                })
+            }
+        }
+        other => invalid_domain(code, &format!("unsupported Domain.type {other}")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_domain_record(
+    file: &mut DatReader,
+    end: u64,
+    code: Code,
+    patterns: &mut Vec<SitePattern>,
+    values: &mut Vec<u8>,
+    regex_bytes: &mut Vec<u8>,
+    regex_ranges: &mut Vec<ValueRange>,
+    scratch: &mut Vec<u8>,
+    ledger: &mut AllocationLedger,
+) -> Result<(), GeoDataError> {
+    match decode_domain_record(file, end, code, scratch, ledger, true)? {
+        DecodedDomain::Literal {
+            kind,
+            normalized,
+            len,
+        } => {
             let temporary_capacity = normalized.as_ref().map_or(0, String::capacity);
-            let value = if let Some(normalized) = normalized.as_deref() {
-                normalized.as_bytes()
-            } else {
-                scratch.truncate(raw.len());
-                scratch.make_ascii_lowercase();
-                scratch.as_slice()
-            };
+            let value = normalized
+                .as_deref()
+                .map_or_else(|| &scratch[..len], str::as_bytes);
             ledger.reserve(temporary_capacity)?;
-            let result = append_site_value(
-                if domain_type == 2 {
-                    SitePatternKind::Domain
-                } else {
-                    SitePatternKind::Full
-                },
-                value,
-                patterns,
-                values,
-                ledger,
-            );
+            let result = append_site_value(kind, value, patterns, values, ledger);
             ledger.release(temporary_capacity);
             result?;
         }
-        other => {
-            return invalid_domain(code, &format!("unsupported Domain.type {other}"));
+        DecodedDomain::Regex { len } => {
+            let start = u32::try_from(regex_bytes.len())
+                .map_err(|_| invalid_domain_error(code, "Regex source offset overflow"))?;
+            ensure_vec_capacity(regex_bytes, len, ledger)?;
+            regex_bytes.extend_from_slice(&scratch[..len]);
+            ensure_vec_capacity(regex_ranges, 1, ledger)?;
+            regex_ranges.push(ValueRange {
+                start,
+                len: u32::try_from(len)
+                    .map_err(|_| invalid_domain_error(code, "Regex source length overflow"))?,
+            });
         }
     }
     Ok(())
@@ -1808,7 +2049,7 @@ fn compile_regex_set(
     ledger: &mut AllocationLedger,
 ) -> Result<Vec<Regex>, GeoDataError> {
     let mut regexes = Vec::new();
-    ensure_vec_capacity(&mut regexes, ranges.len(), ledger)?;
+    reserve_exact_vec(&mut regexes, ranges.len(), ledger)?;
 
     // Use the library's normal byte-regex interface and default compiler/cache
     // protections. Vole adds no expression count, source or memory quota, and
@@ -2163,6 +2404,37 @@ fn read_scratch(
         .checked_add(len as u64)
         .ok_or_else(|| malformed_error(kind, "value range overflows u64"))?;
     read_exact(file, scratch, end, kind)
+}
+
+fn reserve_exact_vec<T>(
+    values: &mut Vec<T>,
+    count: usize,
+    ledger: &mut AllocationLedger,
+) -> Result<(), GeoDataError> {
+    if count == 0 || mem::size_of::<T>() == 0 {
+        return Ok(());
+    }
+    debug_assert_eq!(values.capacity(), 0);
+    let requested_bytes = count
+        .checked_mul(mem::size_of::<T>())
+        .ok_or(GeoDataError::AllocationFailed { bytes: usize::MAX })?;
+    ledger.reserve(requested_bytes)?;
+    if values.try_reserve_exact(count).is_err() {
+        ledger.release(requested_bytes);
+        return Err(GeoDataError::AllocationFailed {
+            bytes: requested_bytes,
+        });
+    }
+    let actual_bytes = values
+        .capacity()
+        .checked_mul(mem::size_of::<T>())
+        .ok_or(GeoDataError::AllocationFailed { bytes: usize::MAX })?;
+    match actual_bytes.cmp(&requested_bytes) {
+        std::cmp::Ordering::Greater => ledger.reserve(actual_bytes - requested_bytes)?,
+        std::cmp::Ordering::Less => ledger.release(requested_bytes - actual_bytes),
+        std::cmp::Ordering::Equal => {}
+    }
+    Ok(())
 }
 
 fn ensure_vec_capacity<T>(

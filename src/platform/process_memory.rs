@@ -263,12 +263,12 @@ fn allocator_hints_allowed(
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub(crate) fn configure_allocator() {}
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn snapshot() -> io::Result<ProcessMemorySnapshot> {
     parse_linux_status(&std::fs::read_to_string("/proc/self/status")?)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn parse_linux_status(status: &str) -> io::Result<ProcessMemorySnapshot> {
     fn bytes(status: &str, field: &str) -> io::Result<u64> {
         status
@@ -296,7 +296,7 @@ fn parse_linux_status(status: &str) -> io::Result<ProcessMemorySnapshot> {
     })
 }
 
-#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 pub(crate) fn snapshot() -> io::Result<ProcessMemorySnapshot> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -311,7 +311,37 @@ pub(crate) fn relieve_allocator_pressure() {
     let _ = unsafe { libc::malloc_trim(0) };
 }
 
-#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_vendor = "apple")))]
+#[cfg(target_os = "android")]
+pub(crate) fn relieve_allocator_pressure() {
+    use std::sync::OnceLock;
+    // Android Bionic `<malloc.h>` defines `M_PURGE = -101` (API 28+ Scudo/jemalloc)
+    // and added `mallopt` in API 26. Resolve dynamically via `dlsym` so builds
+    // targeting API 24+ link cleanly while still purging pages on API 28+ devices.
+    type MalloptFn = unsafe extern "C" fn(libc::c_int, libc::c_int) -> libc::c_int;
+    static MALLOPT: OnceLock<Option<MalloptFn>> = OnceLock::new();
+    const M_PURGE: libc::c_int = -101;
+    let Some(mallopt) = *MALLOPT.get_or_init(|| {
+        // SAFETY: `c"mallopt"` is a static NUL-terminated C string; `RTLD_DEFAULT`
+        // searches loaded Bionic libc without retaining any caller-owned pointer.
+        let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"mallopt".as_ptr()) };
+        if symbol.is_null() {
+            None
+        } else {
+            // SAFETY: Bionic's `mallopt` has signature `int mallopt(int, int)`.
+            Some(unsafe { std::mem::transmute::<*mut libc::c_void, MalloptFn>(symbol) })
+        }
+    }) else {
+        return;
+    };
+    // SAFETY: `mallopt` takes integer parameters and retains no caller-owned pointers.
+    let _ = unsafe { mallopt(M_PURGE, 0) };
+}
+
+#[cfg(not(any(
+    all(target_os = "linux", target_env = "gnu"),
+    target_os = "android",
+    target_vendor = "apple"
+)))]
 pub(crate) fn relieve_allocator_pressure() {}
 
 #[cfg(test)]

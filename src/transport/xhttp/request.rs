@@ -128,40 +128,270 @@ fn append_query(request: &mut Request<()>, key: &str, value: &str) -> io::Result
     Ok(())
 }
 
+pub(super) fn apply_default_headers(headers: &mut http::HeaderMap) {
+    let browser: &'static str = match headers
+        .get(http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+    {
+        None | Some("chrome") => "chrome",
+        Some("firefox") => "firefox",
+        Some("safari") => "safari",
+        Some("edge") => "edge",
+        Some("curl") => "curl",
+        Some("golang") => "golang",
+        Some(_) => return,
+    };
+    let set_if_missing =
+        |headers: &mut http::HeaderMap, name: http::header::HeaderName, value: &'static str| {
+            if !headers.contains_key(&name) {
+                headers.insert(name, http::HeaderValue::from_static(value));
+            }
+        };
+    let profile = browser_headers();
+    match browser {
+        "chrome" => {
+            headers.insert(
+                http::header::HeaderName::from_static("sec-ch-ua"),
+                profile.chrome_uach.clone(),
+            );
+            headers.insert(
+                http::header::HeaderName::from_static("sec-ch-ua-mobile"),
+                http::HeaderValue::from_static("?0"),
+            );
+            headers.insert(
+                http::header::HeaderName::from_static("sec-ch-ua-platform"),
+                http::HeaderValue::from_static("\"Windows\""),
+            );
+            headers.insert(
+                http::header::HeaderName::from_static("dnt"),
+                http::HeaderValue::from_static("1"),
+            );
+            headers.insert(http::header::USER_AGENT, profile.chrome_ua.clone());
+            headers.insert(
+                http::header::ACCEPT_LANGUAGE,
+                http::HeaderValue::from_static("en-US,en;q=0.9"),
+            );
+        }
+        "edge" => {
+            headers.insert(
+                http::header::HeaderName::from_static("sec-ch-ua"),
+                profile.edge_uach.clone(),
+            );
+            headers.insert(
+                http::header::HeaderName::from_static("sec-ch-ua-mobile"),
+                http::HeaderValue::from_static("?0"),
+            );
+            headers.insert(
+                http::header::HeaderName::from_static("sec-ch-ua-platform"),
+                http::HeaderValue::from_static("\"Windows\""),
+            );
+            headers.insert(
+                http::header::HeaderName::from_static("dnt"),
+                http::HeaderValue::from_static("1"),
+            );
+            headers.insert(http::header::USER_AGENT, profile.edge_ua.clone());
+            headers.insert(
+                http::header::ACCEPT_LANGUAGE,
+                http::HeaderValue::from_static("en-US,en;q=0.9"),
+            );
+        }
+        "firefox" => {
+            headers.insert(http::header::USER_AGENT, profile.firefox_ua.clone());
+            headers.insert(
+                http::header::HeaderName::from_static("dnt"),
+                http::HeaderValue::from_static("1"),
+            );
+            headers.insert(
+                http::header::ACCEPT_LANGUAGE,
+                http::HeaderValue::from_static("en-US,en;q=0.5"),
+            );
+        }
+        "safari" => {
+            headers.insert(http::header::USER_AGENT, profile.safari_ua.clone());
+            headers.insert(
+                http::header::ACCEPT_LANGUAGE,
+                http::HeaderValue::from_static("en-US,en;q=0.9"),
+            );
+        }
+        "golang" => {
+            headers.remove(http::header::USER_AGENT);
+            return;
+        }
+        "curl" => {
+            headers.insert(http::header::USER_AGENT, profile.curl_ua.clone());
+            return;
+        }
+        _ => return,
+    }
+    headers.insert(
+        http::header::HeaderName::from_static("sec-fetch-mode"),
+        http::HeaderValue::from_static("cors"),
+    );
+    headers.insert(
+        http::header::HeaderName::from_static("sec-fetch-dest"),
+        http::HeaderValue::from_static("empty"),
+    );
+    headers.insert(
+        http::header::HeaderName::from_static("sec-fetch-site"),
+        http::HeaderValue::from_static("same-origin"),
+    );
+    let priority = match browser {
+        "chrome" | "edge" => "u=1, i",
+        "firefox" => "u=4",
+        "safari" => "u=3, i",
+        _ => "",
+    };
+    if !priority.is_empty() {
+        set_if_missing(
+            headers,
+            http::header::HeaderName::from_static("priority"),
+            priority,
+        );
+    }
+    set_if_missing(headers, http::header::CACHE_CONTROL, "no-cache");
+    set_if_missing(headers, http::header::PRAGMA, "no-cache");
+    set_if_missing(headers, http::header::ACCEPT, "*/*");
+}
+
+struct BrowserHeaders {
+    chrome_ua: http::HeaderValue,
+    chrome_uach: http::HeaderValue,
+    edge_ua: http::HeaderValue,
+    edge_uach: http::HeaderValue,
+    firefox_ua: http::HeaderValue,
+    safari_ua: http::HeaderValue,
+    curl_ua: http::HeaderValue,
+}
+
+fn browser_headers() -> &'static BrowserHeaders {
+    static HEADERS: std::sync::OnceLock<BrowserHeaders> = std::sync::OnceLock::new();
+    HEADERS.get_or_init(|| {
+        // Matches Mihomo transport/xhttp/browser.go anchored release cadence.
+        let now_days = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64
+            / 86_400;
+        let chrome_start_days = 20_466_i64; // 2026-01-13 UTC
+        let chrome_sample: f64 = rand::random();
+        let chrome_diff = (now_days - chrome_start_days - 35)
+            - (chrome_sample.powi(2) * 105.0).floor() as i64;
+        let chrome_major = (144 + chrome_diff / 35).max(144) as usize;
+        let chrome_ua = format!(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{chrome_major}.0.0.0 Safari/537.36"
+        );
+        let edge_ua = format!("{chrome_ua}Edg/{chrome_major}.0.0.0");
+
+        let firefox_start_days = 19_933_i64; // 2024-07-29 UTC
+        let firefox_sample: f64 = rand::random();
+        let firefox_diff = (now_days - firefox_start_days - 25)
+            - (firefox_sample.powi(2) * 50.0).floor() as i64;
+        let firefox_major = (128 + firefox_diff / 30).max(128);
+        let firefox_ua = format!(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{firefox_major}.0) Gecko/20100101 Firefox/{firefox_major}.0"
+        );
+
+        let curl_start_days = 19_436_i64; // 2023-03-20 UTC
+        let curl_sample: f64 = rand::random();
+        let curl_diff = (now_days - curl_start_days - 60)
+            - (curl_sample.powi(2) * 165.0).floor() as i64;
+        let curl_minor = (curl_diff / 57).max(0);
+        let curl_ua = format!("curl/8.{curl_minor}.0");
+
+        let safari_ua =
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Safari/605.1.15"
+                .to_owned();
+
+        let greased_ch_ua = |major: usize, fork: &str| {
+            const GREASE_NA: [&str; 11] = [" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"];
+            const VER_NA: [&str; 3] = ["8", "99", "24"];
+            const SHUFFLE3: [[usize; 3]; 6] = [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ];
+            let invalid = format!(
+                "\"Not{}A{}Brand\";v=\"{}\"",
+                GREASE_NA[major % GREASE_NA.len()],
+                GREASE_NA[(major + 1) % GREASE_NA.len()],
+                VER_NA[major % VER_NA.len()],
+            );
+            let brands = [
+                invalid,
+                format!("\"Chromium\";v=\"{major}\""),
+                format!("\"{fork}\";v=\"{major}\""),
+            ];
+            let order = SHUFFLE3[major % SHUFFLE3.len()];
+            let mut shuffled = ["", "", ""];
+            for (idx, pos) in order.into_iter().enumerate() {
+                shuffled[pos] = brands[idx].as_str();
+            }
+            shuffled.join(", ")
+        };
+
+        BrowserHeaders {
+            chrome_uach: http::HeaderValue::from_str(&greased_ch_ua(chrome_major, "Google Chrome"))
+                .expect("valid chrome ch-ua"),
+            edge_uach: http::HeaderValue::from_str(&greased_ch_ua(chrome_major, "Microsoft Edge"))
+                .expect("valid edge ch-ua"),
+            chrome_ua: http::HeaderValue::from_str(&chrome_ua).expect("valid chrome ua"),
+            edge_ua: http::HeaderValue::from_str(&edge_ua).expect("valid edge ua"),
+            firefox_ua: http::HeaderValue::from_str(&firefox_ua).expect("valid firefox ua"),
+            safari_ua: http::HeaderValue::from_str(&safari_ua).expect("valid safari ua"),
+            curl_ua: http::HeaderValue::from_str(&curl_ua).expect("valid curl ua"),
+        }
+    })
+}
+
 pub(super) fn apply_padding(
     request: &mut Request<()>,
     base: &Uri,
     padding: &XHttpPadding,
 ) -> io::Result<()> {
     let length = padding.bytes.sample();
-    let value = if padding.tokenish {
+    let value = if length == 0 {
+        String::new()
+    } else if padding.tokenish {
         tokenish(length)
     } else {
         "X".repeat(length)
     };
     match padding.placement {
         PaddingPlacement::Header => {
-            request
-                .headers_mut()
-                .insert(padding.header.clone(), header_value(&value)?);
+            if length > 0 || !request.headers().contains_key(&padding.header) {
+                request
+                    .headers_mut()
+                    .insert(padding.header.clone(), header_value(&value)?);
+            }
         }
         PaddingPlacement::QueryInHeader => {
-            let url = format!(
-                "{}://{}{}?{}={}",
-                base.scheme_str().unwrap_or("https"),
-                base.authority().unwrap(),
-                base.path(),
-                padding.key,
-                value
-            );
-            request
-                .headers_mut()
-                .insert(padding.header.clone(), header_value(&url)?);
+            if length > 0 || !request.headers().contains_key(&padding.header) {
+                let url = format!(
+                    "{}://{}{}?{}={}",
+                    base.scheme_str().unwrap_or("https"),
+                    base.authority().unwrap(),
+                    base.path(),
+                    padding.key,
+                    value
+                );
+                request
+                    .headers_mut()
+                    .insert(padding.header.clone(), header_value(&url)?);
+            }
         }
         PaddingPlacement::Query => {
-            append_query(request, &padding.key, &value)?;
+            if length > 0 {
+                append_query(request, &padding.key, &value)?;
+            }
         }
-        PaddingPlacement::Cookie => append_cookie(request, &padding.key, &value)?,
+        PaddingPlacement::Cookie => {
+            if length > 0 {
+                append_cookie(request, &padding.key, &value)?;
+            }
+        }
     }
     Ok(())
 }
@@ -243,5 +473,93 @@ mod tests {
         drop(batch);
         assert_eq!(payload.len(), count);
         assert!(payload.iter().all(|byte| *byte == 7));
+    }
+
+    #[test]
+    fn padding_zero_matches_mihomo_header_and_query_behavior() {
+        let base: Uri = "https://example.com/path".parse().unwrap();
+
+        let mut request = Request::new(());
+        let padding = XHttpPadding {
+            bytes: crate::config::xhttp::IntegerRange { min: 0, max: 0 },
+            ..Default::default()
+        };
+        apply_padding(&mut request, &base, &padding).unwrap();
+        assert_eq!(
+            request
+                .headers()
+                .get(http::header::REFERER)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://example.com/path?x_padding=")
+        );
+        assert_eq!(request.uri().query(), None);
+
+        let mut custom_referer = Request::new(());
+        custom_referer.headers_mut().insert(
+            http::header::REFERER,
+            http::HeaderValue::from_static("https://cover.example/"),
+        );
+        apply_padding(&mut custom_referer, &base, &padding).unwrap();
+        assert_eq!(
+            custom_referer
+                .headers()
+                .get(http::header::REFERER)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://cover.example/")
+        );
+
+        for placement in [PaddingPlacement::Query, PaddingPlacement::Cookie] {
+            let mut request = Request::new(());
+            let padding = XHttpPadding {
+                bytes: crate::config::xhttp::IntegerRange { min: 0, max: 0 },
+                placement,
+                ..Default::default()
+            };
+            apply_padding(&mut request, &base, &padding).unwrap();
+            assert!(request.headers().is_empty());
+            assert_eq!(request.uri().query(), None);
+        }
+    }
+
+    #[test]
+    fn default_headers_inject_chrome_fetch_and_respect_custom_ua() {
+        let mut headers = http::HeaderMap::new();
+        apply_default_headers(&mut headers);
+        assert!(
+            headers
+                .get(http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ua| ua.contains("Chrome/"))
+        );
+        assert_eq!(
+            headers.get("sec-fetch-mode").and_then(|v| v.to_str().ok()),
+            Some("cors")
+        );
+        assert_eq!(
+            headers.get("priority").and_then(|v| v.to_str().ok()),
+            Some("u=1, i")
+        );
+
+        let mut custom = http::HeaderMap::new();
+        custom.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static("custom-client/1.0"),
+        );
+        apply_default_headers(&mut custom);
+        assert_eq!(custom.len(), 1);
+        assert_eq!(
+            custom
+                .get(http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+            Some("custom-client/1.0")
+        );
+
+        let mut golang = http::HeaderMap::new();
+        golang.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static("golang"),
+        );
+        apply_default_headers(&mut golang);
+        assert!(!golang.contains_key(http::header::USER_AGENT));
     }
 }

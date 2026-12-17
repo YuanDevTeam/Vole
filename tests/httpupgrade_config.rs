@@ -49,7 +49,6 @@ fn httpupgrade_rejects_ambiguous_modes_and_early_data_before_io() {
             json!({"max-early-data":1,"early-data-header-name":""}),
             json!({"max-early-data":1,"early-data-header-name":"X-ED"}),
             json!({"max-early-data":0,"early-data-header-name":"Sec-WebSocket-Protocol"}),
-            json!({"max-early-data":1,"early-data-header-name":null}),
             json!({"headers":{"Sec-WebSocket-Protocol":"override"}}),
             json!({"headers":{"Upgrade":"override"}}),
             json!({"headers":{"Host":"one.invalid","host":"two.invalid"}}),

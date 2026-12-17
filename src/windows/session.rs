@@ -45,12 +45,14 @@ use super::{
         read_control_async, read_rendezvous, write_control_async,
     },
     route_epoch::WindowsRouteMonitor,
+    runtime_state::{self, PhysicalEgressSummary, RuntimeStateReceipt},
     shared_packet_queue::{self, Mapping, Progress, Side, WakeProgress},
-    snapshot::SessionReference,
+    snapshot::{HttpSnapshotDocuments, SessionReference},
 };
 use crate::{
     ResourceLimits,
-    config::Config,
+    config::{Config, live_update::RuntimeOverrides},
+    data_dir::DataDirectory,
     dialer::{Dialer, PhysicalDatagram},
     geodata::GeoDataManager,
     http_processing::{Policy, config::Document},
@@ -78,6 +80,9 @@ struct SessionRuntime {
     packet_progress: Arc<Progress>,
     wake_progress: WakeProgress,
     route_monitor: Option<WindowsRouteMonitor>,
+    controller_http: Option<String>,
+    config_digest: Option<String>,
+    physical_egress: PhysicalEgressSummary,
 }
 
 #[derive(Default)]
@@ -287,6 +292,9 @@ async fn run_async(
             packet_progress,
             wake_progress,
             route_monitor,
+            controller_http,
+            config_digest,
+            physical_egress,
         },
         mut managed_processes,
         back,
@@ -295,6 +303,10 @@ async fn run_async(
     ) = match started {
         Ok(started) => started,
         Err(error) => {
+            _ = runtime_state::publish(
+                local_folder,
+                &RuntimeStateReceipt::finished(token, false, true, None),
+            );
             _ = write_control_async(
                 &mut control_write,
                 &ControlMessage::RuntimeFailed {
@@ -317,6 +329,21 @@ async fn run_async(
         Arc::clone(&wake_counters),
         business.as_ref().map(|b| b.wake.clone()),
     ));
+    if let Err(error) = runtime_state::publish(
+        local_folder,
+        &RuntimeStateReceipt::running(
+            token.clone(),
+            controller_http,
+            config_digest.clone(),
+            physical_egress,
+        ),
+    ) {
+        log::append(
+            local_folder,
+            "session",
+            &format!("failed to publish Windows runtime state receipt: {error}"),
+        );
+    }
     write_control_async(
         &mut control_write,
         &ControlMessage::RuntimeReady {
@@ -394,11 +421,15 @@ async fn run_async(
         Some(processes) => processes.terminate_and_wait(PROCESS_STOP_TIMEOUT).await,
         None => Ok(()),
     };
-    let result = match (result, process_stop) {
-        (Err(error), _) => Err(error),
-        (Ok(()), Err(error)) => Err(error),
-        (Ok(()), Ok(())) => Ok(()),
-    };
+    let (result, final_receipt) =
+        finish_session_outcome(token, result, process_stop, config_digest);
+    if let Err(error) = runtime_state::publish(local_folder, &final_receipt) {
+        log::append(
+            local_folder,
+            "session",
+            &format!("failed to publish Windows stop state receipt: {error}"),
+        );
+    }
 
     match (result, stopped_counters) {
         (Ok(()), Some(stop)) => {
@@ -767,9 +798,13 @@ async fn start_session(
         .read_http_ca(local_folder, &family, &snapshot)
         .map_err(io::Error::other)?;
     let policy = snapshot
-        .http_snapshot()
+        .http_snapshot_inputs()
         .map(|(documents, settings)| -> io::Result<_> {
-            let candidate = Document::parse_documents(documents)?.candidate();
+            let document = match documents {
+                HttpSnapshotDocuments::Raw(documents) => Document::parse_documents(documents)?,
+                HttpSnapshotDocuments::Managed(plugins) => Document::parse_managed(plugins)?,
+            };
+            let candidate = document.candidate();
             candidate.prepare_platform(settings, &CancellationToken::new())?;
             candidate.bind_settings(settings, ca.as_ref())
         })
@@ -784,6 +819,7 @@ async fn start_session(
     let started = start_vole(
         local_folder,
         snapshot.config_yaml(),
+        snapshot.runtime_overrides(),
         #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
         snapshot.hy2_hop_witness(),
         policy,
@@ -817,9 +853,11 @@ async fn start_session(
     Ok((runtime, managed_processes))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_vole(
     local_folder: &Path,
     config_yaml: &str,
+    runtime_overrides: Option<&RuntimeOverrides>,
     #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))] hy2_hop_witness: Option<
         &super::hy2_hop_witness::HopWitness,
     >,
@@ -828,9 +866,14 @@ async fn start_vole(
     data: NamedPipeClient,
     mapping: Mapping,
 ) -> io::Result<SessionRuntime> {
-    let mut config = Config::parse_yaml(config_yaml.as_bytes()).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "invalid session configuration")
-    })?;
+    let data_dir = DataDirectory::initialize(&local_folder.join("vole"))?;
+    let mut config = Config::parse_yaml_with_overrides(
+        config_yaml.as_bytes(),
+        Some(data_dir.root()),
+        runtime_overrides,
+    )
+    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid session configuration"))?;
+    let config_digest = config.config_digest().map(str::to_owned);
     let SessionBinding {
         transport: binding,
         business,
@@ -841,6 +884,7 @@ async fn start_vole(
     if auto_detect != business.is_some() {
         return Err(invalid_data("inconsistent Windows VPN egress policy"));
     }
+    let physical_egress = PhysicalEgressSummary::from_binding(&binding, auto_detect);
     log::append(
         local_folder,
         "session",
@@ -867,11 +911,8 @@ async fn start_vole(
         )
     })?;
     let mtu = validate_packet_channel_config(&config.tun)?;
-    let geodata = GeoDataManager::open(
-        local_folder.join("vole/geodata"),
-        Duration::from_secs(24 * 60 * 60),
-    )
-    .map_err(io::Error::other)?;
+    let geodata = GeoDataManager::open(data_dir.geodata(), Duration::from_secs(24 * 60 * 60))
+        .map_err(io::Error::other)?;
     let limits = ResourceLimits {
         tun_max_datagram_size: usize::from(mtu),
         ..ResourceLimits::default()
@@ -942,6 +983,7 @@ async fn start_vole(
         .with_tun_tcp_receive_buffer(TUN_TCP_RECEIVE_BUFFER)
         .start_tun(tun, dialer)
         .await?;
+    let controller_http = running.controller_http_addr().map(|addr| addr.to_string());
     Ok(SessionRuntime {
         running,
         data_tasks: tasks,
@@ -949,6 +991,9 @@ async fn start_vole(
         packet_progress,
         wake_progress,
         route_monitor,
+        controller_http,
+        config_digest,
+        physical_egress,
     })
 }
 
@@ -1085,6 +1130,22 @@ async fn wait_for_managed_process_exit(processes: Option<&ManagedProcessSet>) ->
     }
 }
 
+fn finish_session_outcome(
+    token: String,
+    session_result: io::Result<()>,
+    process_stop: io::Result<()>,
+    config_digest: Option<String>,
+) -> (io::Result<()>, RuntimeStateReceipt) {
+    let cleaned_up = process_stop.is_ok();
+    let result = match (session_result, process_stop) {
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    };
+    let receipt = RuntimeStateReceipt::finished(token, result.is_ok(), cleaned_up, config_digest);
+    (result, receipt)
+}
+
 fn is_pipe_closed(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -1211,5 +1272,39 @@ mod tests {
             schedule.next(retry + PENDING_WAKE_GRACE, 1, false, 2),
             WakeAction::Wait(None)
         );
+    }
+
+    #[test]
+    fn finish_session_outcome_tracks_cleanup_independently_of_session_failure() {
+        let token =
+            "vole-session-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        let (result, receipt) = finish_session_outcome(
+            token.to_owned(),
+            Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "managed Windows session process exited",
+            )),
+            Ok(()),
+            None,
+        );
+        assert!(result.is_err());
+        assert_eq!(receipt.phase, runtime_state::RuntimePhase::Failed);
+        assert!(receipt.cleaned_up);
+
+        let (result, receipt) = finish_session_outcome(
+            token.to_owned(),
+            Ok(()),
+            Err(io::Error::new(io::ErrorKind::TimedOut, "stop timed out")),
+            None,
+        );
+        assert!(result.is_err());
+        assert_eq!(receipt.phase, runtime_state::RuntimePhase::Failed);
+        assert!(!receipt.cleaned_up);
+
+        let (result, receipt) = finish_session_outcome(token.to_owned(), Ok(()), Ok(()), None);
+        assert!(result.is_ok());
+        assert_eq!(receipt.phase, runtime_state::RuntimePhase::Stopped);
+        assert!(receipt.cleaned_up);
     }
 }

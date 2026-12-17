@@ -1,10 +1,7 @@
 //! Shared client-proxy binding policy. All sockets are owned before serving.
-use std::{
-    future::Future,
-    io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    time::Duration,
-};
+#[cfg(any(feature = "inbound-http", feature = "inbound-socks5"))]
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::{future::Future, io, net::SocketAddr, time::Duration};
 
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
@@ -12,6 +9,7 @@ use tokio::net::TcpListener;
 use tokio::net::UdpSocket;
 use tokio::time::{Instant, sleep_until};
 
+#[cfg(any(feature = "inbound-http", feature = "inbound-socks5"))]
 use crate::config::ProxyAccess;
 
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -103,6 +101,7 @@ pub(crate) fn bind_tcp(address: SocketAddr) -> io::Result<TcpListener> {
     TcpListener::from_std(socket.into())
 }
 
+#[cfg(any(feature = "inbound-http", feature = "inbound-socks5"))]
 pub(crate) fn bind_proxy_tcp(port: u16, access: ProxyAccess) -> io::Result<Vec<TcpListener>> {
     if access.allow_lan
         && let Some(address) = access.bind_address
@@ -150,6 +149,7 @@ pub(crate) fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
     UdpSocket::from_std(socket.into())
 }
 
+#[cfg(any(feature = "inbound-http", feature = "inbound-socks5"))]
 pub(crate) fn address_family_unavailable(error: &io::Error) -> bool {
     #[cfg(unix)]
     {
@@ -224,6 +224,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(feature = "inbound-http", feature = "inbound-socks5"))]
     #[tokio::test]
     async fn policy_binds_loopback_or_wildcard_and_respects_ipv6() {
         for allow_lan in [false, true] {

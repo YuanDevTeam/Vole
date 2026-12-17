@@ -785,6 +785,9 @@ fn normalize_rule(
         RuleKind::Flow { predicate, .. } | RuleKind::SubRule { predicate, .. } => {
             normalize_rule(predicate, index, depth, bytes, domain)?
         }
+        RuleKind::Dscp(value) => {
+            *bytes = checked_text_bytes(*bytes, value.len())?;
+        }
         RuleKind::Network(_) | RuleKind::Match => {}
     }
     Ok(())
@@ -953,6 +956,7 @@ pub(crate) fn matches_rule(
         RuleKind::InPorts(ranges) => port_matches(ranges, context.metadata.local_port),
         RuleKind::DstPorts(ranges) => port_matches(ranges, context.destination_port),
         RuleKind::Network(network) => *network == context.network,
+        RuleKind::Dscp(payload) => crate::config::rules::dscp_matches(payload, 0),
         RuleKind::And(children) => {
             for child in children {
                 if !matches_rule(child, context, geo)? {
@@ -988,7 +992,7 @@ fn matches_geoip(geo: &dyn GeoMatcher, code: &str, ip: IpAddr) -> bool {
     crate::geodata::matches_lan(code, ip).unwrap_or_else(|| geo.matches_geoip(code, ip))
 }
 
-fn wildcard_matches(pattern: &str, value: &str) -> bool {
+pub(crate) fn wildcard_matches(pattern: &str, value: &str) -> bool {
     let (pattern, value) = (pattern.as_bytes(), value.as_bytes());
     let (mut p, mut v) = (0, 0);
     let mut retry = None;
@@ -1046,7 +1050,7 @@ fn valid_cidr(cidr: &IpCidr) -> bool {
     }
 }
 
-fn cidr_contains(cidr: &IpCidr, address: IpAddr) -> bool {
+pub(crate) fn cidr_contains(cidr: &IpCidr, address: IpAddr) -> bool {
     match (cidr.network, address) {
         (IpAddr::V4(network), IpAddr::V4(address)) => {
             let prefix = cidr.prefix_len;
@@ -1070,7 +1074,7 @@ fn cidr_contains(cidr: &IpCidr, address: IpAddr) -> bool {
     }
 }
 
-fn domain_suffix_matches(domain: &str, suffix: &str) -> bool {
+pub(crate) fn domain_suffix_matches(domain: &str, suffix: &str) -> bool {
     domain == suffix
         || (domain.len() > suffix.len()
             && domain.ends_with(suffix)
@@ -1138,6 +1142,31 @@ mod tests {
             crate::config::Config::parse_yaml(b"rules: ['IN-NAME,DEFAULT-TUN / ,DIRECT']\n")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn dscp_rule_matches_default_zero_dscp_like_mihomo() {
+        let mut config = crate::config::Config::parse_yaml(
+            b"rules: ['DSCP,8-15/46,DIRECT', 'DSCP,0/8-15,REJECT-DROP', 'MATCH,REJECT']\n",
+        )
+        .unwrap();
+        let rules = RuleSet::compile_config(&mut config).unwrap();
+        let destination = Destination::domain("example.test", 443).unwrap();
+        let context = RoutingContext::new(Network::Tcp, &destination).unwrap();
+        assert!(matches!(
+            rules.evaluate(&context),
+            RuleEvaluation::Matched(found) if found.action == RuleAction::RejectDrop
+        ));
+
+        let mut wildcard = crate::config::Config::parse_yaml(
+            b"rules: ['DSCP,8-15/46,REJECT-DROP', 'DSCP,*,DIRECT', 'MATCH,REJECT']\n",
+        )
+        .unwrap();
+        let wildcard_rules = RuleSet::compile_config(&mut wildcard).unwrap();
+        assert!(matches!(
+            wildcard_rules.evaluate(&context),
+            RuleEvaluation::Matched(found) if found.action == RuleAction::Direct
+        ));
     }
 
     #[test]

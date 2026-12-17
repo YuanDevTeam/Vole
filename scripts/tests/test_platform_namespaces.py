@@ -21,6 +21,7 @@ class PlatformNamespaceTests(unittest.TestCase):
                 prefix + "nativeInvoke",
                 prefix + "nativeRegisterProtectController",
                 prefix + "nativeRegisterBoundProtectController",
+                prefix + "nativeUpdateBoundNetwork",
                 prefix + "nativeInvalidateBoundProtectController",
                 prefix + "nativeUnregisterProtectController",
             ],

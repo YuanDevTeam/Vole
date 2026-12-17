@@ -1,7 +1,6 @@
 //! Mihomo TrustTunnel node settings, separate from the shared TLS policy.
 use super::{
-    ProxyProtocol, TlsCertificatePolicy, TlsConfig, deserialize_present_option, invalid,
-    validate_host, validate_port,
+    ProxyProtocol, TlsCertificatePolicy, TlsConfig, invalid, validate_host, validate_port,
 };
 use crate::Result;
 use serde::Deserialize;
@@ -75,25 +74,25 @@ pub(super) struct RawTrustTunnel {
     max_streams: i64,
     #[serde(default)]
     congestion_controller: String,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     sni: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     alpn: Option<Vec<String>>,
     #[serde(default, deserialize_with = "super::ech::deserialize")]
     ech_opts: Option<super::ech::RawEch>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     client_fingerprint: Option<String>,
     #[serde(default)]
     skip_cert_verify: bool,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     name_cert_verify: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     fingerprint: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     certificate: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     private_key: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     dialer_proxy: Option<String>,
 }
 
@@ -322,7 +321,9 @@ mod tests {
             assert_eq!(node.pool.min_streams, -4);
         }
         assert!(parse("    client-fingerprint: unknown-http3-noop\n").is_err());
-        for value in ["null", "[]", "1"] {
+        let null_fp = parse("    quic: true\n    client-fingerprint: null\n").unwrap();
+        assert!(node(&null_fp).tls.client_fingerprint.is_none());
+        for value in ["[]", "1"] {
             assert!(
                 parse(&format!(
                     "    quic: true\n    client-fingerprint: {value}\n"

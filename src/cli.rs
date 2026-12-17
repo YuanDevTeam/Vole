@@ -565,6 +565,121 @@ fn compose_cli(
     }
 }
 
+fn explain_route_cli(
+    input: impl Read,
+    output: &mut impl Write,
+    diagnostics: &mut impl Write,
+) -> io::Result<u8> {
+    let limit = vole::invoke::MAX_EXPLAIN_ROUTE_PAYLOAD_BYTES;
+    let mut payload = zeroize::Zeroizing::new(Vec::new());
+    input.take(limit as u64 + 1).read_to_end(&mut payload)?;
+    if payload.len() > limit {
+        writeln!(diagnostics, "vole: explainRoute payload exceeds limit")?;
+        return Ok(1);
+    }
+    let raw: &serde_json::value::RawValue = match serde_json::from_slice(&payload) {
+        Ok(raw) => raw,
+        Err(_) => {
+            writeln!(diagnostics, "vole: invalid explainRoute JSON payload")?;
+            return Ok(1);
+        }
+    };
+    let mut envelope = Vec::with_capacity(raw.get().len() + 48);
+    envelope.extend_from_slice(br#"{"method":"explainRoute","payload":"#);
+    envelope.extend_from_slice(raw.get().as_bytes());
+    envelope.push(b'}');
+    drop(payload);
+    let bytes = zeroize::Zeroizing::new(invoke_owned_bytes(envelope));
+    let response: Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if response["success"] == true {
+        serde_json::to_writer(output, &response["data"]).map_err(io::Error::other)?;
+        Ok(0)
+    } else {
+        writeln!(
+            diagnostics,
+            "vole: {}",
+            response["error"].as_str().unwrap_or("explainRoute failed")
+        )?;
+        Ok(1)
+    }
+}
+
+fn measure_delay_cli(
+    data_dir: &str,
+    input: impl Read,
+    output: &mut impl Write,
+    diagnostics: &mut impl Write,
+) -> io::Result<u8> {
+    let limit = vole::invoke::MAX_MEASURE_DELAY_PAYLOAD_BYTES;
+    let mut payload = zeroize::Zeroizing::new(Vec::new());
+    input.take(limit as u64 + 1).read_to_end(&mut payload)?;
+    if payload.len() > limit {
+        writeln!(diagnostics, "vole: measureDelay payload exceeds limit")?;
+        return Ok(1);
+    }
+    let raw: &serde_json::value::RawValue = match serde_json::from_slice(&payload) {
+        Ok(raw) => raw,
+        Err(_) => {
+            writeln!(diagnostics, "vole: invalid measureDelay JSON payload")?;
+            return Ok(1);
+        }
+    };
+    let init = call(json!({"method":"initialize","payload":{"dataDir": data_dir}}))
+        .map_err(|error| io::Error::other(error.0))?;
+    if init["success"] != true {
+        writeln!(
+            diagnostics,
+            "vole: {}",
+            init["error"].as_str().unwrap_or("initialize failed")
+        )?;
+        return Ok(1);
+    }
+    let mut envelope = Vec::with_capacity(raw.get().len() + 48);
+    envelope.extend_from_slice(br#"{"method":"measureDelay","payload":"#);
+    envelope.extend_from_slice(raw.get().as_bytes());
+    envelope.push(b'}');
+    drop(payload);
+    let bytes = zeroize::Zeroizing::new(invoke_owned_bytes(envelope));
+    let response: Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if response["success"] == true {
+        serde_json::to_writer(output, &response["data"]).map_err(io::Error::other)?;
+        Ok(0)
+    } else {
+        writeln!(
+            diagnostics,
+            "vole: {}",
+            response["error"].as_str().unwrap_or("measureDelay failed")
+        )?;
+        Ok(1)
+    }
+}
+
+fn parse_measure_delay_data_dir(
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<String, &'static str> {
+    let mut data_dir: Option<OsString> = None;
+    while let Some(arg) = args.next() {
+        let Ok(Some((flag, inline))) = flag_parts(&arg) else {
+            return Err("Usage: vole measure-delay -d <dir> < payload.json");
+        };
+        if flag != b"d" || data_dir.is_some() {
+            return Err("Usage: vole measure-delay -d <dir> < payload.json");
+        }
+        let value = inline
+            .map(OsStr::to_owned)
+            .or_else(|| args.next())
+            .ok_or("Usage: vole measure-delay -d <dir> < payload.json")?;
+        data_dir = Some(value);
+    }
+    let Some(dir) = data_dir else {
+        return Err("Usage: vole measure-delay -d <dir> < payload.json");
+    };
+    dir.into_string()
+        .ok()
+        .filter(|value| !value.is_empty())
+        .ok_or("vole: -d requires a non-empty UTF-8 directory path")
+}
+
 pub(crate) fn entry() -> ExitCode {
     let mut output = io::stdout();
     let mut diagnostics = io::stderr();
@@ -577,6 +692,30 @@ pub(crate) fn entry() -> ExitCode {
         }
         return ExitCode::from(
             compose_cli(io::stdin().lock(), &mut output, &mut diagnostics).unwrap_or(1),
+        );
+    }
+    if args.peek().is_some_and(|arg| arg == "explain-route") {
+        args.next();
+        if args.next().is_some() {
+            let _ = writeln!(diagnostics, "Usage: vole explain-route < payload.json");
+            return ExitCode::from(2);
+        }
+        return ExitCode::from(
+            explain_route_cli(io::stdin().lock(), &mut output, &mut diagnostics).unwrap_or(1),
+        );
+    }
+    if args.peek().is_some_and(|arg| arg == "measure-delay") {
+        args.next();
+        let data_dir = match parse_measure_delay_data_dir(args) {
+            Ok(dir) => dir,
+            Err(message) => {
+                let _ = writeln!(diagnostics, "{message}");
+                return ExitCode::from(2);
+            }
+        };
+        return ExitCode::from(
+            measure_delay_cli(&data_dir, io::stdin().lock(), &mut output, &mut diagnostics)
+                .unwrap_or(1),
         );
     }
     let options = match Options::parse(args, None, None) {
@@ -862,5 +1001,94 @@ mod tests {
             request(parse(&["-http-config", "extra.yaml", "-v"]).unwrap()),
             json!({"method":"version","payload":{}})
         );
+    }
+
+    #[test]
+    fn explain_route_cli_evaluates_json_payload_and_rejects_invalid_host() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = explain_route_cli(
+            br#"{"host":"sub.example.com","configYaml":"rules: ['DOMAIN-SUFFIX,example.com,DIRECT','MATCH,REJECT']"}"#.as_slice(),
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["host"], "sub.example.com");
+        assert_eq!(parsed["ruleIndex"], 0);
+        assert_eq!(parsed["path"], json!(["DIRECT"]));
+
+        out.clear();
+        err.clear();
+        let bad = explain_route_cli(
+            br#"{"host":"127.1","configYaml":"rules: ['MATCH,DIRECT']"}"#.as_slice(),
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(bad, 1);
+        assert!(String::from_utf8_lossy(&err).contains("invalid route lookup host"));
+        const {
+            assert!(
+                vole::invoke::MAX_EXPLAIN_ROUTE_PAYLOAD_BYTES
+                    >= 6 * 2 * vole::config::MAX_CONFIG_BYTES + 256 * 1024
+            );
+        }
+    }
+
+    #[test]
+    fn measure_delay_cli_parses_data_dir_and_rejects_invalid_payloads() {
+        assert_eq!(
+            parse_measure_delay_data_dir(["-d", "/etc/vole/core"].map(OsString::from).into_iter())
+                .unwrap(),
+            "/etc/vole/core"
+        );
+        assert_eq!(
+            parse_measure_delay_data_dir(["-d=/etc/vole/core"].map(OsString::from).into_iter())
+                .unwrap(),
+            "/etc/vole/core"
+        );
+        assert!(parse_measure_delay_data_dir(std::iter::empty()).is_err());
+        assert!(
+            parse_measure_delay_data_dir(["-d", "/a", "extra"].map(OsString::from).into_iter())
+                .is_err()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let dir_str = dir.path().to_str().unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = measure_delay_cli(
+            dir_str,
+            br#"{"configYamls":[],"timeout":5,"url":"https://www.gstatic.com/generate_204"}"#
+                .as_slice(),
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(code, 1);
+        assert!(String::from_utf8_lossy(&err).contains("configYamls"));
+
+        out.clear();
+        err.clear();
+        let code = measure_delay_cli(
+            dir_str,
+            br#"{"configYamls":["proxies:\n  - name: bad\n    type: http\n    server: 127.0.0.1\n    port: 1\n"],"timeout":1,"url":"http://127.0.0.1:1/generate_204"}"#
+                .as_slice(),
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["results"].as_array().map(Vec::len), Some(1));
+        assert_eq!(parsed["results"][0]["success"], Value::Bool(false));
+        const {
+            assert!(
+                vole::invoke::MAX_MEASURE_DELAY_PAYLOAD_BYTES
+                    >= 6 * 5 * vole::config::MAX_CONFIG_BYTES + 32 * 1024
+            );
+        }
     }
 }

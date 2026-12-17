@@ -1031,7 +1031,9 @@ impl RuntimeDns {
     }
     pub(crate) fn with_mapping_from(mut self, previous: Option<&Self>) -> Self {
         if let Some(previous) = previous {
-            if previous.hints.is_some() {
+            if previous.hints.is_some()
+                && !(self.fake_config.enabled && self.fake_config.disable_mapping)
+            {
                 self.hints = previous.hints.clone();
             }
             self.sources = previous.sources.clone();
@@ -1053,16 +1055,8 @@ impl RuntimeDns {
     // Resource replacement consumes a freshly assembled tree. Release the
     // leaves' shared bootstrap references before mutating that owned node.
     fn share_cache_epoch(&mut self, epoch: Arc<RwLock<u64>>) {
-        #[cfg(target_os = "android")]
-        let udp_revocation = self
-            .source_dialer
-            .as_ref()
-            .and_then(crate::dialer::Dialer::dns_udp_network_revocation)
-            .cloned();
         self.share_cache_epoch_with_udp_revocation(
             epoch,
-            #[cfg(target_os = "android")]
-            udp_revocation.as_ref(),
             #[cfg(all(target_os = "linux", test))]
             None,
         );
@@ -1071,9 +1065,7 @@ impl RuntimeDns {
     fn share_cache_epoch_with_udp_revocation(
         &mut self,
         epoch: Arc<RwLock<u64>>,
-        #[cfg(any(target_os = "android", all(target_os = "linux", test)))] udp_revocation: Option<
-            &CancellationToken,
-        >,
+        #[cfg(all(target_os = "linux", test))] udp_revocation: Option<&CancellationToken>,
     ) {
         let mut roles = [
             self.proxy_resolver.take(),
@@ -1092,7 +1084,7 @@ impl RuntimeDns {
             bootstrap.sources = self.sources.clone();
             bootstrap.source_dialer = self.source_dialer.clone();
             bootstrap.source_exclusions = self.source_exclusions.clone();
-            #[cfg(any(target_os = "android", all(target_os = "linux", test)))]
+            #[cfg(all(target_os = "linux", test))]
             if let Some(revoked) = udp_revocation {
                 bootstrap.udp_pool = udp::Pool::new(revoked.child_token());
             }
@@ -1103,7 +1095,7 @@ impl RuntimeDns {
             role.sources = self.sources.clone();
             role.source_dialer = self.source_dialer.clone();
             role.source_exclusions = self.source_exclusions.clone();
-            #[cfg(any(target_os = "android", all(target_os = "linux", test)))]
+            #[cfg(all(target_os = "linux", test))]
             if let Some(revoked) = udp_revocation {
                 role.udp_pool = udp::Pool::new(revoked.child_token());
             }
@@ -1115,7 +1107,7 @@ impl RuntimeDns {
             self.ech_system_resolver,
         ] = roles;
         self.cache_epoch = epoch;
-        #[cfg(any(target_os = "android", all(target_os = "linux", test)))]
+        #[cfg(all(target_os = "linux", test))]
         if let Some(revoked) = udp_revocation {
             self.udp_pool = udp::Pool::new(revoked.child_token());
         }
@@ -1876,11 +1868,13 @@ impl RuntimeDns {
             sources,
             source_dialer: None,
             source_exclusions: super::source::SourceExclusions::default(),
-            hints: (redir_host_entries != 0).then(|| {
-                Arc::new(StdMutex::new(RedirHostHints::with_max_entries(
-                    redir_host_entries,
-                )))
-            }),
+            hints: (redir_host_entries != 0
+                && !(config.fake_ip.enabled && config.fake_ip.disable_mapping))
+                .then(|| {
+                    Arc::new(StdMutex::new(RedirHostHints::with_max_entries(
+                        redir_host_entries,
+                    )))
+                }),
             hints_writable: AtomicBool::new(true),
             singleflight: SingleflightRegistry::new(resource_stats.clone()),
             tcp_pool: TcpConnectionPool::new(security),
@@ -6070,6 +6064,7 @@ sub-rules: {child: ['MATCH,gate', 'MATCH,pool']}
                     },
                 ],
                 initial_member: 0,
+                default_selected: None,
             }],
             proxy_dispatchers.clone(),
             direct.clone(),
@@ -8482,8 +8477,8 @@ dns:
                 fn protect(&self, _: i32) -> io::Result<()> {
                     unreachable!("memory-only test");
                 }
-                fn bound_android_network(&self) -> Option<(u64, &CancellationToken)> {
-                    Some((7, &self.0))
+                fn bound_android_network(&self) -> Option<(i64, u64, CancellationToken)> {
+                    Some((1, 7, self.0.clone()))
                 }
             }
             let dialer = crate::dialer::Dialer::default()
@@ -8519,13 +8514,19 @@ dns:
             assert!(!role.udp_pool.is_closed());
         }
 
-        // Revoking the network stops every role's UDP pool and makes queries fail closed.
+        // Revoking the network makes every role's UDP pool fail closed.
         revoked.cancel();
         let peer: SocketAddr = "192.168.1.53:53".parse().unwrap();
         let wire = crate::dns::build_wire_query(0, "shared.example", 1).unwrap();
+        #[cfg(target_os = "linux")]
         let dialer = crate::dialer::Dialer::default();
         for role in [&enabled, bootstrap, proxy, direct, &disabled, ech_system] {
+            #[cfg(target_os = "linux")]
             assert!(role.udp_pool.is_closed());
+            #[cfg(target_os = "android")]
+            let dialer = role.source_dialer.as_ref().unwrap();
+            #[cfg(target_os = "android")]
+            assert!(dialer.dns_udp_network_revocation().unwrap().is_cancelled());
             let err = role
                 .udp_pool
                 .exchange(&dialer, &role.sources, peer, &wire)
@@ -9344,5 +9345,87 @@ dns:
         ));
         let resolver = RuntimeDns::new(&config.dns, dispatcher);
         assert_eq!(resolver.resolve("empty.example").await.unwrap(), [accepted]);
+    }
+
+    #[tokio::test]
+    async fn fake_ip_disable_mapping_suppresses_redir_host_hints_and_reload_inheritance() {
+        let real: IpAddr = "203.0.113.77".parse().unwrap();
+        let parse_dns = |mode: &str, disable_mapping: bool| {
+            crate::config::Config::parse_yaml(
+                format!(
+                    "mixed-port: 1080\ndns:\n  enable: true\n  use-system-hosts: false\n  enhanced-mode: {mode}\n  fake-ip-disable-mapping: {disable_mapping}\n  fake-ip-filter: [real.example]\n  nameserver: [192.0.2.1]\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap()
+            .dns
+        };
+
+        // Invalid types are rejected.
+        for bad in ["null", "\"true\"", "1"] {
+            assert!(
+                crate::config::Config::parse_yaml(
+                    format!(
+                        "mixed-port: 1080\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-disable-mapping: {bad}\n  nameserver: [192.0.2.1]\n"
+                    )
+                    .as_bytes(),
+                )
+                .is_err(),
+                "expected invalid fake-ip-disable-mapping={bad}"
+            );
+        }
+
+        // Default fake-ip (disable_mapping: false) records redir-host hints for bypassed real IPs.
+        let dispatcher_enabled = Arc::new(MockDispatcher::with_replies(
+            vec![MockReply::Response(ResponseSpec::answer(real))],
+            vec![],
+        ));
+        let with_mapping = RuntimeDns::new(&parse_dns("fake-ip", false), dispatcher_enabled);
+        assert!(with_mapping.hints.is_some());
+        with_mapping
+            .exchange(&build_query(21, "real.example", QueryType::A).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            with_mapping.domain_hint(real).await.as_deref(),
+            Some("real.example")
+        );
+
+        // fake-ip + fake-ip-disable-mapping: true disables hints AND does not inherit previous hints.
+        let dispatcher_disabled = Arc::new(MockDispatcher::with_replies(
+            vec![MockReply::Response(ResponseSpec::answer(real))],
+            vec![],
+        ));
+        let without_mapping = RuntimeDns::new(&parse_dns("fake-ip", true), dispatcher_disabled)
+            .with_mapping_from(Some(&with_mapping));
+        assert!(without_mapping.hints.is_none());
+        assert_eq!(without_mapping.domain_hint(real).await, None);
+        let wire = without_mapping
+            .exchange(&build_query(22, "real.example", QueryType::A).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            matching_answer_set(&parse_response(&wire).unwrap())
+                .unwrap()
+                .addresses,
+            [real]
+        );
+        assert_eq!(without_mapping.domain_hint(real).await, None);
+
+        // redir-host mode ignores fake-ip-disable-mapping and keeps hints enabled.
+        let dispatcher_redir = Arc::new(MockDispatcher::with_replies(
+            vec![MockReply::Response(ResponseSpec::answer(real))],
+            vec![],
+        ));
+        let redir_host = RuntimeDns::new(&parse_dns("redir-host", true), dispatcher_redir);
+        assert!(redir_host.hints.is_some());
+        redir_host
+            .exchange(&build_query(23, "real.example", QueryType::A).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            redir_host.domain_hint(real).await.as_deref(),
+            Some("real.example")
+        );
     }
 }

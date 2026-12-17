@@ -943,11 +943,27 @@ fn node_only_yaml_synthesizes_groups_match_redir_host_dns_and_sniffer() {
     assert_eq!(parsed["dns"]["enable"], true);
     assert_eq!(parsed["dns"]["enhanced-mode"], "redir-host");
     assert_eq!(parsed["dns"]["respect-rules"], true);
+    assert_eq!(
+        serde_json::to_value(&parsed["dns"]["default-nameserver"]).unwrap(),
+        json!(["114.114.114.114", "223.5.5.5", "8.8.8.8", "1.0.0.1"])
+    );
+    assert_eq!(
+        serde_json::to_value(&parsed["dns"]["nameserver"]).unwrap(),
+        json!(["https://doh.pub/dns-query", "tls://223.5.5.5:853"])
+    );
     assert_eq!(parsed["sniffer"]["enable"], true);
+    assert!(
+        parsed["sniffer"]["sniff"]["HTTP"]
+            .get("override-destination")
+            .is_none()
+    );
+    assert!(parsed["proxy-groups"][1].get("url").is_none());
+    assert!(parsed["proxy-groups"][1].get("tolerance").is_none());
     let cfg = crate::config::Config::parse_yaml(yaml_out.as_bytes()).expect("valid Core config");
     assert!(cfg.dns.enable);
     assert!(!cfg.dns.fake_ip.enabled);
     assert!(cfg.sniffer.enable);
+    assert_eq!(cfg.proxy_groups[1].tolerance, 0);
     assert_eq!(cfg.rules.len(), 1);
 
     // Single routable node skips AUTO and builds only PROXY.
@@ -1054,17 +1070,21 @@ fn node_only_defaults_preserve_explicit_dns_sniffer_handle_providers_and_avoid_n
     assert_eq!(parsed["rules"][0], "MATCH,Vole-PROXY-2");
     assert!(crate::config::Config::parse_yaml(out.as_bytes()).is_ok());
 
-    // Provider-only source gets include-all-providers + empty-fallback: DIRECT.
+    // Provider-only source gets include-all-providers without overriding empty-fallback/url/tolerance.
     let provider_only = concat!(
         "proxy-providers:\n",
         "  airport:\n",
         "    type: http\n",
         "    url: https://example.invalid/nodes.txt\n",
         "    interval: 3600\n",
+        "dns: {}\n",
+        "sniffer: {}\n",
     );
-    let prov_res = invoke(json!({"method": "composeConfig", "payload": {
-        "sourceYaml": provider_only, "profileName": "Remote"
-    }}));
+    let prov_res = scoped(
+        provider_only,
+        json!({}),
+        json!({"local": [yaml("disable-override", "sniffer: {override-destination: false}")]}),
+    );
     assert_eq!(prov_res["success"], true, "{prov_res}");
     let prov_out = prov_res["data"]["configYaml"].as_str().unwrap();
     let prov_parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(prov_out).unwrap();
@@ -1076,7 +1096,25 @@ fn node_only_defaults_preserve_explicit_dns_sniffer_handle_providers_and_avoid_n
         prov_parsed["proxy-groups"][1]["include-all-providers"],
         true
     );
-    assert_eq!(prov_parsed["proxy-groups"][1]["empty-fallback"], "DIRECT");
+    assert!(
+        prov_parsed["proxy-groups"][1]
+            .get("empty-fallback")
+            .is_none()
+    );
+    assert!(prov_parsed["proxy-groups"][1].get("url").is_none());
+    assert!(prov_parsed["proxy-groups"][1].get("tolerance").is_none());
+    assert_eq!(prov_parsed["dns"]["enable"], true);
+    assert_eq!(prov_parsed["sniffer"]["enable"], true);
+    assert_eq!(prov_parsed["sniffer"]["override-destination"], false);
+    assert!(
+        prov_parsed["sniffer"]["sniff"]["HTTP"]
+            .get("override-destination")
+            .is_none()
+    );
     assert_eq!(prov_parsed["rules"][0], "MATCH,PROXY");
-    assert!(crate::config::Config::parse_yaml(prov_out.as_bytes()).is_ok());
+    let prov_cfg = crate::config::Config::parse_yaml(prov_out.as_bytes()).unwrap();
+    assert!(prov_cfg.sniffer.enable);
+    assert!(!prov_cfg.sniffer.http_override);
+    assert!(!prov_cfg.sniffer.tls_override);
+    assert!(!prov_cfg.sniffer.quic_override);
 }

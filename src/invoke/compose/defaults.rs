@@ -19,19 +19,17 @@ const RESERVED_NAMES: &[&str] = &[
     "GLOBAL",
 ];
 
-const DEFAULT_URL_TEST_TARGET: &str = "https://www.gstatic.com/generate_204";
 const DEFAULT_URL_TEST_INTERVAL: u64 = 300;
-const DEFAULT_URL_TEST_TOLERANCE: u64 = 50;
 
-const DEFAULT_BOOTSTRAP_DNS: &[&str] = &["223.5.5.5", "119.29.29.29", "1.1.1.1", "8.8.8.8"];
+const DEFAULT_BOOTSTRAP_DNS: &[&str] = &["114.114.114.114", "223.5.5.5", "8.8.8.8", "1.0.0.1"];
 const DEFAULT_PROXY_SERVER_DNS: &[&str] = &[
     "https://223.5.5.5/dns-query",
     "https://1.12.12.12/dns-query",
     "https://1.1.1.1/dns-query",
     "https://8.8.8.8/dns-query",
 ];
-const DEFAULT_DIRECT_DNS: &[&str] = &["223.5.5.5", "119.29.29.29", "1.1.1.1", "8.8.8.8"];
-const DEFAULT_NAMESERVER_DNS: &[&str] = &["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"];
+const DEFAULT_DIRECT_DNS: &[&str] = DEFAULT_BOOTSTRAP_DNS;
+const DEFAULT_NAMESERVER_DNS: &[&str] = &["https://doh.pub/dns-query", "tls://223.5.5.5:853"];
 
 fn looks_like_uri_list(text: &str) -> bool {
     let Some(first) = text.lines().map(str::trim).find(|line| !line.is_empty()) else {
@@ -220,7 +218,6 @@ fn default_sniffer_mapping() -> Value {
             Value::String("8080-8880".into()),
         ]),
     );
-    http.insert("override-destination".into(), Value::Bool(true));
 
     let mut tls = Mapping::new();
     tls.insert(
@@ -350,16 +347,10 @@ pub(super) fn apply_node_only_defaults(root: &mut Value, override_names: &HashSe
         }
         if has_providers {
             auto_group.insert("include-all-providers".into(), Value::Bool(true));
-            auto_group.insert("empty-fallback".into(), Value::String("DIRECT".into()));
         }
-        auto_group.insert("url".into(), Value::String(DEFAULT_URL_TEST_TARGET.into()));
         auto_group.insert(
             "interval".into(),
             Value::Number(DEFAULT_URL_TEST_INTERVAL.into()),
-        );
-        auto_group.insert(
-            "tolerance".into(),
-            Value::Number(DEFAULT_URL_TEST_TOLERANCE.into()),
         );
         groups.push(Value::Mapping(auto_group));
     }
@@ -372,10 +363,10 @@ pub(super) fn apply_node_only_defaults(root: &mut Value, override_names: &HashSe
         "rules".into(),
         Value::Sequence(vec![Value::String(format!("MATCH,{proxy_group_name}"))]),
     );
-    if is_absent_or_null(map, "dns") {
+    if is_absent_or_empty_map(map, "dns") {
         map.insert("dns".into(), default_dns_mapping());
     }
-    if is_absent_or_null(map, "sniffer") {
+    if is_absent_or_empty_map(map, "sniffer") {
         map.insert("sniffer".into(), default_sniffer_mapping());
     }
 

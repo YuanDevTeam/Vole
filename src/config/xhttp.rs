@@ -71,7 +71,7 @@ impl Default for XHttpRequestOptions {
                 min: 1_000_000,
                 max: 1_000_000,
             },
-            post_interval_ms: IntegerRange { min: 10, max: 10 },
+            post_interval_ms: IntegerRange { min: 30, max: 30 },
             post_interval_explicit: false,
         }
     }
@@ -114,7 +114,7 @@ impl XHttpRequestOptions {
         )?;
         let post_interval_ms = IntegerRange::parse_with_default(
             raw.sc_min_posts_interval_ms.as_deref(),
-            "10",
+            "30",
             0,
             60_000,
         )?;
@@ -153,20 +153,29 @@ impl XHttpRequestOptions {
             post_interval_ms,
             post_interval_explicit: range_value(raw.sc_min_posts_interval_ms.as_deref()).is_some(),
         };
-        options.validate_headers(headers, &raw.path)?;
+        options.validate_headers(
+            headers,
+            raw.path
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .unwrap_or("/"),
+        )?;
         Ok(options)
     }
 
     pub(super) fn validate_headers(&self, headers: &XHttpHeaders, path: &str) -> Result<()> {
-        let padding_conflict = match self.padding.placement {
-            PaddingPlacement::Header | PaddingPlacement::QueryInHeader => {
-                headers.as_map().contains_key(&self.padding.header)
-            }
-            PaddingPlacement::Cookie => headers.as_map().contains_key(http::header::COOKIE),
-            PaddingPlacement::Query => path.split_once('?').is_some_and(|(_, q)| {
-                url::form_urlencoded::parse(q.as_bytes()).any(|(key, _)| key == self.padding.key)
-            }),
-        };
+        let padding_enabled = self.padding.bytes.max > 0;
+        let padding_conflict = padding_enabled
+            && match self.padding.placement {
+                PaddingPlacement::Header | PaddingPlacement::QueryInHeader => {
+                    headers.as_map().contains_key(&self.padding.header)
+                }
+                PaddingPlacement::Cookie => headers.as_map().contains_key(http::header::COOKIE),
+                PaddingPlacement::Query => path.split_once('?').is_some_and(|(_, q)| {
+                    url::form_urlencoded::parse(q.as_bytes())
+                        .any(|(key, _)| key == self.padding.key)
+                }),
+            };
         if padding_conflict {
             return invalid("XHTTP padding conflicts with configured headers or query");
         }
@@ -179,10 +188,12 @@ impl XHttpRequestOptions {
                     if headers.as_map().contains_key(name) {
                         return invalid("XHTTP metadata conflicts with custom headers");
                     }
-                    matches!(
-                        self.padding.placement,
-                        PaddingPlacement::Header | PaddingPlacement::QueryInHeader
-                    ) && self.padding.header == *name
+                    padding_enabled
+                        && matches!(
+                            self.padding.placement,
+                            PaddingPlacement::Header | PaddingPlacement::QueryInHeader
+                        )
+                        && self.padding.header == *name
                 }
                 MetaPlacement::Query(key) => {
                     if path.split_once('?').is_some_and(|(_, q)| {
@@ -190,7 +201,9 @@ impl XHttpRequestOptions {
                     }) {
                         return invalid("XHTTP metadata conflicts with the configured query");
                     }
-                    self.padding.placement == PaddingPlacement::Query && self.padding.key == *key
+                    padding_enabled
+                        && self.padding.placement == PaddingPlacement::Query
+                        && self.padding.key == *key
                 }
                 MetaPlacement::Cookie(key) => {
                     if headers.as_map().contains_key(http::header::COOKIE) {
@@ -198,7 +211,9 @@ impl XHttpRequestOptions {
                             "XHTTP cookie metadata conflicts with a custom Cookie header",
                         );
                     }
-                    self.padding.placement == PaddingPlacement::Cookie && self.padding.key == *key
+                    padding_enabled
+                        && self.padding.placement == PaddingPlacement::Cookie
+                        && self.padding.key == *key
                 }
                 MetaPlacement::Path => false,
             };
@@ -226,10 +241,12 @@ impl XHttpRequestOptions {
                         .as_map()
                         .keys()
                         .any(|name| name.as_str().starts_with(&prefix.to_ascii_lowercase()))
-                || *cookie
+                || padding_enabled
+                    && *cookie
                     && self.padding.placement == PaddingPlacement::Cookie
                     && self.padding.key.starts_with(&prefix)
-                || !cookie
+                || padding_enabled
+                    && !cookie
                     && matches!(
                         self.padding.placement,
                         PaddingPlacement::Header | PaddingPlacement::QueryInHeader
@@ -441,15 +458,30 @@ pub struct XHttpReuseConfig {
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) struct RawReuseConfig {
-    #[serde(default, deserialize_with = "super::deserialize_present_option")]
+    #[serde(
+        default,
+        deserialize_with = "super::scalar::nullable_string_or_integer"
+    )]
     max_concurrency: Option<String>,
-    #[serde(default, deserialize_with = "super::deserialize_present_option")]
+    #[serde(
+        default,
+        deserialize_with = "super::scalar::nullable_string_or_integer"
+    )]
     max_connections: Option<String>,
-    #[serde(default, deserialize_with = "super::deserialize_present_option")]
+    #[serde(
+        default,
+        deserialize_with = "super::scalar::nullable_string_or_integer"
+    )]
     c_max_reuse_times: Option<String>,
-    #[serde(default, deserialize_with = "super::deserialize_present_option")]
+    #[serde(
+        default,
+        deserialize_with = "super::scalar::nullable_string_or_integer"
+    )]
     h_max_request_times: Option<String>,
-    #[serde(default, deserialize_with = "super::deserialize_present_option")]
+    #[serde(
+        default,
+        deserialize_with = "super::scalar::nullable_string_or_integer"
+    )]
     h_max_reusable_secs: Option<String>,
     #[serde(default)]
     h_keep_alive_period: i32,
@@ -554,7 +586,7 @@ impl XHttpPadding {
             bytes: IntegerRange::parse_with_default(
                 raw.x_padding_bytes.as_deref(),
                 "100-1000",
-                1,
+                0,
                 MAX_PADDING_BYTES,
             )?,
             ..Self::default()
@@ -717,5 +749,39 @@ mod request_compatibility_tests {
             panic!("chunks")
         };
         assert_eq!((size.min, size.max), (64, 64));
+    }
+
+    #[test]
+    fn padding_zero_disables_padding_and_allows_custom_referer_header() {
+        let mut headers = BTreeMap::new();
+        headers.insert("Referer".into(), "https://cover.example/".into());
+        let headers = XHttpHeaders::normalize(headers).unwrap();
+        for value in [serde_json::json!("0"), serde_json::json!(0)] {
+            let raw = serde_json::from_value(serde_json::json!({
+                "x-padding-bytes": value,
+            }))
+            .unwrap();
+            let options =
+                XHttpRequestOptions::normalize(&raw, &headers, super::super::XHttpMode::StreamOne)
+                    .unwrap();
+            assert_eq!(options.padding.bytes, IntegerRange { min: 0, max: 0 });
+        }
+        let raw_null = serde_json::from_value(serde_json::json!({
+            "x-padding-bytes": null,
+        }))
+        .unwrap();
+        let default_options = XHttpRequestOptions::normalize(
+            &raw_null,
+            &XHttpHeaders::default(),
+            super::super::XHttpMode::StreamOne,
+        )
+        .unwrap();
+        assert_eq!(
+            default_options.padding.bytes,
+            IntegerRange {
+                min: 100,
+                max: 1000
+            }
+        );
     }
 }

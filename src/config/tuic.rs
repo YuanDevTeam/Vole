@@ -12,6 +12,7 @@ pub enum TuicCongestion {
     #[default]
     Cubic,
     NewReno,
+    #[serde(alias = "bbr_meta_v1", alias = "bbr_meta_v2")]
     Bbr,
 }
 
@@ -60,27 +61,33 @@ pub(super) struct RawTuic {
     port: u16,
     uuid: String,
     #[serde(default)]
-    password: String,
+    password: Option<String>,
     // Accepted for compatibility; Mihomo always advertises UDP for this protocol.
     #[serde(rename = "udp", default)]
     _udp: bool,
-    #[serde(default, deserialize_with = "super::deserialize_present_option")]
+    #[serde(default)]
     dialer_proxy: Option<String>,
-    #[serde(default, deserialize_with = "super::deserialize_present_option")]
+    #[serde(default)]
     sni: Option<String>,
-    #[serde(default, deserialize_with = "super::deserialize_present_option")]
+    #[serde(default)]
     alpn: Option<Vec<String>>,
     #[serde(default)]
     skip_cert_verify: bool,
-    #[serde(default, deserialize_with = "super::deserialize_present_option")]
+    #[serde(default)]
     fingerprint: Option<String>,
-    #[serde(default, deserialize_with = "super::deserialize_present_option")]
+    #[serde(default)]
     name_cert_verify: Option<String>,
-    #[serde(default, deserialize_with = "super::deserialize_present_option")]
+    #[serde(
+        rename = "ech-opts",
+        default,
+        deserialize_with = "super::ech::deserialize"
+    )]
+    ech_opts: Option<super::ech::RawEch>,
+    #[serde(default)]
     certificate: Option<String>,
-    #[serde(default, deserialize_with = "super::deserialize_present_option")]
+    #[serde(default)]
     private_key: Option<String>,
-    #[serde(default, deserialize_with = "super::deserialize_present_option")]
+    #[serde(default)]
     ip: Option<String>,
     #[serde(default)]
     heartbeat_interval: i64,
@@ -100,12 +107,12 @@ pub(super) struct RawTuic {
     disable_sni: bool,
     #[serde(default)]
     udp_over_stream: bool,
-    #[serde(default, deserialize_with = "super::deserialize_present_option")]
+    #[serde(default)]
     udp_over_stream_version: Option<u8>,
     #[serde(default)]
-    congestion_controller: TuicCongestion,
+    congestion_controller: Option<TuicCongestion>,
     #[serde(default)]
-    udp_relay_mode: TuicUdpMode,
+    udp_relay_mode: Option<TuicUdpMode>,
 }
 
 impl std::fmt::Debug for RawTuic {
@@ -163,13 +170,18 @@ impl RawTuic {
         {
             return invalid("TUIC UDP-over-stream only supports version 2");
         }
+        let ech = self
+            .ech_opts
+            .map(|raw| raw.normalize(false))
+            .transpose()?
+            .flatten();
         let config = TuicOutboundConfig {
             address: self.server.clone(),
             port: self.port,
             uuid,
-            password: self.password,
-            congestion: self.congestion_controller,
-            udp_mode: self.udp_relay_mode,
+            password: self.password.unwrap_or_default(),
+            congestion: self.congestion_controller.unwrap_or_default(),
+            udp_mode: self.udp_relay_mode.unwrap_or_default(),
             ip: self.ip.filter(|value| !value.is_empty()),
             heartbeat_interval: std::time::Duration::from_millis(if self.heartbeat_interval <= 0 {
                 10000
@@ -212,7 +224,7 @@ impl RawTuic {
                 tls13_only: true,
                 required_alpn: None,
                 identity: super::normalize_client_identity(self.certificate, self.private_key)?,
-                ech: None,
+                ech,
                 client_fingerprint: None,
                 certificate: TlsCertificatePolicy {
                     skip_cert_verify: self.skip_cert_verify,
@@ -254,11 +266,18 @@ impl TuicOutboundConfig {
             return invalid("invalid TUIC ALPN list");
         }
         if !self.tls.tls13_only
-            || self.tls.ech.is_some()
             || self.tls.client_fingerprint.is_some()
             || self.tls.required_alpn.is_some()
         {
             return invalid("TUIC requires standard QUIC TLS 1.3");
+        }
+        if self.tls.ech.is_some() {
+            if self.disable_sni {
+                return invalid("TUIC ECH cannot be combined with disable-sni");
+            }
+            if self.tls.server_name.parse::<std::net::IpAddr>().is_ok() {
+                return invalid("TUIC ECH requires DNS sni");
+            }
         }
         if let Some(identity) = &self.tls.identity {
             crate::security::TlsClientIdentity::from_pem(

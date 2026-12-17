@@ -185,6 +185,7 @@ impl TuicOutbound {
             security,
             &config.tls.server_name,
             TlsClientOptions {
+                ech: config.tls.ech.clone(),
                 versions: TlsVersions::Tls13,
                 alpn: config.tls.alpn.clone(),
                 certificate: config.tls.certificate.clone(),
@@ -201,9 +202,11 @@ impl TuicOutbound {
             0,
             buffer_limit,
         )?;
-        // Validate the QUIC policy now, but snapshot the current file identity
-        // only when a new physical connection is constructed.
-        tls.quic_config()?;
+        // Validate the QUIC policy now for static configs; dynamic ECH resolves
+        // its rustls ClientConfig per connection via EstablishContext.
+        if config.tls.ech.as_ref().is_none_or(|ech| !ech.is_dynamic()) {
+            tls.quic_config()?;
+        }
         Ok(Self {
             config: Arc::new(config.clone()),
             server: server_destination(
@@ -539,6 +542,9 @@ async fn drive(
     let activity = Arc::new(Activity::default());
     let operation = async {
         let handshake = observation::track(ResourceKind::Handshake);
+        let resolved_tls = current_tls_with_context(&tls, config.disable_sni, &context)
+            .await
+            .map_err(failure)?;
         // DIRECT selects its physical leg while resolving the peer. A proxy
         // chain may not create or admit its carrier until open_datagram.
         let carrier = async {
@@ -642,10 +648,8 @@ async fn drive(
                 TuicCongestion::NewReno => Arc::new(quinn::congestion::NewRenoConfig::default()),
                 TuicCongestion::Bbr => Arc::new(quinn::congestion::BbrConfig::default()),
             });
-        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(
-            current_tls(&tls, config.disable_sni).map_err(failure)?,
-        )
-        .map_err(failure)?;
+        let crypto =
+            quinn::crypto::rustls::QuicClientConfig::try_from(resolved_tls).map_err(failure)?;
         let mut client = quinn::ClientConfig::new(Arc::new(crypto));
         client.transport_config(Arc::new(limits));
         let mut options = quinn::EndpointConfig::default();
@@ -775,16 +779,33 @@ where
 #[path = "uot_read_memory_tests.rs"]
 mod uot_read_memory_tests;
 
-fn current_tls(
-    tls: &StandardTlsClient,
+fn apply_disable_sni(
+    mut config: Arc<rustls::ClientConfig>,
     disable_sni: bool,
-) -> io::Result<Arc<rustls::ClientConfig>> {
-    let (mut config, _) = tls.quic_config()?;
+) -> Arc<rustls::ClientConfig> {
     // The verifier still receives Quinn's immutable server name.
     if disable_sni {
         Arc::make_mut(&mut config).enable_sni = false;
     }
-    Ok(config)
+    config
+}
+
+async fn current_tls_with_context(
+    tls: &StandardTlsClient,
+    disable_sni: bool,
+    context: &EstablishContext,
+) -> io::Result<Arc<rustls::ClientConfig>> {
+    let (config, _) = tls.quic_config_with_context(context).await?;
+    Ok(apply_disable_sni(config, disable_sni))
+}
+
+#[cfg(test)]
+fn current_tls(
+    tls: &StandardTlsClient,
+    disable_sni: bool,
+) -> io::Result<Arc<rustls::ClientConfig>> {
+    let (config, _) = tls.quic_config()?;
+    Ok(apply_disable_sni(config, disable_sni))
 }
 
 #[cfg(test)]
@@ -895,7 +916,7 @@ mod p08_tests {
         driver.stop().await.unwrap();
     }
 
-    fn sni_extension(hello: &[u8]) -> bool {
+    fn has_extension(hello: &[u8], target: u16) -> bool {
         assert_eq!(hello[0], 1);
         let mut at = 4 + 2 + 32;
         at += 1 + usize::from(hello[at]);
@@ -907,12 +928,126 @@ mod p08_tests {
         while at < end {
             let kind = u16::from_be_bytes([hello[at], hello[at + 1]]);
             let len = usize::from(u16::from_be_bytes([hello[at + 2], hello[at + 3]]));
-            if kind == 0 {
+            if kind == target {
                 return true;
             }
             at += 4 + len;
         }
         false
+    }
+
+    fn sni_extension(hello: &[u8]) -> bool {
+        has_extension(hello, 0)
+    }
+
+    #[cfg(feature = "ech")]
+    #[tokio::test]
+    async fn tuic_ech_encrypts_quic_client_hello_and_dynamic_ech_fails_closed_without_dns() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let mut content = vec![7, 0, 32, 0, 32];
+        content.extend_from_slice(&[7; 32]);
+        content.extend_from_slice(&[0, 4, 0, 1, 0, 1, 0, 14]);
+        content.extend_from_slice(b"public.invalid");
+        content.extend_from_slice(&[0, 0]);
+        let mut list = ((content.len() + 4) as u16).to_be_bytes().to_vec();
+        list.extend_from_slice(&[0xfe, 0x0d]);
+        list.extend_from_slice(&(content.len() as u16).to_be_bytes());
+        list.extend_from_slice(&content);
+        let encoded = STANDARD.encode(&list);
+
+        let static_cfg = crate::config::Config::parse_yaml(
+            serde_json::json!({
+                "proxies": [{
+                    "name": "edge",
+                    "type": "tuic",
+                    "server": "192.0.2.1",
+                    "sni": "inner.invalid",
+                    "port": 443,
+                    "uuid": "01234567-89ab-cdef-0123-456789abcdef",
+                    "ech-opts": {"enable": true, "config": encoded}
+                }]
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let crate::config::ProxyProtocol::Tuic(static_tuic) = &static_cfg.proxies[0].protocol
+        else {
+            panic!("TUIC")
+        };
+        let node = TuicOutbound::new_with_path(
+            static_tuic,
+            UpstreamPath::LazyDirect {
+                dialer: crate::dialer::Dialer::default(),
+            },
+        )
+        .unwrap();
+        let tls_cfg = current_tls_with_context(
+            &node.tls,
+            static_tuic.disable_sni,
+            &EstablishContext::default(),
+        )
+        .await
+        .unwrap();
+        let mut connection = rustls::quic::ClientConnection::new(
+            tls_cfg,
+            rustls::quic::Version::V1,
+            rustls::pki_types::ServerName::try_from(static_tuic.tls.server_name.clone()).unwrap(),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut hello = Vec::new();
+        connection.write_hs(&mut hello);
+        assert!(has_extension(&hello, 0xfe0d), "missing ECH extension");
+        assert!(
+            !hello
+                .windows(b"inner.invalid".len())
+                .any(|w| w == b"inner.invalid"),
+            "inner SNI leaked in cleartext QUIC ClientHello"
+        );
+        assert!(
+            hello
+                .windows(b"public.invalid".len())
+                .any(|w| w == b"public.invalid"),
+            "outer public_name missing from QUIC ClientHello"
+        );
+
+        let dynamic_cfg = crate::config::Config::parse_yaml(
+            serde_json::json!({
+                "proxies": [{
+                    "name": "edge",
+                    "type": "tuic",
+                    "server": "inner.invalid",
+                    "port": 443,
+                    "uuid": "01234567-89ab-cdef-0123-456789abcdef",
+                    "ech-opts": {"enable": true, "query-server-name": "query.invalid"}
+                }]
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let crate::config::ProxyProtocol::Tuic(dynamic_tuic) = &dynamic_cfg.proxies[0].protocol
+        else {
+            panic!("TUIC")
+        };
+        let dynamic_node = TuicOutbound::new_with_path(
+            dynamic_tuic,
+            UpstreamPath::LazyDirect {
+                dialer: crate::dialer::Dialer::default(),
+            },
+        )
+        .unwrap();
+        assert!(
+            current_tls_with_context(
+                &dynamic_node.tls,
+                dynamic_tuic.disable_sni,
+                &EstablishContext::default(),
+            )
+            .await
+            .is_err(),
+            "dynamic ECH must fail closed without a bound DNS resolution context"
+        );
     }
     #[test]
     fn tuic_disable_sni_changes_real_quic_hello_without_changing_verification_policy() {

@@ -34,7 +34,7 @@ pub(super) struct Pool {
 }
 
 impl Pool {
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(test)]
     pub(super) fn new(stop: CancellationToken) -> Self {
         Self {
             sockets: AsyncMutex::default(),
@@ -97,10 +97,26 @@ impl Pool {
     ) -> io::Result<(Arc<Socket>, Lease, oneshot::Receiver<Vec<u8>>)> {
         #[cfg(feature = "tun")]
         let path = dialer.egress_lease(peer)?;
+        #[cfg(target_os = "android")]
+        let network_stop = {
+            let revoked = dialer.dns_udp_network_revocation().ok_or_else(closed)?;
+            if revoked.is_cancelled() {
+                return Err(closed());
+            }
+            revoked.child_token()
+        };
         #[cfg(target_os = "linux")]
         let bind = dialer.bind_udp_for(peer);
         #[cfg(target_os = "android")]
         let bind = dialer.bind_dns_udp_for(peer);
+        #[cfg(target_os = "android")]
+        let io = tokio::select! {
+            biased;
+            () = self.stop.cancelled() => return Err(closed()),
+            () = network_stop.cancelled() => return Err(closed()),
+            io = bind => Arc::new(io?),
+        };
+        #[cfg(not(target_os = "android"))]
         let io = tokio::select! {
             biased;
             () = self.stop.cancelled() => return Err(closed()),
@@ -111,6 +127,8 @@ impl Pool {
             io: io.clone(),
             state: state.clone(),
             stop: self.stop.child_token(),
+            #[cfg(target_os = "android")]
+            network_stop: network_stop.clone(),
             generation,
             #[cfg(feature = "tun")]
             path,
@@ -120,7 +138,15 @@ impl Pool {
         let task = observation::track(ResourceKind::Task);
         self.readers.spawn(observation::bind(async move {
             let _task = task;
-            Socket::read(io, peer, stop, state).await;
+            Socket::read(
+                io,
+                peer,
+                stop,
+                #[cfg(target_os = "android")]
+                network_stop,
+                state,
+            )
+            .await;
         }));
         sockets.insert(peer, socket.clone());
         tracing::debug!(
@@ -169,6 +195,8 @@ struct Socket {
     io: Arc<PhysicalDatagram>,
     state: Arc<Mutex<State>>,
     stop: CancellationToken,
+    #[cfg(target_os = "android")]
+    network_stop: CancellationToken,
     generation: u64,
     #[cfg(feature = "tun")]
     path: Option<crate::egress::Lease>,
@@ -178,6 +206,10 @@ impl Socket {
     fn current(&self) -> bool {
         #[cfg(feature = "tun")]
         if self.path.as_ref().is_some_and(|path| !path.is_current()) {
+            return false;
+        }
+        #[cfg(target_os = "android")]
+        if self.network_stop.is_cancelled() {
             return false;
         }
         !self.stop.is_cancelled()
@@ -222,6 +254,14 @@ impl Socket {
         if !self.current() {
             return Err(closed());
         }
+        #[cfg(target_os = "android")]
+        let written = tokio::select! {
+            biased;
+            () = self.stop.cancelled() => return Err(closed()),
+            () = self.network_stop.cancelled() => return Err(closed()),
+            result = self.io.send_to(query, peer) => result?,
+        };
+        #[cfg(not(target_os = "android"))]
         let written = tokio::select! {
             biased;
             () = self.stop.cancelled() => return Err(closed()),
@@ -237,12 +277,21 @@ impl Socket {
         io: Arc<PhysicalDatagram>,
         peer: SocketAddr,
         stop: CancellationToken,
+        #[cfg(target_os = "android")] network_stop: CancellationToken,
         state: Arc<Mutex<State>>,
     ) {
         // Read one extra byte to distinguish an oversized datagram from an
         // exactly full DNS message even if recv_from truncates the datagram.
         let mut buffer = vec![0; MAX_MESSAGE_SIZE + 1];
         loop {
+            #[cfg(target_os = "android")]
+            let datagram = tokio::select! {
+                biased;
+                () = stop.cancelled() => break,
+                () = network_stop.cancelled() => break,
+                packet = io.recv_from(&mut buffer) => packet,
+            };
+            #[cfg(not(target_os = "android"))]
             let datagram = tokio::select! {
                 biased;
                 () = stop.cancelled() => break,
@@ -250,6 +299,10 @@ impl Socket {
             };
             let Ok((len, source)) = datagram else { break };
             if stop.is_cancelled() {
+                break;
+            }
+            #[cfg(target_os = "android")]
+            if network_stop.is_cancelled() {
                 break;
             }
             if source == peer {

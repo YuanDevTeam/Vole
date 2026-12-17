@@ -25,7 +25,7 @@ Vole 消费的字段与限制以 [config.yaml](config.yaml) 为准。
 | 物理出口 | 全局/节点 interface-name、Linux routing-mark、节点 tfo/mptcp 与 Provider 对应 override、物理 TCP 与指定 UDP 节点的 IP4P 转换、普通 DNS #接口；平台约束和 auto-route 防环见出站与 TUN 契约 |
 | 资源 | HTTP/file/inline proxy/rule providers；YAML/URI/标准 Base64 订阅、AGE；共享流式 gzip/URL Basic；动态成员、筛选、覆盖、健康检查；Provider dialer-proxy 与 HTTP 订阅信息；YAML/Text 与 domain/ipcidr MRS；有界离线规则bundle；失败保留旧代 |
 | 策略组 | select/url-test/fallback/load-balance；默认和持久选择；延迟容差、恢复、三种负载均衡策略；旧连接保持原路径 |
-| DNS | hosts（含启动 LAN 地址快照）、bootstrap/节点/直连解析角色、policy、respect-rules；UDP/TCP/DoH/DoT/DoQ、DoH/H3；fallback；redir-host/fake-IP 与映射持久化 |
+| DNS | hosts（含启动 LAN 地址快照）、独立 UDP/TCP `dns.listen`、bootstrap/节点/直连解析角色、policy、respect-rules；UDP/TCP/DoH/DoT/DoQ、DoH/H3；fallback；redir-host/fake-IP 与映射持久化 |
 | mixed-port | HTTP/SOCKS5 TCP 与 SOCKS5 UDP；LAN 地址限制、多用户认证、认证跳过网段；allow-lan 不强制认证 |
 | 出站 | 具名 direct/dns/reject；HTTP(S) CONNECT、SOCKS5、AnyTLS、Trojan、VMess AEAD、VLESS、Hysteria2、TUIC v5、Shadowsocks 2022、标准 WireGuard 单/多 peer、TrustTunnel H2/H3、Mieru TCP/UDP 载体、MASQUE H2/H3 IP 与 H3 L4；协议依赖启用的 Cargo feature |
 | sing-mux | h2mux/smux v1/yamux、padding、TCP/UDP；brutal-opts 远端带宽协商及受限 Linux 本地发送侧设置 |
@@ -47,7 +47,7 @@ Vole 消费的字段与限制以 [config.yaml](config.yaml) 为准。
 - Shadowsocks 只支持三个 2022 cipher；插件支持 obfs 的 http/tls、v2ray-plugin/gost-plugin 的 websocket、JLS 和 strict ShadowTLS v3，UoT 仅 v2。
   通用 ShadowTLS v3/JLS 与 VMess/Trojan 的流式 REALITY 沿实际 TCP TLS 消费路径接入，
   各协议和 XHTTP 两腿的组合门禁见出站契约；不把公共字段推导成所有载体均可使用。
-- DNS 不提供独立 listen。DoQ、DoH/H3、prefer-h3、ECS、上游类型过滤、TLS 验证参数、
+- `dns.listen` 在 `dns.enable: true` 时提供独立 UDP/TCP DNS 监听；`allow-lan: false` 时非回环地址自动收敛到 `127.0.0.1:PORT`，端口小于 1024 时自动绑定其他大于 1024 的空闲端口；内部上游指向自身 `dns.listen` 时在进程内自动短路，避免回环与 Fake-IP 泄漏。DoQ、DoH/H3、prefer-h3、ECS、上游类型过滤、TLS 验证参数、
   DoT 独立禁用复用、LRU/ARC 与显式 system/DHCP 上游已支持，
   来源发现和物理绑定的可用平台及参考差异以 DNS 契约为准。
   DoH 使用 GET、URL Basic 与实际 H3/H2/H1；详细解析角色、缓存、预算与过滤行为见 [DNS 契约](tun-icmp-dns.md)。

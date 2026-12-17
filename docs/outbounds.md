@@ -98,9 +98,9 @@ Apple 平台的 DIRECT QUIC 适配器可提交当前就绪的最多 4 个独立�
 连接或写就绪 poller 不会延长物理 fd 的生命周期。GSO 的明确能力错误只关闭后续批量发送，失败批次
 作为 UDP 丢失交给 Quinn 的正常 ACK/重传；不会立即重发该批次，不掩盖地址、策略或 ECN 错误。H3 的正常传输、认证、PMTUD、取消及同步 Stop 仍沿原所有者。
 
-VMess + TLS、Trojan、AnyTLS、TrustTunnel、VLESS 和 Hysteria2 支持 `ech-opts.enable/config/query-server-name`，
+VMess + TLS、Trojan、AnyTLS、TrustTunnel、VLESS、Hysteria2 和 TUIC v5 支持 `ech-opts.enable/config/query-server-name`，
 静态优先和动态节点 DNS 来源、后端算法及失败边界见 [ECH](vless.md#ech)。
-TUIC 忽略 `ech-opts`。
+TUIC 启用 ECH 时要求 DNS 形式 `sni` 且不可与 `disable-sni: true` 同用。
 
 ## 流式安全身份
 
@@ -343,7 +343,7 @@ https://cloudflareaccess.com，不支持含变量的 IP flow URI template。
 L4 不解析 ip/ipv6/uri，不消费 mtu 或正 handshake-timeout；负超时拒绝。
 QUIC 使用 20 字节 CID、初始 payload 1242 与受控预算交集、30 秒 keepalive；
 拥塞字段采用上述 TrustTunnel H3 的算法映射。
-`ip-stack` 支持省略/auto 与省略/cubic，不把其它栈或算法映射为现有栈。
+`ip-stack.mode` 支持省略/`auto`（`mips`/`gvisor` 兼容归一为 `auto`）；`ip-stack.congestion-controller` 支持省略/`cubic`（`reno`/`bbr`/`bbr3` 兼容归一为 `cubic`），保持单一内部 netstack 与算法实现。
 
 ## SOCKS5
 
@@ -402,8 +402,8 @@ begin_shutdown 同步禁止新流、清空空闲并取消所有会话；shutdown
 认证为 SHA-224 小写十六进制。无认证 ACK：本地建链成功不代表密码通过，负例须检查
 原站零业务字节。
 
-SNI 默认 server；WS Host 只覆盖 HTTP authority，不作为 SNI 回退。ALPN 默认 TCP 空、
-WS http/1.1、gRPC h2，显式列表及实际协商均须满足传输，不能静默降级。
+SNI 默认 server；WS Host 只覆盖 HTTP authority，不作为 SNI 回退。ALPN 默认 TCP `[h2, http/1.1]`（显式 `alpn: []` 关闭 ALPN）、
+WS `[http/1.1]`、gRPC `[h2]`，显式列表及实际协商均须满足传输，不能静默降级。
 `name-cert-verify` 只覆盖证书验证名；成对的内联 PEM 或文件路径 `certificate/private-key`
 用于客户端 mTLS 身份，共用标准 TLS 的验证、指纹与恢复策略。
 
@@ -483,13 +483,13 @@ Apple TUN 上，明文或静态标准 TLS 的 TCP、WebSocket 和单 URI legacy 
 关闭对齐 Mihomo：TCP/WS 可保留上传 EOF 后的读取；gRPC/HTTP/H2 关闭整条逻辑流，
 完整响应应在关闭前读取，不统一要求半关闭尾包。
 
-UDP packet-encoding 默认空串（raw），外层为所选可靠流：
+UDP `packet-encoding` 默认空串（raw），省略或空串时兼容旧布尔 `xudp`/`packet-addr`（`xudp: true` 优先于 `packet-addr: true`），外层为所选可靠流：
 
 | 编码 | 目标与预算 |
 | --- | --- |
 | raw | 首目标写入认证头；同关联换目标失败，等待首包不重置组快照/建链期限 |
 | xudp | 每帧携带目标，零 global ID 不发可选扩展；内部 mux 标记不解析 DNS |
-| packetaddr | 每包仅 IP+端口，业务域名用运行时受控 DNS；没有 resolver 时不回退系统 DNS |
+| packetaddr | 每包仅 IP+端口（`packet` 为别名），业务域名用运行时受控 DNS；没有 resolver 时不回退系统 DNS |
 
 UDP body 最多 15,000 字节；packetaddr 另扣 IPv4 7 / IPv6 19 字节，未解析域名按 19
 预检；超限一字节即写前失败，不拆业务包。对端可能更小，V2Ray 部分返回路径总缓冲
@@ -612,8 +612,8 @@ Apple TUN 可复用已认证的固定 IPv4 直连 QUIC 槽位。适用配置显�
 SNI 缺省 server，ALPN 缺省 h3；显式空列表拒绝，非空有序列表必须实际协商命中。
 `disable-sni: true` 只关闭 ClientHello 的 SNI，仍验证原认证名/显式 name-cert-verify 和 pin，
 不隐式关闭证书验证。
-使用共享 pin/skip/独立验证名，支持配对内联 PEM 或文件路径的 certificate/private-key 客户端身份；无命名 TCP 指纹、ECH、0-RTT 或跨节点恢复。
-拥塞使用官方 Quinn cubic（默认）、new_reno 或 bbr，不承诺与其他实现的吞吐相同。
+使用共享 pin/skip/独立验证名，支持配对内联 PEM 或文件路径的 certificate/private-key 客户端身份及静态/动态 `ech-opts`（要求 DNS 形式 `sni` 且不可与 `disable-sni: true` 同用）；无命名 TCP 指纹、0-RTT 或跨节点恢复。
+拥塞使用官方 Quinn cubic（默认）、new_reno 或 bbr（`bbr_meta_v1`、`bbr_meta_v2` 归一为 bbr），不承诺与其他实现的吞吐相同。
 `log-level: debug` 在物理会话建立后记录实际 controller 的固定算法标签；
 标签不包含节点、凭据或业务目标，配置验证和复用同一会话不重复记录。
 
@@ -622,9 +622,9 @@ Authenticate 与 Connect 没有成功 ACK；本地 open 成功不是密码通过
 必须由最终拒绝和原站零业务验证。Connect 为双向 QUIC 流，不引入 HTTP/3 请求。
 流关闭结束该逻辑双向通道，与 Mihomo 对齐，不影响兄弟流。
 
-启用业务 HTTP 处理时，固定 TLS 身份与字面物理 IP 的直接 UDP 上游可提供静态 TCP 复用证明，
+启用业务 HTTP 处理时，固定 TLS 身份（含静态 ECH）与字面物理 IP 的直接 UDP 上游可提供静态 TCP 复用证明，
 包括逻辑 server/SNI 为域名但显式 ip 固定实际目标的情况。该资格适用于 native/quic/UoT 配置下的
-普通业务 TCP；文件客户端身份、动态物理目标、代理/组 UDP 上游及已停止的节点或 Dialer 不提供证明。
+普通业务 TCP；文件客户端身份、动态 ECH、动态物理目标、代理/组 UDP 上游及已停止的节点或 Dialer 不提供证明。
 已支持的外层静态 TCP 链可按原规则依赖此 TUIC 叶。HTTP 父级仍要求同 origin、路由/资源身份一致及
 实际完整上传/响应；实际保留时继续持有同一 TUIC Stream 和 lease，退役与 Stop 沿原所有者释放。
 此证明不改变 TUIC wire、流关闭、物理会话池、UDP/UoT、UNI、队列、计时器或日志；细节见业务 HTTP 契约。

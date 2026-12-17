@@ -113,11 +113,17 @@ impl ProviderRuntime {
         if let Some(forced) = &prepared.restored_groups {
             // The snapshot also covers non-persistent choices. Never replace
             // them with a stale or subsequently modified on-disk selection.
-            for &index in forced {
-                parts
-                    .proxy_groups
-                    .selection(index)
-                    .force(prepared.config.proxy_groups[index].initial_member);
+            for (index, state) in forced {
+                match state {
+                    RestoredForced::Active(member) => parts
+                        .proxy_groups
+                        .selection(*index)
+                        .force_active_without_selecting(*member),
+                    RestoredForced::Pending(name) => parts
+                        .proxy_groups
+                        .selection(*index)
+                        .force_pending(name.clone()),
+                }
             }
         } else {
             store.restore(&parts.proxy_groups);
@@ -459,25 +465,7 @@ impl ProviderRuntime {
                 Err(io::ErrorKind::Interrupted.into())
             } else {
                 cache.commit(index, candidate, &cancel).map(|()| {
-                    for (index, state) in self
-                        .current
-                        .load()
-                        .groups
-                        .list_states()
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let forced = self
-                            .current
-                            .load()
-                            .groups
-                            .selection(index)
-                            .forced()
-                            .is_some();
-                        let _ = next
-                            .groups
-                            .inherit_selection(&state.name, &state.now, forced);
-                    }
+                    next.groups.inherit_from(&self.current.load().groups);
                     self.publish_generation(&next);
                 })
             }

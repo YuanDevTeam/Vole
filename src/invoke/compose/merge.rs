@@ -112,6 +112,7 @@ fn dns_fields<'a>(
         let field = k.as_str().unwrap();
         let valid = match field {
             "enable" | "use-hosts" => v.is_bool(),
+            "listen" => v.is_string(),
             "nameserver-policy" | "proxy-server-nameserver-policy" => {
                 v.as_mapping().is_some_and(|m| {
                     m.values().all(|v| {

@@ -142,7 +142,7 @@ secret: "vole-runtime-secret"
 
 # Linux 自建 TUN 和 Windows Wintun 分别支持自动捕获和动态选卡。
 # Linux 缺省均为 true，其他平台缺省 false；借用 fd 的网络配置始终由宿主负责。
-# Linux 自建 auto-route 消费 inet6-address、route-address/route-exclude-address、
+# Linux 自建 auto-route 消费 inet6-address、route-address/route-exclude-address（及 inet4/inet6 细分别名）、
 # iproute2-table-index/iproute2-rule-index、strict-route、输入接口和 UID/端口排除。
 # 借用 fd、Apple 和 Android 由宿主管理网络。UWP 的系统路由、DNS 由 Provider 配置。
 # auto-redirect、stack、offload 等字段会忽略。
@@ -173,8 +173,8 @@ tun:
   # auto-route: true # Linux、Wintun 自动路由。UWP 按下方 CIDR 捕获，始终保留 VPN 必需路由和 DNS
   # auto-detect-interface: true # Linux、Wintun 和 UWP 动态选卡，UWP 默认固定绑定
   # inet6-address: ["fdfe:dcba:9876::1/126"] # 顶层 ipv6 关闭时不添加；[] 关闭 IPv6 捕获
-  # route-address: [] # 各地址族省略时捕获其默认网段
-  # route-exclude-address: ["192.168.0.0/16", "fc00::/7"]
+  # route-address: [] # 各地址族省略时捕获其默认网段；亦接受 inet4-route-address / inet6-route-address
+  # route-exclude-address: ["192.168.0.0/16", "fc00::/7"] # 亦接受 inet4-route-exclude-address / inet6-route-exclude-address
   # iproute2-table-index: 2022 # 0 使用缺省值；不得占用系统表
   # iproute2-rule-index: 9000 # 0 使用缺省值；本会话使用该值到 +8
   # strict-route: false # 自动路由时，阻止所选输入绕过未捕获的 IPv6 地址族
@@ -198,7 +198,7 @@ tun:
 
 # TCP 嗅探用于 TUN 和 mixed；QUIC 多包嗅探用于 TUN UDP。
 # 省略或 enable: false 关闭。只嗅探下列已配置的受支持协议，其他协议项会忽略。
-# 协议 ports 省略/为空表示全部端口。
+# 协议 ports 省略或为空列表时，HTTP 默认 [80]，TLS/QUIC 默认 [443]。
 # HTTP/TLS 重叠端口共享有界预读，按 TLS、HTTP 顺序识别；每协议最多 64 个端口/区间。
 sniffer:
   enable: true
@@ -238,14 +238,15 @@ sniffer:
 #   TCP 支持明文或 TLS 1.2/1.3；XHTTP H1/H2 支持明文、TLS1.3 或 REALITY。
 # - encryption 省略/空/none，或 mlkem768x25519plus.{native,xorpub,random}.{1rtt,0rtt}.<key>…；
 #   key/padding 链、上限和恢复规则见 vless.md；该层独立于外层 TLS/传输。
-#   flow 省略/null/空串/xtls-rprx-vision；Vision 仅 TCP + TLS1.3/REALITY 或 Encryption，
-#   packet-encoding 省略、xudp 或 none 均使用 XUDP；packetaddr 不可与 Vision 组合（即使 udp=false）；
+#   flow 省略/null/空串/xtls-rprx-vision（xtls-rprx-vision-udp443 归一为 xtls-rprx-vision）；Vision 仅 TCP + TLS1.3/REALITY 或 Encryption，
+#   packet-encoding 省略、xudp 或 none 均使用 XUDP；兼容旧布尔 xudp/packet-addr（显式 packet-encoding 优先，否则 xudp: true 优先于 packet-addr: true）；
+#   packetaddr（含 packet-addr: true）不可与 Vision 组合（即使 udp=false）；
 # - servername 可省略（WS Host 去端口后优先于 server）；TCP alpn 默认空，
 #   WS 默认 [http/1.1]，gRPC 默认 [h2]；XHTTP [http/1.1] 选择 H1，
 #   空或 H1/H2 列表选择 H2，仅 [h3] 选择 H3。H3 必须标准 TLS1.3 与受控 UDP，
 #   不回退 H2。明文 XHTTP 的 alpn 仅选择版本，其余 TLS 专属字段仍拒绝。
 #   详细语义见 docs/vless.md 和 docs/xhttp.md。
-# - packet-encoding 省略、xudp 或 none 均使用 XUDP；packetaddr/packet 为 IP-only
+# - packet-encoding 省略、xudp 或 none 均使用 XUDP（亦兼容旧布尔 xudp/packet-addr）；packetaddr/packet 为 IP-only
 #   地址帧；packetaddr 域名通过受控 DNS 解析。
 # - REALITY 不用于 WS/HTTPUpgrade；该组合在配置期拒绝。
 # - TLS 省略 reality-opts；REALITY 必须提供 reality-opts.public-key，可选 short-id；
@@ -274,8 +275,9 @@ sniffer:
 #   gRPC 与 Trojan/VMess 共用 UA、空闲 PING、max-connections/min-streams/max-streams 池阈值。
 # - 公共节点 smux 支持 h2mux/smux/yamux、padding/only-tcp 与池阈值；与 Vision 互斥。
 # - random 在进程首次按 Chrome/Safari/iOS/Firefox = 6:3:2:1 选定后稳定复用。
-# - client-fingerprint 接受 none/chrome/firefox/safari/ios/android/edge/"360"/qq/random；
-#   chrome=Chrome155，firefox=Firefox148，safari=Safari26.3；android/360只有TLS1.2能力；节点缺省关闭。
+# - client-fingerprint 不区分 ASCII 大小写，接受 none/chrome/firefox/safari/ios/android/edge/"360"/qq/random
+#   及 Mihomo 兼容别名（randomized->random，chrome120/chrome_psk*/chrome_pq*->chrome，firefox120->firefox，safari16->safari）；
+#   别名仅近似映射到对应固定模板：chrome=Chrome155，firefox=Firefox148，safari=Safari26.3；android/360只有TLS1.2能力；节点缺省关闭。
 #   适用于标准 TCP TLS/REALITY，不改变证书 fingerprint；下载腿缺省继承、
 #   显式名称覆盖、none/空串清除，转 H3/明文必须清除指纹。
 #   不声明TLS ALPS，H2沿标准SETTINGS/ACK；意外协商的非空设置仍拒绝，见docs/tls-client-fingerprint.md。
@@ -384,7 +386,7 @@ proxies:
   #   private-key: "<Base64 SEC1 DER>"
   #   public-key: "<Base64 ECDSA SPKI DER>"
   #   congestion-controller: bbr # 同 TrustTunnel H3 的算法映射
-  #   ip-stack: {mode: auto, congestion-controller: cubic}
+  #   ip-stack: {mode: auto, congestion-controller: cubic} # mode 接受 auto/mips/gvisor（归一 auto）；congestion-controller 接受 cubic/reno/bbr/bbr3（归一 cubic）
 
   # 标准 WireGuard：用户态内层 TCP/UDP，不创建系统接口/路由/NAT。
   # 密钥为公开测试值，不可用于真实连接。外层始终需要双向 UDP；业务 udp 默认 false。
@@ -420,7 +422,8 @@ proxies:
     # dialer-proxy: upstream-select # 上游必须提供足够的双向 UDP 预算
 
   # TUIC v5：固定 QUIC/TLS1.3；UUID 必填，password 缺省为空，原样使用（最多 65535 UTF-8 字节）。
-  # 支持成对 PEM/文件 certificate/private-key 客户端身份；不接受 v4、token、0-RTT、client-fingerprint、ECH。
+  # 支持成对 PEM/文件 certificate/private-key 客户端身份及静态/动态 ech-opts（须 DNS sni 且不可与 disable-sni 同用）；
+  # 不接受 v4、token、0-RTT、client-fingerprint。
   - name: tuic-edge
     type: tuic
     server: tuic.example.com
@@ -432,9 +435,10 @@ proxies:
     skip-cert-verify: false
     # fingerprint: "<SHA-256 certificate pin, 64 hex digits>"
     # name-cert-verify: verified.example.com
+    # ech-opts: { enable: true, query-server-name: tuic.example.com } # 静态 config 优先；动态走节点 DNS HTTPS 记录
     # certificate/private-key: 成对内联 PEM 或文件路径；不改变服务端信任根
     # 文件对由既有资源工作器检查并用于新物理连接；失败保旧，边界见 docs/tls-client-fingerprint.md
-    congestion-controller: cubic # cubic（默认）/new_reno/bbr
+    congestion-controller: cubic # cubic（默认）/new_reno/bbr（bbr_meta_v1、bbr_meta_v2 归一为 bbr）
     disable-sni: false # true只关闭SNI，证书名称/pin验证保持
     udp: true # 可省略或设 false，均保留业务 UDP；组 disable-udp 仍生效
     udp-relay-mode: native # native（默认）/quic
@@ -493,7 +497,7 @@ proxies:
     #   fingerprint: ""
     #   certificate: ./client.crt # 与private-key成对，或内联PEM
     #   private-key: ./client.key
-    # ports: "443/8443-8445" # 逗号或斜线；有效集合控制初始/后续入口，port可省略或0
+    # ports: "443/8443-8445" # 逗号或斜线，也接受单个裸整数端口；有效集合控制初始/后续入口，port可省略或0
     # hop-interval: "5-7" # 随 ports；0使用30秒，正数小于5归一为5，范围归一
     # dialer-proxy: upstream-select
 
@@ -509,7 +513,8 @@ proxies:
   # tls: true 时可选 shadow-tls-opts: {version: 3, password: cover-password} 或
   # jls-opts: {username: user, password: password}；身份单选。REALITY 仅 TCP/HTTP/H2/gRPC，
   # 必须有效 client-fingerprint，不用于 WS/HTTPUpgrade。
-  # UDP 默认 false；packet-encoding 默认为空（raw），或 xudp/packetaddr。
+  # UDP 默认 false；packet-encoding 默认为空（raw），或 xudp/packetaddr（packet 为 packetaddr 别名）。
+  # 省略或为空时兼容旧布尔 xudp/packet-addr（xudp: true 优先于 packet-addr: true）。
   # raw transport 固定首包目标；packetaddr 域名由受控 Vole DNS 解析为 IP。
   # TCP/WS 保留下载侧；gRPC/HTTP/H2 上传 EOF 关闭逻辑流，详见 outbounds.md#vmess-aead。
   - name: vmess-edge
@@ -541,7 +546,7 @@ proxies:
   # 可选通用 ShadowTLS v3/JLS；TCP/gRPC 另支持 REALITY，须有效 client-fingerprint。
   # password 必须非空，按原始 UTF-8 字节认证，不 trim。
   # network 接受 tcp（默认）、ws、grpc。sni 默认 server，不回退 WS Host；
-  # alpn 默认 tcp=[]、ws=[http/1.1]、grpc=[h2]。显式列表保留顺序，WS/gRPC
+  # alpn 默认 tcp=[h2, http/1.1]（显式 alpn: [] 关闭 ALPN）、ws=[http/1.1]、grpc=[h2]。显式列表保留顺序，WS/gRPC
   # 必须包含适用协议并校验实际协商结果。上传 EOF 保留下载侧，直到对端结束；
   # Stop / 取消仍关闭全部会话及自有 driver，不更改 XHTTP 的全关闭约定。
   # skip-cert-verify 默认 false；fingerprint 沿用 AnyTLS 的证书 SHA-256
@@ -597,10 +602,11 @@ proxies:
       path: /onev
       mode: auto
       headers: {X-Transport: edge}
-      # 范围用字符串 N 或 N-M；uplink-chunk-size/sc-max-each-post-bytes/sc-min-posts-interval-ms 也接受整数。
+      # 范围用字符串 N 或 N-M；x-padding-bytes、uplink-chunk-size、sc-max-each-post-bytes、
+      # sc-min-posts-interval-ms 与 reuse-settings 各区间字段也接受整数；x-padding-bytes 为 "0" 或 0 时关闭填充。
       x-padding-bytes: "100-1000"
       sc-max-each-post-bytes: "1000000" # packet-up，最多16MiB，非预分配大小
-      sc-min-posts-interval-ms: "10"    # packet-up，0–60000且最大值为正
+      sc-min-posts-interval-ms: "30"    # packet-up，0–60000且最大值为正
       reuse-settings: # 省略时仅 H3 共享活动连接（每条 4 个租约、无空闲缓存）；{} 启用显式池
         max-concurrency: "0"
         max-connections: "0"
@@ -745,12 +751,12 @@ proxies:
 # 重复命名、显式数字组和递归/条件/平衡组不支持，不宣称完整.NET方言。
 # 复杂表达式有内部编译/执行预算；失败候选保留旧资源，不静默当不匹配。
 # 删除不存在的成员后，保留其他静态成员的顺序与重复项。
-# 组成员为空时优先使用显式指定且有效的 empty-fallback，可指定节点或内置目标。
+# 组成员为空时优先使用显式指定且有效的 empty-fallback，可指定节点或内置目标（含 PASS/PASS-RULE）。
 # 显式成员不存在，或符合该组筛选条件的候选节点因协议或上游不受支持被删除，导致组变空时，缺省使用 REJECT。
 # 动态来源原本为空或其节点均不符合该组筛选条件时，缺省为 COMPATIBLE（即 DIRECT）。
 # disable-udp 缺省 false；true 禁用该组的业务 UDP。规则模式跳过不支持 UDP 的目标，
 # 继续匹配后续规则；global 模式及显式 DNS 出口仍会拒绝。hidden/icon 为 Controller 元数据。
-# 节点与组的完整混合图必须无环。资源更新后保留仍存在的当前选择，否则使用默认/首成员。
+# 节点与组的完整混合图必须无环。资源更新后保留仍存在的当前选择；显式选择或 default-selected 在对应成员出现或恢复后生效，否则使用默认/首成员。
 # 未显式定义 GLOBAL 时，自动追加一个 select 组；成员依次为 DIRECT、REJECT、
 # 所有节点和声明的组，默认 DIRECT。可显式声明 GLOBAL 覆盖其成员及初始选择。
 #
@@ -761,10 +767,10 @@ proxies:
 # url 缺省使用首个 provider 的健康 URL，否则 https://www.gstatic.com/generate_204。
 # interval 单位秒，自动组缺省/0 为 300；select 缺省 0，不主动周期探测。
 # timeout 单位毫秒，缺省/0 为 5000；lazy 默认 true，无近期使用时跳过周期探测。
-# expected-status 省略/空/* 接受所有最终 HTTP 状态；单值可写整数 204 或字符串 "204"，区间用 "200-299"。
+# expected-status 省略/空/* 接受所有最终 HTTP 状态；单值可写整数 204 或字符串 "204"，区间用 "200-299"，多项用 "/" 或 "," 分隔。
 # max-failed-times 缺省/0 为 5，建链失败达到阈值后触发探测，不重试同一次业务连接。
 # HTTP 探测结果不代表 UDP 可用性，业务 UDP 仍检查节点能力与 disable-udp。
-# Controller 可手动固定 url-test/fallback 成员，成员不可用时恢复自动选择。
+# Controller 可手动固定 url-test/fallback 成员；fallback 固定成员不可用时清除固定并恢复自动选择，url-test 临时切换至最快健康成员并在固定成员恢复后切回。
 # load-balance 的 strategy 为 consistent-hashing（缺省）、round-robin、sticky-sessions。
 # 一致性哈希按目标可注册主域名或 IP 分桶；轮询跳过不健康成员；粘滞会话按来源 IP
 # 与目标主域名/IP 缓存 10 分钟，最多 1000 项。哈希种子属于当前进程，不承诺重启后相同。
@@ -805,7 +811,7 @@ proxy-groups:
 # 支持当前协议范围内的 vless/vmess/trojan/ss/anytls/hy2/hysteria2/tuic/mierus，
 # 以及 socks/socks5/socks5h/http/https；SS 仍只允许 SS2022，TUIC 仅 v5。
 # URI HTTPS 节点保持默认验证证书，不复制参考转换器的隐式 skip-cert-verify。
-# 可用 filter/exclude-filter/exclude-type。URI 转换失败保留旧资源，不记录原始 URI。
+# 可用 filter/exclude-filter/exclude-type（同时匹配原始 YAML 类型名与 Mihomo 协议显示名）。URI 转换失败保留旧资源，不记录原始 URI。
 # HTTP 来源 URL 的 userinfo 使用 Basic；跨 origin 跳转不转发原认证/Cookie。
 # gzip 流式解压后写缓存；size-limit、hash 与后续解析针对解压内容，gzip 损坏或超限不发布。
 # 来源摘要绑定精确 URL、实际 header/UA；旧 URL-only 元数据保留可用内容但不复用 ETag。
@@ -836,7 +842,8 @@ proxy-groups:
 # 更新先解析并校验整个依赖图，成功才替换；失败保留旧配置与 HTTP 缓存。
 # HTTP proxy provider 的订阅用量来自 Subscription-Userinfo 响应头，成功更新和 304 后
 # 随缓存保存；缺少该头保留旧值，失败候选不更新。Controller 不用本地流量填充订阅用量。
-# proxy providers 的 age-secret-key 可含多行 X25519/Hybrid AGE 私钥，空行和 # 注释跳过。
+# proxy providers 的 age-secret-key 可含多行 X25519/Hybrid AGE 私钥，空行和 # 注释跳过；
+# 未配置或未命中时继续尝试全局 -age-secret-key / VOLE_AGE_SECRET_KEY。
 # HTTP/file 来源写法：age-secret-key: |，下方缩进填写私钥；不用于 rule providers。
 # 配置期验证私钥；仅精确 AGE armor 前缀触发原生解密，之后识别 YAML/URI/Base64。
 # file、初始缓存和 HTTP 更新共用解密；缓存/hash/ETag 保留原密文，解密失败不发布候选。
@@ -845,10 +852,12 @@ proxy-groups:
 # 读取/解密共享 90 秒期限，并在读块和密钥操作之间检查取消。
 # 新连接使用新资源，旧 TCP/UDP 会话保留原资源；停止等待下载、解析和资源释放。
 # rule providers 支持 domain/ipcidr/classical，format 为 yaml/text/mrs；MRS 仅 domain/ipcidr。
-# YAML 规则文件为 {payload: [...]}，text 每行一条，支持空行和 # 注释。
+# YAML 规则文件为 {payload: [...]} 或 {rules: [...]}，text 每行一条，支持空行、# 和 // 注释；
+# 外部规则文件中的非法或不支持行记录警告后跳过，不影响其余有效规则。
 # classical 接受已支持的无动作规则，不接受 MATCH、RULE-SET、SUB-RULE。
 # 文本/MRS 解压上限 64 MiB；YAML 沿用 8 MiB 输入和 32 MiB 展开预算。
-# 非inline规则provider可设置path-in-bundle（例如rules/cn.mrs），从dataDir/BundleMRS.7z读取成员。
+# 非inline规则provider可设置path-in-bundle（例如rules/cn.mrs），从dataDir中大小写不敏感匹配的BundleMRS.7z读取成员；
+# type: file 且配置了 path-in-bundle 时可省略 path。
 # 有效缓存优先，其次bundle，再用原file/http来源；坏缓存同样可以回退bundle。
 # bundle只读取指定压缩块，支持COPY/LZMA1/LZMA2及已列入资源契约的filter；超预算/坏成员回退原来源。
 # inline忽略path-in-bundle；proxy-providers不接受此字段。
@@ -872,7 +881,7 @@ rule-providers:
     payload: ["+.internal.example"]
 # 动态组写法：{name: automatic-members, type: select, use: [local-nodes]}
 # 规则写法：RULE-SET,local-domains,DIRECT；ipcidr/classical 可追加 no-resolve。
-# DNS policy 支持 rule-set:local-domains（逗号分隔多个集合）；只接受 domain/classical，
+# DNS policy 支持 rule-set:local-domains（前缀不区分大小写，逗号分隔多个集合）；只接受 domain/classical，
 # classical 在 DNS 场景使用域名与 GeoSite 条件，支持仅由这些条件组成的 AND/OR/NOT。
 # 混合 IP、端口、来源或网络条件的逻辑项不参与域名 selector。
 
@@ -927,6 +936,7 @@ hosts:
 # @!cn 是字面 key。资产不可用不因反选变成全匹配。命中后仅使用当前策略的上游。
 dns:
   enable: true
+  # listen: 127.0.0.1:7874 # 可选独立 UDP/TCP DNS 监听；allow-lan: false 收敛到 127.0.0.1:PORT，端口 < 1024 自动改绑 > 1024 的空闲端口
   ipv6: true
   prefer-h3: false
   ipv6-timeout: 100 # 毫秒；内部 A/AAAA 并发，A 完成后最多等待 AAAA；0 同缺省 100
@@ -939,12 +949,13 @@ dns:
     geoip-code: CN
     ipcidr: [] # 任意返回地址命中时使用 fallback
     domain: [] # Clash 域名通配，匹配后只查询 fallback
-  enhanced-mode: redir-host # 或 fake-ip；内部节点/直连解析始终取得真实地址
+  enhanced-mode: redir-host # 或 normal（同 redir-host）、fake-ip（不区分大小写）；内部节点/直连解析始终取得真实地址
   fake-ip-range: 198.18.0.1/16
   fake-ip-range6: "" # 设置 IPv6 CIDR 且启用 IPv6 后分配 AAAA
   fake-ip-ttl: 1 # 秒；运行时最小为 1，不决定映射寿命
+  fake-ip-disable-mapping: false # true 且处于 fake-ip 模式时禁用绕过 fake-ip 后的 redir-host IP->域名反向映射
   fake-ip-filter-mode: blacklist # blacklist / whitelist / rule
-  fake-ip-filter: [dns.msftnsci.com, www.msftnsci.com, www.msftconnecttest.com]
+  fake-ip-filter: [dns.msftncsi.com, www.msftncsi.com, www.msftconnecttest.com]
   # blacklist：命中返回真实地址；whitelist：只有命中才分配 fake-IP。
   # 普通过滤项支持 Clash 域名通配、geosite: 和 rule-set:。
   # rule：使用 DOMAIN-SUFFIX,example.com,real-ip 等域名规则；动作 real-ip/fake-ip。
@@ -974,7 +985,8 @@ dns:
 # 支持 DOMAIN、DOMAIN-SUFFIX、DOMAIN-KEYWORD、DOMAIN-WILDCARD、DOMAIN-REGEX、
 # GEOSITE、GEOIP、SRC-GEOIP、IP-ASN、SRC-IP-ASN、IP-CIDR、IP-CIDR6、SRC-IP-CIDR、
 # IP-SUFFIX、SRC-IP-SUFFIX、DST-PORT、SRC-PORT、NETWORK、
-# IN-TYPE、IN-NAME、IN-USER、IN-PORT、REMATCH-NAME、RULE-SET、SUB-RULE、AND/OR/NOT 和 MATCH。来源信息来自实际入站会话。
+# IN-TYPE、IN-NAME、IN-USER、IN-PORT、DSCP、REMATCH-NAME、RULE-SET、SUB-RULE、AND/OR/NOT 和 MATCH。来源信息来自实际入站会话。
+# DSCP 接受 0–63 单值/范围（/ 分隔，最多 28 段，亦接受 *），仅做兼容解析，运行时不匹配。
 # PROCESS-NAME、PROCESS-PATH 及各自 -WILDCARD/-REGEX 支持已确认的本机 socket owner，忽略大小写。
 # Linux/Android 还接受 UID（uint32 单值/范围，/ 分隔，最多 28 段）；UID 0 不匹配。
 # 进程路径保留 Unicode，最多 32 KiB；正则沿同一编译/决策预算，不当作域名处理。

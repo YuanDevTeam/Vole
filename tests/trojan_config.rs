@@ -32,7 +32,23 @@ fn trojan_tcp_defaults_preserve_credentials_and_address_policy() {
     assert_eq!(node.password, " 密码 ");
     assert_eq!(node.server_name, "localhost");
     assert!(!parsed.proxies[0].udp);
-    assert!(node.security.as_tls().unwrap().alpn.is_empty());
+    assert_eq!(
+        node.security.as_tls().unwrap().alpn,
+        [b"h2".to_vec(), b"http/1.1".to_vec()]
+    );
+    let null_alpn = Config::parse_yaml(&document(json!({"alpn":null}))).unwrap();
+    let ProxyProtocol::Trojan(null_node) = &null_alpn.proxies[0].protocol else {
+        unreachable!()
+    };
+    assert_eq!(
+        null_node.security.as_tls().unwrap().alpn,
+        [b"h2".to_vec(), b"http/1.1".to_vec()]
+    );
+    let empty_alpn = Config::parse_yaml(&document(json!({"alpn":[]}))).unwrap();
+    let ProxyProtocol::Trojan(empty_node) = &empty_alpn.proxies[0].protocol else {
+        unreachable!()
+    };
+    assert!(empty_node.security.as_tls().unwrap().alpn.is_empty());
     assert!(!node.security.as_tls().unwrap().certificate.skip_cert_verify);
     assert_eq!(
         node.security.as_tls().unwrap().certificate.fingerprint,
@@ -78,10 +94,7 @@ fn trojan_invalid_configuration_is_rejected_without_exposing_credentials() {
         json!({"server":"localhost:443"}),
         json!({"server":null}),
         json!({"network":"invalid"}),
-        json!({"network":null}),
         json!({"sni":"https://localhost"}),
-        json!({"sni":null}),
-        json!({"alpn":null}),
         json!({"alpn":12}),
         json!({"alpn":[3]}),
         json!({"alpn":[""]}),
@@ -89,9 +102,7 @@ fn trojan_invalid_configuration_is_rejected_without_exposing_credentials() {
         json!({"skip-cert-verify":null}),
         json!({"skip-cert-verify":"true"}),
         json!({"fingerprint":"ab"}),
-        json!({"fingerprint":null}),
         json!({"fingerprint":12}),
-        json!({"dialer-proxy":null}),
         json!({"dialer-proxy":12}),
         json!({"dialer-proxy":"missing"}),
         json!({"dialer-proxy":"edge"}),
@@ -235,7 +246,6 @@ fn trojan_transport_boundaries_fail_before_runtime_io() {
         json!({"ws-opts":null}),
         json!({"grpc-opts":null}),
         json!({"network":"grpc","grpc-opts":{"grpc-service-name":"edge?query=1"}}),
-        json!({"network":"grpc","grpc-opts":{"grpc-service-name":null}}),
         json!({"network":"ws","grpc-opts":{"grpc-service-name":"edge"}}),
         json!({"network":"grpc","ws-opts":{},"grpc-opts":{"grpc-service-name":"edge"}}),
         json!({"network":"ws","alpn":[]}),
@@ -249,7 +259,6 @@ fn trojan_transport_boundaries_fail_before_runtime_io() {
     }
     for opts in [
         json!({"path":"relative"}),
-        json!({"path":null}),
         json!({"path":"/bad\r\nheader"}),
         json!({"path":"/".repeat(16385)}),
         json!({"headers":null}),
@@ -268,9 +277,7 @@ fn trojan_transport_boundaries_fail_before_runtime_io() {
         json!({"early-data-header-name":"x-ed"}),
         json!({"max-early-data":1,"early-data-header-name":"Host"}),
         json!({"max-early-data":1,"early-data-header-name":"Connection"}),
-        json!({"max-early-data":1,"early-data-header-name":null}),
         json!({"max-early-data":1,"early-data-header-name":"x-ed","headers":{"X-ED":"duplicate"}}),
-        json!({"max-early-data":1,"early-data-header-name":"","path":"/edge?q=1"}),
         json!({"v2ray-http-upgrade":null}),
     ] {
         assert!(
@@ -290,6 +297,13 @@ fn trojan_transport_boundaries_fail_before_runtime_io() {
             assert!(Config::parse_yaml(&document(json!({"network":"ws","ws-opts":opts}))).is_ok());
         }
     }
+    assert!(
+        Config::parse_yaml(&document(json!({
+            "network":"ws",
+            "ws-opts":{"max-early-data":1,"early-data-header-name":"","path":"/edge?q=1"}
+        })))
+        .is_ok()
+    );
     for host in ["cover.example:443", "[::1]:443"] {
         assert!(
             Config::parse_yaml(&document(

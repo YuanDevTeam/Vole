@@ -59,18 +59,11 @@ fn v5_business_udp_accepts_exactly_native_or_quic() {
     let mut n = node();
     n["udp"] = json!(true);
     assert!(parse(n.clone()).is_ok());
-    for mode in ["native", "quic"] {
-        n["udp-relay-mode"] = json!(mode);
+    for mode in [json!("native"), json!("quic"), Value::Null] {
+        n["udp-relay-mode"] = mode;
         assert!(parse(n.clone()).is_ok());
     }
-    for bad in [
-        Value::Null,
-        json!("tcp"),
-        json!("uot"),
-        json!(1),
-        json!(true),
-        json!(""),
-    ] {
+    for bad in [json!("tcp"), json!("uot"), json!(1), json!(true), json!("")] {
         n["udp-relay-mode"] = bad;
         assert!(parse(n.clone()).is_err());
     }
@@ -161,23 +154,23 @@ fn strict_v5_tls_and_identity_bounds_preserve_values() {
         n[field] = bad;
         assert!(parse(n).is_err(), "{field}");
     }
+    for field in ["server", "port", "uuid", "skip-cert-verify", "udp"] {
+        let mut n = node();
+        n[field] = Value::Null;
+        assert!(parse(n).is_err(), "{field}");
+    }
     for field in [
-        "server",
-        "port",
-        "uuid",
         "password",
         "sni",
         "alpn",
-        "skip-cert-verify",
         "fingerprint",
         "name-cert-verify",
         "congestion-controller",
         "dialer-proxy",
-        "udp",
     ] {
         let mut n = node();
         n[field] = Value::Null;
-        assert!(parse(n).is_err(), "{field}");
+        assert!(parse(n).is_ok(), "{field} accepts explicit null");
     }
 }
 
@@ -285,7 +278,7 @@ fn uot_is_opt_in_and_accepts_only_explicit_or_default_v2() {
     for enabled in [false, true] {
         let mut n = node();
         n["udp-over-stream"] = json!(enabled);
-        for version in [None, Some(json!(2))] {
+        for version in [None, Some(Value::Null), Some(json!(2))] {
             if let Some(version) = version {
                 n["udp-over-stream-version"] = version;
             }
@@ -303,12 +296,78 @@ fn uot_is_opt_in_and_accepts_only_explicit_or_default_v2() {
             json!(256),
             json!(2.0),
             json!("2"),
-            Value::Null,
             json!(true),
             json!({}),
         ] {
             n["udp-over-stream-version"] = bad;
             assert!(parse(n.clone()).is_err());
         }
+    }
+}
+
+#[cfg(all(feature = "outbound-tuic", feature = "ech"))]
+#[test]
+fn tuic_ech_opts_validates_dns_sni_disable_sni_and_redacts_errors() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut content = vec![7, 0, 32, 0, 32];
+    content.extend_from_slice(&[7; 32]);
+    content.extend_from_slice(&[0, 4, 0, 1, 0, 1, 0, 14]);
+    content.extend_from_slice(b"public.invalid");
+    content.extend_from_slice(&[0, 0]);
+    let mut list = ((content.len() + 4) as u16).to_be_bytes().to_vec();
+    list.extend_from_slice(&[0xfe, 0x0d]);
+    list.extend_from_slice(&(content.len() as u16).to_be_bytes());
+    list.extend_from_slice(&content);
+    let encoded = STANDARD.encode(&list);
+
+    for (extra, expect_ech) in [
+        (json!({"ech-opts": {}}), false),
+        (
+            json!({"ech-opts": {"enable": false, "config": "not-base64"}, "disable-sni": true, "server": "192.0.2.10"}),
+            false,
+        ),
+        (
+            json!({"ech-opts": {"enable": true, "config": encoded}}),
+            true,
+        ),
+        (
+            json!({"server": "192.0.2.10", "sni": "peer.invalid", "ech-opts": {"enable": true, "config": encoded}}),
+            true,
+        ),
+        (
+            json!({"ech-opts": {"enable": true, "query-server-name": "query.invalid"}}),
+            true,
+        ),
+    ] {
+        let mut n = node();
+        n.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let config = parse(n).unwrap();
+        let vole::config::ProxyProtocol::Tuic(tuic) = &config.proxies[0].protocol else {
+            panic!("TUIC");
+        };
+        assert_eq!(tuic.tls.ech.is_some(), expect_ech);
+        assert!(!format!("{tuic:?}").contains(&encoded));
+    }
+
+    for bad in [
+        json!({"disable-sni": true, "ech-opts": {"enable": true}}),
+        json!({"disable-sni": true, "ech-opts": {"enable": true, "config": encoded}}),
+        json!({"server": "192.0.2.10", "ech-opts": {"enable": true}}),
+        json!({"server": "2001:db8::1", "ech-opts": {"enable": true, "config": encoded}}),
+        json!({"ech-opts": null}),
+        json!({"ech-opts": []}),
+        json!({"ech-opts": "private-ech-marker"}),
+        json!({"ech-opts": {"enable": "true"}}),
+        json!({"ech-opts": {"enable": true, "config": "private-ech-marker"}}),
+        json!({"ech-opts": {"enable": true, "query-server-name": "bad name private-ech-marker"}}),
+    ] {
+        let mut n = node();
+        n.as_object_mut()
+            .unwrap()
+            .extend(bad.as_object().unwrap().clone());
+        let error = parse(n).unwrap_err().to_string();
+        assert!(!error.contains("private-ech-marker"), "{error}");
     }
 }

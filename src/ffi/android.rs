@@ -12,7 +12,7 @@ use std::{
     mem::transmute,
     ptr,
     sync::{
-        Arc, OnceLock,
+        Arc, OnceLock, RwLock,
         atomic::{AtomicI64, Ordering},
     },
 };
@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::invoke::{
     MAX_INVOKE_BYTES, invalidate_bound_android_socket_protector, invoke_owned_bytes,
     is_runtime_thread, replace_android_socket_protector, runtime_thread_response,
+    update_bound_android_socket_protector,
 };
 
 type JniEnv = *mut c_void;
@@ -124,7 +125,7 @@ struct JniSocketProtector {
     vm: usize,
     controller: usize,
     protect_method: usize,
-    network: Option<BoundNetwork>,
+    network: RwLock<Option<BoundNetwork>>,
 }
 
 struct BoundNetwork {
@@ -151,14 +152,26 @@ impl BoundNetwork {
 }
 
 impl SocketProtector for JniSocketProtector {
-    fn bound_android_network(&self) -> Option<(u64, &CancellationToken)> {
-        self.network
-            .as_ref()
-            .map(|network| (network.handle, &network.revoked))
+    fn bound_android_network(&self) -> Option<(i64, u64, CancellationToken)> {
+        let guard = self
+            .network
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        guard.as_ref().map(|network| {
+            (
+                network.registration_id,
+                network.handle,
+                network.revoked.clone(),
+            )
+        })
     }
 
     fn invalidate_bound_android_network(&self, registration_id: JLong) -> bool {
-        if let Some(network) = self.network.as_ref()
+        let guard = self
+            .network
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(network) = guard.as_ref()
             && network.registration_id == registration_id
         {
             network.revoked.cancel();
@@ -166,6 +179,30 @@ impl SocketProtector for JniSocketProtector {
         } else {
             false
         }
+    }
+
+    fn update_bound_android_network(
+        &self,
+        registration_id: JLong,
+        new_network_handle: u64,
+    ) -> Option<JLong> {
+        if new_network_handle == 0 {
+            return None;
+        }
+        let mut guard = self
+            .network
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let current = guard.as_ref()?;
+        if current.registration_id != registration_id {
+            return None;
+        }
+        let replacement = BoundNetwork::new(new_network_handle as JLong).ok()?;
+        let next_id = replacement.registration_id;
+        if let Some(previous) = guard.replace(replacement) {
+            previous.revoked.cancel();
+        }
+        Some(next_id)
     }
 
     fn protect(&self, socket_fd: i32) -> io::Result<()> {
@@ -343,6 +380,28 @@ pub extern "system" fn Java_io_github_yuandevteam_vole_NativeVole_nativeInvalida
     }
 }
 
+/// Rotates the active bound physical Network in place while a TUN lease is running.
+///
+/// Cancels the prior network's revocation token (draining stale sockets on the
+/// previous interface) and issues a new non-zero registration identifier for
+/// subsequent outbound connections and DNS sockets. Zero indicates rejection.
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub extern "system" fn Java_io_github_yuandevteam_vole_NativeVole_nativeUpdateBoundNetwork(
+    _env: JniEnv,
+    _receiver: JObject,
+    registration_id: JLong,
+    new_network_handle: JLong,
+) -> JLong {
+    if registration_id <= 0 || new_network_handle == 0 || is_runtime_thread() {
+        return 0;
+    }
+    let result = std::panic::catch_unwind(|| {
+        update_bound_android_socket_protector(registration_id, new_network_handle as u64)
+    });
+    result.ok().flatten().unwrap_or(0)
+}
+
 /// Unregisters the Android controller while no TUN lease is held.
 #[unsafe(no_mangle)]
 #[allow(non_snake_case)]
@@ -391,7 +450,7 @@ unsafe fn register_controller(
         vm,
         controller: global_controller as usize,
         protect_method: protect_method as usize,
-        network,
+        network: RwLock::new(network),
     });
     replace_android_socket_protector(Some(protector)).map_err(|_| ())
 }

@@ -26,6 +26,7 @@ pub enum RuleBehavior {
 #[serde(rename_all = "lowercase")]
 pub enum RuleFormat {
     #[default]
+    #[serde(alias = "")]
     Yaml,
     Text,
     Mrs,
@@ -140,7 +141,9 @@ impl ProviderSpec {
                     )
                 })?;
             }
-            ProviderType::File if self.path.is_empty() => {
+            ProviderType::File
+                if self.path.is_empty() && !(is_rule && !self.path_in_bundle.is_empty()) =>
+            {
                 return invalid("file provider requires path");
             }
             _ => {}
@@ -178,6 +181,7 @@ pub struct ProviderTemplate {
     pub(crate) config_digest: Option<String>,
     pub(crate) raw_tun_mtu: Option<u16>,
     pub(crate) runtime_overrides: Option<super::live_update::RuntimeOverrides>,
+    pub(crate) global_age_identities: Option<crate::resource::age_provider::Identities>,
     pub(super) base: Value,
     pub(super) identity_directory: Option<std::path::PathBuf>,
     pub proxies: Vec<(String, ProviderSpec)>,
@@ -246,6 +250,25 @@ impl ProviderTemplate {
                 "external-controller-routing-mark".into(),
                 Value::Number(mark.into()),
             );
+        }
+        if http.is_some() || tls.is_some() || unix.is_some() || mark.is_some() || secret.is_some() {
+            let overrides = self.runtime_overrides.get_or_insert_with(Default::default);
+            let controller = overrides.controller.get_or_insert_with(Default::default);
+            if let Some(http) = http {
+                controller.http = Some(http.to_string());
+            }
+            if let Some(tls) = tls {
+                controller.tls = Some(tls.to_string());
+            }
+            if let Some(unix) = unix {
+                controller.unix = Some(unix.to_owned());
+            }
+            if let Some(mark) = mark {
+                controller.routing_mark = Some(mark);
+            }
+            if let Some(secret) = secret {
+                controller.secret = Some(zeroize::Zeroizing::new(secret.to_owned()));
+            }
         }
     }
     #[cfg(any(feature = "invoke", test))]
@@ -360,6 +383,7 @@ impl ProviderTemplate {
             config_digest: None,
             raw_tun_mtu: None,
             runtime_overrides: None,
+            global_age_identities: None,
             base,
             identity_directory: None,
             proxies,
@@ -399,9 +423,10 @@ impl ProviderTemplate {
         struct Payload {
             proxies: Vec<Value>,
         }
-        let decoded = crate::resource::age_provider::decode(
+        let decoded = crate::resource::age_provider::decode_with_fallback(
             bytes,
             spec.age_identities.as_ref(),
+            self.global_age_identities.as_ref(),
             control,
             MAX_CONFIG_BYTES,
         )?;
@@ -547,16 +572,25 @@ impl ProviderTemplate {
             }
             provider_ranges.push((name, start..proxies.len(), omissions));
         }
-        let mut group_names: HashSet<String> = base
+        let mut group_types: HashMap<String, String> = base
             .get("proxy-groups")
             .and_then(Value::as_sequence)
             .into_iter()
             .flatten()
-            .filter_map(|group| group.get("name").and_then(Value::as_str))
-            .map(str::to_owned)
+            .filter_map(|group| {
+                let name = group.get("name").and_then(Value::as_str)?;
+                let kind = group
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("select");
+                Some((name.to_owned(), kind.to_owned()))
+            })
             .collect();
         // Normalization generates GLOBAL in every mode unless it is declared.
-        group_names.insert("GLOBAL".to_owned());
+        group_types
+            .entry("GLOBAL".to_owned())
+            .or_insert_with(|| "select".to_owned());
+        let group_names: HashSet<String> = group_types.keys().cloned().collect();
         let omitted_indexes =
             omit_dialer_dependents(&proxies, &group_names, &mut omitted_nodes, &budget)?;
         let names = |range: std::ops::Range<usize>, omissions: &mut Vec<OmittedMember>| {
@@ -600,6 +634,7 @@ impl ProviderTemplate {
                 ))
             })
             .collect::<Result<HashMap<_, _>>>()?;
+        let mut use_only_groups = HashMap::new();
         let group_values = base
             .get_mut("proxy-groups")
             .and_then(Value::as_sequence_mut);
@@ -608,13 +643,20 @@ impl ProviderTemplate {
                 let map = group.as_mapping_mut().ok_or_else(|| {
                     VoleError::InvalidConfig("proxy group must be a mapping".into())
                 })?;
+                let group_name = map
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
                 let declared: Vec<String> = take_or(map, "proxies", Vec::new())?;
                 let mut used: Vec<String> = take_or(map, "use", Vec::new())?;
                 let all = take_or(map, "include-all", false)?;
                 let all_proxies = take_or(map, "include-all-proxies", false)? || all;
                 let all_providers = take_or(map, "include-all-providers", false)? || all;
-                let explicit_fallback = map.contains_key("empty-fallback");
-                let fallback: String = take_or(map, "empty-fallback", "COMPATIBLE".to_owned())?;
+                let raw_fallback: Option<String> = take_or(map, "empty-fallback", None)?;
+                let raw_fallback = raw_fallback.filter(|value| !value.is_empty());
+                let explicit_fallback = raw_fallback.is_some();
+                let fallback = raw_fallback.unwrap_or_else(|| "COMPATIBLE".to_owned());
                 let filter = Filter::new(
                     &take_or(map, "filter", String::new())?,
                     &take_or(map, "exclude-filter", String::new())?,
@@ -624,17 +666,81 @@ impl ProviderTemplate {
                 if all_providers {
                     used = self.proxies.iter().map(|(name, _)| name.clone()).collect();
                 }
-                if map
+                let had_static_proxies =
+                    !declared.is_empty() || (all_proxies && !static_names.is_empty());
+                let use_only = !had_static_proxies && !used.is_empty();
+                let explicit_url = map
                     .get("url")
                     .and_then(Value::as_str)
-                    .is_none_or(str::is_empty)
-                    && let Some(url) = used
+                    .is_some_and(|url| !url.is_empty());
+                let inherited_provider = (!explicit_url)
+                    .then(|| {
+                        used.iter()
+                            .filter_map(|name| self.proxies.iter().find(|(n, _)| n == name))
+                            .find(|(_, spec)| {
+                                spec.health_check.enable && !spec.health_check.url.is_empty()
+                            })
+                            .or_else(|| {
+                                used.iter()
+                                    .filter_map(|name| self.proxies.iter().find(|(n, _)| n == name))
+                                    .find(|(_, spec)| !spec.health_check.url.is_empty())
+                            })
+                    })
+                    .flatten();
+                if let Some((_, spec)) = inherited_provider {
+                    map.insert("url".into(), spec.health_check.url.clone().into());
+                    if use_only
+                        && !spec.health_check.expected_status.is_empty()
+                        && map.get("expected-status").is_none_or(|value| {
+                            value.is_null() || value.as_str().is_some_and(str::is_empty)
+                        })
+                    {
+                        map.insert(
+                            "expected-status".into(),
+                            spec.health_check.expected_status.clone().into(),
+                        );
+                    }
+                }
+                if use_only && !group_name.is_empty() {
+                    let explicit_timeout = map
+                        .get("timeout")
+                        .and_then(Value::as_u64)
+                        .filter(|&timeout| timeout > 0);
+                    let any_provider_health_check = used
                         .iter()
                         .filter_map(|name| self.proxies.iter().find(|(n, _)| n == name))
-                        .map(|(_, spec)| &spec.health_check.url)
-                        .find(|url| !url.is_empty())
-                {
-                    map.insert("url".into(), url.clone().into());
+                        .any(|(_, spec)| {
+                            spec.health_check.enable && !spec.health_check.url.is_empty()
+                        });
+                    let inherited_url = inherited_provider
+                        .map(|(_, spec)| spec.health_check.url.as_str())
+                        .filter(|url| !url.is_empty());
+                    let all_providers_cover_group = !explicit_url
+                        && inherited_url.is_some_and(|url| {
+                            used.iter().all(|name| {
+                                self.proxies.iter().find(|(n, _)| n == name).is_some_and(
+                                    |(_, spec)| {
+                                        let provider_timeout = if spec.health_check.timeout == 0 {
+                                            5000
+                                        } else {
+                                            spec.health_check.timeout
+                                        };
+                                        spec.health_check.enable
+                                            && spec.health_check.url == url
+                                            && explicit_timeout
+                                                .is_none_or(|timeout| provider_timeout >= timeout)
+                                    },
+                                )
+                            })
+                        });
+                    use_only_groups.insert(
+                        group_name,
+                        super::UseOnlyGroupHealth {
+                            explicit_url,
+                            any_provider_health_check,
+                            all_providers_cover_group,
+                        },
+                    );
                 }
                 let dynamic = !used.is_empty() || all_proxies || all_providers;
                 if declared.is_empty() && !dynamic {
@@ -665,15 +771,16 @@ impl ProviderTemplate {
                 let mut selected = Vec::with_capacity(names.len());
                 for name in names {
                     validate_route_target_name(&name, "proxy group member")?;
-                    let kind = types.get(&name).map(String::as_str);
-                    if kind.is_none()
-                        && !is_builtin_group_member(&name)
-                        && !group_names.contains(&name)
-                    {
+                    let kind = types
+                        .get(&name)
+                        .or_else(|| group_types.get(&name))
+                        .map(String::as_str)
+                        .or_else(|| is_builtin_group_member(&name).then_some(name.as_str()));
+                    let Some(kind) = kind else {
                         missing_member = true;
                         continue;
-                    }
-                    if !filter.excludes(&name, kind.unwrap_or("Selector"), &mut budget)? {
+                    };
+                    if !filter.excludes(&name, kind, &mut budget)? {
                         selected.push(name);
                     }
                 }
@@ -681,7 +788,7 @@ impl ProviderTemplate {
                 // An empty fallback cannot itself be a group, avoiding hidden dependency cycles.
                 let valid_fallback = matches!(
                     fallback.as_str(),
-                    "COMPATIBLE" | "DIRECT" | "REJECT" | "REJECT-DROP"
+                    "COMPATIBLE" | "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "PASS-RULE"
                 ) || types.contains_key(&fallback);
                 if !valid_fallback && group_names.contains(&fallback) {
                     return invalid("empty-fallback must be a proxy node or built-in target");
@@ -738,7 +845,16 @@ impl ProviderTemplate {
                 VoleError::InvalidConfig(error.to_string())
             }
         })?;
-        let mut config = raw.normalize(&omitted_nodes).map_err(|error| {
+        let provider_proxy_names: HashSet<String> = providers
+            .values()
+            .flat_map(|names| names.iter().cloned())
+            .collect();
+        let normalize_context = ProviderNormalizeContext {
+            omitted_nodes: &omitted_nodes,
+            provider_proxy_names: &provider_proxy_names,
+            use_only_groups: &use_only_groups,
+        };
+        let mut config = raw.normalize(&normalize_context).map_err(|error| {
             if has_expressions {
                 VoleError::InvalidConfig("invalid provider override candidate graph".into())
             } else {
@@ -1060,9 +1176,10 @@ impl Filter {
         Ok(self.excludes_type(kind))
     }
     fn excludes_type(&self, kind: &str) -> bool {
+        let display = protocol_type(kind);
         self.types
             .iter()
-            .any(|ty| ty.eq_ignore_ascii_case(protocol_type(kind)))
+            .any(|ty| ty.eq_ignore_ascii_case(kind) || ty.eq_ignore_ascii_case(display))
     }
     fn sort_matches(&self, names: &mut Vec<String>, budget: &mut Budget<'_>) -> Result<()> {
         if self.include.len() > 1 {
@@ -1102,8 +1219,16 @@ impl Filter {
 fn protocol_type(kind: &str) -> &str {
     match kind {
         "ss" => "Shadowsocks",
+        "ssr" => "ShadowsocksR",
+        "gost-relay" => "GostRelay",
         "socks5" => "Socks5",
         "http" => "Http",
+        "select" => "Selector",
+        "url-test" => "URLTest",
+        "fallback" => "Fallback",
+        "load-balance" => "LoadBalance",
+        "REJECT-DROP" => "RejectDrop",
+        "PASS-RULE" => "PassRule",
         other => other,
     }
 }
@@ -2019,5 +2144,130 @@ rules: ['RULE-SET,domains,choose', 'RULE-SET,custom,DIRECT,no-resolve']
             panic!("unbound policy")
         };
         assert!(Arc::ptr_eq(set, &sets[0]));
+    }
+
+    #[test]
+    fn exclude_type_matches_raw_and_display_types_in_providers_and_groups() {
+        let config = Config::parse_yaml(
+            br#"
+proxies:
+  - {name: ss-node, type: ss, server: 192.0.2.1, port: 8388, cipher: 2022-blake3-aes-128-gcm, password: BwcHBwcHBwcHBwcHBwcHBw==}
+  - {name: socks-node, type: socks5, server: 192.0.2.2, port: 1080}
+proxy-providers:
+  raw-filter:
+    type: inline
+    exclude-type: ss
+    payload:
+      - {name: p-ss, type: ss, server: 192.0.2.3, port: 8388, cipher: 2022-blake3-aes-128-gcm, password: BwcHBwcHBwcHBwcHBwcHBw==}
+      - {name: p-socks, type: socks5, server: 192.0.2.4, port: 1080}
+  display-filter:
+    type: inline
+    exclude-type: Shadowsocks
+    payload:
+      - {name: d-ss, type: ss, server: 192.0.2.5, port: 8388, cipher: 2022-blake3-aes-128-gcm, password: BwcHBwcHBwcHBwcHBwcHBw==}
+      - {name: d-socks, type: socks5, server: 192.0.2.6, port: 1080}
+proxy-groups:
+  - {name: auto-group, type: url-test, proxies: [socks-node]}
+  - {name: backup-group, type: fallback, proxies: [socks-node]}
+  - {name: bal-group, type: load-balance, proxies: [socks-node]}
+  - {name: manual-group, type: select, proxies: [socks-node]}
+  - name: filtered-group
+    type: select
+    use: [raw-filter, display-filter]
+    proxies: [ss-node, socks-node, auto-group, backup-group, bal-group, manual-group, DIRECT, REJECT, REJECT-DROP, PASS, PASS-RULE]
+    exclude-type: "ss|URLTest|Fallback|LoadBalance|RejectDrop|PassRule"
+  - name: empty-pass
+    type: select
+    use: [raw-filter]
+    filter: "^absent$"
+    empty-fallback: PASS
+  - name: empty-pass-rule
+    type: select
+    use: [raw-filter]
+    filter: "^absent$"
+    empty-fallback: PASS-RULE
+rules: ['MATCH,filtered-group']
+"#,
+        )
+        .unwrap();
+        let filtered = config
+            .proxy_groups
+            .iter()
+            .find(|group| group.name == "filtered-group")
+            .unwrap();
+        let names: Vec<&str> = filtered.members.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "socks-node",
+                "manual-group",
+                "DIRECT",
+                "REJECT",
+                "PASS",
+                "p-socks",
+                "d-socks",
+            ]
+        );
+        let empty_pass = config
+            .proxy_groups
+            .iter()
+            .find(|group| group.name == "empty-pass")
+            .unwrap();
+        assert_eq!(empty_pass.members[0].name, "PASS");
+        let empty_pass_rule = config
+            .proxy_groups
+            .iter()
+            .find(|group| group.name == "empty-pass-rule")
+            .unwrap();
+        assert_eq!(empty_pass_rule.members[0].name, "PASS-RULE");
+    }
+
+    #[test]
+    fn proxy_providers_inherit_global_age_identities_and_allow_bundled_file_without_path() {
+        let x_key = include_str!("../../tests/fixtures/provider-age/x25519.key").trim_end();
+        let pq_key = include_str!("../../tests/fixtures/provider-age/hybrid.key").trim_end();
+        let x_bytes = include_bytes!("../../tests/fixtures/provider-age/x25519.age");
+        let pq_bytes = include_bytes!("../../tests/fixtures/provider-age/hybrid.age");
+        let yaml = format!(
+            "proxy-providers:\n  inherited: {{type: inline}}\n  combined: {{type: inline, age-secret-key: '{pq_key}'}}\nrule-providers:\n  bundled: {{type: file, behavior: ipcidr, format: mrs, path-in-bundle: rules/cn.mrs}}\n"
+        );
+        let mut template =
+            ProviderTemplate::extract(serde_yaml_ng::from_str(&yaml).unwrap()).unwrap();
+        assert_eq!(template.rules[0].1.path, "");
+        assert_eq!(template.rules[0].1.path_in_bundle, "rules/cn.mrs");
+        // Without global key, inherited fails while combined only decrypts pq_bytes.
+        assert!(
+            template
+                .parse_content(&template.proxies[0].1, x_bytes)
+                .is_err()
+        );
+        assert!(
+            template
+                .parse_content(&template.proxies[1].1, x_bytes)
+                .is_err()
+        );
+        assert!(
+            template
+                .parse_content(&template.proxies[1].1, pq_bytes)
+                .is_ok()
+        );
+        // With global key set, both inherited and combined (fallback) decrypt x_bytes.
+        template.global_age_identities =
+            Some(crate::resource::age_provider::Identities::parse(x_key).unwrap());
+        for index in [0, 1] {
+            let ProviderContent::Proxies(nodes) = template
+                .parse_content(&template.proxies[index].1, x_bytes)
+                .unwrap()
+            else {
+                panic!("proxy provider content");
+            };
+            assert_eq!(nodes[0]["name"].as_str(), Some("age-node"));
+        }
+        // Combined still decrypts with its own per-provider key as well.
+        assert!(
+            template
+                .parse_content(&template.proxies[1].1, pq_bytes)
+                .is_ok()
+        );
     }
 }

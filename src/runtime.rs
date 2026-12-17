@@ -115,7 +115,7 @@ pub(crate) struct PreparedCore {
     #[cfg(windows)]
     tun_tcp_receive_buffer: Option<usize>,
     rules: RuleSet,
-    restored_groups: Option<Vec<usize>>,
+    restored_groups: Option<Vec<(usize, RestoredForced)>>,
     geodata_manager: Arc<GeoDataManager>,
     geodata_registration: GeoDataRegistration,
     // Shared TUN startup uses this in FFI, Windows CLI, and memory tests.
@@ -138,10 +138,16 @@ pub(crate) struct ResolvedResources {
     recovery: Option<RecoveredRouting>,
 }
 
+#[derive(Debug)]
+enum RestoredForced {
+    Active(usize),
+    Pending(String),
+}
+
 struct RecoveredRouting {
     rules: RuleSet,
     requirements: GeoRequirements,
-    forced_groups: Vec<usize>,
+    forced_groups: Vec<(usize, RestoredForced)>,
 }
 
 impl ResolvedResources {
@@ -571,6 +577,7 @@ impl PreparedCore {
     async fn start_local_inner(self, dialer: Dialer) -> io::Result<RunningCore> {
         let BuiltRuntimeParts {
             dispatcher,
+            dns,
             geodata_updater,
             proxy_groups,
             proxy_graph,
@@ -578,6 +585,7 @@ impl PreparedCore {
             ..
         } = self.build_dispatcher(dialer)?;
         let controller = self.bind_controller(None, proxy_groups).await?;
+        let dns_server = self.bind_dns_server(dns.as_ref(), resources.as_ref())?;
         #[cfg(any(feature = "inbound-http", feature = "inbound-socks5"))]
         let controller = {
             let control = resources.as_ref().map(|resources| {
@@ -593,6 +601,7 @@ impl PreparedCore {
         RunningCore::start_components(
             &self.config.inbounds,
             dispatcher,
+            dns_server,
             None,
             None,
             controller,
@@ -602,6 +611,32 @@ impl PreparedCore {
             resources,
         )
         .await
+    }
+
+    fn bind_dns_server(
+        &self,
+        dns: Option<&Arc<RuntimeDns>>,
+        resources: Option<&Arc<ProviderRuntime>>,
+    ) -> io::Result<Option<crate::inbound::dns::DnsServer>> {
+        let Some(address) = self
+            .config
+            .dns
+            .enable
+            .then_some(self.config.dns.listen)
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        let Some(dns) = dns else {
+            return Ok(None);
+        };
+        let control = resources.map(|resources| {
+            resources.clone() as Arc<dyn crate::resource::control::RuntimeResources>
+        });
+        Ok(Some(
+            crate::inbound::dns::DnsServer::bind(address, dns.clone(), control)?
+                .with_connections(self.config.connections),
+        ))
     }
 
     #[must_use]
@@ -703,6 +738,12 @@ impl PreparedCore {
                 format!("start_tun requires exactly one TUN listener, found {tun_count}"),
             ));
         }
+        if self.tun_config().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "start_tun requires an enabled TUN configuration",
+            ));
+        }
         let BuiltRuntimeParts {
             dispatcher,
             dns,
@@ -728,6 +769,7 @@ impl PreparedCore {
                 let controller = controller.with_dns_network(proxy_graph.dialer.dns_sources());
                 controller
             });
+        let dns_server = self.bind_dns_server(dns.as_ref(), resources.as_ref())?;
         let tun_limits = self.limits;
         #[cfg(windows)]
         let tun_limits = ResourceLimits {
@@ -768,6 +810,7 @@ impl PreparedCore {
         RunningCore::start_components(
             &self.config.inbounds,
             dispatcher,
+            dns_server,
             Some(tun_runtime),
             Some(traffic_stats),
             controller,
@@ -854,6 +897,7 @@ impl GraphBuilder {
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let rules = self.rules.clone();
         let redir_host_entries = if self.config.dns.enable
+            && !(self.config.dns.fake_ip.enabled && self.config.dns.fake_ip.disable_mapping)
             && (self.rules.uses_domain_routing() || self.config.sniffer.enable)
         {
             self.limits.dns_redir_host_entries
@@ -883,31 +927,7 @@ impl GraphBuilder {
                         (self.config.tun.enable && !self.config.tun.device.is_empty())
                             .then(|| self.config.tun.device.as_str().into())
                     }),
-                    addresses: if self.config.tun.enable {
-                        vec![
-                            self.config
-                                .dns
-                                .fake_ip
-                                .range
-                                .map(|range| range.interface_address)
-                                .unwrap_or_else(|| "198.18.0.1".parse().unwrap()),
-                            self.config
-                                .dns
-                                .fake_ip
-                                .range
-                                .map(|range| match range.interface_address {
-                                    std::net::IpAddr::V4(ip) => std::net::IpAddr::V4(
-                                        std::net::Ipv4Addr::from(u32::from(ip).saturating_add(1)),
-                                    ),
-                                    ip => ip,
-                                })
-                                .unwrap_or_else(|| "198.18.0.2".parse().unwrap()),
-                            "fdfe:dcba:9876::1".parse().unwrap(),
-                            "fdfe:dcba:9876::2".parse().unwrap(),
-                        ]
-                    } else {
-                        Vec::new()
-                    },
+                    addresses: tun_dns_excluded_addresses(&self.config),
                 },
             )
             .with_mapping_from(self.previous_dns.as_deref())
@@ -1099,6 +1119,35 @@ impl PreparedMeasurement {
             _ech_dns: ech_dns,
         })
     }
+}
+
+fn tun_dns_excluded_addresses(config: &Config) -> Vec<std::net::IpAddr> {
+    if !config.tun.enable {
+        return Vec::new();
+    }
+    let ipv4 = config
+        .dns
+        .fake_ip
+        .range
+        .map(|range| range.interface_address)
+        .unwrap_or_else(|| "198.18.0.1".parse().unwrap());
+    let ipv4_peer = match ipv4 {
+        std::net::IpAddr::V4(ip) => {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::from(u32::from(ip).saturating_add(1)))
+        }
+        ip => ip,
+    };
+    let mut addresses = Vec::with_capacity(2 + config.tun.network.inet6_address.len() * 2);
+    addresses.push(ipv4);
+    addresses.push(ipv4_peer);
+    for address6 in &config.tun.network.inet6_address {
+        let ip = address6.address;
+        addresses.push(std::net::IpAddr::V6(ip));
+        addresses.push(std::net::IpAddr::V6(std::net::Ipv6Addr::from(
+            u128::from(ip).saturating_add(1),
+        )));
+    }
+    addresses
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1833,6 +1882,9 @@ pub(crate) struct RunningCore {
     cancellation: CancellationToken,
     tasks: Vec<JoinHandle<io::Result<()>>>,
     traffic_stats: Option<Arc<TunTrafficStats>>,
+    controller_http: Option<SocketAddr>,
+    #[cfg(test)]
+    dns_listen_addr: Option<SocketAddr>,
     proxy_graph: Arc<BuiltProxyGraph>,
     resources: Option<Arc<ProviderRuntime>>,
     _geodata_registration: GeoDataRegistration,
@@ -1857,6 +1909,23 @@ impl RunningCore {
             .map(|resources| resources.config_apply_handle())
     }
 
+    #[must_use]
+    pub(crate) fn controller_http_addr(&self) -> Option<SocketAddr> {
+        self.controller_http
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn dns_listen_addr(&self) -> Option<SocketAddr> {
+        self.dns_listen_addr
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn proxy_graph_dns_for_test(&self) -> Option<Arc<RuntimeDns>> {
+        self.proxy_graph.resolution.runtime_dns()
+    }
+
     // Runtime construction keeps ownership transfers explicit; grouping these
     // independent components into another one-use container would only hide
     // the shutdown responsibilities enforced below.
@@ -1864,6 +1933,7 @@ impl RunningCore {
     async fn start_components(
         inbounds: &[InboundConfig],
         dispatcher: Arc<dyn Dispatcher>,
+        dns_server: Option<crate::inbound::dns::DnsServer>,
         tun_runtime: Option<TunRuntime>,
         traffic_stats: Option<Arc<TunTrafficStats>>,
         controller: Option<RuntimeController>,
@@ -1875,6 +1945,7 @@ impl RunningCore {
         let cancellation = CancellationToken::new();
         let mut tasks = Vec::with_capacity(
             inbounds.len()
+                + usize::from(dns_server.is_some())
                 + usize::from(tun_runtime.is_some())
                 + usize::from(controller.is_some())
                 + usize::from(geodata_updater.is_some()),
@@ -1923,6 +1994,17 @@ impl RunningCore {
             tasks.push(crate::resources::observation::spawn(server.serve(child)));
         }
 
+        #[cfg(test)]
+        let dns_listen_addr = dns_server
+            .as_ref()
+            .map(crate::inbound::dns::DnsServer::local_addr);
+        if let Some(dns_server) = dns_server {
+            let child = cancellation.clone();
+            tasks.push(crate::resources::observation::spawn(
+                dns_server.serve(child),
+            ));
+        }
+
         #[cfg(all(
             feature = "tun",
             any(
@@ -1934,6 +2016,13 @@ impl RunningCore {
             let child = cancellation.clone();
             tasks.push(crate::resources::observation::spawn(tun_runtime.run(child)));
         }
+
+        #[cfg(any(feature = "inbound-http", feature = "inbound-socks5"))]
+        let controller_http = controller
+            .as_ref()
+            .and_then(|controller| controller.http_local_addr().ok().flatten());
+        #[cfg(not(any(feature = "inbound-http", feature = "inbound-socks5")))]
+        let controller_http = None;
 
         #[cfg(any(feature = "inbound-http", feature = "inbound-socks5"))]
         if let Some(controller) = controller {
@@ -1966,6 +2055,9 @@ impl RunningCore {
             cancellation,
             tasks,
             traffic_stats,
+            controller_http,
+            #[cfg(test)]
+            dns_listen_addr,
             proxy_graph,
             _geodata_registration: geodata_registration,
         })
@@ -3405,6 +3497,24 @@ rules:
                 mtu: 1_500,
             }));
         let (tun, _peer) = test_tun();
+        let error = prepared
+            .start_tun(tun, Dialer::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+        let mut prepared = PreparedCore::prepare(CONFIG.as_bytes(), ResourceLimits::default())
+            .await
+            .unwrap();
+        prepared.config.tun.enable = true;
+        prepared
+            .config
+            .inbounds
+            .push(InboundConfig::Tun(TunInboundConfig {
+                tag: "tun".to_owned(),
+                mtu: 1_500,
+            }));
+        let (tun, _peer) = test_tun();
         let running = prepared.start_tun(tun, Dialer::default()).await.unwrap();
         running.stop().await.unwrap();
     }
@@ -3620,5 +3730,34 @@ rules:
         host.set_nonblocking(true).unwrap();
         let fd = crate::platform::TunFd::duplicate_mock(host.as_raw_fd()).unwrap();
         (TunIo::new_mock(fd, crate::TunFraming::RawIp).unwrap(), peer)
+    }
+
+    #[test]
+    fn tun_dns_excluded_addresses_follow_configured_inet6_address() {
+        let custom = Config::parse_yaml(
+            br#"
+tun:
+  enable: true
+  inet6-address: ["fd12:3456:789a::1/126"]
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .unwrap();
+        let excluded = tun_dns_excluded_addresses(&custom);
+        assert!(excluded.contains(&"fd12:3456:789a::1".parse().unwrap()));
+        assert!(excluded.contains(&"fd12:3456:789a::2".parse().unwrap()));
+        assert!(!excluded.contains(&"fdfe:dcba:9876::1".parse().unwrap()));
+
+        let disabled_v6 = Config::parse_yaml(
+            br#"
+tun:
+  enable: true
+  inet6-address: []
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .unwrap();
+        let excluded = tun_dns_excluded_addresses(&disabled_v6);
+        assert!(excluded.iter().all(IpAddr::is_ipv4));
     }
 }

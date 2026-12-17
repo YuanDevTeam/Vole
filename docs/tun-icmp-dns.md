@@ -106,7 +106,7 @@ TLS/QUIC 识别 ClientHello，检测到 ECH 时不使用外层 SNI。
 
 ## Fake-IP
 
-`enhanced-mode: fake-ip` 在 TUN DNS 回答 A/AAAA 时分配合成地址；hosts 优先。
+`enhanced-mode` 支持 `redir-host`、`normal`（与 `redir-host` 等价）和 `fake-ip`（不区分大小写）。`enhanced-mode: fake-ip` 在 TUN DNS 回答 A/AAAA 时分配合成地址；hosts 优先。
 TCP 和 UDP 的 TUN / mixed 入口恢复域名后选路，节点、DIRECT 与必须 IP 的出站通过内部解析器取得真实地址。
 SVCB/HTTPS 在选择 fake-IP 时返回空回答；过滤到真实地址的查询仍转发。
 
@@ -118,6 +118,9 @@ IPv4 池默认 `198.18.0.1/16`，IPv6 池默认关闭。每个池从网络地址
 `fake-ip-filter-mode` 支持 blacklist、whitelist 和 rule。前两种使用域名通配、GeoSite 或
 域名规则集合；rule 按声明顺序匹配域名规则并使用 `real-ip` / `fake-ip` 动作，未匹配时分配。
 默认 blacklist 只包含三个 Microsoft 连通性探测域名，详见配置示例。
+`fake-ip-disable-mapping` 默认 `false`；在 `enhanced-mode: fake-ip` 下设为 `true` 时，
+关闭绕过 fake-IP 的真实 IP 查询所维护的 redir-host 反向域名映射（与 Mihomo 一致），
+热重载开启时也不会继承旧映射；非 fake-IP 模式下不生效。
 
 `profile.store-fake-ip: true` 将双向映射和分配位置写入 `dataDir/fake-ip.redb`，
 写入完成后才返回地址。磁盘存储的缓存有界，映射不受内存模式的 1,000 项限制。
@@ -143,6 +146,7 @@ dns:
 ### Endpoint
 
 - `dns.enable`、`dns.ipv6` 默认 false。主 nameserver 默认使用 DoH/DoT，可显式替换为非空列表。
+- `dns.listen` 可选，在 `dns.enable: true` 时启动独立 UDP/TCP DNS 监听（复用运行时 DNS 的 hosts、fake-IP/redir-host、policy 与缓存，并随资源代际热更新）。`allow-lan: false` 时非回环绑定地址自动收敛到 `127.0.0.1:PORT`；端口小于 1024 时自动分配并绑定大于 1024 的空闲端口。内部 DNS 上游列表若指向自身 `dns.listen`，归一化阶段会自动过滤并在进程内短路，避免回环递归和节点解析拿到 fake-IP。
 - 接受裸 IPv4/IPv6、`udp://`、`tcp://`、`tls://`、`https://`、`http://` 和 `quic://`。加密连接复用会话的内置、可读系统与 `tls.custom-certifactes` 信任根；各解析角色及 WireGuard/MASQUE 私有 DNS 同样适用，平台边界见 [TLS 契约](tls-client-fingerprint.md)。HTTPS 根据实际 ALPN 使用 HTTP/2 或 HTTP/1.1；没有 ALPN 时使用 HTTP/1.1。明文 HTTP 仅支持 HTTP/1.1，不启用 h2c。
 - `rcode://success`、`rcode://format_error`、`rcode://server_failure`、`rcode://name_error`、`rcode://not_implemented`、`rcode://refused` 分别返回本地 RCODE 0–5；可用于 nameserver、policy、fallback、节点和直连 resolver，不能用于 default-nameserver。
 - 同一个上游列表中存在本地 RCODE 时使用第一项本地响应，不建立网络连接，也不把 SERVFAIL/REFUSED 当作上游故障重试。响应保留原查询的 flags 和 additional，仅设置 QR 与 RCODE；不额外开启 RA，不写入结果缓存。
@@ -241,7 +245,7 @@ DoQ/H3 都沿用原 DNS 路由、bootstrap、证书政策与查询包装，不�
   `code`、`code@attr@attr` 或前置 `!` 的反选，属性为 key 存在性 AND。与业务规则共享分类和记录，
   `@!cn` 是字面属性 key，不是属性排除；
 - GeoSite 项隔开域名区块，区块与 GeoSite 项按声明顺序匹配；重复 GeoSite selector 也按此顺序处理；
-- value 接受单个 nameserver 字符串或非空数组；`rule-set:` 引用 domain/classical 集合。
+- value 接受单个 nameserver 字符串或非空数组；`rule-set:` 前缀不区分大小写，引用 domain/classical 集合。
   classical 以域名和其余零值元数据执行完整逻辑；不继承触发查询的业务端口、来源或入口身份；
 - 命中后只在所选列表内并发查询，列表耗尽不查询其他 policy 或主组；
 - GeoSite 资产或分类不可用时该 policy 不命中，不能因反选变成全匹配；
@@ -273,7 +277,7 @@ App 通过运行时级 [`updateDnsNetwork`](invoke-api.md#updatednsnetwork) 提�
 
 Linux CLI 无宿主快照时仅调用已有 `/usr/bin/busctl`，读取 systemd-resolved 的物理 link DNS 或 NetworkManager 已激活接口的 DHCP4 `domain_name_servers`；原生 DHCP 还需现有 resolved link 的加密策略，无法确认策略时不可用。不启动服务、不读 VPN stub、不发送 DHCP DISCOVER，也不读取其他接口的租约。发现仅在后续 DNS miss 按需刷新，元数据缓存 20 秒；到期本身不主动清结果缓存。重新发现的 endpoint、加密要求或绑定变化时，原子推进共享 epoch/source generation 并清 cache/hints，连接池不能复用旧来源 key。整体发现期限 3 秒，stdout/stderr 各限 64 KiB；取消会关闭并等待子进程。缺服务、无可靠租约或加密要求无法满足时来源不可用。被接管的 TUN 接口、回环/stub 地址和自身网关被排除。与 Mihomo 主动 DISCOVER/DHCPOFFER 的 DHCP 来源机制不同。
 
-Apple 使用宿主快照和 `IP_BOUND_IF`/`IPV6_BOUND_IF`；App 负责取得真实物理 DNS 数据。Android 保持 protect，显式 system/DHCP 来源不可用。Wintun 仅在已确定物理接口时按 GUID 发现系统 DNS，UWP 只使用 Session Host 获准的物理接口。前台 Invoke registry 不是 IPC，不能通过它更新另一个进程的 VPN 会话。DHCP 租约 metadata 不可靠时保持不可用。来源要求加密但当前 UDP/TCP 路径无法满足时失败关闭，不降级为明文，也不补充公共 DNS。
+Apple 使用宿主快照和 `IP_BOUND_IF`/`IPV6_BOUND_IF`；App 负责取得真实物理 DNS 数据。Android 在宿主通过 `nativeRegisterBoundProtectController` 绑定物理网络时，接受宿主通过 `updateDnsNetwork` 提交的物理网络 DNS 快照，并在每个出站 DNS socket 上先 `protect` 再 `android_setsocknetwork` 绑定到当前物理网络（支持通过 `nativeUpdateBoundNetwork` 动态切换）；仅注册普通 protect 回调时显式 system/DHCP 来源仍不可用。Wintun 仅在已确定物理接口时按 GUID 发现系统 DNS，UWP 只使用 Session Host 获准的物理接口。前台 Invoke registry 不是 IPC，不能通过它更新另一个进程的 VPN 会话。DHCP 租约 metadata 不可靠时保持不可用。来源要求加密但当前 UDP/TCP 路径无法满足时失败关闭，不降级为明文，也不补充公共 DNS。
 
 
 ## Fallback

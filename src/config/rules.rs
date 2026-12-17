@@ -122,7 +122,7 @@ pub(super) fn parse_rule(input: &str, targets: &RouteTargetsByName) -> Result<Ru
 
 type ResolveAction<'a> = dyn Fn(&str) -> Result<RuleAction> + 'a;
 
-pub(super) fn parse_program_rule(
+pub(crate) fn parse_program_rule(
     input: &str,
     resolve: &ResolveAction<'_>,
     sub_rules: &HashMap<String, SubRuleId>,
@@ -157,7 +157,7 @@ pub(super) fn parse_program_rule(
     }
     let logical = matches!(
         trim_ascii_whitespace(kind).to_ascii_uppercase().as_str(),
-        "AND" | "OR" | "NOT" | "DOMAIN-REGEX"
+        "AND" | "OR" | "NOT" | "DOMAIN-REGEX" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX"
     );
     let target_range = if logical {
         input.rfind(',').map(|start| start + 1..input.len())
@@ -453,6 +453,7 @@ fn parse(input: &str, resolve: Option<&ResolveAction<'_>>, depth: usize) -> Resu
         | "PROCESS-PATH-REGEX" => RuleKind::Process(ProcessRule::parse(&kind, payload)?),
         "UID" => RuleKind::Uid(super::process::uid_ranges(payload)?),
         "IN-PORT" => RuleKind::InPorts(parse_port_ranges(payload)?),
+        "DSCP" => RuleKind::Dscp(parse_dscp_payload(payload)?),
         "AND" | "OR" | "NOT" => {
             let children = logical_children(payload)?
                 .into_iter()
@@ -511,4 +512,57 @@ fn logical_children(payload: &str) -> Result<Vec<&str>> {
         return invalid("unbalanced logical rule");
     }
     Ok(children)
+}
+
+fn parse_dscp_payload(payload: &str) -> Result<String> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return invalid("DSCP rule requires a range payload");
+    }
+    if trimmed == "*" {
+        return Ok(trimmed.to_owned());
+    }
+    let mut count = 0usize;
+    for part in trimmed.split(['/', ',']) {
+        let part = part.trim();
+        if part.is_empty() {
+            return invalid("invalid DSCP rule range");
+        }
+        count += 1;
+        if count > 28 {
+            return invalid("DSCP rule exceeds 28 ranges");
+        }
+        let (start, end) = part.split_once('-').unwrap_or((part, part));
+        let parse = |value: &str| -> Result<u8> {
+            let value = value.trim_matches(['[', ']', ' ']);
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return invalid("invalid DSCP value");
+            }
+            let number: u8 = value
+                .parse()
+                .map_err(|_| VoleError::InvalidConfig("invalid DSCP value".into()))?;
+            if number > 63 {
+                return invalid("DSCP value exceeds 63");
+            }
+            Ok(number)
+        };
+        let _ = (parse(start)?, parse(end)?);
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(crate) fn dscp_matches(payload: &str, value: u8) -> bool {
+    let trimmed = payload.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    trimmed.split(['/', ',']).any(|part| {
+        let part = part.trim();
+        let (start, end) = part.split_once('-').unwrap_or((part, part));
+        let parse = |s: &str| s.trim_matches(['[', ']', ' ']).parse::<u8>().ok();
+        match (parse(start), parse(end)) {
+            (Some(start), Some(end)) => start <= value && value <= end,
+            _ => false,
+        }
+    })
 }

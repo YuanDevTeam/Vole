@@ -438,8 +438,8 @@ async fn default_partial_and_explicit_full_batches_keep_their_original_interval(
     const BATCH: usize = crate::limits::XHTTP_PACKET_BATCH_BYTES;
     let fast = Some(Duration::from_millis(1));
     for (overlap, interval, length, minimum_ms, maximum_ms) in [
-        (None, None, 3, 10, 10),
-        (None, Some(""), 3, 10, 10),
+        (None, None, 3, 30, 30),
+        (None, Some(""), 3, 30, 30),
         (None, Some("10"), BATCH, 10, 10),
         (None, Some("100-101"), BATCH, 100, 101),
         (Some(DEFAULT_OVERLAP_DELAY), None, 3, 2, 2),

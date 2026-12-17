@@ -22,7 +22,7 @@ vole -t -config "$(base64 < config.yaml)"
 | `-d <dir>` | 配置及数据目录，默认用户目录下的 `.config/vole` |
 | `-f <file>` | 配置路径；默认 `<data-dir>/config.yaml`，`-f -` 从标准输入读取 |
 | `-config <base64>` | 标准 Base64 编码的主配置，非空时优先于 `-f` |
-| `-age-secret-key <key>` | 解密 AGE armor 主配置的身份，可含多行身份 |
+| `-age-secret-key <key>` | 解密 AGE armor 主配置及 proxy-providers 的全局身份，可含多行身份 |
 | `-ext-ctl <address>` | 非空时覆盖 HTTP Controller 地址 |
 | `-ext-ctl-tls <address>` | 非空时覆盖 TLS Controller 地址 |
 | `-ext-ctl-unix <path>` | 非空时覆盖 Linux 本地 Controller 路径 |
@@ -52,7 +52,7 @@ vole -t -config "$(base64 < config.yaml)"
 非空 Base64 主配置优先，其次是配置路径 `-` 明确选择的标准输入，最后为配置文件；不会探测标准输入。
 `VOLE_CONFIG_FILE=-` 同样明确选择标准输入。Base64 使用带 padding 的标准字母表，允许 CR/LF，
 不接受 URL-safe 字母表；编码文本最多 11,184,812 字节，解码后最多 8 MiB。
-解码后的输入和文件／标准输入均可为标准 AGE armor，复用 provider 的 X25519／hybrid 身份与认证解密；
+解码后的输入和文件／标准输入均可为标准 AGE armor，复用 provider 的 X25519／hybrid 身份与认证解密；该全局身份同样会作为 `proxy-providers` 的回退身份（在单 provider `age-secret-key` 之后尝试），并在 `SIGHUP` 与 `PUT /configs` 热更新时保留；
 身份文本最多 16 KiB，解密后的 YAML 最多 8 MiB。编码、密文、明文按阶段释放，不在运行会话中保留编码副本；
 临时身份与请求缓冲清零，错误不包含正文或密钥。帮助和版本不读取这些环境值或配置来源。
 Unix 用户目录取 `HOME`，Windows 取 `USERPROFILE`，缺失时使用工作目录。
@@ -60,7 +60,7 @@ Unix 用户目录取 `HOME`，Windows 取 `USERPROFILE`，缺失时使用工作�
 配置文件必须是普通文件，文件和标准输入上限均为 8 MiB，CLI 不写回配置。
 正常运行时，`VOLE_OVERRIDE_EXTERNAL_CONTROLLER`、`VOLE_OVERRIDE_EXTERNAL_CONTROLLER_TLS`、
 `VOLE_OVERRIDE_EXTERNAL_CONTROLLER_UNIX`、`VOLE_OVERRIDE_SECRET` 提供 Controller 覆盖的环境默认。显式参数优先，显式空值清除该环境默认，
-且不覆盖 YAML 原值；只更改具体的 Controller 配置，不提供通用字段覆盖。
+且不覆盖 YAML 原值；只更改具体的 Controller 配置，不提供通用字段覆盖。这些启动期 Controller 覆盖同样在运行中通过 `PUT /configs` 热更新主配置时自动重放。
 地址沿用 YAML 的 IP／localhost／空 host 与数字端口规则，不查询域名；密钥不会输出到日志或错误。
 `-ext-ctl-routing-mark` 在 CLI 按 Go flag 的平台 int/base-0 语法解析，支持符号、进制前缀和合法下划线；
 非法显式数字参数返回 2，`-t` 也执行参数语法检查。Invoke 接收数值元数据；32 位 socket mark 范围由运行期统一校验。

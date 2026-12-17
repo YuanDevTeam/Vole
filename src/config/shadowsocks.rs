@@ -82,17 +82,13 @@ pub(super) struct RawShadowTls {
     alpn: Option<Vec<String>>,
     #[serde(default)]
     skip_cert_verify: bool,
-    #[serde(default, deserialize_with = "super::deserialize_present_option")]
+    #[serde(default)]
     certificate: Option<String>,
-    #[serde(
-        rename = "private-key",
-        default,
-        deserialize_with = "super::deserialize_present_option"
-    )]
+    #[serde(rename = "private-key", default)]
     private_key: Option<String>,
-    #[serde(default, deserialize_with = "super::deserialize_present_option")]
+    #[serde(default)]
     fingerprint: Option<String>,
-    #[serde(default, deserialize_with = "super::deserialize_present_option")]
+    #[serde(default)]
     name_cert_verify: Option<String>,
 }
 

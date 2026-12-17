@@ -198,13 +198,9 @@ impl<'a> Reader<'a> {
 pub(super) struct RawEch {
     #[serde(default)]
     enable: bool,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     config: Option<String>,
-    #[serde(
-        rename = "query-server-name",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "query-server-name", default)]
     query_server_name: Option<String>,
 }
 

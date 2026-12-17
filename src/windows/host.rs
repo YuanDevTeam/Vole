@@ -2,13 +2,15 @@ use std::{
     ffi::{CString, c_char},
     marker::PhantomData,
     panic::{AssertUnwindSafe, catch_unwind},
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr,
     sync::{Mutex, TryLockError},
+    thread,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Deserializer};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use windows::{
     ApplicationModel::{Package, StartupTask, StartupTaskState},
     Foundation::Uri,
@@ -31,19 +33,33 @@ use super::{
     managed_processes::SessionBackend,
     policy::WindowsVpnPolicy,
     profile::{WindowsNetworkSettings, WindowsProfileConfiguration},
-    snapshot::{HttpSessionInput, SessionReference},
+    runtime_state::{self, RuntimePhase},
+    snapshot::{
+        HttpSessionDocuments, HttpSessionInput, SessionReference,
+        validate_windows_runtime_overrides,
+    },
 };
 use crate::{
-    config::Config,
-    invoke::http::{HttpContextInput, candidate, document_inputs},
+    config::{Config, MAX_CONFIG_BYTES, live_update::RuntimeOverrides},
+    http_processing::config::PluginInput,
+    invoke::http::{
+        HttpContextInput, MAX_MANAGED_INPUT_BYTES, candidate, candidate_managed,
+        check_document_values, check_managed_values, document_inputs, plugin_conflict,
+    },
     platform::validate_packet_channel_config,
 };
 
 pub(super) mod recovery;
 
 const BRIDGE_VERSION: u32 = 3;
-const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_CONTROL_REQUEST_BYTES: usize = 64 * 1024;
+const MAX_START_REQUEST_BYTES: usize =
+    MAX_CONFIG_BYTES * 6 + MAX_MANAGED_INPUT_BYTES + 2 * 1024 * 1024;
+const MAX_RUNTIME_OVERRIDES_RAW_BYTES: usize = 16 * 1024;
+const MAX_SESSION_BACKEND_RAW_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 4096;
+const STOP_CLEANUP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const STOP_CLEANUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const DEFAULT_PROFILE_NAME: &str = "Vole";
 const MAX_PROFILE_NAME_BYTES: usize = 256;
 const STARTUP_TASK_ID: &str = "VoleStartup";
@@ -56,10 +72,11 @@ static MTA_USAGE: Mutex<Option<usize>> = Mutex::new(None);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct BridgeRequest {
+struct RawBridgeRequest<'a> {
     bridge_version: u32,
     method: String,
-    payload: Value,
+    #[serde(borrow)]
+    payload: &'a RawValue,
 }
 
 #[derive(Deserialize)]
@@ -109,8 +126,12 @@ struct StartPayload {
     http_config_yaml: Option<String>,
     #[serde(default, deserialize_with = "crate::invoke::http::present")]
     http_config_yamls: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "crate::invoke::http::present")]
+    http_plugins: Option<Vec<PluginInput>>,
     #[serde(default)]
     http_context: Option<HttpContextInput>,
+    #[serde(default, deserialize_with = "crate::invoke::http::present")]
+    runtime_overrides: Option<RuntimeOverrides>,
     network_settings: WindowsNetworkSettings,
     policy: WindowsVpnPolicy,
     #[serde(default, deserialize_with = "deserialize_session_backend")]
@@ -184,7 +205,7 @@ pub(super) fn enter_test_winrt() -> impl Drop {
 ///
 /// # Safety
 /// `request_json` must be null or point to readable storage containing a NUL
-/// terminator within `MAX_REQUEST_BYTES + 1` bytes.
+/// terminator within `MAX_START_REQUEST_BYTES + 1` bytes.
 #[unsafe(no_mangle)]
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn VoleWindowsVpnInvoke(request_json: *const c_char) -> *mut c_char {
@@ -199,11 +220,71 @@ pub unsafe extern "C" fn VoleWindowsVpnInvoke(request_json: *const c_char) -> *m
     CString::new(response).map_or(ptr::null_mut(), CString::into_raw)
 }
 
+fn check_start_envelope(payload: &RawValue) -> Result<(), String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct StartEnvelope<'a> {
+        #[serde(borrow)]
+        config_yaml: Option<&'a RawValue>,
+        #[serde(default, borrow, deserialize_with = "crate::invoke::http::present")]
+        http_config_yaml: Option<&'a RawValue>,
+        #[serde(default, borrow, deserialize_with = "crate::invoke::http::present")]
+        http_config_yamls: Option<&'a RawValue>,
+        #[serde(default, borrow, deserialize_with = "crate::invoke::http::present")]
+        http_plugins: Option<&'a RawValue>,
+        #[serde(borrow)]
+        http_context: Option<&'a RawValue>,
+        #[serde(borrow)]
+        runtime_overrides: Option<&'a RawValue>,
+        #[serde(borrow)]
+        session_backend: Option<&'a RawValue>,
+    }
+
+    let input: StartEnvelope<'_> = serde_json::from_str(payload.get())
+        .map_err(|_| "invalid Windows host payload".to_owned())?;
+    if let Some(raw) = input.config_yaml
+        && raw.get().len() > MAX_CONFIG_BYTES * 6 + 2
+    {
+        return Err("Windows host configYaml exceeds limit".to_owned());
+    }
+    check_document_values(input.http_config_yaml, input.http_config_yamls)
+        .map_err(|error| error.message)?;
+    if let Some(plugins) = input.http_plugins {
+        if input.http_config_yaml.is_some() || input.http_config_yamls.is_some() {
+            return Err(plugin_conflict().message);
+        }
+        check_managed_values(plugins).map_err(|error| error.message)?;
+    }
+    if let Some(raw) = input.http_context
+        && raw.get().len()
+            > MAX_ERROR_BYTES * 2 + crate::http_processing::private_context::MAX_CA_INPUT
+    {
+        return Err("HTTP context exceeds input limit".to_owned());
+    }
+    if let Some(raw) = input.runtime_overrides
+        && raw.get().len() > MAX_RUNTIME_OVERRIDES_RAW_BYTES
+    {
+        return Err("runtimeOverrides exceeds size limit".to_owned());
+    }
+    if let Some(raw) = input.session_backend
+        && raw.get().len() > MAX_SESSION_BACKEND_RAW_BYTES
+    {
+        return Err("sessionBackend exceeds size limit".to_owned());
+    }
+    Ok(())
+}
+
 fn invoke_bytes(request: &[u8]) -> Result<Value, String> {
-    let request: BridgeRequest =
+    let envelope: RawBridgeRequest<'_> =
         serde_json::from_slice(request).map_err(|_| "invalid Windows host request".to_owned())?;
-    if request.bridge_version != BRIDGE_VERSION {
+    if envelope.bridge_version != BRIDGE_VERSION {
         return Err("unsupported Windows bridge version".to_owned());
+    }
+    if envelope.method != "startVpn" && request.len() > MAX_CONTROL_REQUEST_BYTES {
+        return Err("Windows host control request exceeds 64 KiB".to_owned());
+    }
+    if envelope.method == "startVpn" {
+        check_start_envelope(envelope.payload)?;
     }
     let _command = match COMMAND.try_lock() {
         Ok(command) => command,
@@ -213,19 +294,19 @@ fn invoke_bytes(request: &[u8]) -> Result<Value, String> {
         }
     };
     let _winrt = WinRtGuard::enter()?;
-    match request.method.as_str() {
+    match envelope.method.as_str() {
         "getEnvironment" => {
-            decode_payload::<EmptyPayload>(request.payload)?;
+            decode_raw_payload::<EmptyPayload>(envelope.payload)?;
             get_environment()
         }
-        "getVpnStatus" => get_vpn_status(decode_payload(request.payload)?),
-        "startVpn" => start_vpn(decode_start_payload(request.payload)?),
-        "stopVpn" => stop_vpn(decode_payload(request.payload)?),
+        "getVpnStatus" => get_vpn_status(decode_raw_payload(envelope.payload)?),
+        "startVpn" => start_vpn(decode_raw_start_payload(envelope.payload)?),
+        "stopVpn" => stop_vpn(decode_raw_payload(envelope.payload)?),
         "getStartupTaskStatus" => {
-            decode_payload::<EmptyPayload>(request.payload)?;
+            decode_raw_payload::<EmptyPayload>(envelope.payload)?;
             get_startup_task_status()
         }
-        "setStartupTaskEnabled" => set_startup_task_enabled(decode_payload(request.payload)?),
+        "setStartupTaskEnabled" => set_startup_task_enabled(decode_raw_payload(envelope.payload)?),
         _ => Err("unknown Windows bridge method".to_owned()),
     }
 }
@@ -242,7 +323,7 @@ fn get_vpn_status(payload: ProfilePayload) -> Result<Value, String> {
     let environment = package_environment()?;
     let agent = VpnManagementAgent::new().map_err(display_error)?;
     let profile = find_profile(&agent, &environment.family_name, &payload.profile_name.0)?;
-    profile_status_data(profile.as_ref())
+    profile_status_data(Some(&environment.local_folder), profile.as_ref())
 }
 
 fn start_vpn(payload: StartPayload) -> Result<Value, String> {
@@ -251,15 +332,20 @@ fn start_vpn(payload: StartPayload) -> Result<Value, String> {
         config_yaml,
         http_config_yaml,
         http_config_yamls,
+        http_plugins,
         http_context,
+        runtime_overrides,
         network_settings,
         policy,
         session_backend,
         #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
         hy2_hop_witness,
     } = payload;
-    let config = Config::parse_yaml(config_yaml.as_bytes())
-        .map_err(|_| "invalid Vole configuration".to_owned())?;
+    let runtime_overrides = runtime_overrides.filter(|overrides| !overrides.is_empty());
+    validate_windows_runtime_overrides(runtime_overrides.as_ref()).map_err(display_error)?;
+    let config =
+        Config::parse_yaml_with_overrides(config_yaml.as_bytes(), None, runtime_overrides.as_ref())
+            .map_err(|_| "invalid Vole configuration".to_owned())?;
     if !config.tun.enable {
         return Err("Windows VPN configuration must enable TUN".to_owned());
     }
@@ -299,18 +385,32 @@ fn start_vpn(payload: StartPayload) -> Result<Value, String> {
             _ => return Err("unknown Windows VPN profile status".to_owned()),
         }
     }
-    let documents =
+    let raw_documents =
         document_inputs(http_config_yaml, http_config_yamls).map_err(|error| error.message)?;
-    let (settings, ca) = match (documents.as_deref(), http_context) {
-        (Some(documents), context) if !documents.is_empty() => {
-            context.unwrap_or_default().into_settings()
+    let http_documents = match (raw_documents, http_plugins) {
+        (Some(_), Some(_)) => return Err(plugin_conflict().message),
+        (None, Some(plugins)) if !plugins.is_empty() => {
+            Some(HttpSessionDocuments::Managed(plugins))
         }
-        (_, Some(_)) => return Err("httpContext requires at least one HTTP plugin".to_owned()),
-        _ => Default::default(),
+        (Some(documents), None) if !documents.is_empty() => {
+            Some(HttpSessionDocuments::Raw(documents))
+        }
+        _ => None,
     };
-    let candidate =
-        candidate(documents.as_deref().unwrap_or_default()).map_err(|error| error.message)?;
-    let mut ca = ca;
+    let (settings, mut ca) = match (&http_documents, http_context) {
+        (Some(_), context) => context.unwrap_or_default().into_settings(),
+        (None, Some(_)) => return Err("httpContext requires at least one HTTP plugin".to_owned()),
+        (None, None) => Default::default(),
+    };
+    let candidate = match &http_documents {
+        Some(HttpSessionDocuments::Raw(documents)) => {
+            candidate(documents).map_err(|error| error.message)?
+        }
+        Some(HttpSessionDocuments::Managed(plugins)) => {
+            candidate_managed(plugins).map_err(|error| error.message)?
+        }
+        None => None,
+    };
     if let Some(candidate) = &candidate {
         if !candidate
             .requires_ca(&settings)
@@ -322,16 +422,20 @@ fn start_vpn(payload: StartPayload) -> Result<Value, String> {
             .bind_settings(&settings, ca.as_ref())
             .map_err(|_| "invalid HTTP settings or private CA".to_owned())?;
     }
-    let http = candidate.map(|_| HttpSessionInput {
-        documents: documents.unwrap_or_default(),
-        settings,
-        ca: ca.as_ref(),
-        package_family: &environment.family_name,
-    });
+    let http = match (candidate, http_documents) {
+        (Some(_), Some(documents)) => Some(HttpSessionInput {
+            documents,
+            settings,
+            ca: ca.as_ref(),
+            package_family: &environment.family_name,
+        }),
+        _ => None,
+    };
     let snapshot = SessionReference::publish(
         &environment.local_folder,
         &environment.installed_folder,
         config_yaml,
+        runtime_overrides,
         session_backend,
         http,
         #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
@@ -355,7 +459,7 @@ fn start_vpn(payload: StartPayload) -> Result<Value, String> {
                 if current == profile_configuration_json
                     && existing.profile.AlwaysOn().map_err(display_error)? == always_on
                 {
-                    return profile_status_data(Some(existing));
+                    return profile_status_data(Some(&environment.local_folder), Some(existing));
                 }
                 return Err("Windows VPN is connected with different session settings".to_owned());
             }
@@ -416,7 +520,20 @@ fn start_vpn(payload: StartPayload) -> Result<Value, String> {
     {
         return Err(format!("connect Windows VPN returned status {}", status.0));
     }
-    Ok(json!({"status": "connected", "snapshotToken": token}))
+    let receipt = runtime_state::read(&environment.local_folder)
+        .ok()
+        .flatten()
+        .filter(|receipt| {
+            receipt.snapshot_token == token && receipt.phase == RuntimePhase::Running
+        });
+    Ok(json!({
+        "status": "connected",
+        "snapshotToken": token,
+        "controllerHttp": receipt.as_ref().and_then(|item| item.controller_http.as_deref()),
+        "configDigest": receipt.as_ref().and_then(|item| item.config_digest.as_deref()),
+        "physicalEgress": receipt.as_ref().and_then(|item| item.physical_egress.as_ref()),
+        "cleanedUp": false,
+    }))
 }
 
 fn stop_vpn(payload: ProfilePayload) -> Result<Value, String> {
@@ -428,11 +545,36 @@ fn stop_vpn(payload: ProfilePayload) -> Result<Value, String> {
     let Some(profile) = find_profile(&agent, &environment.family_name, &payload.profile_name.0)?
     else {
         cancellation?;
-        return Ok(json!({"status": "disconnected", "snapshotToken": null}));
+        return Ok(json!({
+            "status": "disconnected",
+            "snapshotToken": null,
+            "controllerHttp": null,
+            "configDigest": null,
+            "physicalEgress": null,
+            "cleanedUp": true,
+        }));
     };
+    let previous_token = profile
+        .profile
+        .CustomConfiguration()
+        .ok()
+        .and_then(|value| WindowsProfileConfiguration::parse(&value.to_string()).ok())
+        .map(|configuration| configuration.snapshot_token().to_owned());
     if profile.status == VpnManagementConnectionStatus::Disconnected {
         cancellation?;
-        return profile_status_data(Some(&profile));
+        let cleaned_up = wait_for_cleanup_receipt(
+            &environment.local_folder,
+            previous_token.as_deref(),
+            Instant::now() + STOP_CLEANUP_WAIT_TIMEOUT,
+        );
+        return Ok(json!({
+            "status": "disconnected",
+            "snapshotToken": previous_token,
+            "controllerHttp": null,
+            "configDigest": null,
+            "physicalEgress": null,
+            "cleanedUp": cleaned_up,
+        }));
     }
     let status = agent
         .DisconnectProfileAsync(&profile.profile)
@@ -451,19 +593,84 @@ fn stop_vpn(payload: ProfilePayload) -> Result<Value, String> {
         ));
     }
     cancellation?;
+    let (final_status, cleaned_up) = wait_for_stop_cleanup(
+        &agent,
+        &environment.family_name,
+        &payload.profile_name.0,
+        &environment.local_folder,
+        previous_token.as_deref(),
+        status == VpnManagementErrorStatus::AlreadyDisconnecting,
+    );
     Ok(json!({
-        "status": if status == VpnManagementErrorStatus::AlreadyDisconnecting {
-            "disconnecting"
-        } else {
-            "disconnected"
-        },
-        "snapshotToken": profile
-            .profile
-            .CustomConfiguration()
-            .ok()
-            .and_then(|value| WindowsProfileConfiguration::parse(&value.to_string()).ok())
-            .map(|configuration| configuration.snapshot_token().to_owned()),
+        "status": final_status,
+        "snapshotToken": previous_token,
+        "controllerHttp": null,
+        "configDigest": null,
+        "physicalEgress": null,
+        "cleanedUp": cleaned_up,
     }))
+}
+
+fn wait_for_stop_cleanup(
+    agent: &VpnManagementAgent,
+    family_name: &str,
+    profile_name: &str,
+    local_folder: &Path,
+    token: Option<&str>,
+    already_disconnecting: bool,
+) -> (&'static str, bool) {
+    let deadline = Instant::now() + STOP_CLEANUP_WAIT_TIMEOUT;
+    let mut last_status = if already_disconnecting {
+        "disconnecting"
+    } else {
+        "disconnected"
+    };
+    loop {
+        if let Ok(found) = find_profile(agent, family_name, profile_name) {
+            last_status = match found.as_ref().map(|item| item.status) {
+                None | Some(VpnManagementConnectionStatus::Disconnected) => "disconnected",
+                Some(VpnManagementConnectionStatus::Disconnecting) => "disconnecting",
+                Some(VpnManagementConnectionStatus::Connected) => "connected",
+                Some(VpnManagementConnectionStatus::Connecting) => "connecting",
+                Some(_) => "disconnecting",
+            };
+        }
+        if last_status == "disconnected" {
+            let cleaned = match runtime_state::read(local_folder) {
+                Ok(Some(receipt)) if token == Some(receipt.snapshot_token.as_str()) => {
+                    receipt.cleaned_up
+                }
+                Ok(_) => true,
+                Err(_) => false,
+            };
+            if cleaned {
+                return ("disconnected", true);
+            }
+        }
+        if Instant::now() >= deadline {
+            return (last_status, false);
+        }
+        thread::sleep(STOP_CLEANUP_POLL_INTERVAL);
+    }
+}
+
+fn wait_for_cleanup_receipt(local_folder: &Path, token: Option<&str>, deadline: Instant) -> bool {
+    loop {
+        let cleaned = match runtime_state::read(local_folder) {
+            Ok(Some(receipt)) if token == Some(receipt.snapshot_token.as_str()) => {
+                receipt.cleaned_up
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        };
+        if cleaned {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(STOP_CLEANUP_POLL_INTERVAL);
+    }
 }
 
 fn get_startup_task_status() -> Result<Value, String> {
@@ -608,9 +815,19 @@ fn configure_profile(
         .map_err(display_error)
 }
 
-fn profile_status_data(profile: Option<&ProfileMatch>) -> Result<Value, String> {
+fn profile_status_data(
+    local_folder: Option<&Path>,
+    profile: Option<&ProfileMatch>,
+) -> Result<Value, String> {
     let Some(profile) = profile else {
-        return Ok(json!({"status": "disconnected", "snapshotToken": null}));
+        return Ok(json!({
+            "status": "disconnected",
+            "snapshotToken": null,
+            "controllerHttp": null,
+            "configDigest": null,
+            "physicalEgress": null,
+            "cleanedUp": true,
+        }));
     };
     let status = match profile.status {
         VpnManagementConnectionStatus::Disconnected => "disconnected",
@@ -630,7 +847,25 @@ fn profile_status_data(profile: Option<&ProfileMatch>) -> Result<Value, String> 
     if status != "disconnected" && token.is_none() {
         return Err("active Windows VPN profile has invalid configuration".to_owned());
     }
-    Ok(json!({"status": status, "snapshotToken": token}))
+    let receipt = local_folder
+        .and_then(|folder| runtime_state::read(folder).ok().flatten())
+        .filter(|receipt| token.as_deref() == Some(receipt.snapshot_token.as_str()));
+    let active_receipt = (status == "connected")
+        .then_some(receipt.as_ref())
+        .flatten()
+        .filter(|receipt| receipt.phase == RuntimePhase::Running);
+    let cleaned_up = match status {
+        "disconnected" => receipt.as_ref().is_none_or(|receipt| receipt.cleaned_up),
+        _ => false,
+    };
+    Ok(json!({
+        "status": status,
+        "snapshotToken": token,
+        "controllerHttp": active_receipt.and_then(|item| item.controller_http.as_deref()),
+        "configDigest": active_receipt.and_then(|item| item.config_digest.as_deref()),
+        "physicalEgress": active_receipt.and_then(|item| item.physical_egress.as_ref()),
+        "cleanedUp": cleaned_up,
+    }))
 }
 
 fn startup_task() -> Result<StartupTask, String> {
@@ -658,12 +893,11 @@ fn require_management_ok(status: VpnManagementErrorStatus, operation: &str) -> R
     }
 }
 
-fn decode_payload<T: for<'de> Deserialize<'de>>(payload: Value) -> Result<T, String> {
-    serde_json::from_value(payload).map_err(|_| "invalid Windows host payload".to_owned())
+fn decode_raw_payload<T: for<'de> Deserialize<'de>>(payload: &RawValue) -> Result<T, String> {
+    serde_json::from_str(payload.get()).map_err(|_| "invalid Windows host payload".to_owned())
 }
 
-fn decode_start_payload(payload: Value) -> Result<StartPayload, String> {
-    let payload: StartPayload = decode_payload(payload)?;
+fn validate_start_payload(payload: StartPayload) -> Result<StartPayload, String> {
     #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
     if payload.hy2_hop_witness.is_some()
         && payload
@@ -676,14 +910,29 @@ fn decode_start_payload(payload: Value) -> Result<StartPayload, String> {
     Ok(payload)
 }
 
+fn decode_raw_start_payload(payload: &RawValue) -> Result<StartPayload, String> {
+    validate_start_payload(decode_raw_payload(payload)?)
+}
+
+#[cfg(test)]
+fn decode_payload<T: for<'de> Deserialize<'de>>(payload: Value) -> Result<T, String> {
+    serde_json::from_value(payload).map_err(|_| "invalid Windows host payload".to_owned())
+}
+
+#[cfg(test)]
+#[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
+fn decode_start_payload(payload: Value) -> Result<StartPayload, String> {
+    validate_start_payload(decode_payload(payload)?)
+}
+
 unsafe fn read_request<'a>(request: *const c_char) -> Result<&'a [u8], String> {
     if request.is_null() {
         return Err("Windows host request is null".to_owned());
     }
     // SAFETY: the caller guarantees readable storage; strnlen bounds the scan.
-    let length = unsafe { libc::strnlen(request, MAX_REQUEST_BYTES + 1) };
-    if length > MAX_REQUEST_BYTES {
-        return Err("Windows host request exceeds 1 MiB or is not NUL-terminated".to_owned());
+    let length = unsafe { libc::strnlen(request, MAX_START_REQUEST_BYTES + 1) };
+    if length > MAX_START_REQUEST_BYTES {
+        return Err("Windows host request exceeds size limit or is not NUL-terminated".to_owned());
     }
     // SAFETY: strnlen found a terminator within the caller-provided storage.
     Ok(unsafe { std::slice::from_raw_parts(request.cast::<u8>(), length) })
@@ -1060,6 +1309,75 @@ mod tests {
                 windows::Win32::Foundation::E_FAIL,
             )))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn bridge_bounds_allow_large_start_configs_and_keep_control_methods_small() {
+        let large_control = json!({
+            "bridgeVersion": 3,
+            "method": "getVpnStatus",
+            "payload": {"profileName": "v".repeat(MAX_CONTROL_REQUEST_BYTES + 100)}
+        })
+        .to_string();
+        assert_eq!(
+            invoke(&large_control),
+            json!({
+                "success": false,
+                "data": null,
+                "error": "Windows host control request exceeds 64 KiB"
+            })
+        );
+
+        let large_yaml = format!(
+            "rules: ['MATCH,DIRECT']\n# {}\n",
+            "a".repeat(2 * 1024 * 1024)
+        );
+        let start_payload_json = json!({
+            "configYaml": large_yaml,
+            "runtimeOverrides": {
+                "mode": "rule",
+                "tun": {"enable": true, "mtu": 1400},
+                "controller": {"http": "127.0.0.1:0", "secret": "token"}
+            },
+            "networkSettings": {
+                "ipv4Address": "192.168.8.1",
+                "ipv6Address": "fd00:8::2",
+                "dnsIpv4Address": "223.5.5.5",
+                "dnsIpv6Address": "2400:3200::1"
+            },
+            "policy": default_policy()
+        })
+        .to_string();
+        let raw = serde_json::from_str::<Box<RawValue>>(&start_payload_json).unwrap();
+        check_start_envelope(&raw).unwrap();
+        let decoded = decode_raw_start_payload(&raw).unwrap();
+        assert!(decoded.runtime_overrides.is_some());
+    }
+
+    #[test]
+    fn start_envelope_rejects_mixed_raw_and_managed_http_plugins() {
+        let mixed = json!({
+            "configYaml": "tun:\n  enable: true\n",
+            "httpConfigYamls": ["targets: []"],
+            "httpPlugins": [{
+                "id": "p1",
+                "yaml": "targets: []",
+                "digest": "0".repeat(64)
+            }],
+            "networkSettings": {
+                "ipv4Address": "192.168.8.1",
+                "ipv6Address": "fd00:8::2",
+                "dnsIpv4Address": "223.5.5.5",
+                "dnsIpv6Address": "2400:3200::1"
+            },
+            "policy": default_policy()
+        })
+        .to_string();
+        let raw = serde_json::from_str::<Box<RawValue>>(&mixed).unwrap();
+        assert_eq!(
+            check_start_envelope(&raw).unwrap_err(),
+            plugin_conflict().message
         );
     }
 }

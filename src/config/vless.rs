@@ -11,22 +11,21 @@ pub struct VlessStreamOptions {
 }
 
 pub(crate) fn vless_ws_early_data_header_supported(maximum: u16, header: Option<&str>) -> bool {
-    maximum == 0 || header.is_none_or(|name| name.eq_ignore_ascii_case("Sec-WebSocket-Protocol"))
+    maximum == 0
+        || header.is_none_or(|name| {
+            name.is_empty() || name.eq_ignore_ascii_case("Sec-WebSocket-Protocol")
+        })
 }
 
 #[derive(Deserialize)]
 struct RawVlessWs {
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     path: Option<String>,
     #[serde(default)]
     headers: std::collections::BTreeMap<String, String>,
     #[serde(rename = "max-early-data", default)]
     max_early_data: u16,
-    #[serde(
-        rename = "early-data-header-name",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "early-data-header-name", default)]
     early_data_header_name: Option<String>,
     #[serde(rename = "v2ray-http-upgrade", default)]
     http_upgrade: bool,
@@ -43,23 +42,23 @@ pub(super) struct RawVless {
     udp: bool,
     #[serde(default)]
     tls: bool,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     network: Option<String>,
     #[serde(rename = "packet-encoding", default)]
-    packet_encoding: VlessPacketEncoding,
+    packet_encoding: Option<VlessPacketEncoding>,
     #[serde(default)]
-    encryption: String,
+    xudp: bool,
+    #[serde(rename = "packet-addr", default)]
+    packet_addr: bool,
+    #[serde(default)]
+    encryption: Option<String>,
     #[serde(default)]
     flow: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     servername: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     alpn: Option<Vec<String>>,
-    #[serde(
-        rename = "dialer-proxy",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "dialer-proxy", default)]
     dialer_proxy: Option<String>,
     #[serde(
         rename = "reality-opts",
@@ -116,27 +115,15 @@ pub(super) struct RawVless {
         deserialize_with = "deserialize_present_option"
     )]
     skip_cert_verify: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     fingerprint: Option<String>,
-    #[serde(
-        rename = "client-fingerprint",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "client-fingerprint", default)]
     client_fingerprint: Option<String>,
-    #[serde(
-        rename = "name-cert-verify",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "name-cert-verify", default)]
     name_cert_verify: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default)]
     certificate: Option<String>,
-    #[serde(
-        rename = "private-key",
-        default,
-        deserialize_with = "deserialize_present_option"
-    )]
+    #[serde(rename = "private-key", default)]
     private_key: Option<String>,
 }
 
@@ -155,18 +142,30 @@ impl RawVless {
         validate_port(self.port, "VLESS")?;
         let id = parse_client_uuid(&self.uuid);
         // Mihomo treats `none` as XUDP, including before Vision validation.
+        // Explicit `packet-encoding` takes precedence; legacy `xudp`/`packet-addr`
+        // booleans apply when `packet-encoding` is omitted or `none`, with `xudp` winning.
         let packet_encoding = match self.packet_encoding {
-            VlessPacketEncoding::Raw => VlessPacketEncoding::Xudp,
-            encoding => encoding,
+            Some(VlessPacketEncoding::PacketAddr) => VlessPacketEncoding::PacketAddr,
+            Some(VlessPacketEncoding::Xudp) => VlessPacketEncoding::Xudp,
+            None | Some(VlessPacketEncoding::Raw) => {
+                if self.xudp {
+                    VlessPacketEncoding::Xudp
+                } else if self.packet_addr {
+                    VlessPacketEncoding::PacketAddr
+                } else {
+                    VlessPacketEncoding::Xudp
+                }
+            }
         };
-        let encryption = if matches!(self.encryption.as_str(), "" | "none") {
+        let raw_encryption = self.encryption.unwrap_or_default();
+        let encryption = if matches!(raw_encryption.as_str(), "" | "none") {
             VlessEncryption::None
         } else {
             #[cfg(feature = "outbound-vless")]
-            crate::outbound::validate_vless_encryption(&self.encryption).map_err(|_| {
+            crate::outbound::validate_vless_encryption(&raw_encryption).map_err(|_| {
                 VoleError::InvalidConfig("invalid VLESS Encryption configuration".into())
             })?;
-            VlessEncryption::MlKem768X25519Plus(self.encryption)
+            VlessEncryption::MlKem768X25519Plus(raw_encryption)
         };
         let network = self
             .network
@@ -176,7 +175,10 @@ impl RawVless {
         if network == "h2" {
             return invalid("VLESS network h2 is unsupported");
         }
-        let flow = self.flow.unwrap_or_default();
+        let flow = match self.flow.as_deref() {
+            Some("xtls-rprx-vision-udp443") => "xtls-rprx-vision".to_owned(),
+            _ => self.flow.unwrap_or_default(),
+        };
         let vision = flow == "xtls-rprx-vision";
         if self.shadow_tls_opts.is_some() && vision {
             return invalid("ShadowTLS cannot be combined with Vision");
@@ -225,7 +227,14 @@ impl RawVless {
                     path: ws.path,
                     headers: ws.headers,
                     max_early_data: ws.max_early_data,
-                    early_data_header_name: ws.early_data_header_name,
+                    early_data_header_name: if ws.http_upgrade && ws.max_early_data > 0 {
+                        Some(
+                            ws.early_data_header_name
+                                .unwrap_or_else(|| "Sec-WebSocket-Protocol".into()),
+                        )
+                    } else {
+                        ws.early_data_header_name
+                    },
                 })
             })
             .transpose()?;
@@ -306,12 +315,26 @@ impl RawVless {
         {
             return invalid("client-fingerprint is not supported on HTTP/3");
         }
+        let browser_default_alpn = self.tls
+            && network == "tcp"
+            && (self.reality_opts.is_some()
+                || self.jls_opts.is_some()
+                || self.shadow_tls_opts.is_some()
+                || client_fingerprint.is_some());
         let alpn: Vec<Vec<u8>> = if network == "xhttp" {
             vec![xhttp_version.alpn().to_vec()]
         } else {
             self.alpn
                 .map(|values| values.into_iter().map(String::into_bytes).collect())
-                .unwrap_or_else(|| default_alpn.into_iter().map(<[u8]>::to_vec).collect())
+                .unwrap_or_else(|| {
+                    if let Some(required) = default_alpn {
+                        vec![required.to_vec()]
+                    } else if browser_default_alpn {
+                        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+                    } else {
+                        Vec::new()
+                    }
+                })
         };
         if alpn.iter().any(|p| p.is_empty() || p.len() > 255)
             || alpn.iter().map(|p| 1 + p.len()).sum::<usize>() > 65533

@@ -258,10 +258,10 @@ stopped -> preparing -> prepared -> starting -> running
 `sourceYaml` 与 `profileName` 必填。`sourceYaml` 既可以是标准 Mihomo/Vole YAML 映射，也可以是纯代理 URI 列表或其 Base64 编码文本（复用 Core 的有界节点订阅转换器，自动归一化为 `proxies` 列表）。当来源配置为**纯节点配置**（存在至少一个受支持的非 `rematch` 节点或非空 `proxy-providers`，且未声明 `proxy-groups`、`rules` 和 `sub-rules`）时，Core 会在执行覆写前自动补齐缺失的默认运行段：
 
 - `mode`: `rule`（未声明时补齐）
-- `proxy-groups`: `PROXY`（`select`，成员 `[AUTO?, <受支持节点...>, DIRECT]`；存在 `proxy-providers` 时附加 `include-all-providers: true`），当存在 2 个及以上节点或 `proxy-providers` 时同时生成 `AUTO`（`url-test`，300 秒间隔、50 ms 容差，含 `proxy-providers` 时附加 `include-all-providers: true` 与 `empty-fallback: DIRECT`）；若 `PROXY`/`AUTO` 与源节点或覆写中声明的名称冲突，自动避让为 `Vole-PROXY`/`Vole-AUTO`（及数字后缀）
+- `proxy-groups`: `PROXY`（`select`，成员 `[AUTO?, <受支持节点...>, DIRECT]`；存在 `proxy-providers` 时附加 `include-all-providers: true`），当存在 2 个及以上节点或 `proxy-providers` 时同时生成 `AUTO`（`url-test`，300 秒间隔，容差/测速目标/空回退均沿用 Mihomo 默认，含 `proxy-providers` 时附加 `include-all-providers: true`）；若 `PROXY`/`AUTO` 与源节点或覆写中声明的名称冲突，自动避让为 `Vole-PROXY`/`Vole-AUTO`（及数字后缀）
 - `rules`: `["MATCH,<PROXY>"]`，供后续全局智能覆写与自定义覆写前置分流规则
-- `dns`（未声明时补齐）: `enable: true`、`enhanced-mode: redir-host`、`respect-rules: true`，配齐 `default-nameserver`、`proxy-server-nameserver`（IP DoH）、`direct-nameserver` 与 `nameserver`（`https://1.1.1.1/dns-query`、`https://8.8.8.8/dns-query`）
-- `sniffer`（未声明时补齐）: `enable: true`，开启 `HTTP`（80, 8080-8880）、`TLS`（443, 8443）与 `QUIC`（443, 8443）嗅探并覆盖目标域名
+- `dns`（未声明或空映射 `{}` 时补齐）: `enable: true`、`enhanced-mode: redir-host`、`respect-rules: true`，配齐 `default-nameserver`（对齐 Mihomo 默认）、`proxy-server-nameserver`（IP DoH）、`direct-nameserver` 与 `nameserver`（对齐 Mihomo 默认 `https://doh.pub/dns-query`、`tls://223.5.5.5:853`）
+- `sniffer`（未声明或空映射 `{}` 时补齐）: `enable: true`，开启 `HTTP`（80, 8080-8880）、`TLS`（443, 8443）与 `QUIC`（443, 8443）嗅探，各协议统一继承顶层 `override-destination: true`
 
 完整配置（已含 `proxy-groups`、`rules` 或 `sub-rules`）或空映射 `{}` 不会触发自动补齐，在无覆写或空操作时仍逐字节返回原 `sourceYaml`。
 
@@ -328,7 +328,7 @@ Apple 由系统 JavaScriptCore 执行，其他平台由 QuickJS-NG 执行。两�
 ```
 
 `prepare` 方法、`tunFd` 与 `tunFraming` 旧顶层 payload 已删除，提交这些旧输入会失败。
-宿主既可在 YAML 的 `tun` 中声明资源参数，也可通过可选的 `runtimeOverrides`（`mode`、`ipv6`、`tun: {enable, fileDescriptor, mtu, autoRoute}`、`controller: {http, tls, unix, secret}`）在启动时以结构化方式覆写，避免在扩展进程内解析与回写 YAML；其中除 `mode` 外的宿主绑定会在后续在线 `PUT /configs` 热更新时自动重放，且启动前原始声明的 `tun.mtu` 仍作为热更新兼容基线参与校验。平台包格式由内核选择。
+宿主既可在 YAML 的 `tun` 中声明资源参数，也可通过可选的 `runtimeOverrides`（`mode`、`ipv6`、`tun: {enable, fileDescriptor, mtu, autoRoute}`、`controller: {http, tls, unix, secret}`）在启动时以结构化方式覆写，避免在扩展进程内解析与回写 YAML；其中除 `mode` 外的宿主绑定会在后续在线 `PUT /configs` 热更新时自动重放，且启动前原始声明的 `tun.mtu` 仍作为热更新兼容基线参与校验。平台包格式由内核选择。配置了 HTTP `external-controller`（含 `127.0.0.1:0` 临时端口）时，`start` 与 `reconnect` 成功响应的 `data` 中包含实际绑定的 `"controllerHttp": "<ip>:<port>"` 字段；未配置时返回 `{}`。
 
 同一命令内先准备配置，再获取平台资源并启动：
 
@@ -425,7 +425,7 @@ Windows Session Snapshot 不由此重建；Windows UWP 的活动 Provider 配置
 标准 Base64 解码（允许 CR/LF），优先于配置路径，因此即使路径为 `-` 也不打开或锁定标准输入。
 没有非空 Base64 时才使用明确选择的 `-`（含 `VOLE_CONFIG_FILE=-`）或文件，不探测输入。
 编码文本最多 11,184,812 字节，解码后的内容、主文件和标准输入均最多 8 MiB。
-输入以标准 AGE armor 开头时复用资源层的认证解密，身份最多 16 KiB，解密后 YAML 最多 8 MiB；
+输入以标准 AGE armor 开头时复用资源层的认证解密，身份最多 16 KiB，解密后 YAML 最多 8 MiB；运行模式下该全局身份同时注入为 `proxy-providers` 的回退解密身份（在单个 provider 自己的 `age-secret-key` 之后尝试），并沿 `SIGHUP`、`PUT /configs` 与恢复快照保留；
 解密受 30 秒处理期限约束，运行模式的退出信号取消并 join 解码工作器后返回。
 临时身份与私密请求缓冲清零，编码／密文在后续阶段及时释放。配置仍只解析一次后交给共享启动路径。
 运行模式可选 `externalController`、`externalControllerTls`、`externalControllerUnix` 和 `secret` 文本覆盖，
@@ -489,10 +489,10 @@ reconnect required 的本地摘要并保留当前会话，HUP 不自动 Stop/sta
 返回：
 
 ```json
-{"state":"running","lastError":""}
+{"state":"running","lastError":"","controllerHttp":"127.0.0.1:54321"}
 ```
 
-异步数据面失败时状态为 `failed`，`lastError` 只包含有界且脱敏的摘要。
+仅在 `running` 状态且已启动 HTTP `external-controller` 时返回 `controllerHttp` 字段。异步数据面失败时状态为 `failed`，`lastError` 只包含有界且脱敏的摘要。
 
 ### `measureDelay`
 
@@ -549,6 +549,7 @@ public final class NativeVole {
     public static native byte[] nativeInvoke(byte[] request);
     public static native boolean nativeRegisterProtectController(Object controller);
     public static native long nativeRegisterBoundProtectController(Object controller, long networkHandle);
+    public static native long nativeUpdateBoundNetwork(long registrationId, long newNetworkHandle);
     public static native boolean nativeInvalidateBoundProtectController(long registrationId);
     public static native boolean nativeUnregisterProtectController();
 }
@@ -578,15 +579,13 @@ ProtectFd(fd) -> bool
 
 宿主可用 `nativeRegisterBoundProtectController` 为 TUN 选择固定物理
 `Network`。传入已核验的非 VPN `Network.getNetworkHandle()` 和相同的 protect controller。
-注册成功返回正数，失败返回 0。Core 在 DIRECT TCP、符合条件的固定代理物理 TCP／UDP 及显式启用 `udp-reuse=true` 的[私网 DIRECT DNS](tun-icmp-dns.md#上游参数)上，先保护 fd，再将同一未连接 fd 绑定到该 Network。普通 DIRECT 业务 UDP 保留原路径。保护、绑定或租约失效使对应拨号失败。TUN 的同源业务 HTTP 按本次路由、完整连接器身份和有效注册复用，协议节点继续管理自己的载体和认证。具体准入及退役边界见[业务上游复用](http-processing.md#业务上游复用)。
+注册成功返回正数，失败返回 0。Core 在 DIRECT TCP、符合条件的固定代理物理 TCP／UDP、显式 `system` 物理 DNS 来源及显式启用 `udp-reuse=true` 的[私网 DIRECT DNS](tun-icmp-dns.md#上游参数)上，先保护 fd，再将同一未连接 fd 绑定到该 Network。普通 DIRECT 业务 UDP 保留原路径。保护、绑定或租约失效使对应拨号失败。TUN 的同源业务 HTTP 按本次路由、完整连接器身份和有效注册复用，协议节点继续管理自己的载体和认证。具体准入及退役边界见[业务上游复用](http-processing.md#业务上游复用)。
 
-宿主负责监听物理 Network 丢失、路径变化及 VPN 撤销。发生变化时用本次注册 ID
-同步调用 `nativeInvalidateBoundProtectController`，随后执行正常 Stop。失效关闭新的
-已绑定建链和已保留业务流、代理物理载体的后续 I/O，并取消该网络上的共享 DNS UDP 查询。
-失效后须重新注册才能启动 TUN。
-正常 Stop 只结束当前会话的绑定和连接复用。物理路径保持有效时，`reconnect`、恢复前一
-会话或再次启动 TUN 均可使用同一注册。替换或注销 controller 会使旧登记永久失效。
-宿主不再使用 controller 时，通过原注销接口释放。旧 ID 对后续注册无效。
+宿主负责监听物理 Network 丢失、路径变化及 VPN 撤销：
+
+- **物理网络平滑切换**（如 Wi-Fi ↔ 5G）：可在 TUN 租约存活期间用当前 `registrationId` 和新的非 VPN `Network.getNetworkHandle()` 调用 `nativeUpdateBoundNetwork`。成功返回新的正数 `registrationId`（失败返回 0），Core 原子取消旧网络的撤销令牌（立即排空旧网络上的长连接、HTTP 复用和共享 DNS UDP 套接字），并将后续新连接与 DNS 查询平滑绑定到新网络，无需重启 TUN。即使此前因短暂离线已调用过 `nativeInvalidateBoundProtectController`，仍可用该旧 `registrationId` 轮换到新网络恢复。
+- **物理网络丢失或 VPN 撤销**：用当前 `registrationId` 同步调用 `nativeInvalidateBoundProtectController`；若不恢复则执行正常 Stop。失效关闭新的已绑定建链和已保留业务流、代理物理载体的后续 I/O，并使共享 DNS UDP 查询失败关闭。
+- 正常 Stop 只结束当前会话的绑定和连接复用。物理路径保持有效时，`reconnect`、恢复前一会话或再次启动 TUN 均可使用同一注册。替换或注销 controller 会使旧登记永久失效。宿主不再使用 controller 时，通过原注销接口释放。旧 ID 对后续注册无效。
 
 ### Android HTTP 脚本
 
@@ -674,7 +673,10 @@ Android 发行工具默认启用 `http-js-quickjs`，HTTP 脚本复用 Core 进�
 
 桥接把 YAML、进程顺序、路径和参数发布为 `vole-session-v2:<sha256>` Session Snapshot。参数引用的文件由调用方保持存在且不可变，Vole 不读取或摘要其内容。`getVpnStatus.data.snapshotToken` 返回该完整 Session token。
 
-桥接请求最大 1 MiB。它负责安装包身份、按名称选择的 VPN profile、不可变 Session Snapshot、连接/断开命令和系统 VPN 状态；Provider 负责激活 Session Host。桥接不公开 profile CRUD、内部文件路径、backend 描述、参数、PID、管道名称或 Snapshot 维护。数据包、Controller 流量查询、代理组查询/切换和业务生命周期不经过该 JSON 桥接。
+- `startVpn` 的 payload 另支持可选的 `runtimeOverrides`（`mode`、`ipv6`、`tun: {enable, mtu, autoRoute}`、`controller: {http, tls, secret}`，其中 `tun.fileDescriptor` 不可非零、`tun.mtu` 限 `1280..=1400`、拒绝 `controller.unix`）以及与 `httpConfigYaml`/`httpConfigYamls` 互斥的托管 `httpPlugins`（沿用与 `start` 相同的原文、摘要、参数和权限契约）。`runtimeOverrides` 中除 `mode` 外的宿主绑定会在后续在线 `PUT /configs` 热更新时自动重放，并保留纯 `configYaml` 的 `config-digest`。
+- `startVpn`、`getVpnStatus` 与 `stopVpn` 除 `status` 与 `snapshotToken` 外，结合 Session Host 发布的非敏感运行回执同步返回 `controllerHttp`（支持 `127.0.0.1:0` 临时端口的实际绑定地址）、`configDigest`、`physicalEgress`（只读物理出口摘要）与 `cleanedUp`（`stopVpn` 有界等待断开与清理完成后报告是否清理完毕）。回执不包含 YAML、`secret` 或 CA 私钥。
+
+`startVpn` 请求按字段有界准入，支持完整 8 MiB 主配置、托管 HTTP 插件、`httpContext`、`runtimeOverrides` 与 `sessionBackend`；其余控制方法（`getEnvironment`、`getVpnStatus`、`stopVpn`、`getStartupTaskStatus`、`setStartupTaskEnabled`）限制在 64 KiB 以内。桥接负责安装包身份、按名称选择的 VPN profile、不可变 Session Snapshot、连接/断开命令和系统 VPN 状态；Provider 负责激活 Session Host。桥接不公开 profile CRUD、内部文件路径、backend 描述、参数、PID、管道名称或 Snapshot 维护。数据包、Controller 流量查询、代理组查询/切换和业务生命周期不经过该 JSON 桥接。
 
 ## 编码与安全边界
 
@@ -686,11 +688,12 @@ Android 发行工具默认启用 `http-js-quickjs`，HTTP 脚本复用 Core 进�
 - Invoke 不额外记录完整配置或凭据；CLI 与 Controller 不对已生成的日志消息或字段进行二次脱敏。
 - Apple Unified Logging 的 subsystem 固定为 `io.github.yuandevteam.vole`，category 为
   `vole`，不继承宿主应用的 bundle identifier；Console 或 `log stream` 应按该标识筛选。
+- Android Logcat 的 tag 固定为 `Vole`，直连 `liblog.so` (`__android_log_write`)，对单条日志限制 2 KiB 并对高频 debug 日志限速。
 
 
 ## HTTP 插件与本机设置
 
-`validateConfig`、`start`、`reconnect` 可接收单份 `httpConfigYaml` 或有序的 `httpConfigYamls` 数组，也可以传入本机托管的 `httpPlugins`。三种输入互斥，YAML 统一按原始字符串交付。插件格式见 [HTTP 处理](http-processing.md)。
+`validateConfig`、`start`、`reconnect` 及 Windows `startVpn` 可接收单份 `httpConfigYaml` 或有序的 `httpConfigYamls` 数组，也可以传入本机托管的 `httpPlugins`。三种输入互斥，YAML 统一按原始字符串交付。插件格式见 [HTTP 处理](http-processing.md)。
 
 宿主通过有序输入选择本次参与运行的插件，停用时从输入中移除对应插件。Core 按输入顺序采用插件，在业务请求或响应命中规则时执行相应的内联脚本。
 

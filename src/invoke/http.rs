@@ -200,16 +200,16 @@ pub(super) fn check_envelope(
     }
 }
 
-fn plugin_conflict() -> InvokeFailure {
+pub(crate) fn plugin_conflict() -> InvokeFailure {
     InvokeFailure::invalid_request("httpPlugins is mutually exclusive with raw HTTP YAML fields")
 }
 
-pub(super) const MAX_MANAGED_INPUT_BYTES: usize = 6
+pub(crate) const MAX_MANAGED_INPUT_BYTES: usize = 6
     * (crate::http_processing::MAX_ADDENDUM
         + crate::http_processing::config::MAX_PARAMETER_OVERRIDES)
     + 256 * 1024;
 
-pub(super) fn check_managed_values(raw: &serde_json::value::RawValue) -> Result<(), InvokeFailure> {
+pub(crate) fn check_managed_values(raw: &serde_json::value::RawValue) -> Result<(), InvokeFailure> {
     use crate::http_processing::config::{MAX_ADDENDUM, MAX_DOCUMENTS, MAX_PARAMETER_OVERRIDES};
     use serde_json::value::RawValue;
 
@@ -283,7 +283,7 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
-pub(super) fn check_document_values(
+pub(crate) fn check_document_values(
     single: Option<&serde_json::value::RawValue>,
     multiple: Option<&serde_json::value::RawValue>,
 ) -> Result<(), InvokeFailure> {
@@ -451,6 +451,16 @@ pub(crate) fn candidate(
     documents: &[String],
 ) -> Result<Option<Arc<PolicyCandidate>>, InvokeFailure> {
     candidate_raw(documents, &ParameterOverrides::new())
+}
+
+#[cfg(all(windows, feature = "windows-uwp"))]
+pub(crate) fn candidate_managed(
+    plugins: &[PluginInput],
+) -> Result<Option<Arc<PolicyCandidate>>, InvokeFailure> {
+    if plugins.is_empty() {
+        return Ok(None);
+    }
+    candidate_from_document(Document::parse_managed(plugins))
 }
 
 pub(super) fn candidate_raw(

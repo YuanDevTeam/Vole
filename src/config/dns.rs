@@ -21,10 +21,13 @@ impl Default for DnsConfig {
     fn default() -> Self {
         // Empty targets are sufficient for the built-in DIRECT upstreams.
         let raw: RawDnsConfig = serde_yaml_ng::from_str("{}").expect("DNS defaults");
-        raw.normalize(RouteTargetLookup {
-            active: &RouteTargetsByName::new(),
-            omitted: &HashSet::new(),
-        })
+        raw.normalize(
+            RouteTargetLookup {
+                active: &RouteTargetsByName::new(),
+                omitted: &HashSet::new(),
+            },
+            false,
+        )
         .expect("valid DNS defaults")
     }
 }
@@ -34,24 +37,138 @@ impl DnsConfig {
     }
 }
 
+fn parse_dns_listen(listen: Option<&str>) -> Result<Option<SocketAddr>> {
+    let Some(listen) = listen.map(str::trim).filter(|listen| !listen.is_empty()) else {
+        return Ok(None);
+    };
+    if let Ok(address) = listen.parse::<SocketAddr>() {
+        return Ok(Some(address));
+    }
+    let parsed = listen
+        .strip_prefix("localhost:")
+        .map(|port| (IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+        .or_else(|| {
+            listen
+                .strip_prefix(':')
+                .map(|port| (IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))
+        });
+    let Some((host, port)) = parsed else {
+        return invalid("dns.listen requires an IP, localhost or empty host and a numeric port");
+    };
+    let port = port.parse::<u16>().map_err(|_| {
+        VoleError::InvalidConfig("dns.listen port must be between 0 and 65535".into())
+    })?;
+    Ok(Some(SocketAddr::new(host, port)))
+}
+
+fn converge_dns_listen(address: SocketAddr, allow_lan: bool) -> SocketAddr {
+    if !allow_lan && !address.ip().is_loopback() {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), address.port())
+    } else {
+        address
+    }
+}
+
+fn is_self_dns_listen(
+    server: &DnsNameserver,
+    configured: Option<SocketAddr>,
+    effective: Option<SocketAddr>,
+) -> bool {
+    let Some(configured) = configured else {
+        return false;
+    };
+    if !matches!(server.route, DnsRoute::Direct | DnsRoute::Rules) {
+        return false;
+    }
+    if !matches!(server.transport, DnsTransport::Udp | DnsTransport::Tcp) {
+        return false;
+    }
+    if configured.port() == 0 || server.port != configured.port() {
+        return false;
+    }
+    let configured_ip = configured.ip().to_canonical();
+    match &server.address {
+        DnsAddress::Ip(ip) => {
+            let ip = ip.to_canonical();
+            ip == configured_ip
+                || (configured_ip.is_unspecified()
+                    && ip.is_loopback()
+                    && configured_ip.is_ipv4() == ip.is_ipv4())
+                || effective.is_some_and(|addr| ip == addr.ip().to_canonical())
+        }
+        DnsAddress::Domain(host) if host.eq_ignore_ascii_case("localhost") => {
+            configured_ip.is_loopback()
+                || configured_ip.is_unspecified()
+                || effective.is_some_and(|addr| addr.ip().is_loopback())
+        }
+        _ => false,
+    }
+}
+
+fn filter_self_dns_policies(
+    policies: Vec<DnsNameserverPolicy>,
+    configured: Option<SocketAddr>,
+    effective: Option<SocketAddr>,
+) -> Vec<DnsNameserverPolicy> {
+    policies
+        .into_iter()
+        .filter_map(|mut policy| {
+            let filtered: Vec<_> = policy
+                .nameservers
+                .into_vec()
+                .into_iter()
+                .filter(|server| !is_self_dns_listen(server, configured, effective))
+                .collect();
+            if filtered.is_empty() {
+                None
+            } else {
+                policy.nameservers = filtered.into_boxed_slice();
+                Some(policy)
+            }
+        })
+        .collect()
+}
+
+fn direct_proxy_fallback(
+    nameservers: &[DnsNameserver],
+    default_nameservers: &[DnsNameserver],
+) -> Vec<DnsNameserver> {
+    let direct: Vec<_> = nameservers
+        .iter()
+        .filter(|server| matches!(server.route, DnsRoute::Direct | DnsRoute::Rules))
+        .cloned()
+        .map(|mut server| {
+            server.route = DnsRoute::Direct;
+            server
+        })
+        .collect();
+    if !direct.is_empty() {
+        direct
+    } else {
+        default_nameservers.to_vec()
+    }
+}
+
 impl RawDnsConfig {
-    pub(super) fn normalize(self, targets: RouteTargetLookup<'_>) -> Result<DnsConfig> {
+    pub(super) fn normalize(
+        self,
+        targets: RouteTargetLookup<'_>,
+        allow_lan: bool,
+    ) -> Result<DnsConfig> {
         if self.prefer_h3 && !cfg!(feature = "dns-quic") {
             return invalid("DNS HTTP/3 support is disabled at build time");
         }
+        let configured_listen = parse_dns_listen(self.listen.as_deref())?;
+        let effective_listen =
+            configured_listen.map(|address| converge_dns_listen(address, allow_lan));
+        let active_configured = self.enable.then_some(configured_listen).flatten();
+        let active_effective = self.enable.then_some(effective_listen).flatten();
         let fake_ip = self.fake_ip()?;
         if self.enable && self.nameserver.is_empty() {
             return invalid("enabled DNS requires nameserver");
         }
         if self.default_nameserver.is_empty() {
             return invalid("default-nameserver requires at least one server");
-        }
-        if (self.respect_rules || !self.proxy_policies.is_empty())
-            && self.proxy_nameserver.is_empty()
-        {
-            return invalid(
-                "respect-rules and proxy-server-nameserver-policy require proxy-server-nameserver",
-            );
         }
         let parse = |values: Vec<String>, route| {
             values
@@ -64,7 +181,12 @@ impl RawDnsConfig {
         } else {
             DnsRoute::Direct
         };
-        let default_nameservers = parse(self.default_nameserver, DnsRoute::Direct)?;
+        let mut default_nameservers = parse(self.default_nameserver, DnsRoute::Direct)?;
+        default_nameservers
+            .retain(|server| !is_self_dns_listen(server, active_configured, active_effective));
+        if default_nameservers.is_empty() {
+            return invalid("default-nameserver requires at least one server");
+        }
         if default_nameservers.iter().any(|server| {
             matches!(
                 server.address,
@@ -73,13 +195,55 @@ impl RawDnsConfig {
         }) {
             return invalid("default-nameserver requires literal IP addresses");
         }
+        let mut nameservers = parse(self.nameserver, main_route)?;
+        nameservers
+            .retain(|server| !is_self_dns_listen(server, active_configured, active_effective));
+        if self.enable && nameservers.is_empty() {
+            nameservers = default_nameservers.clone();
+        }
+        let nameserver_policies = filter_self_dns_policies(
+            normalize_dns_nameserver_policies(self.nameserver_policies, targets, main_route)?,
+            active_configured,
+            active_effective,
+        );
+        let mut fallback_servers = parse(self.fallback, main_route)?;
+        fallback_servers
+            .retain(|server| !is_self_dns_listen(server, active_configured, active_effective));
         let fallback = self
             .fallback_filter
-            .normalize(parse(self.fallback, main_route)?, self.fallback_lazy_query)?;
+            .normalize(fallback_servers, self.fallback_lazy_query)?;
+        let proxy_policies = filter_self_dns_policies(
+            normalize_dns_nameserver_policies(self.proxy_policies, targets, DnsRoute::Direct)?,
+            active_configured,
+            active_effective,
+        );
+        let had_proxy_nameservers = !self.proxy_nameserver.is_empty();
+        let mut proxy_nameservers = parse(self.proxy_nameserver, DnsRoute::Direct)?;
+        proxy_nameservers
+            .retain(|server| !is_self_dns_listen(server, active_configured, active_effective));
+        if proxy_nameservers.is_empty()
+            && had_proxy_nameservers
+            && (self.respect_rules || !proxy_policies.is_empty())
+        {
+            proxy_nameservers = direct_proxy_fallback(&nameservers, &default_nameservers);
+        }
+        if (self.respect_rules || !proxy_policies.is_empty()) && proxy_nameservers.is_empty() {
+            return invalid(
+                "respect-rules and proxy-server-nameserver-policy require proxy-server-nameserver",
+            );
+        }
+        let had_direct_nameservers = !self.direct_nameserver.is_empty();
+        let mut direct_nameservers = parse(self.direct_nameserver, DnsRoute::Direct)?;
+        direct_nameservers
+            .retain(|server| !is_self_dns_listen(server, active_configured, active_effective));
+        if direct_nameservers.is_empty() && had_direct_nameservers && self.respect_rules {
+            direct_nameservers = direct_proxy_fallback(&nameservers, &default_nameservers);
+        }
         Ok(DnsConfig {
             fallback,
             fake_ip,
             enable: self.enable,
+            listen: effective_listen,
             ipv6: self.ipv6,
             prefer_h3: self.prefer_h3,
             ipv6_timeout: Duration::from_millis(if self.ipv6_timeout == 0 {
@@ -97,20 +261,12 @@ impl RawDnsConfig {
             } else {
                 DnsCacheAlgorithm::Lru
             },
-            nameservers: parse(self.nameserver, main_route)?,
-            nameserver_policies: normalize_dns_nameserver_policies(
-                self.nameserver_policies,
-                targets,
-                main_route,
-            )?,
+            nameservers,
+            nameserver_policies,
             default_nameservers,
-            proxy_nameservers: parse(self.proxy_nameserver, DnsRoute::Direct)?,
-            proxy_policies: normalize_dns_nameserver_policies(
-                self.proxy_policies,
-                targets,
-                DnsRoute::Direct,
-            )?,
-            direct_nameservers: parse(self.direct_nameserver, DnsRoute::Direct)?,
+            proxy_nameservers,
+            proxy_policies,
+            direct_nameservers,
             direct_follow_policy: self.direct_follow_policy,
             use_hosts: self.use_hosts,
             use_system_hosts: self.use_system_hosts,
@@ -506,10 +662,13 @@ mod upstream_options_tests {
             DnsRoute::Direct,
         );
         let raw: RawDnsConfig = serde_yaml_ng::from_str("prefer-h3: true").unwrap();
-        let preferred = raw.normalize(RouteTargetLookup {
-            active: &targets,
-            omitted: &HashSet::new(),
-        });
+        let preferred = raw.normalize(
+            RouteTargetLookup {
+                active: &targets,
+                omitted: &HashSet::new(),
+            },
+            false,
+        );
         if cfg!(feature = "dns-quic") {
             let quic = quic.unwrap();
             assert_eq!(quic.port, 853);
@@ -648,6 +807,192 @@ mod upstream_options_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dns_listen_parsing_and_allow_lan_convergence() {
+        let parse = |yaml: &str| Config::parse_yaml(yaml.as_bytes());
+        let check = |allow_lan: bool, listen: &str, expected: &str| {
+            let yaml = format!(
+                "allow-lan: {allow_lan}\ndns:\n  enable: true\n  listen: '{listen}'\n  nameserver: [223.5.5.5]\n"
+            );
+            let config = parse(&yaml).unwrap();
+            assert_eq!(
+                config.dns.listen,
+                Some(expected.parse::<SocketAddr>().unwrap()),
+                "allow_lan={allow_lan}, listen={listen}"
+            );
+        };
+
+        // allow-lan: false converges non-loopback addresses to 127.0.0.1:PORT.
+        check(false, "127.0.0.1:7874", "127.0.0.1:7874");
+        check(false, "localhost:5353", "127.0.0.1:5353");
+        check(false, "[::1]:7874", "[::1]:7874");
+        check(false, "0.0.0.0:1053", "127.0.0.1:1053");
+        check(false, ":53", "127.0.0.1:53");
+        check(false, "[::]:7874", "127.0.0.1:7874");
+        check(false, "192.168.1.1:5353", "127.0.0.1:5353");
+
+        // allow-lan: true preserves non-loopback addresses.
+        check(true, "0.0.0.0:1053", "0.0.0.0:1053");
+        check(true, ":53", "0.0.0.0:53");
+        check(true, "[::]:7874", "[::]:7874");
+        check(true, "192.168.1.1:5353", "192.168.1.1:5353");
+
+        // Empty listen disables the standalone listener.
+        let empty =
+            parse("dns:\n  enable: true\n  listen: ''\n  nameserver: [223.5.5.5]\n").unwrap();
+        assert_eq!(empty.dns.listen, None);
+
+        // Invalid syntax is rejected.
+        for bad in ["not-an-addr", "127.0.0.1:99999", "example.com:53"] {
+            let yaml =
+                format!("dns:\n  enable: true\n  listen: '{bad}'\n  nameserver: [223.5.5.5]\n");
+            assert!(parse(&yaml).is_err(), "expected invalid dns.listen: {bad}");
+        }
+    }
+
+    #[test]
+    fn dns_listen_self_reference_short_circuits_without_breaking_rules_or_policies() {
+        // Subscription pattern: dns.listen: 127.0.0.1:7874 + proxy-server-nameserver: [udp://127.0.0.1:7874].
+        let yaml = r#"
+dns:
+  enable: true
+  listen: 127.0.0.1:7874
+  nameserver:
+    - tls://119.29.29.29
+    - https://dns.alidns.com/dns-query
+  proxy-server-nameserver:
+    - udp://127.0.0.1:7874
+"#;
+        let config = Config::parse_yaml(yaml.as_bytes()).unwrap();
+        assert_eq!(config.dns.listen, Some("127.0.0.1:7874".parse().unwrap()));
+        assert!(config.dns.proxy_nameservers.is_empty());
+        assert_eq!(config.dns.nameservers.len(), 2);
+
+        // Mixed list keeps only non-self upstreams.
+        let mixed = r#"
+dns:
+  enable: true
+  listen: 127.0.0.1:7874
+  nameserver: [tls://223.5.5.5]
+  proxy-server-nameserver:
+    - udp://127.0.0.1:7874
+    - 223.5.5.5
+"#;
+        let config = Config::parse_yaml(mixed.as_bytes()).unwrap();
+        assert_eq!(config.dns.proxy_nameservers.len(), 1);
+        assert_eq!(
+            config.dns.proxy_nameservers[0].address,
+            DnsAddress::Ip(Ipv4Addr::new(223, 5, 5, 5).into())
+        );
+
+        // Wildcard + port < 1024 + respect-rules: true still short-circuits to direct-routed nameservers.
+        let respect = r#"
+dns:
+  enable: true
+  listen: 0.0.0.0:53
+  respect-rules: true
+  nameserver:
+    - tls://223.5.5.5
+  proxy-server-nameserver:
+    - udp://127.0.0.1:53
+  direct-nameserver:
+    - tcp://localhost:53
+"#;
+        let config = Config::parse_yaml(respect.as_bytes()).unwrap();
+        assert_eq!(config.dns.listen, Some("127.0.0.1:53".parse().unwrap()));
+        assert_eq!(config.dns.proxy_nameservers.len(), 1);
+        assert_eq!(config.dns.proxy_nameservers[0].route, DnsRoute::Direct);
+        assert_eq!(
+            config.dns.proxy_nameservers[0].address,
+            DnsAddress::Ip(Ipv4Addr::new(223, 5, 5, 5).into())
+        );
+        assert_eq!(config.dns.direct_nameservers.len(), 1);
+        assert_eq!(config.dns.direct_nameservers[0].route, DnsRoute::Direct);
+
+        // Self-reference in nameserver falls back to default-nameserver instead of looping.
+        let loop_main = r#"
+dns:
+  enable: true
+  listen: 127.0.0.1:7874
+  default-nameserver: [223.5.5.5]
+  nameserver: [udp://127.0.0.1:7874]
+"#;
+        let config = Config::parse_yaml(loop_main.as_bytes()).unwrap();
+        assert_eq!(config.dns.nameservers.len(), 1);
+        assert_eq!(
+            config.dns.nameservers[0].address,
+            DnsAddress::Ip(Ipv4Addr::new(223, 5, 5, 5).into())
+        );
+
+        // Proxied loopback upstream targets the proxy's remote network, not Vole's local listener.
+        let proxied_loopback = r#"
+proxies:
+  - {name: remote-socks, type: socks5, server: 198.51.100.1, port: 1080}
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  default-nameserver: [223.5.5.5]
+  nameserver:
+    - tcp://127.0.0.1:1053#remote-socks
+    - tcp://127.0.0.1:1053#DIRECT
+  nameserver-policy:
+    corp.example: tcp://127.0.0.1:1053#remote-socks
+"#;
+        let config = Config::parse_yaml(proxied_loopback.as_bytes()).unwrap();
+        assert_eq!(config.dns.nameservers.len(), 1);
+        assert_eq!(
+            config.dns.nameservers[0].address,
+            DnsAddress::Ip(Ipv4Addr::LOCALHOST.into())
+        );
+        assert_eq!(config.dns.nameservers[0].port, 1053);
+        assert!(matches!(
+            config.dns.nameservers[0].route,
+            DnsRoute::Route(_)
+        ));
+        assert_eq!(config.dns.nameserver_policies.len(), 1);
+        assert_eq!(config.dns.nameserver_policies[0].nameservers.len(), 1);
+        assert!(matches!(
+            config.dns.nameserver_policies[0].nameservers[0].route,
+            DnsRoute::Route(_)
+        ));
+
+        // IPv6-only wildcard `[::]` must not strip an independent IPv4 loopback upstream on the same port.
+        let v6_wildcard = r#"
+allow-lan: true
+dns:
+  enable: true
+  listen: "[::]:1053"
+  default-nameserver: [223.5.5.5]
+  nameserver:
+    - udp://127.0.0.1:1053
+    - udp://[::1]:1053
+"#;
+        let config = Config::parse_yaml(v6_wildcard.as_bytes()).unwrap();
+        assert_eq!(config.dns.nameservers.len(), 1);
+        assert_eq!(
+            config.dns.nameservers[0].address,
+            DnsAddress::Ip(Ipv4Addr::LOCALHOST.into())
+        );
+
+        // Symmetrically, IPv4 wildcard `0.0.0.0` must not strip an IPv6 loopback upstream.
+        let v4_wildcard = r#"
+allow-lan: true
+dns:
+  enable: true
+  listen: "0.0.0.0:1053"
+  default-nameserver: [223.5.5.5]
+  nameserver:
+    - udp://127.0.0.1:1053
+    - udp://[::1]:1053
+"#;
+        let config = Config::parse_yaml(v4_wildcard.as_bytes()).unwrap();
+        assert_eq!(config.dns.nameservers.len(), 1);
+        assert_eq!(
+            config.dns.nameservers[0].address,
+            DnsAddress::Ip(Ipv6Addr::LOCALHOST.into())
+        );
     }
 }
 

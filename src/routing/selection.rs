@@ -5,11 +5,16 @@ use std::sync::{
 };
 use std::time::Duration;
 use tokio::time::Instant;
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ForcedState {
+    Active(usize),
+    Pending(String),
+}
 #[derive(Debug)]
 pub(crate) struct GroupSelection {
     index: AtomicUsize,
     balance: Mutex<Option<super::balance::Balance>>,
-    forced: Mutex<Option<usize>>,
+    forced: Mutex<Option<ForcedState>>,
     touched: Mutex<Instant>,
     failures: Mutex<(Instant, u32)>,
     urgent: AtomicBool,
@@ -113,11 +118,33 @@ impl GroupSelection {
         self.window_ms.store(window, Ordering::Relaxed);
     }
     pub fn force(&self, index: usize) {
-        *self.forced.lock().unwrap() = Some(index);
+        *self.forced.lock().unwrap() = Some(ForcedState::Active(index));
         self.store(index, Ordering::Release);
     }
+    pub fn force_active_without_selecting(&self, index: usize) {
+        *self.forced.lock().unwrap() = Some(ForcedState::Active(index));
+    }
+    pub fn force_pending(&self, name: String) {
+        *self.forced.lock().unwrap() = Some(ForcedState::Pending(name));
+    }
     pub fn forced(&self) -> Option<usize> {
-        *self.forced.lock().unwrap()
+        match *self.forced.lock().unwrap() {
+            Some(ForcedState::Active(index)) => Some(index),
+            _ => None,
+        }
+    }
+    pub fn pending_forced(&self) -> Option<String> {
+        match &*self.forced.lock().unwrap() {
+            Some(ForcedState::Pending(name)) => Some(name.clone()),
+            _ => None,
+        }
+    }
+    pub fn forced_name(&self, member_name: impl FnOnce(usize) -> String) -> Option<String> {
+        match &*self.forced.lock().unwrap() {
+            Some(ForcedState::Active(index)) => Some(member_name(*index)),
+            Some(ForcedState::Pending(name)) => Some(name.clone()),
+            None => None,
+        }
     }
     pub fn clear_forced(&self) {
         *self.forced.lock().unwrap() = None;
@@ -126,6 +153,10 @@ impl GroupSelection {
         self.urgent.swap(false, Ordering::Relaxed)
     }
     pub fn outcome(&self, success: bool) {
+        let maximum = self.maximum.load(Ordering::Relaxed);
+        if maximum == 0 {
+            return;
+        }
         let mut failures = self.failures.lock().unwrap();
         if success {
             failures.1 = 0;
@@ -137,7 +168,7 @@ impl GroupSelection {
             *failures = (Instant::now(), 0);
         }
         failures.1 = failures.1.saturating_add(1);
-        if failures.1 >= self.maximum.load(Ordering::Relaxed) {
+        if failures.1 >= maximum {
             self.urgent.store(true, Ordering::Relaxed);
             failures.1 = 0;
         }

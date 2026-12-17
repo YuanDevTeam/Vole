@@ -962,3 +962,39 @@ fn authorized_provider_roots_read_file_sources_and_write_only_http_caches() {
     assert!(metadata_path(&cache_path).is_file());
     assert_eq!(fs::read(&source).unwrap(), source_bytes);
 }
+
+#[test]
+fn case_insensitive_bundle_archive_serves_file_rule_provider_without_path() {
+    let root = tempfile::tempdir().unwrap();
+    let member = crate::resource::bundle::tests::mrs();
+    let archive = crate::resource::bundle::tests::archive(&member, false);
+    fs::write(root.path().join("bundlemrs.7z"), &archive).unwrap();
+    let yaml = br#"
+rule-providers:
+  cn:
+    type: file
+    behavior: ipcidr
+    format: mrs
+    path-in-bundle: rules/cn.mrs
+rules: ['RULE-SET,cn,DIRECT', 'MATCH,REJECT']
+"#;
+    let template = crate::config::Config::parse_yaml(yaml)
+        .unwrap()
+        .providers
+        .unwrap();
+    let cache = ProviderCache::open(root.path(), template).unwrap();
+    assert!(cache.entries[0].state.available);
+    assert_eq!(cache.entries[0].state.count, 1);
+    let Some(ProviderContent::Rules(rules)) = cache.contents.get("rules/cn") else {
+        panic!("expected loaded rule set from case-insensitive bundle")
+    };
+    assert!(
+        rules
+            .matches_ip(
+                "192.0.2.42".parse().unwrap(),
+                &crate::routing::EmptyGeoMatcher,
+                &crate::config::RuleDecision::default(),
+            )
+            .unwrap()
+    );
+}

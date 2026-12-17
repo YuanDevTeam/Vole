@@ -33,10 +33,51 @@ pub(super) fn string_or_integer<'de, D: Deserializer<'de>>(
     deserializer.deserialize_any(Scalar)
 }
 
-pub(super) fn optional_string_or_integer<'de, D: Deserializer<'de>>(
+pub(super) fn nullable_string_or_integer<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
-    string_or_integer(deserializer).map(Some)
+    struct NullableScalar;
+
+    impl<'de> Visitor<'de> for NullableScalar {
+        type Value = Option<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a string, integer, or null")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            string_or_integer(deserializer).map(Some)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(Some(value.to_owned()))
+        }
+
+        fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+            Ok(Some(value))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            Ok(Some(value.to_string()))
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            Ok(Some(value.to_string()))
+        }
+    }
+
+    deserializer.deserialize_option(NullableScalar)
 }
 
 #[cfg(test)]
@@ -82,6 +123,16 @@ mod tests {
         }
         let ranged = Config::parse_yaml(&health_document(json!("200-299/304"))).unwrap();
         assert_eq!(ranged.proxy_groups[0].health.expected_status, "200-299/304");
+        let mixed_sep = Config::parse_yaml(&health_document(json!("200,204/301-302"))).unwrap();
+        assert_eq!(
+            mixed_sep.proxy_groups[0].health.expected_status,
+            "200,204/301-302"
+        );
+        assert_eq!(
+            crate::config::groups::status_ranges(&mixed_sep.proxy_groups[0].health.expected_status)
+                .unwrap(),
+            vec![(200, 200), (204, 204), (301, 302)]
+        );
     }
 
     #[test]

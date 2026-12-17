@@ -84,15 +84,12 @@ fn vless_rust_constructor_rejects_retired_transports() {
             websocket("X-Early-Data"),
             "VLESS WebSocket early data requires Sec-WebSocket-Protocol",
         ),
-        (
-            websocket(""),
-            "VLESS WebSocket early data requires Sec-WebSocket-Protocol",
-        ),
     ] {
         let error = construct(transport).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(error.to_string(), message);
     }
+    assert!(construct(websocket("")).is_ok());
     assert!(construct(websocket("sEc-WeBsOcKeT-pRoToCoL")).is_ok());
 }
 

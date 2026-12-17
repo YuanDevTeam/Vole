@@ -79,23 +79,9 @@ fn hysteria2_fields_are_strict_normalized_and_credentials_are_not_trimmed() {
         "name",
         "server",
         "port",
-        "password",
         "udp",
-        "sni",
-        "alpn",
         "skip-cert-verify",
-        "name-cert-verify",
-        "fingerprint",
-        "certificate",
-        "private-key",
-        "up",
-        "down",
         "udp-mtu",
-        "obfs",
-        "obfs-password",
-        "ports",
-        "hop-interval",
-        "dialer-proxy",
     ] {
         for wrong in [Value::Null, json!({"invalid":"type"})] {
             let mut raw = base.clone();
@@ -105,6 +91,29 @@ fn hysteria2_fields_are_strict_normalized_and_credentials_are_not_trimmed() {
                 "{field} must reject null and object types"
             );
         }
+    }
+    for field in [
+        "password",
+        "sni",
+        "alpn",
+        "name-cert-verify",
+        "fingerprint",
+        "certificate",
+        "private-key",
+        "up",
+        "down",
+        "obfs",
+        "obfs-password",
+        "ports",
+        "hop-interval",
+        "dialer-proxy",
+    ] {
+        let mut raw_null = base.clone();
+        raw_null[field] = Value::Null;
+        assert!(parse(raw_null).is_ok(), "{field} accepts explicit null");
+        let mut raw_obj = base.clone();
+        raw_obj[field] = json!({"invalid":"type"});
+        assert!(parse(raw_obj).is_err(), "{field} must reject object types");
     }
     assert_eq!((defaults.up, defaults.down, defaults.udp_mtu), (0, 0, 1400));
     assert_eq!(defaults.password, "");
@@ -182,37 +191,23 @@ fn hysteria2_fields_are_strict_normalized_and_credentials_are_not_trimmed() {
                 json!("+1 Mbps"),
                 json!("1 MiBps"),
                 json!("18446744073709551615 TBps"),
-                Value::Null,
             ],
         ),
         (
             "udp-mtu",
             vec![json!(1), json!(63), json!(65536), json!(-1), Value::Null],
         ),
-        (
-            "ports",
-            vec![json!("0"), json!("65536"), json!([443]), Value::Null],
-        ),
+        ("ports", vec![json!("0"), json!("65536"), json!([443])]),
         (
             "alpn",
-            vec![
-                json!([""]),
-                json!(["a".repeat(256)]),
-                json!("h3"),
-                Value::Null,
-            ],
+            vec![json!([""]), json!(["a".repeat(256)]), json!("h3")],
         ),
         (
             "password",
-            vec![
-                json!("bad\r\nheader"),
-                json!("a".repeat(8193)),
-                json!(12),
-                Value::Null,
-            ],
+            vec![json!("bad\r\nheader"), json!("a".repeat(8193)), json!(12)],
         ),
         ("port", vec![json!(0), json!(65536), Value::Null]),
-        ("fingerprint", vec![json!("not-a-hash"), Value::Null]),
+        ("fingerprint", vec![json!("not-a-hash")]),
     ] {
         for value in values {
             let mut raw = base.clone();
@@ -240,11 +235,18 @@ fn hysteria2_fields_are_strict_normalized_and_credentials_are_not_trimmed() {
         raw[field] = value;
         assert!(parse(raw).is_err(), "{field}");
     }
-    for value in [json!("5s"), json!("4294967296"), Value::Null] {
+    for value in [json!("5s"), json!("4294967296")] {
         let mut raw = base.clone();
         raw["ports"] = json!("443");
         raw["hop-interval"] = value;
         assert!(parse(raw).is_err());
+    }
+    {
+        let mut raw = base.clone();
+        raw["ports"] = json!("443");
+        raw["hop-interval"] = Value::Null;
+        let hopping = normalized(raw).hopping.unwrap();
+        assert_eq!((hopping.min_seconds, hopping.max_seconds), (30, 30));
     }
     for value in [json!("")] {
         let mut raw = base.clone();

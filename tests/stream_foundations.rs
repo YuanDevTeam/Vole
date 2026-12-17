@@ -20,11 +20,7 @@ fn transport_options_reject_ambiguous_headers_before_io() {
             .is_err()
         );
     }
-    for uri in [
-        "ws://user:password@example.com/",
-        "http://example.com/",
-        "ws://example.com/path?query=1",
-    ] {
+    for uri in ["ws://user:password@example.com/", "http://example.com/"] {
         assert!(
             WebSocketOptions::new(
                 uri,
@@ -34,6 +30,14 @@ fn transport_options_reject_ambiguous_headers_before_io() {
             .is_err()
         );
     }
+    assert!(
+        WebSocketOptions::new(
+            "ws://example.com/path?query=1",
+            Default::default(),
+            Some(WebSocketEarlyData::Path { max_bytes: 1 })
+        )
+        .is_ok()
+    );
     for name in ["content-length", "transfer-encoding"] {
         let mut headers = http::HeaderMap::new();
         headers.insert(name, "1".parse().unwrap());

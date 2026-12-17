@@ -243,14 +243,34 @@ pub(crate) fn decode<'a>(
     control: &DecodeControl<'_>,
     output_limit: usize,
 ) -> Result<Decoded<'a>> {
+    decode_with_fallback(bytes, identities, None, control, output_limit)
+}
+
+pub(crate) fn decode_with_fallback<'a>(
+    bytes: &'a [u8],
+    primary: Option<&Identities>,
+    fallback: Option<&Identities>,
+    control: &DecodeControl<'_>,
+    output_limit: usize,
+) -> Result<Decoded<'a>> {
     control.check()?;
     // Exactly the reference armor prefix, with no BOM/whitespace/binary sniffing.
     if !bytes.starts_with(ARMOR_HEADER) {
         return Ok(Decoded::Plain(bytes));
     }
-    let identities =
-        identities.ok_or_else(|| invalid("AGE provider requires a matching identity"))?;
-    decrypt(bytes, &identities.entries, control, output_limit).map(Decoded::Decrypted)
+    let primary_entries = primary.map_or(&[][..], |identities| &identities.entries);
+    let fallback_entries = fallback.map_or(&[][..], |identities| &identities.entries);
+    if primary_entries.is_empty() && fallback_entries.is_empty() {
+        return Err(invalid("AGE provider requires a matching identity"));
+    }
+    decrypt_slices(
+        bytes,
+        primary_entries,
+        fallback_entries,
+        control,
+        output_limit,
+    )
+    .map(Decoded::Decrypted)
 }
 
 #[cfg(feature = "invoke")]
@@ -262,12 +282,13 @@ pub(crate) fn decrypt_x25519(
 ) -> Result<Zeroizing<Vec<u8>>> {
     let mut control = DecodeControl::new(None, deadline);
     control.max_unwrap_attempts = HOST_UNWRAP_ATTEMPTS;
-    decrypt(bytes, &[Identity::X25519(key)], &control, output_limit)
+    decrypt_slices(bytes, &[Identity::X25519(key)], &[], &control, output_limit)
 }
 
-fn decrypt(
+fn decrypt_slices(
     bytes: &[u8],
-    identities: &[Identity],
+    primary: &[Identity],
+    fallback: &[Identity],
     control: &DecodeControl<'_>,
     output_limit: usize,
 ) -> Result<Zeroizing<Vec<u8>>> {
@@ -280,8 +301,9 @@ fn decrypt(
     let decryptor =
         age::Decryptor::new(input).map_err(|_| invalid("invalid AGE provider content"))?;
     control.header.set(false);
-    let checked: Vec<_> = identities
+    let checked: Vec<_> = primary
         .iter()
+        .chain(fallback.iter())
         .map(|identity| CheckedIdentity { identity, control })
         .collect();
     let mut plaintext = decryptor

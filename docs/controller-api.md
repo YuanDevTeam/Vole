@@ -158,7 +158,7 @@ time 为 Unix 秒；未探测节点初始 alive 为 true、history 为空。HTTP
 
 load-balance 根据每条新连接的元数据选择成员，响应不含 `now`，不接受手动选择。业务 UDP 按目标会话固定出口。
 
-url-test/fallback 的手动选择在该成员健康时保持固定，失败后恢复自动选择。url-test 使用 tolerance 抑制小幅切换，fallback 按成员顺序选择与恢复。这两类组的 `fixed` 是固定成员名字符串；未固定为空串，select/load-balance 不返回该字段。
+url-test/fallback 的手动选择在该成员健康时保持固定；失败时 fallback 清除固定并恢复自动选择，url-test 保留固定选择并在临时切换至最快健康成员后，待固定成员恢复健康再切回。这两类组的 `fixed` 是固定成员名字符串；未固定为空串，select/load-balance 不返回该字段。
 
 `DELETE /proxies/{name}` 清除 url-test/fallback 的固定成员，使用已有健康结果重新进行自动选择，并按 profile 设置保存空选择；不主动探测、不改变现有业务路径。成功返回 204，未知名称 404，普通节点、select 或 load-balance 返回 400。
 

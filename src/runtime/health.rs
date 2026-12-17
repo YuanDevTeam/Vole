@@ -519,6 +519,21 @@ impl HealthRuntime {
                 job.last = Some(Instant::now());
                 for member in &job.members {
                     work.entry((member.clone(), job.spec.url.clone()))
+                        .and_modify(|existing: &mut HealthCheckConfig| {
+                            let current = if existing.timeout == 0 {
+                                5000
+                            } else {
+                                existing.timeout
+                            };
+                            let next = if job.spec.timeout == 0 {
+                                5000
+                            } else {
+                                job.spec.timeout
+                            };
+                            if next > current {
+                                existing.timeout = next;
+                            }
+                        })
                         .or_insert_with(|| job.spec.clone());
                 }
             }
@@ -862,5 +877,228 @@ proxy-groups:
         for task in tasks {
             task.await.unwrap();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn select_and_use_only_disabled_provider_groups_never_auto_probe() {
+        let config = Config::parse_yaml(
+            br#"
+mixed-port: 1080
+proxies:
+  - {name: a, type: socks5, server: 192.0.2.1, port: 1080}
+proxy-providers:
+  quiet:
+    type: inline
+    payload:
+      - {name: p1, type: socks5, server: 192.0.2.2, port: 1080}
+    health-check:
+      enable: false
+proxy-groups:
+  - {name: manual, type: select, proxies: [a]}
+  - {name: auto-quiet, type: url-test, use: [quiet]}
+"#,
+        )
+        .unwrap();
+        let nodes = [0, 1].map(|_| {
+            Arc::new(MemoryProbe {
+                status: 204,
+                peers: Mutex::new(Vec::new()),
+            })
+        });
+        let proxies: Vec<Arc<dyn Dispatcher>> = vec![nodes[0].clone(), nodes[1].clone()];
+        let groups =
+            ProxyGroups::new(&config.proxy_groups, proxies.clone(), nodes[0].clone()).unwrap();
+        let targets = RouteTargetDispatchers::with_proxy_groups(proxies, &groups).unwrap();
+        let runtime = HealthRuntime::new(
+            &config,
+            groups.clone(),
+            targets,
+            nodes[0].clone(),
+            vec![],
+            None,
+            SecurityContext::new(),
+        );
+        // Simulate 10 dial failures on `manual` (select) group: must not trigger urgent probe.
+        for _ in 0..10 {
+            groups.selection(0).outcome(false);
+        }
+        assert!(!groups.selection(0).take_urgent());
+        let cancel = CancellationToken::new();
+        runtime.tick(&cancel).await;
+        tokio::time::advance(Duration::from_secs(600)).await;
+        runtime.tick(&cancel).await;
+        for node in &nodes {
+            assert!(node.peers.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn use_only_group_with_explicit_url_defaults_interval_and_probes() {
+        let config = Config::parse_yaml(
+            br#"
+mixed-port: 1080
+proxy-providers:
+  quiet:
+    type: inline
+    payload:
+      - {name: p1, type: socks5, server: 192.0.2.2, port: 1080}
+    health-check:
+      enable: false
+proxy-groups:
+  - {name: auto-custom, type: url-test, use: [quiet], url: "http://198.51.100.1/check"}
+"#,
+        )
+        .unwrap();
+        let group = config
+            .proxy_groups
+            .iter()
+            .find(|group| group.name == "auto-custom")
+            .unwrap();
+        assert!(group.health.enable);
+        assert_eq!(group.health.interval, 300);
+
+        let node = Arc::new(MemoryProbe {
+            status: 204,
+            peers: Mutex::new(Vec::new()),
+        });
+        let proxies: Vec<Arc<dyn Dispatcher>> = vec![node.clone()];
+        let groups = ProxyGroups::new(&config.proxy_groups, proxies.clone(), node.clone()).unwrap();
+        let targets = RouteTargetDispatchers::with_proxy_groups(proxies, &groups).unwrap();
+        let runtime = HealthRuntime::new(
+            &config,
+            groups,
+            targets,
+            node.clone(),
+            vec![],
+            None,
+            SecurityContext::new(),
+        );
+        let cancel = CancellationToken::new();
+        runtime.tick(&cancel).await;
+        assert_eq!(node.peers.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn use_only_group_with_differing_or_partial_provider_urls_retains_probes() {
+        let config = Config::parse_yaml(
+            br#"
+mixed-port: 1080
+proxy-providers:
+  p1:
+    type: inline
+    payload:
+      - {name: n1, type: socks5, server: 192.0.2.1, port: 1080}
+    health-check:
+      enable: true
+      url: "http://198.51.100.1/check"
+      interval: 300
+  p2:
+    type: inline
+    payload:
+      - {name: n2, type: socks5, server: 192.0.2.2, port: 1080}
+    health-check:
+      enable: true
+      url: "http://198.51.100.2/check"
+      interval: 300
+  p3:
+    type: inline
+    payload:
+      - {name: n3, type: socks5, server: 192.0.2.3, port: 1080}
+    health-check:
+      enable: true
+      url: "http://198.51.100.1/check"
+      interval: 300
+  disabled:
+    type: inline
+    payload:
+      - {name: n4, type: socks5, server: 192.0.2.4, port: 1080}
+    health-check:
+      enable: false
+proxy-groups:
+  - {name: auto-diff, type: url-test, use: [p1, p2]}
+  - {name: auto-partial, type: fallback, use: [p1, disabled]}
+  - {name: auto-same, type: url-test, use: [p1, p3]}
+"#,
+        )
+        .unwrap();
+        let group = |name| {
+            config
+                .proxy_groups
+                .iter()
+                .find(|group| group.name == name)
+                .unwrap()
+        };
+        assert!(group("auto-diff").health.enable);
+        assert_eq!(group("auto-diff").health.interval, 300);
+        assert_eq!(group("auto-diff").health.url, "http://198.51.100.1/check");
+        assert!(group("auto-partial").health.enable);
+        assert_eq!(group("auto-partial").health.interval, 300);
+        assert!(group("auto-same").health.enable);
+        assert_eq!(group("auto-same").health.interval, 0);
+
+        let nodes = [0, 1, 2, 3].map(|_| {
+            Arc::new(MemoryProbe {
+                status: 204,
+                peers: Mutex::new(Vec::new()),
+            })
+        });
+        let proxies: Vec<Arc<dyn Dispatcher>> = nodes
+            .iter()
+            .map(|node| node.clone() as Arc<dyn Dispatcher>)
+            .collect();
+        let groups =
+            ProxyGroups::new(&config.proxy_groups, proxies.clone(), nodes[0].clone()).unwrap();
+        let targets = RouteTargetDispatchers::with_proxy_groups(proxies, &groups).unwrap();
+        let runtime = HealthRuntime::new(
+            &config,
+            groups,
+            targets,
+            nodes[0].clone(),
+            vec![],
+            None,
+            SecurityContext::new(),
+        );
+        let cancel = CancellationToken::new();
+        runtime.tick(&cancel).await;
+        // Every member of `auto-diff` and `auto-partial` gets a sample under the inherited URL.
+        let samples = runtime.samples.lock().unwrap();
+        assert!(samples.contains_key(&("n1".into(), "http://198.51.100.1/check".into())));
+        assert!(samples.contains_key(&("n2".into(), "http://198.51.100.1/check".into())));
+        assert!(samples.contains_key(&("n4".into(), "http://198.51.100.1/check".into())));
+    }
+
+    #[test]
+    fn use_only_group_with_longer_explicit_timeout_retains_probes() {
+        let config = Config::parse_yaml(
+            br#"
+mixed-port: 1080
+proxy-providers:
+  short-timeout:
+    type: inline
+    payload:
+      - {name: n1, type: socks5, server: 192.0.2.1, port: 1080}
+    health-check:
+      enable: true
+      url: "http://198.51.100.1/check"
+      interval: 300
+      timeout: 1000
+proxy-groups:
+  - {name: auto-longer, type: fallback, use: [short-timeout], timeout: 5000}
+  - {name: auto-inherit, type: url-test, use: [short-timeout]}
+"#,
+        )
+        .unwrap();
+        let group = |name| {
+            config
+                .proxy_groups
+                .iter()
+                .find(|group| group.name == name)
+                .unwrap()
+        };
+        assert!(group("auto-longer").health.enable);
+        assert_eq!(group("auto-longer").health.interval, 300);
+        assert_eq!(group("auto-longer").health.timeout, 5000);
+        assert!(group("auto-inherit").health.enable);
+        assert_eq!(group("auto-inherit").health.interval, 0);
     }
 }

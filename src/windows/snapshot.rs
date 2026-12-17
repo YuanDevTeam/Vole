@@ -14,10 +14,9 @@ use windows::{
 };
 
 use super::managed_processes::SessionBackend;
-use crate::config::MAX_CONFIG_BYTES;
+use crate::config::{MAX_CONFIG_BYTES, live_update::RuntimeOverrides};
 use crate::http_processing::{
-    MAX_ADDENDUM,
-    config::{Document, HttpSettings},
+    config::{Document, HttpSettings, PluginInput},
     private_context::CaMaterial,
 };
 
@@ -25,14 +24,17 @@ pub(crate) const SESSION_DIRECTORY: &str = "vole/windows/sessions";
 const SESSION_TOKEN_PREFIX: &str = "vole-session-v2:";
 const SESSION_REVISION: u32 = 2;
 const MAX_HTTP_SETTINGS_SNAPSHOT_BYTES: usize = 64 * 1024;
+const MAX_RUNTIME_OVERRIDES_SNAPSHOT_BYTES: usize = 16 * 1024;
 // Backend validation limits paths to 8 KiB and arguments to 128 KiB in total.
 // Their worst-case JSON escaping, process fields and separators fit in 1 MiB.
 const MAX_BACKEND_SNAPSHOT_BYTES: usize = 1024 * 1024;
 // JSON strings expand by at most six bytes per UTF-8 source byte. The final 1 KiB
 // covers field names, revision, the public digest and container punctuation.
 // This is only a read ceiling: publication allocates the exact encoded size.
-const MAX_SESSION_SNAPSHOT_BYTES: usize = (MAX_CONFIG_BYTES + MAX_ADDENDUM) * 6
+const MAX_SESSION_SNAPSHOT_BYTES: usize = MAX_CONFIG_BYTES * 6
+    + crate::invoke::http::MAX_MANAGED_INPUT_BYTES
     + MAX_HTTP_SETTINGS_SNAPSHOT_BYTES
+    + MAX_RUNTIME_OVERRIDES_SNAPSHOT_BYTES
     + MAX_BACKEND_SNAPSHOT_BYTES
     + 1024;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -57,6 +59,12 @@ pub(crate) struct SessionSnapshot {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::http_processing::config::nonnull"
+    )]
+    runtime_overrides: Option<RuntimeOverrides>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_session_backend"
     )]
     session_backend: Option<SessionBackend>,
@@ -69,10 +77,20 @@ pub(crate) struct SessionSnapshot {
     hy2_hop_witness: Option<super::hy2_hop_witness::HopWitness>,
 }
 
+pub(crate) enum HttpSessionDocuments {
+    Raw(Vec<String>),
+    Managed(Vec<PluginInput>),
+}
+
+pub(crate) enum HttpSnapshotDocuments<'a> {
+    Raw(&'a [String]),
+    Managed(&'a [PluginInput]),
+}
+
 /// A transient publication input. The ordinary snapshot receives only the
 /// public certificate identity; the CA is sealed into a separate sidecar.
 pub(crate) struct HttpSessionInput<'a> {
-    pub(crate) documents: Vec<String>,
+    pub(crate) documents: HttpSessionDocuments,
     pub(crate) settings: HttpSettings,
     pub(crate) ca: Option<&'a CaMaterial>,
     pub(crate) package_family: &'a str,
@@ -81,7 +99,10 @@ pub(crate) struct HttpSessionInput<'a> {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct HttpSessionSnapshot {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     documents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    plugins: Vec<PluginInput>,
     settings: HttpSettings,
     #[serde(
         default,
@@ -116,21 +137,30 @@ impl SessionReference {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn publish(
         local_folder: &Path,
         install_root: &Path,
         config_yaml: String,
+        runtime_overrides: Option<RuntimeOverrides>,
         session_backend: Option<SessionBackend>,
         http: Option<HttpSessionInput<'_>>,
         #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
         hy2_hop_witness: Option<super::hy2_hop_witness::HopWitness>,
     ) -> Result<Self> {
         validate_config_yaml(&config_yaml)?;
+        let runtime_overrides = runtime_overrides.filter(|overrides| !overrides.is_empty());
+        validate_windows_runtime_overrides(runtime_overrides.as_ref())?;
         let public_http = http
             .as_ref()
             .map(|input| -> Result<HttpSessionSnapshot> {
+                let (documents, plugins) = match &input.documents {
+                    HttpSessionDocuments::Raw(documents) => (documents.clone(), Vec::new()),
+                    HttpSessionDocuments::Managed(plugins) => (Vec::new(), plugins.clone()),
+                };
                 Ok(HttpSessionSnapshot {
-                    documents: input.documents.clone(),
+                    documents,
+                    plugins,
                     settings: input.settings.clone(),
                     ca_identity: input
                         .ca
@@ -147,8 +177,9 @@ impl SessionReference {
         let snapshot = SessionSnapshot {
             revision: SESSION_REVISION,
             config_yaml,
-            session_backend,
             http: public_http,
+            runtime_overrides,
+            session_backend,
             #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
             hy2_hop_witness,
         };
@@ -344,14 +375,33 @@ impl std::fmt::Debug for SessionSnapshot {
     }
 }
 impl SessionSnapshot {
+    #[cfg(test)]
     pub(crate) fn http_snapshot(&self) -> Option<(&[String], &HttpSettings)> {
         self.http
             .as_ref()
+            .filter(|http| !http.documents.is_empty())
             .map(|http| (http.documents.as_slice(), &http.settings))
+    }
+
+    pub(crate) fn http_snapshot_inputs(
+        &self,
+    ) -> Option<(HttpSnapshotDocuments<'_>, &HttpSettings)> {
+        self.http.as_ref().map(|http| {
+            let docs = if !http.plugins.is_empty() {
+                HttpSnapshotDocuments::Managed(http.plugins.as_slice())
+            } else {
+                HttpSnapshotDocuments::Raw(http.documents.as_slice())
+            };
+            (docs, &http.settings)
+        })
     }
 
     pub(crate) fn config_yaml(&self) -> &str {
         &self.config_yaml
+    }
+
+    pub(crate) fn runtime_overrides(&self) -> Option<&RuntimeOverrides> {
+        self.runtime_overrides.as_ref()
     }
 
     pub(crate) fn session_backend(&self) -> Option<&SessionBackend> {
@@ -368,6 +418,7 @@ impl SessionSnapshot {
             return Err(invalid_snapshot());
         }
         validate_config_yaml(&self.config_yaml)?;
+        validate_windows_runtime_overrides(self.runtime_overrides.as_ref())?;
         validate_http_snapshot(self.http.as_ref())?;
         #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
         if let Some(witness) = self.hy2_hop_witness() {
@@ -384,6 +435,9 @@ impl SessionSnapshot {
 
     fn to_canonical_json(&self) -> Result<Vec<u8>> {
         validate_config_yaml(&self.config_yaml)?;
+        if let Some(overrides) = &self.runtime_overrides {
+            serialized_size(overrides, MAX_RUNTIME_OVERRIDES_SNAPSHOT_BYTES)?;
+        }
         if let Some(http) = &self.http {
             serialized_size(&http.settings, MAX_HTTP_SETTINGS_SNAPSHOT_BYTES)?;
         }
@@ -430,12 +484,51 @@ fn serialized_size(value: &impl Serialize, maximum: usize) -> Result<usize> {
     Ok(counter.size)
 }
 
+pub(crate) fn validate_windows_runtime_overrides(
+    overrides: Option<&RuntimeOverrides>,
+) -> Result<()> {
+    let Some(overrides) = overrides else {
+        return Ok(());
+    };
+    serialized_size(overrides, MAX_RUNTIME_OVERRIDES_SNAPSHOT_BYTES)?;
+    if let Some(tun) = &overrides.tun {
+        if tun.file_descriptor.is_some_and(|fd| fd != 0) {
+            return Err(Error::new(
+                E_FAIL,
+                "Windows VPN runtimeOverrides does not accept tun.fileDescriptor",
+            ));
+        }
+        if tun.mtu.is_some_and(|mtu| !(1_280..=1_400).contains(&mtu)) {
+            return Err(Error::new(
+                E_FAIL,
+                "Windows VPN runtimeOverrides tun.mtu must be 1280..=1400",
+            ));
+        }
+    }
+    if let Some(controller) = &overrides.controller
+        && controller
+            .unix
+            .as_deref()
+            .is_some_and(|path| !path.is_empty())
+    {
+        return Err(Error::new(
+            E_FAIL,
+            "Windows VPN runtimeOverrides does not support Unix Controller",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_http_snapshot(input: Option<&HttpSessionSnapshot>) -> Result<()> {
     if let Some(input) = input {
         serialized_size(&input.settings, MAX_HTTP_SETTINGS_SNAPSHOT_BYTES)?;
-        let candidate = Document::parse_documents(&input.documents)
-            .map_err(|_| invalid_snapshot())?
-            .candidate();
+        let document = match (!input.documents.is_empty(), !input.plugins.is_empty()) {
+            (true, false) => Document::parse_documents(&input.documents),
+            (false, true) => Document::parse_managed(&input.plugins),
+            _ => return Err(invalid_snapshot()),
+        }
+        .map_err(|_| invalid_snapshot())?;
+        let candidate = document.candidate();
         let requires_ca = candidate
             .requires_ca(&input.settings)
             .map_err(|_| invalid_snapshot())?;
@@ -558,6 +651,7 @@ mod tests {
             local_folder,
             install_root,
             config_yaml,
+            None,
             session_backend,
             http,
             #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
@@ -578,6 +672,7 @@ mod tests {
             revision: SESSION_REVISION,
             config_yaml: "x".repeat(MAX_CONFIG_BYTES + 1),
             http: None,
+            runtime_overrides: None,
             session_backend: None,
             #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
             hy2_hop_witness: None,
@@ -600,9 +695,11 @@ mod tests {
             config_yaml: "tun: {enable: true}".into(),
             http: Some(HttpSessionSnapshot {
                 documents: documents.clone(),
+                plugins: Vec::new(),
                 settings: settings.clone(),
                 ca_identity: None,
             }),
+            runtime_overrides: None,
             session_backend: None,
             #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
             hy2_hop_witness: None,
@@ -766,7 +863,7 @@ mod tests {
             main,
             None,
             Some(HttpSessionInput {
-                documents: http.clone(),
+                documents: HttpSessionDocuments::Raw(http.clone()),
                 settings: HttpSettings::default(),
                 ca: None,
                 package_family: "ExamplePackage",
@@ -801,7 +898,7 @@ mod tests {
                 main.to_owned(),
                 None,
                 Some(HttpSessionInput {
-                    documents: documents.clone(),
+                    documents: HttpSessionDocuments::Raw(documents.clone()),
                     settings: settings.clone(),
                     ca: Some(&ca),
                     package_family: "ExamplePackage",
@@ -836,5 +933,91 @@ mod tests {
                 .read_http_ca(local.path(), "ExamplePackage", &snapshot)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn snapshot_supports_managed_http_plugins_and_runtime_overrides() {
+        use crate::config::live_update::{ControllerRuntimeOverrides, TunRuntimeOverrides};
+
+        let local = tempfile::tempdir().unwrap();
+        let install = install_root();
+        let yaml = "targets: [{origins: ['http://example.com'], rules: [{request: {url: {reject: true}}}]}]";
+        let digest = snapshot_digest(yaml.as_bytes());
+        let plugin = PluginInput {
+            id: "plugin-a".into(),
+            yaml: yaml.into(),
+            digest,
+            parameters: Default::default(),
+            permissions: Default::default(),
+        };
+        let overrides = RuntimeOverrides {
+            mode: Some("rule".into()),
+            ipv6: Some(false),
+            tun: Some(TunRuntimeOverrides {
+                enable: Some(true),
+                file_descriptor: None,
+                mtu: Some(1400),
+                auto_route: Some(false),
+            }),
+            controller: Some(ControllerRuntimeOverrides {
+                http: Some("127.0.0.1:0".into()),
+                tls: None,
+                unix: None,
+                secret: Some(zeroize::Zeroizing::new("secret-token".into())),
+                routing_mark: None,
+            }),
+        };
+        let reference = SessionReference::publish(
+            local.path(),
+            install.path(),
+            "rules: ['MATCH,DIRECT']".into(),
+            Some(overrides.clone()),
+            None,
+            Some(HttpSessionInput {
+                documents: HttpSessionDocuments::Managed(vec![plugin.clone()]),
+                settings: HttpSettings::default(),
+                ca: None,
+                package_family: "ExamplePackage",
+            }),
+            #[cfg(all(feature = "interop-test", feature = "interop-test-hy2-hop"))]
+            None,
+        )
+        .unwrap();
+        let restored = reference.read(local.path(), install.path()).unwrap();
+        assert_eq!(restored.runtime_overrides(), Some(&overrides));
+        match restored.http_snapshot_inputs() {
+            Some((HttpSnapshotDocuments::Managed(plugins), _)) => {
+                assert!(plugins == [plugin]);
+            }
+            _ => panic!("expected managed plugin snapshot"),
+        }
+
+        // Invalid Windows UWP runtimeOverrides must be rejected.
+        let bad_mtu = RuntimeOverrides {
+            tun: Some(TunRuntimeOverrides {
+                mtu: Some(1500),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(validate_windows_runtime_overrides(Some(&bad_mtu)).is_err());
+
+        let bad_fd = RuntimeOverrides {
+            tun: Some(TunRuntimeOverrides {
+                file_descriptor: Some(7),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(validate_windows_runtime_overrides(Some(&bad_fd)).is_err());
+
+        let bad_unix = RuntimeOverrides {
+            controller: Some(ControllerRuntimeOverrides {
+                unix: Some("/tmp/vole.sock".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(validate_windows_runtime_overrides(Some(&bad_unix)).is_err());
     }
 }

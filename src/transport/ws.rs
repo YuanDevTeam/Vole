@@ -107,12 +107,7 @@ impl WebSocketOptions {
                     }
                     (max_bytes, name.as_str().len())
                 }
-                WebSocketEarlyData::Path { max_bytes } => {
-                    if uri.query().is_some() {
-                        return Err(invalid_options());
-                    }
-                    (max_bytes, 0)
-                }
+                WebSocketEarlyData::Path { max_bytes } => (max_bytes, 0),
             };
             // A configured limit is a ceiling, not a reservation. Keep the
             // Base64 value inside this request's actual bounded head budget.
@@ -368,11 +363,11 @@ async fn connect_inner(
                 }
                 WebSocketEarlyData::Path { .. } => {
                     let mut parts = uri.into_parts();
-                    let path = format!(
-                        "{}{}",
-                        parts.path_and_query.as_ref().unwrap().path(),
-                        encoded
-                    );
+                    let pq = parts.path_and_query.as_ref().unwrap();
+                    let path = match pq.query() {
+                        Some(query) => format!("{}{}?{query}", pq.path(), encoded),
+                        None => format!("{}{}", pq.path(), encoded),
+                    };
                     parts.path_and_query = Some(path.parse().map_err(|_| invalid_options())?);
                     uri = http::Uri::from_parts(parts).map_err(|_| invalid_options())?;
                 }

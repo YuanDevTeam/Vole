@@ -204,7 +204,7 @@ fn download_security_switch_requires_explicit_clearing_of_inherited_identity() {
     let reality = json!({"public-key":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"});
     let mut input = node();
     input["network"] = json!("xhttp");
-    input["xhttp-opts"] = json!({"mode":"stream-up", "download-settings":{"reality-opts":reality}});
+    input["xhttp-opts"] = json!({"mode":"stream-up", "download-settings":{"client-fingerprint":"chrome","reality-opts":reality}});
     assert!(parse(input.clone()).is_err());
     input["xhttp-opts"]["download-settings"]["jls-opts"] = json!({});
     assert!(matches!(
@@ -214,6 +214,7 @@ fn download_security_switch_requires_explicit_clearing_of_inherited_identity() {
 
     let mut input = node();
     let credentials = input.as_object_mut().unwrap().remove("jls-opts").unwrap();
+    input["client-fingerprint"] = json!("chrome");
     input["reality-opts"] = reality;
     input["network"] = json!("xhttp");
     input["xhttp-opts"] = json!({"mode":"stream-up", "download-settings":{"jls-opts":credentials}});

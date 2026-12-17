@@ -845,7 +845,7 @@ fn static_vmess_http_cover_plain_singleton_actual_config_requires_reuse() {
                 panic!("normalization must produce real HTTP cover")
             };
             assert_eq!(method, "GET");
-            assert_eq!(uris, &["http://192.0.2.10:8443/memory-cover".to_owned()]);
+            assert_eq!(uris, &["http://192.0.2.10/memory-cover".to_owned()]);
             assert!(headers.values().all(|values| values.len() == 1));
             assert!(matches!(
                 &config.security,

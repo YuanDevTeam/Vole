@@ -54,7 +54,11 @@ impl Default for TunNetworkConfig {
 pub(super) struct RawTunNetworkConfig {
     pub inet6_address: Option<Vec<String>>,
     pub route_address: Vec<String>,
+    pub inet4_route_address: Vec<String>,
+    pub inet6_route_address: Vec<String>,
     pub route_exclude_address: Vec<String>,
+    pub inet4_route_exclude_address: Vec<String>,
+    pub inet6_route_exclude_address: Vec<String>,
     pub table_index: u32,
     pub rule_index: u32,
     pub strict_route: bool,
@@ -73,7 +77,11 @@ impl RawTunNetworkConfig {
     pub(super) fn normalize(self) -> Result<TunNetworkConfig> {
         let count = self.inet6_address.as_ref().map_or(0, Vec::len)
             + self.route_address.len()
+            + self.inet4_route_address.len()
+            + self.inet6_route_address.len()
             + self.route_exclude_address.len()
+            + self.inet4_route_exclude_address.len()
+            + self.inet6_route_exclude_address.len()
             + self.include_interface.len()
             + self.exclude_interface.len()
             + self.include_uid.len()
@@ -152,10 +160,40 @@ impl RawTunNetworkConfig {
                 })
                 .collect::<Result<Vec<_>>>()
         };
+        let routes_v4 = |values: Vec<String>| {
+            values
+                .iter()
+                .map(|value| {
+                    parse_ip_cidr(value, false).map_err(|_| {
+                        super::VoleError::InvalidConfig(
+                            "TUN inet4 routes require IPv4 CIDRs".into(),
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+        };
+        let routes_v6 = |values: Vec<String>| {
+            values
+                .iter()
+                .map(|value| {
+                    parse_ip_cidr(value, true).map_err(|_| {
+                        super::VoleError::InvalidConfig(
+                            "TUN inet6 routes require IPv6 CIDRs".into(),
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+        };
+        let mut route_address = routes(self.route_address)?;
+        route_address.extend(routes_v4(self.inet4_route_address)?);
+        route_address.extend(routes_v6(self.inet6_route_address)?);
+        let mut route_exclude_address = routes(self.route_exclude_address)?;
+        route_exclude_address.extend(routes_v4(self.inet4_route_exclude_address)?);
+        route_exclude_address.extend(routes_v6(self.inet6_route_exclude_address)?);
         Ok(TunNetworkConfig {
             inet6_address,
-            route_address: routes(self.route_address)?,
-            route_exclude_address: routes(self.route_exclude_address)?,
+            route_address,
+            route_exclude_address,
             table_index,
             rule_index,
             strict_route: self.strict_route,
@@ -348,5 +386,43 @@ rules: ['MATCH,DIRECT']"#,
             .is_err()
         );
         assert!(super::super::Config::parse_yaml(b"tun: {iproute2-rule-index: 32760}").is_err());
+    }
+
+    #[test]
+    fn tun_inet4_and_inet6_route_aliases_merge_validate_family_and_share_budget() {
+        let config = super::super::Config::parse_yaml(
+            br#"tun:
+  route-address: ["10.0.0.0/8"]
+  inet4-route-address: ["203.0.113.0/24"]
+  inet6-route-address: ["2001:db8::/32"]
+  route-exclude-address: ["192.168.0.0/16"]
+  inet4-route-exclude-address: ["198.51.100.0/24"]
+  inet6-route-exclude-address: ["fd00::/8"]
+rules: ['MATCH,DIRECT']"#,
+        )
+        .unwrap();
+        assert_eq!(config.tun.network.route_address.len(), 3);
+        assert_eq!(config.tun.network.route_exclude_address.len(), 3);
+        for bad in [
+            "inet4-route-address: ['2001:db8::/32']",
+            "inet6-route-address: ['10.0.0.0/8']",
+            "inet4-route-exclude-address: ['fd00::/8']",
+            "inet6-route-exclude-address: ['192.168.0.0/16']",
+        ] {
+            let yaml = format!("tun: {{{bad}}}\nrules: ['MATCH,DIRECT']\n");
+            assert!(
+                super::super::Config::parse_yaml(yaml.as_bytes()).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(
+            RawTunNetworkConfig {
+                route_address: vec!["10.0.0.0/8".into(); MAX_NETWORK_ITEMS],
+                inet4_route_address: vec!["203.0.113.0/24".into()],
+                ..Default::default()
+            }
+            .normalize()
+            .is_err()
+        );
     }
 }

@@ -878,6 +878,12 @@ async fn connect_direct_server(
     endpoint: &ResolvedEndpoint,
     context: &EstablishContext,
 ) -> Result<ConnectedStream, DispatchError> {
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    let (pinned_dialer, revoked) = dialer
+        .pin_proxy_network()
+        .map_err(|_| DispatchError::NetworkUnreachable)?;
+    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+    let dialer = &pinned_dialer;
     let stream = context
         .run_io("physical proxy-server connect", async {
             #[cfg(all(target_os = "linux", feature = "sing-mux"))]
@@ -897,8 +903,13 @@ async fn connect_direct_server(
     }
     let io = stream.io;
     #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
-    let io = match dialer.proxy_network_revocation() {
-        Some(revoked) => android_network::stream(io, revoked),
+    let io = match revoked {
+        Some(revoked) => {
+            if revoked.is_cancelled() {
+                return Err(DispatchError::NetworkUnreachable);
+            }
+            android_network::stream(io, &revoked)
+        }
         None => io,
     };
     Ok(ConnectedStream {
@@ -1267,11 +1278,17 @@ impl UpstreamPath {
         }
         match self.resolve(context)? {
             ResolvedUpstream::Direct(_, dialer) | ResolvedUpstream::LazyDirect(dialer) => {
-                let direct = DirectOutbound::new(dialer.clone());
+                #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+                let (dialer, revoked) = dialer
+                    .pin_proxy_network()
+                    .map_err(|_| DispatchError::NetworkUnreachable)?;
+                #[cfg(not(all(target_os = "android", feature = "inbound-http", feature = "tun")))]
+                let dialer = dialer.clone();
+                let direct = DirectOutbound::new(dialer);
                 let transport = OutboundConnector::open_datagram(&direct, request, context).await?;
                 #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
-                if let Some(revoked) = dialer.proxy_network_revocation() {
-                    return android_network::datagram(transport, revoked);
+                if let Some(revoked) = revoked {
+                    return android_network::datagram(transport, &revoked);
                 }
                 Ok(transport)
             }
@@ -1615,7 +1632,7 @@ pub struct ConnectorDispatcher {
     #[cfg(all(windows, feature = "outbound-vless"))]
     windows_tun_upload_buffer: Option<usize>,
     #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
-    http_network: Option<(HttpTcpReuseKey, tokio_util::sync::CancellationToken)>,
+    http_network_dialer: Option<Dialer>,
 }
 
 impl ConnectorDispatcher {
@@ -1638,7 +1655,7 @@ impl ConnectorDispatcher {
             #[cfg(all(windows, feature = "outbound-vless"))]
             windows_tun_upload_buffer: None,
             #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
-            http_network: None,
+            http_network_dialer: None,
         }
     }
 
@@ -1657,7 +1674,9 @@ impl ConnectorDispatcher {
 
     #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
     pub(crate) fn with_http_network(mut self, dialer: &Dialer) -> Self {
-        self.http_network = dialer.http_network_registration();
+        if dialer.http_network_registration().is_some() {
+            self.http_network_dialer = Some(dialer.clone());
+        }
         self
     }
 
@@ -1680,7 +1699,7 @@ impl Dispatcher for ConnectorDispatcher {
     fn may_prepare_bound_http_leaf(&self) -> bool {
         #[cfg(target_os = "android")]
         {
-            self.http_network.is_some()
+            self.http_network_dialer.is_some()
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -1694,7 +1713,7 @@ impl Dispatcher for ConnectorDispatcher {
         // A registered Android graph must carry its revocable identity through
         // the actual TUN request plan, including on a business-connection hit.
         #[cfg(all(target_os = "android", feature = "tun"))]
-        if self.http_network.is_some() {
+        if self.http_network_dialer.is_some() {
             return false;
         }
         #[cfg(target_os = "linux")]
@@ -1718,7 +1737,11 @@ impl Dispatcher for ConnectorDispatcher {
         let context = self.context(session.source, &session.metadata);
         #[cfg(target_os = "android")]
         {
-            let Some((key, revoked)) = &self.http_network else {
+            let Some((key, revoked)) = self
+                .http_network_dialer
+                .as_ref()
+                .and_then(Dialer::http_network_registration)
+            else {
                 return Ok(None);
             };
             if revoked.is_cancelled() {
@@ -1728,9 +1751,8 @@ impl Dispatcher for ConnectorDispatcher {
                 return Ok(None);
             }
             let inner = self.inner.clone();
-            let revoked = revoked.clone();
             Ok(Some(Box::new(BoundHttpTcpPlan::new(
-                key.clone(),
+                key,
                 move || async move {
                     let connected = android_network::while_registered(
                         &revoked,

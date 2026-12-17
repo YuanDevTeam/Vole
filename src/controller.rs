@@ -176,6 +176,13 @@ impl RuntimeController {
         self
     }
 
+    pub(crate) fn http_local_addr(&self) -> io::Result<Option<SocketAddr>> {
+        self.listener
+            .as_ref()
+            .map(TcpListener::local_addr)
+            .transpose()
+    }
+
     #[cfg(test)]
     pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener
@@ -1217,6 +1224,7 @@ mod tests {
                     },
                 ],
                 initial_member: 0,
+                default_selected: None,
             }],
             vec![dispatcher.clone(), dispatcher.clone()],
             dispatcher,
@@ -1606,6 +1614,14 @@ mod tests {
             ),
             (
                 "GET /group/%2F HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n",
+                404,
+            ),
+            (
+                "GET /group/a/b HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n",
+                400,
+            ),
+            (
+                "GET /group/%ZZ HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n",
                 400,
             ),
             ("GET /group/missing HTTP/1.1\r\n\r\n", 401),

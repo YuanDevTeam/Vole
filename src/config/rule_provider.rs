@@ -53,80 +53,124 @@ impl RuleCollection {
             RuleFormat::Yaml => {
                 #[derive(Deserialize)]
                 struct Payload {
-                    payload: Vec<String>,
+                    payload: Option<Vec<String>>,
+                    rules: Option<Vec<String>>,
                 }
                 let payload: Payload = serde_yaml_ng::from_value(yaml::parse(bytes)?)
                     .map_err(|_| VoleError::InvalidConfig("invalid rule provider YAML".into()))?;
-                payload.payload
+                payload
+                    .payload
+                    .or(payload.rules)
+                    .ok_or_else(|| VoleError::InvalidConfig("invalid rule provider YAML".into()))?
             }
             RuleFormat::Text => std::str::from_utf8(bytes)
                 .map_err(|_| VoleError::InvalidConfig("rule provider text requires UTF-8".into()))?
                 .lines()
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.starts_with('#'))
+                .filter(|s| !s.is_empty() && !s.starts_with('#') && !s.starts_with("//"))
                 .map(str::to_owned)
                 .collect(),
             RuleFormat::Mrs => unreachable!(),
         };
-        Self::from_payload(values, behavior)
+        Self::from_payload_inner(values, behavior, true)
     }
     pub fn from_payload(values: Vec<String>, behavior: RuleBehavior) -> Result<Self> {
+        Self::from_payload_inner(values, behavior, false)
+    }
+    fn from_payload_inner(
+        values: Vec<String>,
+        behavior: RuleBehavior,
+        skip_invalid: bool,
+    ) -> Result<Self> {
         let mut data = Self {
             behavior,
             domains: Arc::new(DomainSet::default()),
             ranges: Vec::new(),
             classical: Vec::new(),
-            count: values.len(),
+            count: 0,
         };
         let mut domains = Vec::new();
+        let mut skipped = 0usize;
         for value in values {
             match behavior {
                 RuleBehavior::Domain => {
-                    let selector = normalize_dns_policy_selector(&value)?;
-                    let DnsPolicySelector::Domains(patterns) = selector else {
-                        return invalid("domain provider requires domain patterns");
-                    };
-                    if value.contains('/') || patterns.len() != 1 {
-                        return invalid("invalid rule provider domain");
+                    let parsed = (|| -> Result<Vec<String>> {
+                        let selector = normalize_dns_policy_selector(&value)?;
+                        let DnsPolicySelector::Domains(patterns) = selector else {
+                            return invalid("domain provider requires domain patterns");
+                        };
+                        if value.contains('/') || patterns.len() != 1 {
+                            return invalid("invalid rule provider domain");
+                        }
+                        Ok(patterns.into_vec())
+                    })();
+                    match parsed {
+                        Ok(patterns) => {
+                            domains.extend(patterns);
+                            data.count += 1;
+                        }
+                        Err(_) if skip_invalid => skipped += 1,
+                        Err(error) => return Err(error),
                     }
-                    domains.extend(patterns.into_vec());
                 }
-                RuleBehavior::Ipcidr => {
-                    let cidr = parse_ip_cidr(&value, value.contains(':'))?;
-                    let (start, width) = match cidr.network {
-                        IpAddr::V4(ip) => (u128::from(u32::from(ip)), 32u8),
-                        IpAddr::V6(ip) => (u128::from(ip), 128u8),
-                    };
-                    let host_bits = width - cidr.prefix_len;
-                    let mask = if host_bits == 128 {
-                        u128::MAX
-                    } else {
-                        (1u128 << host_bits) - 1
-                    };
-                    let a = start & !mask;
-                    let b = a | mask;
-                    data.ranges.push(if width == 32 {
-                        (
-                            Ipv4Addr::from(a as u32).into(),
-                            Ipv4Addr::from(b as u32).into(),
-                        )
-                    } else {
-                        (Ipv6Addr::from(a).into(), Ipv6Addr::from(b).into())
-                    });
-                }
+                RuleBehavior::Ipcidr => match parse_ip_cidr(&value, value.contains(':')) {
+                    Ok(cidr) => {
+                        let (start, width) = match cidr.network {
+                            IpAddr::V4(ip) => (u128::from(u32::from(ip)), 32u8),
+                            IpAddr::V6(ip) => (u128::from(ip), 128u8),
+                        };
+                        let host_bits = width - cidr.prefix_len;
+                        let mask = if host_bits == 128 {
+                            u128::MAX
+                        } else {
+                            (1u128 << host_bits) - 1
+                        };
+                        let a = start & !mask;
+                        let b = a | mask;
+                        data.ranges.push(if width == 32 {
+                            (
+                                Ipv4Addr::from(a as u32).into(),
+                                Ipv4Addr::from(b as u32).into(),
+                            )
+                        } else {
+                            (Ipv6Addr::from(a).into(), Ipv6Addr::from(b).into())
+                        });
+                        data.count += 1;
+                    }
+                    Err(_) if skip_invalid => skipped += 1,
+                    Err(error) => return Err(error),
+                },
                 RuleBehavior::Classical => {
-                    let kind = value
-                        .split(',')
-                        .next()
-                        .unwrap_or_default()
-                        .trim()
-                        .to_ascii_uppercase();
-                    if ["MATCH", "RULE-SET", "SUB-RULE"].contains(&kind.as_str()) {
-                        return invalid("unsupported classical provider rule");
+                    let parsed = (|| -> Result<RuleSpec> {
+                        let kind = value
+                            .split(',')
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .to_ascii_uppercase();
+                        if ["MATCH", "RULE-SET", "SUB-RULE"].contains(&kind.as_str()) {
+                            return invalid("unsupported classical provider rule");
+                        }
+                        rules::parse_predicate(&value)
+                    })();
+                    match parsed {
+                        Ok(rule) => {
+                            data.classical.push(rule);
+                            data.count += 1;
+                        }
+                        Err(_) if skip_invalid => skipped += 1,
+                        Err(error) => return Err(error),
                     }
-                    data.classical.push(rules::parse_predicate(&value)?);
                 }
             }
+        }
+        if skipped > 0 {
+            tracing::warn!(
+                behavior = ?behavior,
+                skipped,
+                accepted = data.count,
+                "skipped invalid entries while parsing rule provider"
+            );
         }
         data.domains = Arc::new(DomainSet::from_patterns(domains)?);
         // Reuse normal compilation to validate classical matcher semantics.
@@ -752,5 +796,56 @@ mod tests {
         .unwrap();
         assert_eq!(mrs.ranges, text.ranges);
         assert!(RuleCollection::parse(&compressed, RuleBehavior::Domain, RuleFormat::Mrs).is_err());
+    }
+
+    #[test]
+    fn external_rule_providers_accept_rules_key_slash_comments_and_skip_invalid_lines() {
+        let yaml_rules = RuleCollection::parse(
+            b"rules:\n  - DOMAIN,ok.example\n  - UNKNOWN-RULE,foo\n  - MATCH\n  - DSCP,46\n",
+            RuleBehavior::Classical,
+            RuleFormat::Yaml,
+        )
+        .unwrap();
+        assert_eq!(yaml_rules.len(), 2);
+        assert_eq!(yaml_rules.classical.len(), 2);
+
+        let text_domains = RuleCollection::parse(
+            b"// leading comment\n# hash comment\n+.good.example\nbad/domain\n",
+            RuleBehavior::Domain,
+            RuleFormat::Text,
+        )
+        .unwrap();
+        assert_eq!(text_domains.len(), 1);
+        assert!(
+            text_domains
+                .matches_domain(
+                    "sub.good.example",
+                    &crate::routing::EmptyGeoMatcher,
+                    &Default::default(),
+                )
+                .unwrap()
+        );
+
+        let text_ipcidr = RuleCollection::parse(
+            b"// comment\n192.0.2.0/24\nnot-a-cidr\n",
+            RuleBehavior::Ipcidr,
+            RuleFormat::Text,
+        )
+        .unwrap();
+        assert_eq!(text_ipcidr.len(), 1);
+        assert!(
+            text_ipcidr
+                .matches_ip(
+                    "192.0.2.9".parse().unwrap(),
+                    &crate::routing::EmptyGeoMatcher,
+                    &Default::default(),
+                )
+                .unwrap()
+        );
+
+        // Inline from_payload stays strict.
+        assert!(
+            RuleCollection::from_payload(vec!["not-a-cidr".into()], RuleBehavior::Ipcidr).is_err()
+        );
     }
 }

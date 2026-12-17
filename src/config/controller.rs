@@ -4,7 +4,11 @@ use serde::Deserialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ControllerCors {
-    #[serde(rename = "allow-origins", default)]
+    #[serde(
+        rename = "allow-origins",
+        default,
+        deserialize_with = "super::deserialize_null_default"
+    )]
     pub allow_origins: Vec<String>,
     #[serde(rename = "allow-private-network", default = "private_network_default")]
     pub allow_private_network: bool,

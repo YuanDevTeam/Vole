@@ -163,17 +163,19 @@ async fn named_reality_retains_browser_offer_but_rejects_tls12_server_hello() {
             },
         );
         assert!(handshake(&ordinary, peer.clone()).await.0);
-        let reality = crate::security::SecurityClient::from_security(
-            &crate::config::SecurityConfig::Reality(crate::config::RealityConfig {
-                support_x25519mlkem768: false,
-                client_fingerprint: profile,
-                server_name: "fixture.invalid".into(),
-                public_key: [7; 32],
-                short_id: vec![],
-                alpn: vec![],
-            }),
-        )
-        .unwrap();
+        let reality_config = crate::config::SecurityConfig::Reality(crate::config::RealityConfig {
+            support_x25519mlkem768: false,
+            client_fingerprint: profile,
+            server_name: "fixture.invalid".into(),
+            public_key: [7; 32],
+            short_id: vec![],
+            alpn: vec![],
+        });
+        if profile.is_none() {
+            assert!(crate::security::SecurityClient::from_security(&reality_config).is_err());
+            continue;
+        }
+        let reality = crate::security::SecurityClient::from_security(&reality_config).unwrap();
         let (io, peer_io) = tokio::io::duplex(65536);
         let (result, peer_result) = tokio::time::timeout(Duration::from_secs(3), async {
             tokio::join!(

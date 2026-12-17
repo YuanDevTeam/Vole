@@ -98,6 +98,7 @@ rules: ['MATCH,path']
                 None,
                 None,
                 None,
+                None,
                 geodata_updater,
                 prepared.geodata_registration,
                 proxy_graph,

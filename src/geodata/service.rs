@@ -17,11 +17,10 @@ use super::{GeoDataKind, GeoDataManager, GeoDataManagerError, manager::GeoDataRe
 use crate::{
     config::GeoDataUrls,
     dispatch::Dispatcher,
-    resource::http::{
-        DEFAULT_DOWNLOAD_TIMEOUT, DownloadOutcome, DownloadRequest, HttpOptions, download,
-    },
+    resource::http::{DownloadOutcome, DownloadRequest, HttpOptions, download},
 };
 
+const GEODATA_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const MIN_LOOP_DELAY: Duration = Duration::from_secs(1);
 const UPDATE_BUSY_RETRY: Duration = Duration::from_secs(5);
@@ -282,7 +281,7 @@ impl GeoDataUpdateService {
             url: source_url,
             etag: etag.clone(),
             temporary_path: session.temporary_path().to_path_buf(),
-            timeout: DEFAULT_DOWNLOAD_TIMEOUT,
+            timeout: GEODATA_DOWNLOAD_TIMEOUT,
             cancellation: cancellation.clone(),
             options: self.options.clone(),
         };
@@ -596,5 +595,11 @@ mod tests {
         retries.slot_mut(GeoDataKind::GeoIp).retry_at = Some(Instant::now());
         retries.clear_expired_not_due(&[GeoDataKind::GeoSite], Instant::now());
         assert!(retries.slot(GeoDataKind::GeoIp).retry_at.is_none());
+    }
+
+    #[test]
+    fn geodata_download_timeout_accommodates_large_community_assets() {
+        assert!(GEODATA_DOWNLOAD_TIMEOUT >= Duration::from_secs(300));
+        assert!(GEODATA_DOWNLOAD_TIMEOUT > crate::resource::http::DEFAULT_DOWNLOAD_TIMEOUT);
     }
 }
