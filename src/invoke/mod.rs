@@ -54,6 +54,9 @@ pub const MAX_EXPLAIN_ROUTE_PAYLOAD_BYTES: usize = explain_route::MAX_PAYLOAD;
 mod foreground;
 pub(crate) mod http;
 mod measure_delay;
+/// Maximum JSON transport size of a measureDelay payload.
+pub const MAX_MEASURE_DELAY_PAYLOAD_BYTES: usize =
+    measure_delay::MAX_MEASURE_CONFIGS * crate::config::MAX_CONFIG_BYTES + 64 * 1024;
 pub use foreground::InvokePath;
 
 // Five YAML documents, worst-case JSON escaping, and a bounded envelope.
