@@ -1429,12 +1429,11 @@ impl Dialer {
 
     #[cfg(target_os = "android")]
     fn registered_android_network_with_id(&self) -> Option<(i64, u64, CancellationToken)> {
-        let (id, handle, parent_revoked) = self
-            .protector
-            .as_ref()
-            .and_then(|protector| protector.bound_android_network())?;
+        let protector = self.protector.as_ref()?;
         // Keep lock order consistent with `SocketInitialization::begin_shutdown`
-        // (`closed` -> `android_network`).
+        // (`closed` -> `android_network`) and read the protector snapshot while
+        // holding `android_network` so concurrent rotations cannot replace a
+        // newer cached registration with an older snapshot.
         let closed = self
             .initialization
             .closed
@@ -1445,6 +1444,7 @@ impl Dialer {
             .android_network
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let (id, handle, parent_revoked) = protector.bound_android_network()?;
         if *closed {
             if let Some((cached_id, cached_handle, revoked)) = cached.as_ref() {
                 return Some((*cached_id, *cached_handle, revoked.clone()));

@@ -987,6 +987,9 @@ fn extract_static_groups(
             }
             let filtered = item.get("filter").is_some()
                 || item.get("exclude-filter").is_some()
+                || item
+                    .get("exclude-type")
+                    .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
                 || item.get("use").is_some()
                 || item
                     .get("include-all-providers")
@@ -1409,5 +1412,13 @@ rules:
             "proxies: [{name: Exit, type: ss}]\nsub-rules: {outer: ['MATCH,DIRECT']}\nrules: ['SUB-RULE,(NETWORK,TCP),outer','MATCH,Exit']",
         );
         assert_eq!(tcp_only.reason, Some("unsupported"));
+
+        // Static groups using exclude-type are treated as dynamic when runtime groups are absent.
+        let excluded_type = eval(
+            "example.com",
+            "proxies:\n  - {name: socks-node, type: socks5}\n  - {name: http-node, type: http}\nproxy-groups:\n  - {name: Pick, type: select, proxies: [socks-node, http-node], exclude-type: socks5}\nrules: ['MATCH,Pick']",
+        );
+        assert_eq!(excluded_type.path, ["Pick"]);
+        assert_eq!(excluded_type.reason, Some("dynamic"));
     }
 }

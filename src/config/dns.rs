@@ -88,7 +88,9 @@ fn is_self_dns_listen(
         DnsAddress::Ip(ip) => {
             let ip = ip.to_canonical();
             ip == configured_ip
-                || (configured_ip.is_unspecified() && ip.is_loopback())
+                || (configured_ip.is_unspecified()
+                    && ip.is_loopback()
+                    && configured_ip.is_ipv4() == ip.is_ipv4())
                 || effective.is_some_and(|addr| ip == addr.ip().to_canonical())
         }
         DnsAddress::Domain(host) if host.eq_ignore_ascii_case("localhost") => {
@@ -919,6 +921,42 @@ dns:
         assert_eq!(
             config.dns.nameservers[0].address,
             DnsAddress::Ip(Ipv4Addr::new(223, 5, 5, 5).into())
+        );
+
+        // IPv6-only wildcard `[::]` must not strip an independent IPv4 loopback upstream on the same port.
+        let v6_wildcard = r#"
+allow-lan: true
+dns:
+  enable: true
+  listen: "[::]:1053"
+  default-nameserver: [223.5.5.5]
+  nameserver:
+    - udp://127.0.0.1:1053
+    - udp://[::1]:1053
+"#;
+        let config = Config::parse_yaml(v6_wildcard.as_bytes()).unwrap();
+        assert_eq!(config.dns.nameservers.len(), 1);
+        assert_eq!(
+            config.dns.nameservers[0].address,
+            DnsAddress::Ip(Ipv4Addr::LOCALHOST.into())
+        );
+
+        // Symmetrically, IPv4 wildcard `0.0.0.0` must not strip an IPv6 loopback upstream.
+        let v4_wildcard = r#"
+allow-lan: true
+dns:
+  enable: true
+  listen: "0.0.0.0:1053"
+  default-nameserver: [223.5.5.5]
+  nameserver:
+    - udp://127.0.0.1:1053
+    - udp://[::1]:1053
+"#;
+        let config = Config::parse_yaml(v4_wildcard.as_bytes()).unwrap();
+        assert_eq!(config.dns.nameservers.len(), 1);
+        assert_eq!(
+            config.dns.nameservers[0].address,
+            DnsAddress::Ip(Ipv6Addr::LOCALHOST.into())
         );
     }
 }

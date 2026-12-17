@@ -916,4 +916,50 @@ proxy-groups:
             assert!(node.peers.lock().unwrap().is_empty());
         }
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn use_only_group_with_explicit_url_defaults_interval_and_probes() {
+        let config = Config::parse_yaml(
+            br#"
+mixed-port: 1080
+proxy-providers:
+  quiet:
+    type: inline
+    payload:
+      - {name: p1, type: socks5, server: 192.0.2.2, port: 1080}
+    health-check:
+      enable: false
+proxy-groups:
+  - {name: auto-custom, type: url-test, use: [quiet], url: "http://198.51.100.1/check"}
+"#,
+        )
+        .unwrap();
+        let group = config
+            .proxy_groups
+            .iter()
+            .find(|group| group.name == "auto-custom")
+            .unwrap();
+        assert!(group.health.enable);
+        assert_eq!(group.health.interval, 300);
+
+        let node = Arc::new(MemoryProbe {
+            status: 204,
+            peers: Mutex::new(Vec::new()),
+        });
+        let proxies: Vec<Arc<dyn Dispatcher>> = vec![node.clone()];
+        let groups = ProxyGroups::new(&config.proxy_groups, proxies.clone(), node.clone()).unwrap();
+        let targets = RouteTargetDispatchers::with_proxy_groups(proxies, &groups).unwrap();
+        let runtime = HealthRuntime::new(
+            &config,
+            groups,
+            targets,
+            node.clone(),
+            vec![],
+            None,
+            SecurityContext::new(),
+        );
+        let cancel = CancellationToken::new();
+        runtime.tick(&cancel).await;
+        assert_eq!(node.peers.lock().unwrap().len(), 1);
+    }
 }

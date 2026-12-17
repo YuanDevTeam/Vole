@@ -699,7 +699,13 @@ impl ProviderTemplate {
                         .any(|(_, spec)| {
                             spec.health_check.enable && !spec.health_check.url.is_empty()
                         });
-                    use_only_groups.insert(group_name, explicit_url || provider_hc_active);
+                    use_only_groups.insert(
+                        group_name,
+                        super::UseOnlyGroupHealth {
+                            explicit_url,
+                            provider_health_check: provider_hc_active,
+                        },
+                    );
                 }
                 let dynamic = !used.is_empty() || all_proxies || all_providers;
                 if declared.is_empty() && !dynamic {

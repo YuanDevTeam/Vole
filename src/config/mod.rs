@@ -2602,10 +2602,16 @@ impl Config {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct UseOnlyGroupHealth {
+    pub(super) explicit_url: bool,
+    pub(super) provider_health_check: bool,
+}
+
 pub(super) struct ProviderNormalizeContext<'a> {
     pub(super) omitted_nodes: &'a OmittedNodeNames,
     pub(super) provider_proxy_names: &'a HashSet<String>,
-    pub(super) use_only_groups: &'a HashMap<String, bool>,
+    pub(super) use_only_groups: &'a HashMap<String, UseOnlyGroupHealth>,
 }
 
 impl RawVoleConfig {
@@ -3190,7 +3196,7 @@ fn normalize_proxy_groups(
     raw_groups: Vec<RawProxyGroup>,
     route_targets: &RouteTargetsByName,
     generated_global: bool,
-    use_only_groups: &HashMap<String, bool>,
+    use_only_groups: &HashMap<String, UseOnlyGroupHealth>,
 ) -> Result<Vec<SelectProxyGroupConfig>> {
     let last_index = raw_groups.len().saturating_sub(1);
     let groups = raw_groups
@@ -3235,8 +3241,15 @@ fn normalize_proxy_groups(
             let generated_global_group = generated_global && index == last_index;
             let (enable, interval) = if group.kind == GroupKind::Select {
                 (false, 0)
-            } else if let Some(&hc_enabled) = use_only_groups.get(&group.name) {
-                (group.interval > 0 || hc_enabled, group.interval)
+            } else if let Some(&info) = use_only_groups.get(&group.name) {
+                if info.explicit_url {
+                    (true, if group.interval == 0 { 300 } else { group.interval })
+                } else {
+                    (
+                        group.interval > 0 || info.provider_health_check,
+                        group.interval,
+                    )
+                }
             } else {
                 (true, if group.interval == 0 { 300 } else { group.interval })
             };
