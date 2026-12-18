@@ -234,7 +234,13 @@ struct UdpSocketClass {
 struct SocketEntry {
     class: UdpSocketClass,
     socket: Arc<UdpSocket>,
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     revoked: Option<std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>>,
 }
 
@@ -242,7 +248,13 @@ impl SocketEntry {
     fn new(class: UdpSocketClass, socket: Arc<UdpSocket>) -> Self {
         Self {
             class,
-            #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+            #[cfg(any(
+                feature = "invoke",
+                all(
+                    feature = "tun",
+                    any(target_os = "linux", target_vendor = "apple", windows, test)
+                )
+            ))]
             revoked: socket
                 .path()
                 .map(|p| Box::pin(p.revoked().clone().cancelled_owned())),
@@ -286,13 +298,21 @@ impl DirectDatagramTransport {
     }
 
     fn same_path(&self, socket: &UdpSocket, address: SocketAddr) -> bool {
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
         if let Some(path) = socket.path() {
-            return path.permits_scope(address)
-                && self
-                    .dialer
-                    .egress_manager()
-                    .is_some_and(|manager| manager.permits_datagram(path, address.ip()));
+            if !path.is_current() {
+                return false;
+            }
+            if let Some(manager) = self.dialer.egress_manager() {
+                return path.permits_scope(address) && manager.permits_datagram(path, address.ip());
+            }
+            return true;
         }
         let _ = (address, socket);
         true
@@ -300,7 +320,13 @@ impl DirectDatagramTransport {
 
     async fn socket_for(&mut self, address: SocketAddr) -> Result<&UdpSocket, DispatchError> {
         let class = self.socket_class(address);
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
         self.sockets.retain(|entry| {
             entry
                 .socket
@@ -362,7 +388,13 @@ impl DirectDatagramTransport {
 
     // The dynamic egress implementation removes revoked entries here.
     #[cfg_attr(
-        not(all(feature = "tun", any(target_os = "linux", windows))),
+        not(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        )),
         allow(clippy::ptr_arg)
     )]
     fn poll_sockets(
@@ -377,7 +409,13 @@ impl DirectDatagramTransport {
                 "direct UDP receive requested before the first datagram".to_owned(),
             )));
         }
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
         {
             sockets.retain_mut(|entry| {
                 entry

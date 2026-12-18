@@ -231,6 +231,24 @@ stopped -> preparing -> prepared -> starting -> running
 
 实例仍处于 prepared、running 或 failed 时，先执行与 `stop` 等价的清理。取得命令锁后，无论清理成功、失败或 panic，ID 都会永久失效；只有因 busy 在取得命令锁前被拒绝时，实例才保留。
 
+### `resetConnections`
+
+实例级方法，仅在实例处于 `running` 状态时可用，用于宿主在物理网络切换或系统休眠唤醒后主动重置陈旧出站连接、取消进行中的拨号并淘汰空闲载体与 DNS 连接池，而不重启 Core：
+
+```json
+{
+  "method": "resetConnections",
+  "instanceId": "1",
+  "payload": {
+    "keepLocalAddrs": ["192.0.2.10"]
+  }
+}
+```
+
+- `keepLocalAddrs` 为可选 IP 字面量数组（最多 64 项，省略或空数组 `[]` 表示重置全部非回环出站连接并关闭当前活跃会话）；非空时保留本地地址匹配的已建立出站流，仅撤销其余旧路径。
+- 回环连接（如 Controller）不受影响。
+- 成功返回 `{}`。
+
 ### `composeConfig`
 
 接收来源配置与完整覆写 YAML 原文，由 Core 离线解析和求值。可在初始化和创建实例前调用，省略 `instanceId`。成功返回组合候选 `data.configYaml`。失败返回 `data: null`，错误指向输入阶段、文档 ID 或其 `merge`／`js.source`。整次调用独立于文件、网络和活动实例。

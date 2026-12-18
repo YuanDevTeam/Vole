@@ -3,25 +3,49 @@
 //! future. A nested pool hit contributes its own legs to the outer carrier.
 use std::{future::Future, io};
 
-#[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+#[cfg(any(
+    feature = "invoke",
+    all(
+        feature = "tun",
+        any(target_os = "linux", target_vendor = "apple", windows, test)
+    )
+))]
 use {
     crate::egress::Lease,
     std::{cell::RefCell, sync::Arc},
 };
 
-#[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+#[cfg(any(
+    feature = "invoke",
+    all(
+        feature = "tun",
+        any(target_os = "linux", target_vendor = "apple", windows, test)
+    )
+))]
 tokio::task_local! {
     static BUILDING: RefCell<Option<Vec<Lease>>>;
 }
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CarrierPaths {
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     paths: Arc<[Lease]>,
 }
 
 impl CarrierPaths {
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     pub(crate) fn record(path: &Lease) {
         let _ = BUILDING.try_with(|entries| {
             if let Some(entries) = entries.borrow_mut().as_mut()
@@ -34,12 +58,24 @@ impl CarrierPaths {
 
     // DNS and other auxiliary dials have their own lifetime. Nested pools
     // still collect their own proof without donating it to the caller.
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     pub(crate) fn independent<F: Future>(work: F) -> impl Future<Output = F::Output> {
         BUILDING.scope(RefCell::new(None), work)
     }
 
-    #[cfg(not(all(feature = "tun", any(target_os = "linux", windows, test))))]
+    #[cfg(not(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    )))]
     pub(crate) fn independent<F: Future>(work: F) -> impl Future<Output = F::Output> {
         work
     }
@@ -51,7 +87,13 @@ impl CarrierPaths {
         })
     }
 
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     pub(crate) fn capture<F, T, E>(creation: F) -> impl Future<Output = Result<(T, Self), E>>
     where
         F: Future<Output = Result<T, E>>,
@@ -64,7 +106,13 @@ impl CarrierPaths {
         })
     }
 
-    #[cfg(not(all(feature = "tun", any(target_os = "linux", windows, test))))]
+    #[cfg(not(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    )))]
     pub(crate) async fn capture<F, T, E>(creation: F) -> Result<(T, Self), E>
     where
         F: Future<Output = Result<T, E>>,
@@ -80,7 +128,13 @@ impl CarrierPaths {
         feature = "outbound-wireguard"
     ))]
     pub(crate) async fn revoked(&self) {
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
         if !self.paths.is_empty() {
             let waits = self
                 .paths
@@ -93,9 +147,21 @@ impl CarrierPaths {
     }
 
     pub(crate) fn current(&self) -> bool {
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
         return self.paths.iter().all(Lease::is_current);
-        #[cfg(not(all(feature = "tun", any(target_os = "linux", windows, test))))]
+        #[cfg(not(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        )))]
         true
     }
 
@@ -103,7 +169,13 @@ impl CarrierPaths {
         if !self.current() {
             return Err(io::ErrorKind::NetworkUnreachable.into());
         }
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
         for path in self.paths.iter() {
             Self::record(path);
         }

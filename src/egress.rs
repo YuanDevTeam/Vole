@@ -315,6 +315,188 @@ impl EgressManager {
         state.active.insert(target, Arc::downgrade(&path));
         Ok(Lease(path))
     }
+
+    /// Revokes every active and draining lease whose source address is not in
+    /// `keep_local_addrs`, while preserving the installed route table so new
+    /// connections immediately dial on the current routes.
+    pub(crate) fn reset_active(&self, keep_local_addrs: &[IpAddr]) {
+        let mut revoke = Vec::new();
+        {
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let State {
+                active, draining, ..
+            } = &mut *state;
+            active.retain(|_, entry| {
+                let Some(path) = entry.upgrade() else {
+                    return false;
+                };
+                if keep_local_addrs.contains(&path.route.address) {
+                    return true;
+                }
+                path.retired.store(true, Ordering::Release);
+                revoke.push(path);
+                false
+            });
+            draining.retain(|entry| {
+                let Some(path) = entry.upgrade() else {
+                    return false;
+                };
+                if keep_local_addrs.contains(&path.route.address) {
+                    return true;
+                }
+                path.retired.store(true, Ordering::Release);
+                revoke.push(path);
+                false
+            });
+        }
+        for path in revoke {
+            path.revoked.cancel();
+        }
+        self.revision
+            .send_modify(|value| *value = value.wrapping_add(1));
+    }
+}
+
+/// Epoch- and local-address-keyed outbound connection reset tracker.
+///
+/// Shares one `Arc<Path>` per active local IP address (O(1) memory regardless
+/// of open socket count) so host-triggered resets immediately abort stale
+/// outbound sockets, cancel in-flight dials, retire pooled carriers, and
+/// notify DNS pool watchers without restarting Core.
+pub(crate) struct ConnectionReset {
+    state: RwLock<ResetState>,
+    revision: tokio::sync::watch::Sender<u64>,
+    #[cfg(test)]
+    track_loopback: AtomicBool,
+}
+
+struct ResetState {
+    active: HashMap<Option<IpAddr>, Weak<Path>>,
+    dial_cancel: CancellationToken,
+}
+
+impl Default for ConnectionReset {
+    fn default() -> Self {
+        Self {
+            state: RwLock::new(ResetState {
+                active: HashMap::new(),
+                dial_cancel: CancellationToken::new(),
+            }),
+            revision: tokio::sync::watch::Sender::new(0),
+            #[cfg(test)]
+            track_loopback: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Drop for ConnectionReset {
+    fn drop(&mut self) {
+        self.reset(&[]);
+    }
+}
+
+impl ConnectionReset {
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.revision.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_track_loopback(&self, enabled: bool) {
+        self.track_loopback.store(enabled, Ordering::Release);
+    }
+
+    pub(crate) fn tracks_destination(&self, ip: IpAddr) -> bool {
+        #[cfg(test)]
+        {
+            !ip.is_loopback() || self.track_loopback.load(Ordering::Acquire)
+        }
+        #[cfg(not(test))]
+        {
+            !ip.is_loopback()
+        }
+    }
+
+    pub(crate) fn dial_token(&self) -> CancellationToken {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .dial_cancel
+            .clone()
+    }
+
+    pub(crate) fn lease_for(&self, local_ip: Option<IpAddr>) -> Lease {
+        if let Some(path) = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+            .get(&local_ip)
+            .and_then(Weak::upgrade)
+        {
+            return Lease(path);
+        }
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(path) = state.active.get(&local_ip).and_then(Weak::upgrade) {
+            return Lease(path);
+        }
+        state.active.retain(|_, weak| weak.strong_count() != 0);
+        let address = local_ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        let path = Arc::new(Path {
+            target: Target {
+                ip: address,
+                interface: None,
+            },
+            route: Route {
+                interface: String::new(),
+                index: 0,
+                address,
+                prefix: 0,
+                gateway: None,
+                metric: 0,
+            },
+            retired: AtomicBool::new(false),
+            revoked: CancellationToken::new(),
+        });
+        state.active.insert(local_ip, Arc::downgrade(&path));
+        Lease(path)
+    }
+
+    /// Cancels in-flight dials, revokes tracked leases whose local IP is not in
+    /// `keep_local_addrs`, and bumps the revision watch for DNS/carrier pools.
+    pub(crate) fn reset(&self, keep_local_addrs: &[IpAddr]) {
+        let mut revoke = Vec::new();
+        let old_dial = {
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let old_dial = std::mem::replace(&mut state.dial_cancel, CancellationToken::new());
+            state.active.retain(|local_ip, entry| {
+                let Some(path) = entry.upgrade() else {
+                    return false;
+                };
+                if local_ip.is_some_and(|ip| keep_local_addrs.contains(&ip)) {
+                    return true;
+                }
+                path.retired.store(true, Ordering::Release);
+                revoke.push(path);
+                false
+            });
+            old_dial
+        };
+        old_dial.cancel();
+        for path in revoke {
+            path.revoked.cancel();
+        }
+        self.revision
+            .send_modify(|value| *value = value.wrapping_add(1));
+    }
 }
 
 #[cfg(test)]
@@ -424,5 +606,58 @@ mod tests {
         assert_eq!(m.select(dest).unwrap().route().index, 3);
         assert!(steady.same(&m.select(other).unwrap()));
         assert!(ipv6.same(&m.select(v6).unwrap()));
+    }
+
+    #[test]
+    fn connection_reset_honors_keep_local_addrs_and_cancels_in_flight_dials() {
+        let tracker = ConnectionReset::default();
+        let mut changes = tracker.subscribe();
+        changes.borrow_and_update();
+
+        let old_ip: IpAddr = "192.0.2.10".parse().unwrap();
+        let new_ip: IpAddr = "198.51.100.20".parse().unwrap();
+        let dial_before = tracker.dial_token();
+        let old_a = tracker.lease_for(Some(old_ip));
+        let old_b = tracker.lease_for(Some(old_ip));
+        let kept = tracker.lease_for(Some(new_ip));
+        let unbound = tracker.lease_for(None);
+        assert!(old_a.same(&old_b));
+
+        tracker.reset(&[new_ip]);
+        assert!(dial_before.is_cancelled());
+        assert!(!tracker.dial_token().is_cancelled());
+        assert!(!old_a.is_current() && old_a.revoked().is_cancelled());
+        assert!(!unbound.is_current() && unbound.revoked().is_cancelled());
+        assert!(kept.is_current() && !kept.revoked().is_cancelled());
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+
+        // A subsequent full reset revokes even previously kept leases.
+        tracker.reset(&[]);
+        assert!(!kept.is_current() && kept.revoked().is_cancelled());
+        assert!(changes.has_changed().unwrap());
+
+        // New leases on the same address are fresh and unrevoked.
+        let fresh = tracker.lease_for(Some(new_ip));
+        assert!(fresh.is_current() && !fresh.revoked().is_cancelled());
+        assert!(!fresh.same(&kept));
+    }
+
+    #[test]
+    fn egress_manager_reset_active_preserves_routes_and_filters_kept_sources() {
+        let m = EgressManager::default();
+        let a = route(2, "10.0.0.2", 0, 20);
+        let b = route(3, "10.0.1.2", 0, 10);
+        m.publish(vec![a.clone(), b.clone()]);
+        let lease_a = m.select_on("192.0.2.1".parse().unwrap(), 2).unwrap();
+        let lease_b = m.select_on("192.0.2.1".parse().unwrap(), 3).unwrap();
+
+        m.reset_active(&[b.address]);
+        assert!(!lease_a.is_current() && lease_a.revoked().is_cancelled());
+        assert!(lease_b.is_current() && !lease_b.revoked().is_cancelled());
+
+        // Route table remains installed for immediate redial.
+        let fresh_a = m.select_on("192.0.2.1".parse().unwrap(), 2).unwrap();
+        assert!(fresh_a.is_current() && !fresh_a.same(&lease_a));
     }
 }

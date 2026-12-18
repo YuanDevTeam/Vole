@@ -190,7 +190,13 @@ enum DnsEgressKey {
     Route(RouteTargetId),
 }
 
-#[cfg(feature = "tun")]
+#[cfg(any(
+    feature = "invoke",
+    all(
+        feature = "tun",
+        any(target_os = "linux", target_vendor = "apple", windows, test)
+    )
+))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 enum DnsPath {
     #[default]
@@ -201,7 +207,13 @@ enum DnsPath {
     Dispatched(u64),
 }
 
-#[cfg(feature = "tun")]
+#[cfg(any(
+    feature = "invoke",
+    all(
+        feature = "tun",
+        any(target_os = "linux", target_vendor = "apple", windows, test)
+    )
+))]
 impl DnsPath {
     fn current(&self, revision: Option<u64>) -> bool {
         match self {
@@ -219,7 +231,13 @@ struct TcpPoolKey {
     egress: DnsEgressKey,
     source_generation: u64,
     source_binding: Option<super::source::DnsBinding>,
-    #[cfg(feature = "tun")]
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     path: DnsPath,
 }
 
@@ -504,7 +522,13 @@ impl TcpConnectionPool {
             return;
         };
         lease.busy.take();
-        #[cfg(feature = "tun")]
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
         if matches!(&lease.key.path, DnsPath::Direct(path) if !path.is_current()) {
             return;
         }
@@ -1000,7 +1024,13 @@ impl fmt::Debug for RuntimeDns {
 
 impl RuntimeDns {
     async fn read_epoch(&self) -> tokio::sync::RwLockReadGuard<'_, u64> {
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
         self.sources.synchronize().await;
         self.cache_epoch.read().await
     }
@@ -1020,7 +1050,13 @@ impl RuntimeDns {
         exclusions: super::source::SourceExclusions,
     ) -> Self {
         self.sources = dialer.dns_sources();
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
         if let Some(changes) = dialer.egress_changes() {
             self.sources.observe(changes);
         }
@@ -1131,7 +1167,13 @@ impl RuntimeDns {
         // A private node resolves through its dispatcher. Share the change
         // signal, never the host's DNS metadata or an unprotected dialer.
         // These leaves have no idle pools, so no separate watcher is needed.
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
         if self.source_dialer.is_none()
             && let Some(changes) = parent
                 .as_ref()
@@ -1141,7 +1183,13 @@ impl RuntimeDns {
             self.sources.observe(changes);
             self.sources.register(self);
         }
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
         if self.node_bootstrap.is_none()
             && let Some(mut changes) = self
                 .source_dialer
@@ -1337,7 +1385,13 @@ impl RuntimeDns {
     /// before a query. Include every fallback, policy and bootstrap endpoint.
     /// System discovery, proxy routing and hostname resolution always require
     /// invalidation. The answer family says nothing about the resolver path.
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     pub(super) fn direct_paths(&self) -> Option<Vec<crate::egress::Lease>> {
         let dialer = self.source_dialer.as_ref()?;
         dialer.egress_manager()?;
@@ -1391,7 +1445,13 @@ impl RuntimeDns {
                 continue;
             }
             resolver.cache.lock().await.clear();
-            #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+            #[cfg(any(
+                feature = "invoke",
+                all(
+                    feature = "tun",
+                    any(target_os = "linux", target_vendor = "apple", windows, test)
+                )
+            ))]
             resolver.retire_obsolete_paths().await;
             if let Some(hints) = &resolver.hints {
                 hints
@@ -1414,7 +1474,13 @@ impl RuntimeDns {
 
     /// Active streams hold their own references and can drain. Remove the
     /// pool's references, including initialization gates, for changed paths.
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     async fn retire_obsolete_paths(&self) {
         let revision = self.sources.revision();
         let current = |key: &TcpPoolKey| key.path.current(revision);
@@ -2288,7 +2354,13 @@ impl RuntimeDns {
         source_generation: u64,
         source_binding: Option<super::source::DnsBinding>,
     ) -> Result<ResolvedNameserver, AttemptError> {
-        #[cfg(feature = "tun")]
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
         let path = if let Some(dialer) = physical.as_ref().or_else(|| {
             self.source_dialer.as_ref().filter(|_| {
                 config.route == DnsRoute::Direct && matches!(self.egress, DnsEgress::Routed { .. })
@@ -2296,7 +2368,9 @@ impl RuntimeDns {
         }) {
             dialer
                 .egress_lease(endpoint)?
-                .map_or(DnsPath::Stable, DnsPath::Direct)
+                .map(DnsPath::Direct)
+                .or_else(|| self.sources.revision().map(DnsPath::Dispatched))
+                .unwrap_or(DnsPath::Stable)
         } else {
             self.sources
                 .revision()
@@ -2310,7 +2384,13 @@ impl RuntimeDns {
             }),
             source_generation,
             source_binding,
-            #[cfg(feature = "tun")]
+            #[cfg(any(
+                feature = "invoke",
+                all(
+                    feature = "tun",
+                    any(target_os = "linux", target_vendor = "apple", windows, test)
+                )
+            ))]
             path,
         })
     }
@@ -2855,7 +2935,13 @@ impl RuntimeDns {
             return None;
         }
         let hints = self.hints.as_ref()?;
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
         self.sources.synchronize().await;
         hints
             .lock()
@@ -3895,7 +3981,13 @@ struct ResolvedNameserver {
     physical: Option<Arc<dyn Dispatcher>>,
     source_generation: u64,
     source_binding: Option<super::source::DnsBinding>,
-    #[cfg(feature = "tun")]
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     path: DnsPath,
 }
 impl std::ops::Deref for ResolvedNameserver {
@@ -3912,7 +4004,13 @@ impl ResolvedNameserver {
             egress,
             source_generation: self.source_generation,
             source_binding: self.source_binding.clone(),
-            #[cfg(feature = "tun")]
+            #[cfg(any(
+                feature = "invoke",
+                all(
+                    feature = "tun",
+                    any(target_os = "linux", target_vendor = "apple", windows, test)
+                )
+            ))]
             path: self.path.clone(),
         }
     }

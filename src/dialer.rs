@@ -17,7 +17,7 @@ mod mptcp_gate;
 #[cfg(target_os = "linux")]
 #[path = "dialer_native.rs"]
 mod native;
-#[cfg(feature = "tun")]
+#[cfg(any(test, feature = "tun", feature = "invoke"))]
 #[path = "dialer_egress.rs"]
 mod physical;
 #[path = "dialer_server_tcp.rs"]
@@ -574,6 +574,14 @@ pub struct Dialer {
     windows_egress: Option<Arc<crate::egress::EgressManager>>,
     #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
     pub(crate) bound_path: Option<crate::egress::Lease>,
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
+    connection_reset: Option<Arc<crate::egress::ConnectionReset>>,
     ip_version: crate::config::IpVersion,
     connections: crate::config::ConnectionSettings,
     initialization: Arc<SocketInitialization>,
@@ -637,6 +645,14 @@ impl Default for Dialer {
             windows_egress: None,
             #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
             bound_path: None,
+            #[cfg(any(
+                feature = "invoke",
+                all(
+                    feature = "tun",
+                    any(target_os = "linux", target_vendor = "apple", windows, test)
+                )
+            ))]
+            connection_reset: None,
             ip_version: crate::config::IpVersion::Dual,
             connections: crate::config::ConnectionSettings::default(),
             initialization: Arc::new(SocketInitialization::default()),
@@ -1625,7 +1641,13 @@ impl Dialer {
             // A successful fallback can still lose to the preferred family.
             // Only the returned socket belongs to the caller's carrier.
             let race = race_connections(&addresses, preferred, |address| self.connect_one(address));
-            #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+            #[cfg(any(
+                feature = "invoke",
+                all(
+                    feature = "tun",
+                    any(target_os = "linux", target_vendor = "apple", windows, test)
+                )
+            ))]
             {
                 let winner = crate::resources::CarrierPaths::independent(race).await?;
                 if let Some(path) = winner.path() {
@@ -1634,7 +1656,13 @@ impl Dialer {
                 }
                 return Ok(winner);
             }
-            #[cfg(not(all(feature = "tun", any(target_os = "linux", windows))))]
+            #[cfg(not(any(
+                feature = "invoke",
+                all(
+                    feature = "tun",
+                    any(target_os = "linux", target_vendor = "apple", windows, test)
+                )
+            )))]
             return race.await;
         }
         let mut last_error = None;
@@ -1727,22 +1755,79 @@ impl Dialer {
         options: UdpSocketOptions,
         #[cfg(target_os = "android")] bind_registered_dns_network: bool,
     ) -> io::Result<PhysicalDatagram> {
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
-        {
-            let pinned = self.pin_egress(destination)?;
-            let socket = pinned
-                .guard_setup(pinned.bind_udp_socket(destination, options))
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
+        let reset_dial = self
+            .connection_reset
+            .as_deref()
+            .filter(|reset| reset.tracks_destination(destination.ip()))
+            .map(crate::egress::ConnectionReset::dial_token);
+        let operation = async {
+            #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+            let socket = {
+                let pinned = self.pin_egress(destination)?;
+                let socket = pinned
+                    .guard_setup(pinned.bind_udp_socket(destination, options))
+                    .await?;
+                socket.track_path(pinned.bound_path)?
+            };
+            #[cfg(not(all(feature = "tun", any(target_os = "linux", windows))))]
+            let socket = self
+                .bind_udp_socket(
+                    destination,
+                    options,
+                    #[cfg(target_os = "android")]
+                    bind_registered_dns_network,
+                )
                 .await?;
-            socket.track_path(pinned.bound_path)
+            #[cfg(any(
+                feature = "invoke",
+                all(
+                    feature = "tun",
+                    any(target_os = "linux", target_vendor = "apple", windows, test)
+                )
+            ))]
+            let socket = if socket.path().is_none()
+                && let Some(reset) = self.connection_reset.as_deref()
+                && reset.tracks_destination(destination.ip())
+            {
+                if reset_dial
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+                {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+                let local_ip = socket
+                    .local_addr()
+                    .ok()
+                    .map(|addr| addr.ip())
+                    .filter(|ip| !ip.is_unspecified());
+                socket.track_path(Some(reset.lease_for(local_ip)))?
+            } else {
+                socket
+            };
+            Ok(socket)
+        };
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
+        if let Some(dial_token) = reset_dial.as_ref() {
+            return tokio::select! {
+                biased;
+                () = dial_token.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
+                result = operation => result,
+            };
         }
-        #[cfg(not(all(feature = "tun", any(target_os = "linux", windows))))]
-        self.bind_udp_socket(
-            destination,
-            options,
-            #[cfg(target_os = "android")]
-            bind_registered_dns_network,
-        )
-        .await
+        operation.await
     }
 
     async fn bind_udp_socket(
@@ -1996,6 +2081,18 @@ impl Dialer {
     }
 
     async fn connect_one(&self, address: SocketAddr) -> io::Result<PhysicalStream> {
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
+        let reset_dial = self
+            .connection_reset
+            .as_deref()
+            .filter(|reset| reset.tracks_destination(address.ip()))
+            .map(crate::egress::ConnectionReset::dial_token);
         #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
         let pinned = self.pin_egress(self.connected_address(address)?)?;
         #[cfg(target_os = "android")]
@@ -2021,25 +2118,69 @@ impl Dialer {
             let stream = ObservedIo::with_guard(stream, guard);
             #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
             let stream = stream.track_path(pinned.bound_path.clone())?;
+            #[cfg(any(
+                feature = "invoke",
+                all(
+                    feature = "tun",
+                    any(target_os = "linux", target_vendor = "apple", windows, test)
+                )
+            ))]
+            let stream = if stream.path().is_none()
+                && let Some(reset) = self.connection_reset.as_deref()
+                && reset.tracks_destination(address.ip())
+            {
+                if reset_dial
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+                {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+                let local_ip = stream.local_addr().ok().map(|addr| addr.ip());
+                stream.track_path(Some(reset.lease_for(local_ip)))?
+            } else {
+                stream
+            };
             Ok(stream)
         };
         #[cfg(target_os = "android")]
-        if let Some((_, revoked)) = android_network {
+        let run_guarded = async {
+            if let Some((_, revoked)) = android_network {
+                return tokio::select! {
+                    biased;
+                    () = revoked.cancelled() => Err(android_network_revoked()),
+                    result = operation => {
+                        if revoked.is_cancelled() {
+                            Err(android_network_revoked())
+                        } else {
+                            result
+                        }
+                    },
+                };
+            }
+            operation.await
+        };
+        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+        let run_guarded = pinned.guard_setup(operation);
+        #[cfg(not(any(
+            target_os = "android",
+            all(feature = "tun", any(target_os = "linux", windows))
+        )))]
+        let run_guarded = operation;
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
+        if let Some(dial_token) = reset_dial.as_ref() {
             return tokio::select! {
                 biased;
-                () = revoked.cancelled() => Err(android_network_revoked()),
-                result = operation => {
-                    if revoked.is_cancelled() {
-                        Err(android_network_revoked())
-                    } else {
-                        result
-                    }
-                },
+                () = dial_token.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
+                result = run_guarded => result,
             };
         }
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
-        let operation = pinned.guard_setup(operation);
-        operation.await
+        run_guarded.await
     }
 
     async fn prepare_tcp_socket(

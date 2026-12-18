@@ -1900,7 +1900,45 @@ impl std::fmt::Debug for RunningCore {
     }
 }
 
+#[cfg(feature = "invoke")]
+#[derive(Clone)]
+pub(crate) struct ResetConnectionsHandle {
+    reset: Option<Arc<crate::egress::ConnectionReset>>,
+    egress: Option<Arc<crate::egress::EgressManager>>,
+    connections: Option<Arc<crate::connections::Registry>>,
+}
+
+#[cfg(feature = "invoke")]
+impl ResetConnectionsHandle {
+    pub(crate) fn reset(&self, keep_local_addrs: &[std::net::IpAddr]) {
+        if let Some(reset) = &self.reset {
+            reset.reset(keep_local_addrs);
+        }
+        if let Some(egress) = &self.egress {
+            egress.reset_active(keep_local_addrs);
+        }
+        if keep_local_addrs.is_empty()
+            && let Some(connections) = &self.connections
+        {
+            connections.close_all();
+        }
+    }
+}
+
 impl RunningCore {
+    #[cfg(feature = "invoke")]
+    pub(crate) fn reset_connections_handle(&self) -> ResetConnectionsHandle {
+        use crate::resource::control::RuntimeResources;
+        ResetConnectionsHandle {
+            reset: self.proxy_graph.dialer.connection_reset().cloned(),
+            egress: self.proxy_graph.dialer.egress_manager_arc(),
+            connections: self
+                .resources
+                .as_ref()
+                .map(|resources| resources.connections()),
+        }
+    }
+
     pub(crate) fn config_apply_handle(
         &self,
     ) -> Option<crate::resource::config_apply::ConfigApplyHandle> {

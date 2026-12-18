@@ -162,11 +162,13 @@ struct Engine {
     completion: tokio::sync::watch::Receiver<bool>,
     config_apply: Option<ConfigApplyHandle>,
     controller_http: Option<String>,
+    reset_connections: Option<crate::runtime::ResetConnectionsHandle>,
 }
 
 struct StartedEngine {
     config_apply: Option<ConfigApplyHandle>,
     controller_http: Option<String>,
+    reset_connections: crate::runtime::ResetConnectionsHandle,
 }
 
 struct EngineCompletion(tokio::sync::watch::Sender<bool>);
@@ -420,6 +422,15 @@ struct InitializePayload {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyPayload {}
+
+const MAX_KEEP_LOCAL_ADDRS: usize = 64;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ResetConnectionsPayload {
+    #[serde(default)]
+    keep_local_addrs: Vec<std::net::IpAddr>,
+}
 
 #[derive(serde::Serialize)]
 pub(crate) struct InvokeResponse {
@@ -1303,6 +1314,19 @@ fn dispatch_request(request: DecodedRequest) -> Result<InvokeResponse, InvokeFai
             let _: EmptyPayload = decode_payload(envelope.payload)?;
             invoke_instance_guarded(&controller, || controller.state_data())?
         }
+        "resetConnections" => {
+            let controller = require_instance(&envelope)?;
+            let payload: ResetConnectionsPayload = decode_payload(envelope.payload)?;
+            if payload.keep_local_addrs.len() > MAX_KEEP_LOCAL_ADDRS {
+                return Err(InvokeFailure::invalid_request(
+                    "keepLocalAddrs exceeds limit",
+                ));
+            }
+            invoke_instance_guarded(&controller, || {
+                controller.reset_connections(&payload.keep_local_addrs)?;
+                Ok(json!({}))
+            })?
+        }
         "destroyInstance" => {
             let controller = require_instance(&envelope)?;
             let _: EmptyPayload = decode_payload(envelope.payload)?;
@@ -1707,7 +1731,8 @@ impl CoreController {
             .map_or_else(Dialer::default, |protector| {
                 Dialer::default().with_protector(protector)
             })
-            .with_dns_sources(registry().dns_sources()?);
+            .with_dns_sources(registry().dns_sources()?)
+            .with_connection_reset(Arc::new(crate::egress::ConnectionReset::default()));
         let (stop_tx, stop_rx) = oneshot::channel();
         let (startup_tx, startup_rx) = std::sync::mpsc::sync_channel(1);
         let (completed_tx, completed_rx) = tokio::sync::watch::channel(false);
@@ -1744,12 +1769,14 @@ impl CoreController {
             completion: completed_rx,
             config_apply: None,
             controller_http: None,
+            reset_connections: None,
         };
 
         match startup_rx.recv_timeout(Duration::from_secs(10)) {
             Ok(Ok(started)) => {
                 engine.config_apply = started.config_apply;
                 engine.controller_http = started.controller_http;
+                engine.reset_connections = Some(started.reset_connections);
                 let mut inner = lock(&self.inner);
                 if let Err(error) = inner
                     .lifecycle
@@ -1898,6 +1925,31 @@ impl CoreController {
             );
         }
         Ok(Value::Object(data))
+    }
+
+    fn reset_connections(
+        &self,
+        keep_local_addrs: &[std::net::IpAddr],
+    ) -> Result<(), InvokeFailure> {
+        let _command = self.try_command()?;
+        let handle = {
+            let mut inner = lock(&self.inner);
+            refresh_runtime_status(&mut inner);
+            if inner.lifecycle.state() != LifecycleState::Running {
+                return Err(InvokeFailure::invalid_state(
+                    "core must be running to reset connections",
+                ));
+            }
+            inner
+                .engine
+                .as_ref()
+                .and_then(|engine| engine.reset_connections.clone())
+                .ok_or_else(|| {
+                    InvokeFailure::invalid_state("core must be running to reset connections")
+                })?
+        };
+        handle.reset(keep_local_addrs);
+        Ok(())
     }
 
     // Foreground owns this lifecycle and must wait for an already admitted
@@ -2195,6 +2247,7 @@ fn run_engine_inner(
         let started_engine = StartedEngine {
             config_apply: running.config_apply_handle(),
             controller_http: running.controller_http_addr().map(|addr| addr.to_string()),
+            reset_connections: running.reset_connections_handle(),
         };
         if startup.send(Ok(started_engine)).is_err() {
             return running.stop().await;
@@ -2915,6 +2968,7 @@ rules:
                 completion,
                 config_apply: Some(handle.clone()),
                 controller_http: None,
+                reset_connections: None,
             });
         }
         let occupied = handle.try_admit().unwrap();
@@ -4042,6 +4096,7 @@ rules:
                 completion,
                 config_apply: None,
                 controller_http: None,
+                reset_connections: None,
             });
         }
         let result = invoke_instance_guarded(&controller, || {
@@ -4100,6 +4155,7 @@ rules:
             completion: received,
             config_apply: None,
             controller_http: None,
+            reset_connections: None,
         };
         assert!(engine.stop().is_err());
     }
@@ -4288,5 +4344,115 @@ rules:
             json!({"configYaml": yaml, "runtimeOverrides": {"ipv6": false}}),
         );
         assert_failure(&rejected);
+    }
+
+    #[test]
+    fn reset_connections_validates_state_and_payload_and_runs_on_active_instance() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_registry();
+        let _directory = initialize_test_data_directory();
+
+        // Missing instanceId is rejected.
+        assert_failure(&request("resetConnections", None, json!({})));
+
+        let created = request("createInstance", None, json!({}));
+        assert_eq!(created["success"], true, "{created}");
+        let instance_id = created["data"]["instanceId"].as_str().unwrap().to_owned();
+
+        // Stopped instance cannot reset connections.
+        assert_failure(&request("resetConnections", Some(&instance_id), json!({})));
+
+        // Start a minimal local instance.
+        let yaml = "mixed-port: 0\nrules:\n  - MATCH,DIRECT\n";
+        let started = request("start", Some(&instance_id), json!({"configYaml": yaml}));
+        assert_eq!(started["success"], true, "{started}");
+
+        // Reject unknown fields, invalid IPs, and oversized lists.
+        assert_failure(&request(
+            "resetConnections",
+            Some(&instance_id),
+            json!({"unexpected": true}),
+        ));
+        assert_failure(&request(
+            "resetConnections",
+            Some(&instance_id),
+            json!({"keepLocalAddrs": ["not-an-ip"]}),
+        ));
+        let too_many: Vec<String> = (0..65).map(|i| format!("192.0.2.{i}")).collect();
+        assert_failure(&request(
+            "resetConnections",
+            Some(&instance_id),
+            json!({"keepLocalAddrs": too_many}),
+        ));
+
+        // Succeeds with empty payload, empty keepLocalAddrs, and valid IPv4/IPv6 addresses.
+        assert_eq!(
+            request("resetConnections", Some(&instance_id), json!({}))["success"],
+            true
+        );
+        assert_eq!(
+            request(
+                "resetConnections",
+                Some(&instance_id),
+                json!({"keepLocalAddrs": ["192.0.2.10", "2001:db8::1"]})
+            )["success"],
+            true
+        );
+
+        assert_eq!(
+            request("stop", Some(&instance_id), json!({}))["success"],
+            true
+        );
+        assert_eq!(
+            request("destroyInstance", Some(&instance_id), json!({}))["success"],
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn dialer_connection_reset_aborts_stale_stream_and_preserves_kept_local_addr() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            let _ = s1.read_exact(&mut buf).await;
+            let _ = s1.write_all(&buf).await;
+            // Hold open until client aborts.
+            let mut hold = [0u8; 1];
+            let _ = s1.read(&mut hold).await;
+        });
+
+        let tracker = Arc::new(crate::egress::ConnectionReset::default());
+        tracker.set_track_loopback(true);
+        let dialer = Dialer::default().with_connection_reset(tracker.clone());
+
+        let mut stream = dialer.connect_address(addr).await.unwrap();
+        let local_ip = stream.local_addr().unwrap().ip();
+        stream.write_all(b"ping").await.unwrap();
+        let mut reply = [0u8; 4];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ping");
+
+        // Keeping this stream's local IP leaves it alive.
+        tracker.reset(&[local_ip]);
+        assert!(stream.path().unwrap().is_current());
+
+        // Resetting without keeping this IP immediately wakes blocked read with ConnectionAborted.
+        let read_task = tokio::spawn(async move {
+            let mut byte = [0u8; 1];
+            stream.read(&mut byte).await
+        });
+        tokio::task::yield_now().await;
+        tracker.reset(&[]);
+        let result = tokio::time::timeout(Duration::from_secs(1), read_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+
+        server.abort();
     }
 }

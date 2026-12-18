@@ -110,7 +110,13 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static> Pool<K> {
     pub(super) fn disable_idle(&self) {
         self.max_idle.store(0, Ordering::Release);
     }
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     pub(super) fn retain(&self, current: impl Fn(&K) -> bool) {
         let mut state = self.state.lock().unwrap();
         state.initializing.retain(|key, _| current(key));
