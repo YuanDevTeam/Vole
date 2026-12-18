@@ -102,6 +102,7 @@ class Blake3DependencyTests(unittest.TestCase):
     def test_android_keeps_the_selected_ndk_api_and_abi(self):
         for target, abi in (
             ("aarch64-linux-android", "arm64-v8a"),
+            ("armv7-linux-androideabi", "armeabi-v7a"),
             ("x86_64-linux-android", "x86_64"),
         ):
             with self.subTest(target=target):

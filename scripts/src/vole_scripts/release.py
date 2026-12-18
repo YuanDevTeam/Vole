@@ -17,7 +17,11 @@ from pathlib import Path
 
 from . import builds
 
-ANDROID_TARGETS = ("aarch64-linux-android", "x86_64-linux-android")
+ANDROID_TARGETS = (
+    "aarch64-linux-android",
+    "armv7-linux-androideabi",
+    "x86_64-linux-android",
+)
 LINUX_TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 WINDOWS_TARGETS = ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")
 FFI_TARGETS = {
@@ -219,7 +223,7 @@ def ffi_files(platform: str, backend: str | None) -> set[str]:
     if platform == "android":
         return {
             f"{abi}/{name}"
-            for abi in ("arm64-v8a", "x86_64")
+            for abi in ("arm64-v8a", "armeabi-v7a", "x86_64")
             for name in ("libvole.so", "libc++_shared.so")
         } | {"include/vole.h"}
     if platform == "linux":

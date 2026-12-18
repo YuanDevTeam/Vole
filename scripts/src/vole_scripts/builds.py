@@ -481,7 +481,8 @@ def build_android() -> Path:
         for name in re.split(r"[,\s]+", features)
     )
     targets = _env(
-        "VOLE_ANDROID_TARGETS", "aarch64-linux-android x86_64-linux-android"
+        "VOLE_ANDROID_TARGETS",
+        "aarch64-linux-android armv7-linux-androideabi x86_64-linux-android",
     ).split()
     if not targets:
         raise RuntimeError("VOLE_ANDROID_TARGETS must not be empty")

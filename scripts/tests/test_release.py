@@ -147,7 +147,7 @@ class ReleaseTests(unittest.TestCase):
             },
             "android": {
                 f"{abi}/{name}"
-                for abi in ("arm64-v8a", "x86_64")
+                for abi in ("arm64-v8a", "armeabi-v7a", "x86_64")
                 for name in ("libvole.so", "libc++_shared.so")
             }
             | {"include/vole.h"},

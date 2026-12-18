@@ -444,14 +444,32 @@ class BuildTests(unittest.TestCase):
 
     def test_android_uses_matching_api_and_cpp_runtime(self):
         toolchain = self.root / "android ndk/toolchain"
-        for target, abi in (
-            ("aarch64-linux-android", "arm64-v8a"),
-            ("x86_64-linux-android", "x86_64"),
-        ):
-            for name in (target + "28-clang", target + "28-clang++", "llvm-ar"):
+        android_targets = (
+            (
+                "aarch64-linux-android",
+                "arm64-v8a",
+                "aarch64-linux-android28",
+                "aarch64-linux-android",
+            ),
+            (
+                "armv7-linux-androideabi",
+                "armeabi-v7a",
+                "armv7a-linux-androideabi28",
+                "arm-linux-androideabi",
+            ),
+            (
+                "x86_64-linux-android",
+                "x86_64",
+                "x86_64-linux-android28",
+                "x86_64-linux-android",
+            ),
+        )
+        clang_triples = {target: triple for target, _, triple, _ in android_targets}
+        for _, abi, triple, runtime_dir in android_targets:
+            for name in (triple + "-clang", triple + "-clang++", "llvm-ar"):
                 self.write(toolchain / "bin" / name)
             self.write(
-                toolchain / "sysroot/usr/lib" / target / "libc++_shared.so",
+                toolchain / "sysroot/usr/lib" / runtime_dir / "libc++_shared.so",
                 abi.encode(),
             )
         with (
@@ -470,7 +488,7 @@ class BuildTests(unittest.TestCase):
                 builds.build_android()
             with patch.dict(os.environ, {"VOLE_FEATURES": "tun"}):
                 builds.build_android()
-        self.assertEqual(len(self.commands), 6)
+        self.assertEqual(len(self.commands), 9)
         for _, env in self.commands:
             abi = env["VOLE_CMAKE_ANDROID_ABI"]
             self.assertEqual(env["VOLE_CMAKE_ANDROID_API"], "28")
@@ -478,36 +496,39 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(
                 (output / abi / "libc++_shared.so").read_bytes(), abi.encode()
             )
-        for command, env in self.commands[:2]:
+        for command, env in self.commands[:3]:
             self.assertEqual(
                 command[command.index("--features") + 1], "ffi,http-js-quickjs"
             )
             target = command[command.index("--target") + 1]
+            triple = clang_triples[target]
             self.assertEqual(
-                env["TARGET_CC"], str(toolchain / "bin" / f"{target}28-clang")
+                env["TARGET_CC"], str(toolchain / "bin" / f"{triple}-clang")
             )
             self.assertEqual(
                 shlex.split(env[f"BINDGEN_EXTRA_CLANG_ARGS_{target}"]),
-                [f"--target={target}28", f"--sysroot={toolchain / 'sysroot'}"],
+                [f"--target={triple}", f"--sysroot={toolchain / 'sysroot'}"],
             )
-        for command, env in self.commands[2:4]:
+        for command, env in self.commands[3:6]:
             self.assertEqual(
                 command[command.index("--features") + 1], "ffi,http-diagnostics"
             )
             target = command[command.index("--target") + 1]
+            triple = clang_triples[target]
             self.assertEqual(
-                env["TARGET_CC"], str(toolchain / "bin" / f"{target}28-clang")
+                env["TARGET_CC"], str(toolchain / "bin" / f"{triple}-clang")
             )
             self.assertEqual(
                 shlex.split(env[f"BINDGEN_EXTRA_CLANG_ARGS_{target}"]),
-                [f"--target={target}28", f"--sysroot={toolchain / 'sysroot'}"],
+                [f"--target={triple}", f"--sysroot={toolchain / 'sysroot'}"],
             )
-        for command, env in self.commands[4:]:
+        for command, env in self.commands[6:]:
             self.assertEqual(command[command.index("--features") + 1], "tun")
             target = command[command.index("--target") + 1]
+            triple = clang_triples[target]
             self.assertNotIn("TARGET_CC", env)
             self.assertEqual(
-                env[f"BINDGEN_EXTRA_CLANG_ARGS_{target}"], f"--target={target}28"
+                env[f"BINDGEN_EXTRA_CLANG_ARGS_{target}"], f"--target={triple}"
             )
 
     def test_apple_build_stages_five_slices_from_six_targets(self):

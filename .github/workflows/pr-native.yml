@@ -159,7 +159,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.scope.outputs.build == 'true'
         with:
-          targets: aarch64-linux-android,x86_64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
       - uses: actions/setup-python@v7
         if: steps.scope.outputs.build == 'true'
         with:
@@ -195,6 +195,6 @@ jobs:
           workspaces: ". -> target"
           env-vars: ImageOS ImageVersion ANDROID_NDK_HOME VOLE BORING AWS_LC LIBCLANG BINDGEN
           cache-bin: "false"
-      - name: Build Android arm64 and x86_64 FFI
+      - name: Build Android arm64, armv7 and x86_64 FFI
         if: steps.scope.outputs.build == 'true'
         run: uv run --project scripts --locked vole-scripts build android

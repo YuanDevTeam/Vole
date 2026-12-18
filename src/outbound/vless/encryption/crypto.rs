@@ -9,6 +9,10 @@ use zeroize::Zeroizing;
 
 #[derive(Clone, Copy)]
 pub(super) enum Suite {
+    #[cfg_attr(
+        not(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
     Aes,
     ChaCha,
 }

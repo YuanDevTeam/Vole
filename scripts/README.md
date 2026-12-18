@@ -25,7 +25,7 @@ Windows 需先安装本架构的 Python 并加入 `PATH`；为上述 `uv run` �
 | --- | --- |
 | CLI | Linux GNU／musl、macOS、Windows 的 amd64、arm64，输出到 `target/<triple>/<profile>/vole[.exe]` |
 | Apple FFI | macOS/Xcode；`dist/apple/LibVole.xcframework`，iOS/tvOS ARM64 真机及模拟器、macOS universal 共五切片 |
-| Android FFI | macOS/Linux + NDK 30；`dist/android/<abi>`，ARM64、x86_64 的 `libvole.so` 与匹配的 `libc++_shared.so` |
+| Android FFI | macOS/Linux + NDK 30；`dist/android/<abi>`，ARM64、ARMv7、x86_64 的 `libvole.so` 与匹配的 `libc++_shared.so` |
 | Linux FFI | 原生 GNU 工具链；`dist/linux/<architecture>` 的静态库、动态库和头文件 |
 | Windows FFI | 原生 Visual Studio C++；`dist/windows/<architecture>/<backend>` 的 DLL/import library 和头文件；UWP 另含两个 host 程序 |
 
@@ -86,7 +86,7 @@ CI 使用 `deps --github-env "$GITHUB_ENV"` 自动传给后续步骤。
 PR 最多运行五个 job。Linux 运行 Debug 和 Quality。普通 PR 执行代表性 feature 检查，依赖或 feature 合约变更以及
 `main` push 执行全量检查。Apple 在 ARM64 runner 上仅构建 macOS FFI 静态库。Windows ARM64
 仅构建 UWP FFI 和宿主，并检查 UWP COM 生命周期。
-Android 按相关文件改动独立构建两种 ABI。
+Android 按相关文件改动独立构建三种 ABI。
 CI 使用最新稳定 Python 3 和 uv。`actions/setup-python` 安装系统解释器，
 `astral-sh/setup-uv` 使用默认版本选择。脚本通过系统解释器运行锁定的项目依赖。
 CLI 构建后执行 `-h/-v/-t` 检查。发布矩阵的 Windows CLI、Wintun FFI、UWP FFI 分别使用独立的
@@ -107,7 +107,7 @@ CI 的依赖来源检查见 [TLS 依赖](../docs/tls-dependencies.md)。
 | `vole-linux-{amd64,arm64}-musl.gz` | 静态链接 musl 的 Linux CLI |
 | `vole-windows-{amd64,arm64}.zip` | `vole.exe`，Wintun 后端 |
 | `vole-ffi-apple.tar.gz` | XCFramework，含 headers/module maps |
-| `vole-ffi-android.tar.gz` | 两种 ABI 的核心库、C++ runtime 和 C 头文件 |
+| `vole-ffi-android.tar.gz` | 三种 ABI 的核心库、C++ runtime 和 C 头文件 |
 | `vole-ffi-linux-{amd64,arm64}.tar.gz` | `libvole.so`、`libvole.a` 和 C 头文件 |
 | `vole-ffi-windows-{wintun,uwp}-{amd64,arm64}.zip` | `vole.dll`、`vole.dll.lib` 和 C 头文件；UWP 另含 Provider Host、Session Host |
 
