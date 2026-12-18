@@ -565,43 +565,114 @@ fn compose_cli(
     }
 }
 
-fn explain_route_cli(
+fn invoke_json_cli(
+    method: &str,
+    limit: usize,
     input: impl Read,
     output: &mut impl Write,
     diagnostics: &mut impl Write,
 ) -> io::Result<u8> {
-    let limit = vole::invoke::MAX_EXPLAIN_ROUTE_PAYLOAD_BYTES;
+    #[derive(serde::Deserialize)]
+    struct RawResponse<'a> {
+        success: bool,
+        #[serde(default, borrow)]
+        data: Option<&'a serde_json::value::RawValue>,
+        #[serde(default)]
+        error: Option<String>,
+    }
     let mut payload = zeroize::Zeroizing::new(Vec::new());
     input.take(limit as u64 + 1).read_to_end(&mut payload)?;
     if payload.len() > limit {
-        writeln!(diagnostics, "vole: explainRoute payload exceeds limit")?;
+        writeln!(diagnostics, "vole: {method} payload exceeds limit")?;
         return Ok(1);
     }
     let raw: &serde_json::value::RawValue = match serde_json::from_slice(&payload) {
         Ok(raw) => raw,
         Err(_) => {
-            writeln!(diagnostics, "vole: invalid explainRoute JSON payload")?;
+            writeln!(diagnostics, "vole: invalid {method} JSON payload")?;
             return Ok(1);
         }
     };
-    let mut envelope = Vec::with_capacity(raw.get().len() + 48);
-    envelope.extend_from_slice(br#"{"method":"explainRoute","payload":"#);
+    let mut envelope =
+        zeroize::Zeroizing::new(Vec::with_capacity(raw.get().len() + method.len() + 32));
+    envelope.extend_from_slice(br#"{"method":""#);
+    envelope.extend_from_slice(method.as_bytes());
+    envelope.extend_from_slice(br#"","payload":"#);
     envelope.extend_from_slice(raw.get().as_bytes());
     envelope.push(b'}');
     drop(payload);
-    let bytes = zeroize::Zeroizing::new(invoke_owned_bytes(envelope));
-    let response: Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    if response["success"] == true {
-        serde_json::to_writer(output, &response["data"]).map_err(io::Error::other)?;
+    let bytes = zeroize::Zeroizing::new(invoke_owned_bytes(std::mem::take(&mut *envelope)));
+    let response: RawResponse<'_> = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if response.success {
+        let data = response
+            .data
+            .ok_or_else(|| io::Error::other(format!("invalid {method} response")))?;
+        output.write_all(data.get().as_bytes())?;
         Ok(0)
     } else {
         writeln!(
             diagnostics,
             "vole: {}",
-            response["error"].as_str().unwrap_or("explainRoute failed")
+            response.error.as_deref().unwrap_or("Invoke failed")
         )?;
         Ok(1)
     }
+}
+
+fn explain_route_cli(
+    input: impl Read,
+    output: &mut impl Write,
+    diagnostics: &mut impl Write,
+) -> io::Result<u8> {
+    invoke_json_cli(
+        "explainRoute",
+        vole::invoke::MAX_EXPLAIN_ROUTE_PAYLOAD_BYTES,
+        input,
+        output,
+        diagnostics,
+    )
+}
+
+fn validate_config_cli(
+    input: impl Read,
+    output: &mut impl Write,
+    diagnostics: &mut impl Write,
+) -> io::Result<u8> {
+    invoke_json_cli(
+        "validateConfig",
+        vole::invoke::MAX_VALIDATE_CONFIG_PAYLOAD_BYTES,
+        input,
+        output,
+        diagnostics,
+    )
+}
+
+fn test_http_cli(
+    input: impl Read,
+    output: &mut impl Write,
+    diagnostics: &mut impl Write,
+) -> io::Result<u8> {
+    invoke_json_cli(
+        "testHttp",
+        vole::invoke::MAX_TEST_HTTP_PAYLOAD_BYTES,
+        input,
+        output,
+        diagnostics,
+    )
+}
+
+fn generate_ca_cli(
+    input: impl Read,
+    output: &mut impl Write,
+    diagnostics: &mut impl Write,
+) -> io::Result<u8> {
+    invoke_json_cli(
+        "generateCertificateAuthority",
+        vole::invoke::MAX_GENERATE_CA_PAYLOAD_BYTES,
+        input,
+        output,
+        diagnostics,
+    )
 }
 
 fn measure_delay_cli(
@@ -702,6 +773,36 @@ pub(crate) fn entry() -> ExitCode {
         }
         return ExitCode::from(
             explain_route_cli(io::stdin().lock(), &mut output, &mut diagnostics).unwrap_or(1),
+        );
+    }
+    if args.peek().is_some_and(|arg| arg == "validate-config") {
+        args.next();
+        if args.next().is_some() {
+            let _ = writeln!(diagnostics, "Usage: vole validate-config < payload.json");
+            return ExitCode::from(2);
+        }
+        return ExitCode::from(
+            validate_config_cli(io::stdin().lock(), &mut output, &mut diagnostics).unwrap_or(1),
+        );
+    }
+    if args.peek().is_some_and(|arg| arg == "test-http") {
+        args.next();
+        if args.next().is_some() {
+            let _ = writeln!(diagnostics, "Usage: vole test-http < payload.json");
+            return ExitCode::from(2);
+        }
+        return ExitCode::from(
+            test_http_cli(io::stdin().lock(), &mut output, &mut diagnostics).unwrap_or(1),
+        );
+    }
+    if args.peek().is_some_and(|arg| arg == "generate-ca") {
+        args.next();
+        if args.next().is_some() {
+            let _ = writeln!(diagnostics, "Usage: vole generate-ca < payload.json");
+            return ExitCode::from(2);
+        }
+        return ExitCode::from(
+            generate_ca_cli(io::stdin().lock(), &mut output, &mut diagnostics).unwrap_or(1),
         );
     }
     if args.peek().is_some_and(|arg| arg == "measure-delay") {
@@ -1090,5 +1191,92 @@ mod tests {
                     >= 6 * 5 * vole::config::MAX_CONFIG_BYTES + 32 * 1024
             );
         }
+    }
+
+    #[test]
+    fn validate_config_and_test_http_and_generate_ca_cli_subcommands() {
+        let plugin = r#"
+name: Example API
+parameters:
+  tag: {type: string, default: stable}
+targets:
+  - origins: ['https://api.example.com:8443']
+    rules:
+      - id: add-header
+        match: {method: GET, path-prefix: /v1/}
+        request:
+          headers:
+            - set: {x-tag: {param: tag}}
+          js:
+            body: none
+            source: |
+              function rewrite(input) {
+                return {type: "modify", headers: [{op: "set", name: "x-js", values: ["ok"]}]};
+              }
+"#;
+        let validate_payload = serde_json::to_vec(&json!({
+            "configYaml": "rules:\n  - 'MATCH,DIRECT'\n",
+            "httpConfigYaml": plugin,
+            "httpContext": {"mitmEnabled": true, "rewriteEnabled": true, "allowInterceptOnly": true}
+        }))
+        .unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = validate_config_cli(validate_payload.as_slice(), &mut out, &mut err).unwrap();
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let validated: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(validated["httpResourcesValidated"], Value::Bool(true));
+        assert_eq!(validated["httpPlugins"][0]["name"], "Example API");
+        assert_eq!(
+            validated["httpTargets"][0]["origins"][0]["origin"],
+            "https://api.example.com:8443"
+        );
+
+        out.clear();
+        err.clear();
+        let test_payload = serde_json::to_vec(&json!({
+            "httpConfigYaml": plugin,
+            "httpContext": {"mitmEnabled": true, "rewriteEnabled": true},
+            "url": "https://api.example.com:8443/v1/items",
+            "executeScripts": true,
+            "request": {"method": "GET", "headers": []}
+        }))
+        .unwrap();
+        let code = test_http_cli(test_payload.as_slice(), &mut out, &mut err).unwrap();
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let tested: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(tested["targetEligible"], Value::Bool(true));
+        let headers = tested["stages"][0]["headers"].as_array().unwrap();
+        assert!(headers.iter().any(|h| h == &json!(["x-tag", "stable"])));
+        assert!(headers.iter().any(|h| h == &json!(["x-js", "ok"])));
+
+        out.clear();
+        err.clear();
+        let ca_payload = br#"{"commonName":"Vole Test CA","validityDays":3650}"#;
+        let code = generate_ca_cli(ca_payload.as_slice(), &mut out, &mut err).unwrap();
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let ca: Value = serde_json::from_slice(&out).unwrap();
+        assert!(
+            ca["certificatePem"]
+                .as_str()
+                .unwrap()
+                .contains("BEGIN CERTIFICATE")
+        );
+        assert!(
+            ca["privateKeyPem"]
+                .as_str()
+                .unwrap()
+                .contains("BEGIN PRIVATE KEY")
+        );
+        assert!(!ca["certificateDerBase64"].as_str().unwrap().is_empty());
+
+        out.clear();
+        err.clear();
+        let bad_ca = br#"{"validityDays":0}"#;
+        assert_eq!(
+            generate_ca_cli(bad_ca.as_slice(), &mut out, &mut err).unwrap(),
+            1
+        );
+        assert!(String::from_utf8_lossy(&err).contains("validityDays"));
     }
 }

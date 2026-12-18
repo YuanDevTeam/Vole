@@ -59,6 +59,13 @@ const MEASURE_DELAY_ENVELOPE_OVERHEAD: usize = br#"{"method":"measureDelay","pay
 pub const MAX_MEASURE_DELAY_PAYLOAD_BYTES: usize =
     6 * measure_delay::MAX_MEASURE_CONFIGS * crate::config::MAX_CONFIG_BYTES + 64 * 1024
         - MEASURE_DELAY_ENVELOPE_OVERHEAD;
+/// Maximum JSON transport size of a validateConfig payload, including escaped inline strings.
+pub const MAX_VALIDATE_CONFIG_PAYLOAD_BYTES: usize =
+    6 * crate::config::MAX_CONFIG_BYTES + http::MAX_MANAGED_INPUT_BYTES + 512 * 1024;
+/// Maximum JSON transport size of a testHttp payload, including escaped inline strings.
+pub const MAX_TEST_HTTP_PAYLOAD_BYTES: usize = http::MAX_MANAGED_INPUT_BYTES + 4 * 1024 * 1024;
+/// Maximum JSON transport size of a generateCertificateAuthority payload.
+pub const MAX_GENERATE_CA_PAYLOAD_BYTES: usize = 64 * 1024;
 pub use foreground::InvokePath;
 
 // Five YAML documents, worst-case JSON escaping, and a bounded envelope.

@@ -425,7 +425,7 @@ fn read_http_plugins(
 
     use serde_json::value::RawValue;
 
-    const MAX_HTTP_SETTINGS: usize = 64 * 1024;
+    const MAX_HTTP_SETTINGS: usize = 160 * 1024;
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields, rename_all = "camelCase")]
     struct Input<'a> {
@@ -448,7 +448,7 @@ fn read_http_plugins(
     }
     let settings = match input.http_context {
         Some(context) if context.get().len() > MAX_HTTP_SETTINGS => {
-            return Err(failure("private HTTP settings exceed 64 KiB"));
+            return Err(failure("private HTTP settings exceed 160 KiB"));
         }
         Some(context) => serde_json::from_str(context.get()).map_err(invalid)?,
         None => HttpSettings::default(),
