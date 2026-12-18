@@ -6,7 +6,10 @@ use std::{
     io::{self, Write},
     net::SocketAddr,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -39,6 +42,53 @@ const MAX_TRAILER_BYTES: usize = 8 * 1024;
 const MAX_TRAILER_HEADERS: usize = 32;
 const IO_BUFFER_BYTES: usize = 16 * 1024;
 
+const UNKNOWN_TOTAL_BYTES: u64 = u64::MAX;
+
+#[derive(Debug)]
+pub(crate) struct TransferProgress {
+    downloaded: AtomicU64,
+    total: AtomicU64,
+}
+
+impl Default for TransferProgress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TransferProgress {
+    pub(crate) fn new() -> Self {
+        Self {
+            downloaded: AtomicU64::new(0),
+            total: AtomicU64::new(UNKNOWN_TOTAL_BYTES),
+        }
+    }
+
+    pub(crate) fn reset(&self) {
+        self.downloaded.store(0, Ordering::Relaxed);
+        self.total.store(UNKNOWN_TOTAL_BYTES, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_total(&self, total: Option<u64>) {
+        let encoded = match total {
+            Some(value) if value != UNKNOWN_TOTAL_BYTES => value,
+            _ => UNKNOWN_TOTAL_BYTES,
+        };
+        self.total.store(encoded, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_downloaded(&self, bytes: u64) {
+        self.downloaded.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> (u64, Option<u64>) {
+        let downloaded = self.downloaded.load(Ordering::Relaxed);
+        let raw_total = self.total.load(Ordering::Relaxed);
+        let total = (raw_total != UNKNOWN_TOTAL_BYTES).then_some(raw_total);
+        (downloaded, total)
+    }
+}
+
 pub(crate) struct DownloadRequest {
     pub security: crate::security::SecurityContext,
     pub dispatcher: Arc<dyn Dispatcher>,
@@ -50,6 +100,7 @@ pub(crate) struct DownloadRequest {
     pub timeout: Duration,
     pub cancellation: CancellationToken,
     pub options: HttpOptions,
+    pub progress: Option<Arc<TransferProgress>>,
 }
 
 #[derive(Clone)]
@@ -325,6 +376,10 @@ async fn download_inner(
 
         let gzip = content_is_gzip(head.content_encoding.as_deref())?;
         let framing = body_framing(&head)?;
+        if let Some(progress) = &request.progress {
+            progress.reset();
+            progress.set_total(head.content_length);
+        }
         let target = file
             .take()
             .expect("temporary file must be consumed by one final response");
@@ -349,13 +404,19 @@ async fn download_inner(
                         "resource exceeds size-limit".into(),
                     ));
                 }
-                response.copy_exact_body(length, &mut sink).await?;
+                response
+                    .copy_exact_body(length, &mut sink, request.progress.as_deref())
+                    .await?;
             }
             BodyFraming::Chunked => {
-                response.copy_chunked_body(&mut sink).await?;
+                response
+                    .copy_chunked_body(&mut sink, request.progress.as_deref())
+                    .await?;
             }
             BodyFraming::UntilEof => {
-                response.copy_body_until_eof(&mut sink).await?;
+                response
+                    .copy_body_until_eof(&mut sink, request.progress.as_deref())
+                    .await?;
             }
         }
         let (sha256, size) = sink.finish(&request.temporary_path)?;
@@ -785,6 +846,7 @@ impl HttpReader {
         &mut self,
         mut remaining: u64,
         sink: &mut DecodedBody,
+        progress: Option<&TransferProgress>,
     ) -> Result<(), DownloadError> {
         let mut scratch = [0_u8; IO_BUFFER_BYTES];
         while remaining > 0 {
@@ -797,12 +859,19 @@ impl HttpReader {
                 )));
             }
             sink.write(&scratch[..read])?;
+            if let Some(progress) = progress {
+                progress.add_downloaded(read as u64);
+            }
             remaining -= read as u64;
         }
         Ok(())
     }
 
-    async fn copy_body_until_eof(&mut self, sink: &mut DecodedBody) -> Result<(), DownloadError> {
+    async fn copy_body_until_eof(
+        &mut self,
+        sink: &mut DecodedBody,
+        progress: Option<&TransferProgress>,
+    ) -> Result<(), DownloadError> {
         let mut scratch = [0_u8; IO_BUFFER_BYTES];
         loop {
             let read = self.read_some(&mut scratch).await?;
@@ -810,10 +879,17 @@ impl HttpReader {
                 return Ok(());
             }
             sink.write(&scratch[..read])?;
+            if let Some(progress) = progress {
+                progress.add_downloaded(read as u64);
+            }
         }
     }
 
-    async fn copy_chunked_body(&mut self, sink: &mut DecodedBody) -> Result<(), DownloadError> {
+    async fn copy_chunked_body(
+        &mut self,
+        sink: &mut DecodedBody,
+        progress: Option<&TransferProgress>,
+    ) -> Result<(), DownloadError> {
         loop {
             let line = self.read_line(MAX_CHUNK_LINE_BYTES).await?;
             if !is_header_value(&line) {
@@ -838,7 +914,7 @@ impl HttpReader {
                 self.read_trailers().await?;
                 return Ok(());
             }
-            self.copy_exact_body(size, sink).await?;
+            self.copy_exact_body(size, sink, progress).await?;
             let terminator = self.read_exact_small(2).await?;
             if terminator != b"\r\n" {
                 return Err(DownloadError::Protocol(
@@ -1379,6 +1455,7 @@ mod tests {
             timeout: Duration::from_secs(2),
             cancellation: CancellationToken::new(),
             options: HttpOptions::default(),
+            progress: None,
         }
     }
 

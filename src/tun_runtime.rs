@@ -114,6 +114,73 @@ fn tun_netstack_config(limits: ResourceLimits, fake_icmp_echo: bool) -> NetStack
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+#[derive(Clone)]
+struct TunUidFilter {
+    dialer: crate::dialer::Dialer,
+    include_uid: Arc<[crate::config::UidRange]>,
+    exclude_uid: Arc<[crate::config::UidRange]>,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl TunUidFilter {
+    fn from_config(config: &TunConfig, dialer: crate::dialer::Dialer) -> Option<Self> {
+        if config.network.include_uid.is_empty() && config.network.exclude_uid.is_empty() {
+            return None;
+        }
+        Some(Self {
+            dialer,
+            include_uid: Arc::from(config.network.include_uid.as_slice()),
+            exclude_uid: Arc::from(config.network.exclude_uid.as_slice()),
+        })
+    }
+
+    fn permits_uid(&self, uid: u32) -> bool {
+        if self
+            .exclude_uid
+            .iter()
+            .any(|range| range.start <= uid && uid <= range.end)
+        {
+            return false;
+        }
+        if !self.include_uid.is_empty()
+            && !self
+                .include_uid
+                .iter()
+                .any(|range| range.start <= uid && uid <= range.end)
+        {
+            return false;
+        }
+        true
+    }
+
+    async fn admits(
+        &self,
+        network: crate::config::Network,
+        source: SocketAddr,
+        destination: SocketAddr,
+        cancellation: &CancellationToken,
+    ) -> bool {
+        let uid = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return false,
+            uid = self.dialer.connection_owner_uid(network, source, destination) => uid,
+        };
+        let Some(uid) = uid else {
+            return true;
+        };
+        let permitted = self.permits_uid(uid);
+        if !permitted {
+            tracing::debug!(
+                uid,
+                ?network,
+                "dropping TUN flow rejected by configured UID policy"
+            );
+        }
+        permitted
+    }
+}
+
 pub(crate) struct TunRuntime {
     tun: Arc<TunIo>,
     limits: ResourceLimits,
@@ -127,6 +194,8 @@ pub(crate) struct TunRuntime {
     traffic_stats: Arc<TunTrafficStats>,
     #[cfg(target_os = "linux")]
     echo_options: Option<echo::EchoOptions>,
+    #[cfg(any(target_os = "android", test))]
+    uid_filter: Option<TunUidFilter>,
 }
 
 impl TunRuntime {
@@ -192,7 +261,15 @@ impl TunRuntime {
             traffic_stats,
             #[cfg(target_os = "linux")]
             echo_options: None,
+            #[cfg(any(target_os = "android", test))]
+            uid_filter: None,
         })
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn with_uid_filter(mut self, dialer: crate::dialer::Dialer) -> Self {
+        self.uid_filter = TunUidFilter::from_config(&self.config, dialer);
+        self
     }
 
     pub(crate) fn with_resources(
@@ -274,6 +351,8 @@ impl TunRuntime {
                 limits: self.limits,
                 config: self.config.clone(),
                 resource_stats: resource_stats.clone(),
+                #[cfg(any(target_os = "android", test))]
+                uid_filter: self.uid_filter.clone(),
             },
             cancellation.clone(),
         );
@@ -327,6 +406,8 @@ impl TunRuntime {
             self.dispatcher.clone(),
             sniffer.clone(),
             resource_stats.clone(),
+            #[cfg(any(target_os = "android", test))]
+            self.uid_filter,
             cancellation.clone(),
         )));
 
@@ -922,6 +1003,7 @@ async fn tcp_loop(
     dispatcher: Arc<dyn Dispatcher>,
     sniffer: Option<Arc<SnifferConfig>>,
     resource_stats: RuntimeResourceStats,
+    #[cfg(any(target_os = "android", test))] uid_filter: Option<TunUidFilter>,
     cancellation: CancellationToken,
 ) -> io::Result<()> {
     let mut sessions = JoinSet::new();
@@ -955,6 +1037,8 @@ async fn tcp_loop(
                     dispatcher.clone(),
                     sniffer.clone(),
                     activity,
+                    #[cfg(any(target_os = "android", test))]
+                    uid_filter.clone(),
                     cancellation.clone(),
                 )));
             }
@@ -970,9 +1054,23 @@ async fn relay_tcp(
     dispatcher: Arc<dyn Dispatcher>,
     sniffer: Option<Arc<SnifferConfig>>,
     _activity: ResourceActivityGuard,
+    #[cfg(any(target_os = "android", test))] uid_filter: Option<TunUidFilter>,
     cancellation: CancellationToken,
 ) {
     let destination = inbound.destination_addr();
+    #[cfg(any(target_os = "android", test))]
+    if let Some(filter) = &uid_filter
+        && !filter
+            .admits(
+                crate::config::Network::Tcp,
+                inbound.source_addr(),
+                destination,
+                &cancellation,
+            )
+            .await
+    {
+        return;
+    }
     let destination_port = destination.port();
     let ip_version = if destination.is_ipv4() { 4 } else { 6 };
     let mut session = StreamSession {
@@ -1289,6 +1387,8 @@ struct UdpIngressContext {
     limits: ResourceLimits,
     config: TunConfig,
     resource_stats: RuntimeResourceStats,
+    #[cfg(any(target_os = "android", test))]
+    uid_filter: Option<TunUidFilter>,
 }
 
 type UdpAssociationCompletion = (SocketAddr, u64, io::Result<()>);
@@ -1406,6 +1506,8 @@ impl UdpIngress {
                 self.dns_responses.clone(),
                 effective_tun_mtu(self.context.limits),
                 self.context.resource_stats.clone(),
+                #[cfg(any(target_os = "android", test))]
+                self.context.uid_filter.clone(),
                 self.cancellation.clone(),
             )));
             return;
@@ -1442,6 +1544,8 @@ impl UdpIngress {
                     tun_mtu: effective_tun_mtu(self.context.limits),
                     udp_timeout: self.context.config.udp_timeout,
                     sniffer: self.context.sniffer.clone(),
+                    #[cfg(any(target_os = "android", test))]
+                    uid_filter: self.context.uid_filter.clone(),
                     cancellation: child_cancellation,
                 },
             )));
@@ -1570,6 +1674,7 @@ async fn run_tun_dns_query(
     responses: mpsc::Sender<QueuedUdpResponse>,
     tun_mtu: usize,
     resource_stats: RuntimeResourceStats,
+    #[cfg(any(target_os = "android", test))] uid_filter: Option<TunUidFilter>,
     cancellation: CancellationToken,
 ) {
     // Keep the resource generation alive through the response handoff.
@@ -1579,6 +1684,19 @@ async fn run_tun_dns_query(
         classified,
         permit,
     } = request;
+    #[cfg(any(target_os = "android", test))]
+    if let Some(filter) = &uid_filter
+        && !filter
+            .admits(
+                crate::config::Network::Udp,
+                datagram.source,
+                datagram.destination,
+                &cancellation,
+            )
+            .await
+    {
+        return;
+    }
     let response = tokio::select! {
         biased;
         () = cancellation.cancelled() => return,
@@ -1681,6 +1799,8 @@ struct UdpAssociationTaskContext {
     tun_mtu: usize,
     udp_timeout: Duration,
     sniffer: Option<Arc<SnifferConfig>>,
+    #[cfg(any(target_os = "android", test))]
+    uid_filter: Option<TunUidFilter>,
     cancellation: CancellationToken,
 }
 
@@ -1889,6 +2009,31 @@ where
 {
     let association_id = context.association_id;
     let source = context.source;
+    #[cfg(any(target_os = "android", test))]
+    let mut initial_datagram = if let Some(filter) = &context.uid_filter {
+        let first = tokio::select! {
+            biased;
+            () = context.cancellation.cancelled() => return Ok(()),
+            first = inbound.recv() => match first {
+                Some(datagram) => datagram,
+                None => return Ok(()),
+            },
+        };
+        if !filter
+            .admits(
+                crate::config::Network::Udp,
+                first.source,
+                first.destination,
+                &context.cancellation,
+            )
+            .await
+        {
+            return Ok(());
+        }
+        Some(first)
+    } else {
+        None
+    };
     let session = DatagramSession::for_tun(source, context.tun_mtu);
     let opened = tokio::select! {
         biased;
@@ -1930,37 +2075,85 @@ where
     let result: io::Result<()> = async {
     loop {
         let sniff_deadline = quic_sniff.next_deadline();
-        #[cfg(target_vendor = "apple")]
-        let event = tokio::select! {
-            biased;
-            () = context.cancellation.cancelled() => AssociationEvent::Cancelled,
-            () = wait_for_quic_sniff_deadline(sniff_deadline), if sniff_deadline.is_some() => {
-                AssociationEvent::SniffDeadline
+        #[cfg(any(target_os = "android", test))]
+        let event = if let Some(datagram) = initial_datagram.take() {
+            AssociationEvent::Inbound(Some(datagram))
+        } else {
+            #[cfg(target_vendor = "apple")]
+            {
+                tokio::select! {
+                    biased;
+                    () = context.cancellation.cancelled() => AssociationEvent::Cancelled,
+                    () = wait_for_quic_sniff_deadline(sniff_deadline), if sniff_deadline.is_some() => {
+                        AssociationEvent::SniffDeadline
+                    }
+                    // Drain a ready response before accepting another datagram from
+                    // this same source. Fairness between the ordinary and DNS TUN
+                    // response queues is handled independently by the sole TUN writer.
+                    permit = context.responses.reserve(), if pending_response.datagram.is_some() => {
+                        AssociationEvent::ResponseCapacity(permit)
+                    }
+                    outcome = wait_tun_send(&mut owned_send) => AssociationEvent::SendFinished(outcome),
+                    datagram = async { transport.receive().await }, if pending_response.datagram.is_none() => AssociationEvent::Outbound(datagram),
+                    () = std::future::ready(()), if (pending_send.is_some() || !ready.is_empty()) && owned_send.is_none() => AssociationEvent::ReadySend,
+                    datagram = inbound.recv(), if owned_send.is_none() => AssociationEvent::Inbound(datagram),
+                }
             }
-            // Drain a ready response before accepting another datagram from
-            // this same source. Fairness between the ordinary and DNS TUN
-            // response queues is handled independently by the sole TUN writer.
-            permit = context.responses.reserve(), if pending_response.datagram.is_some() => {
-                AssociationEvent::ResponseCapacity(permit)
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                tokio::select! {
+                    biased;
+                    () = context.cancellation.cancelled() => AssociationEvent::Cancelled,
+                    () = wait_for_quic_sniff_deadline(sniff_deadline), if sniff_deadline.is_some() => {
+                        AssociationEvent::SniffDeadline
+                    }
+                    permit = context.responses.reserve(), if pending_response.datagram.is_some() => {
+                        AssociationEvent::ResponseCapacity(permit)
+                    }
+                    datagram = async { transport.receive().await }, if pending_response.datagram.is_none() => AssociationEvent::Outbound(datagram),
+                    () = std::future::ready(()), if pending_send.is_some() || !ready.is_empty() => AssociationEvent::ReadySend,
+                    datagram = inbound.recv() => AssociationEvent::Inbound(datagram),
+                }
             }
-            outcome = wait_tun_send(&mut owned_send) => AssociationEvent::SendFinished(outcome),
-            datagram = async { transport.receive().await }, if pending_response.datagram.is_none() => AssociationEvent::Outbound(datagram),
-            () = std::future::ready(()), if (pending_send.is_some() || !ready.is_empty()) && owned_send.is_none() => AssociationEvent::ReadySend,
-            datagram = inbound.recv(), if owned_send.is_none() => AssociationEvent::Inbound(datagram),
         };
-        #[cfg(not(target_vendor = "apple"))]
-        let event = tokio::select! {
-            biased;
-            () = context.cancellation.cancelled() => AssociationEvent::Cancelled,
-            () = wait_for_quic_sniff_deadline(sniff_deadline), if sniff_deadline.is_some() => {
-                AssociationEvent::SniffDeadline
+        #[cfg(not(any(target_os = "android", test)))]
+        let event = {
+            #[cfg(target_vendor = "apple")]
+            {
+                tokio::select! {
+                    biased;
+                    () = context.cancellation.cancelled() => AssociationEvent::Cancelled,
+                    () = wait_for_quic_sniff_deadline(sniff_deadline), if sniff_deadline.is_some() => {
+                        AssociationEvent::SniffDeadline
+                    }
+                    // Drain a ready response before accepting another datagram from
+                    // this same source. Fairness between the ordinary and DNS TUN
+                    // response queues is handled independently by the sole TUN writer.
+                    permit = context.responses.reserve(), if pending_response.datagram.is_some() => {
+                        AssociationEvent::ResponseCapacity(permit)
+                    }
+                    outcome = wait_tun_send(&mut owned_send) => AssociationEvent::SendFinished(outcome),
+                    datagram = async { transport.receive().await }, if pending_response.datagram.is_none() => AssociationEvent::Outbound(datagram),
+                    () = std::future::ready(()), if (pending_send.is_some() || !ready.is_empty()) && owned_send.is_none() => AssociationEvent::ReadySend,
+                    datagram = inbound.recv(), if owned_send.is_none() => AssociationEvent::Inbound(datagram),
+                }
             }
-            permit = context.responses.reserve(), if pending_response.datagram.is_some() => {
-                AssociationEvent::ResponseCapacity(permit)
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                tokio::select! {
+                    biased;
+                    () = context.cancellation.cancelled() => AssociationEvent::Cancelled,
+                    () = wait_for_quic_sniff_deadline(sniff_deadline), if sniff_deadline.is_some() => {
+                        AssociationEvent::SniffDeadline
+                    }
+                    permit = context.responses.reserve(), if pending_response.datagram.is_some() => {
+                        AssociationEvent::ResponseCapacity(permit)
+                    }
+                    datagram = async { transport.receive().await }, if pending_response.datagram.is_none() => AssociationEvent::Outbound(datagram),
+                    () = std::future::ready(()), if pending_send.is_some() || !ready.is_empty() => AssociationEvent::ReadySend,
+                    datagram = inbound.recv() => AssociationEvent::Inbound(datagram),
+                }
             }
-            datagram = async { transport.receive().await }, if pending_response.datagram.is_none() => AssociationEvent::Outbound(datagram),
-            () = std::future::ready(()), if pending_send.is_some() || !ready.is_empty() => AssociationEvent::ReadySend,
-            datagram = inbound.recv() => AssociationEvent::Inbound(datagram),
         };
         match event {
             AssociationEvent::Cancelled | AssociationEvent::Inbound(None) => break,

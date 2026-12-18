@@ -49,6 +49,8 @@ pub(super) struct MeasureDelayPayload {
     config_yamls: Vec<String>,
     timeout: u32,
     url: String,
+    #[serde(default)]
+    warm: bool,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -64,6 +66,7 @@ struct MeasureRequest {
     config_yamls: Vec<String>,
     timeout: Duration,
     target: Target,
+    warm: bool,
 }
 
 struct MeasureDelayAdmission<'a> {
@@ -124,6 +127,7 @@ impl MeasureRequest {
             config_yamls: payload.config_yamls,
             timeout: Duration::from_secs(u64::from(payload.timeout)),
             target: Target::parse(&payload.url).map_err(InvokeFailure::from)?,
+            warm: payload.warm,
         })
     }
 }
@@ -155,11 +159,12 @@ async fn run_batch(request: MeasureRequest) -> Vec<MeasureDelayResult> {
         config_yamls,
         timeout,
         target,
+        warm,
     } = request;
     let jobs = config_yamls.into_iter().map(|config_yaml| {
         let target = target.clone();
         async move {
-            match AssertUnwindSafe(measure_one(config_yaml, &target, timeout))
+            match AssertUnwindSafe(measure_one(config_yaml, &target, timeout, warm))
                 .catch_unwind()
                 .await
             {
@@ -187,6 +192,7 @@ async fn measure_one(
     config_yaml: String,
     target: &Target,
     timeout: Duration,
+    warm: bool,
 ) -> Result<u64, InvokeFailure> {
     let directory = super::registry().data_directory().ok();
     let config = match directory {
@@ -204,7 +210,14 @@ async fn measure_one(
     let runtime = prepared
         .into_runtime(Dialer::default())
         .map_err(InvokeFailure::from)?;
-    let result = run_probe(target, runtime.dispatcher(), timeout, runtime.security()).await;
+    let result = run_probe(
+        target,
+        runtime.dispatcher(),
+        timeout,
+        warm,
+        runtime.security(),
+    )
+    .await;
     runtime.shutdown().await;
     result
 }
@@ -213,13 +226,14 @@ async fn run_probe(
     target: &Target,
     dispatcher: Arc<dyn Dispatcher>,
     timeout: Duration,
+    warm: bool,
     security: &crate::security::SecurityContext,
 ) -> Result<u64, InvokeFailure> {
     crate::resource::probe::probe(
         target,
         dispatcher,
         timeout,
-        false,
+        warm,
         &[],
         &tokio_util::sync::CancellationToken::new(),
         security,
@@ -307,6 +321,7 @@ mod tests {
                 .collect(),
             timeout: 5,
             url: "https://example.com/path?q=1".to_owned(),
+            warm: false,
         })
         .unwrap();
         assert_eq!(request.config_yamls.len(), MAX_MEASURE_CONFIGS);
@@ -322,21 +337,25 @@ mod tests {
                 config_yamls: vec![],
                 timeout: 5,
                 url: "https://example.com/".to_owned(),
+                warm: false,
             },
             MeasureDelayPayload {
                 config_yamls: vec!["".to_owned()],
                 timeout: 5,
                 url: "https://example.com/".to_owned(),
+                warm: false,
             },
             MeasureDelayPayload {
                 config_yamls: vec!["proxies: []".to_owned()],
                 timeout: 0,
                 url: "https://example.com/".to_owned(),
+                warm: false,
             },
             MeasureDelayPayload {
                 config_yamls: vec!["proxies: []".to_owned()],
                 timeout: 5,
                 url: "ftp://example.com/".to_owned(),
+                warm: false,
             },
         ] {
             assert!(MeasureRequest::parse(payload).is_err());
@@ -351,6 +370,7 @@ mod tests {
                     .collect(),
                 timeout: 5,
                 url: "https://example.com/".to_owned(),
+                warm: false,
             })
             .is_err()
         );
@@ -359,6 +379,7 @@ mod tests {
                 config_yamls: vec!["proxies: []".to_owned()],
                 timeout: 31,
                 url: "https://example.com/".to_owned(),
+                warm: false,
             })
             .is_err()
         );
@@ -406,6 +427,7 @@ mod tests {
             ],
             timeout: Duration::from_secs(5),
             target: Target::parse("https://example.com/").unwrap(),
+            warm: false,
         })
         .await;
 
@@ -500,5 +522,58 @@ mod tests {
             read_response_status(&mut reader).await.unwrap_err().kind(),
             io::ErrorKind::FileTooLarge
         );
+    }
+
+    #[tokio::test]
+    async fn warm_probe_reuses_connection_and_payload_defaults_warm_false() {
+        let default_payload: MeasureDelayPayload = serde_json::from_value(serde_json::json!({
+            "configYamls": ["proxies: []"],
+            "timeout": 5,
+            "url": "https://cp.cloudflare.com/generate_204",
+        }))
+        .unwrap();
+        assert!(!default_payload.warm);
+        let warm_payload: MeasureDelayPayload = serde_json::from_value(serde_json::json!({
+            "configYamls": ["proxies: []"],
+            "timeout": 5,
+            "url": "https://cp.cloudflare.com/generate_204",
+            "warm": true,
+        }))
+        .unwrap();
+        assert!(warm_payload.warm);
+
+        let (client, mut server) = tokio::io::duplex(4096);
+        let dispatcher = Arc::new(TestDispatcher {
+            stream: Mutex::new(Some(Box::new(client))),
+            session: Mutex::new(None),
+        });
+        let server_task = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(server.read_u8().await.unwrap());
+                }
+                requests.push(String::from_utf8(head).unwrap());
+                server
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+            requests
+        });
+        run_probe(
+            &Target::parse("http://example.test/generate_204").unwrap(),
+            dispatcher,
+            Duration::from_secs(2),
+            true,
+            &crate::security::SecurityContext::new(),
+        )
+        .await
+        .unwrap();
+        let requests = server_task.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].contains("Connection: keep-alive\r\n"));
+        assert!(requests[1].contains("Connection: close\r\n"));
     }
 }

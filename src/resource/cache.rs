@@ -475,6 +475,7 @@ impl ProviderCache {
                 timeout: deadline.saturating_duration_since(std::time::Instant::now()),
                 cancellation: cancellation.clone(),
                 options,
+                progress: None,
             })
             .await
             .map_err(|_| io::Error::other("provider download failed"))?;

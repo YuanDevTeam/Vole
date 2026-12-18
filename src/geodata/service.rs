@@ -284,6 +284,7 @@ impl GeoDataUpdateService {
             timeout: GEODATA_DOWNLOAD_TIMEOUT,
             cancellation: cancellation.clone(),
             options: self.options.clone(),
+            progress: Some(session.transfer_progress()),
         };
         match download(request).await {
             Ok(DownloadOutcome::NotModified { .. }) => {

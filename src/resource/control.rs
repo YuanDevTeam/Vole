@@ -11,6 +11,7 @@ pub(crate) struct DelayRequest {
     pub url: String,
     pub timeout: Duration,
     pub expected: Vec<(u16, u16)>,
+    pub unified: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

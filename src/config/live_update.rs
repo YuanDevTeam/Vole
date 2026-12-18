@@ -46,6 +46,14 @@ pub(crate) struct TunRuntimeOverrides {
     pub(crate) mtu: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) auto_route: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) include_uid: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) include_uid_range: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) exclude_uid: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) exclude_uid_range: Option<Vec<String>>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -144,6 +152,54 @@ impl RuntimeOverrides {
             }
             if let Some(auto_route) = tun_ov.auto_route {
                 tun.insert("auto-route".into(), Value::Bool(auto_route));
+            }
+            if let Some(include_uid) = &tun_ov.include_uid {
+                tun.insert(
+                    "include-uid".into(),
+                    Value::Sequence(
+                        include_uid
+                            .iter()
+                            .copied()
+                            .map(|uid| Value::Number(uid.into()))
+                            .collect(),
+                    ),
+                );
+            }
+            if let Some(include_uid_range) = &tun_ov.include_uid_range {
+                tun.insert(
+                    "include-uid-range".into(),
+                    Value::Sequence(
+                        include_uid_range
+                            .iter()
+                            .cloned()
+                            .map(Value::String)
+                            .collect(),
+                    ),
+                );
+            }
+            if let Some(exclude_uid) = &tun_ov.exclude_uid {
+                tun.insert(
+                    "exclude-uid".into(),
+                    Value::Sequence(
+                        exclude_uid
+                            .iter()
+                            .copied()
+                            .map(|uid| Value::Number(uid.into()))
+                            .collect(),
+                    ),
+                );
+            }
+            if let Some(exclude_uid_range) = &tun_ov.exclude_uid_range {
+                tun.insert(
+                    "exclude-uid-range".into(),
+                    Value::Sequence(
+                        exclude_uid_range
+                            .iter()
+                            .cloned()
+                            .map(Value::String)
+                            .collect(),
+                    ),
+                );
             }
         }
         if let Some(ctrl) = &self.controller {
@@ -391,6 +447,7 @@ mod tests {
                 file_descriptor: Some(19),
                 mtu: Some(1500),
                 auto_route: Some(false),
+                ..Default::default()
             }),
             controller: Some(ControllerRuntimeOverrides {
                 http: Some("127.0.0.1:26790".into()),

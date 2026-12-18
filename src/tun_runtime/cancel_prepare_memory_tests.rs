@@ -93,6 +93,7 @@ async fn cancelled_tun_prepare_never_admits_a_send_after_its_await() {
                 tun_mtu: TUN_MTU,
                 udp_timeout: Duration::from_secs(30),
                 sniffer: None,
+                uid_filter: None,
                 cancellation: parent.child_token(),
             };
             let mut task = tokio::spawn(observation::task(run_udp_association(

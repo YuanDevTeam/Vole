@@ -39,7 +39,8 @@ use selectors::{fold_attribute, selector_attributes, selector_code};
 pub(crate) use manager::GeoDataRegistrationLease;
 pub use manager::{
     DynamicGeoData, GeoDataLoadReport, GeoDataManager, GeoDataManagerError, GeoDataRegistration,
-    GeoDataReloadReport, GeoDataResourceReport, GeoDataStatus, GeoResourceState, GeoUpdateSession,
+    GeoDataReloadReport, GeoDataResourceReport, GeoDataStatus, GeoDownloadPhase,
+    GeoResourceProgress, GeoResourceState, GeoUpdateSession,
 };
 
 pub const GEOSITE_FILE_NAME: &str = "geosite.dat";

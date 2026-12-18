@@ -4,6 +4,7 @@ use serde::Deserialize;
 use std::net::{IpAddr, Ipv6Addr};
 
 pub(crate) const MAX_NETWORK_ITEMS: usize = 256;
+pub(crate) const MAX_UID_ITEMS: usize = 4_096;
 pub const DEFAULT_TUN_TABLE: u32 = 2022;
 pub const DEFAULT_TUN_RULE: u32 = 9000;
 
@@ -84,15 +85,15 @@ impl RawTunNetworkConfig {
             + self.inet6_route_exclude_address.len()
             + self.include_interface.len()
             + self.exclude_interface.len()
-            + self.include_uid.len()
-            + self.include_uid_range.len()
-            + self.exclude_uid.len()
-            + self.exclude_uid_range.len()
             + self.exclude_src_port.len()
             + self.exclude_src_port_range.len()
             + self.exclude_dst_port.len()
             + self.exclude_dst_port_range.len();
-        if count > MAX_NETWORK_ITEMS {
+        let uid_count = self.include_uid.len()
+            + self.include_uid_range.len()
+            + self.exclude_uid.len()
+            + self.exclude_uid_range.len();
+        if count > MAX_NETWORK_ITEMS || uid_count > MAX_UID_ITEMS {
             return invalid("TUN network configuration exceeds its route-object budget");
         }
         let table_index = if self.table_index == 0 {

@@ -958,6 +958,7 @@ mod tests {
                 file_descriptor: None,
                 mtu: Some(1400),
                 auto_route: Some(false),
+                ..Default::default()
             }),
             controller: Some(ControllerRuntimeOverrides {
                 http: Some("127.0.0.1:0".into()),

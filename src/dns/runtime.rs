@@ -1969,13 +1969,6 @@ impl RuntimeDns {
             .map(|index| self.nameserver_policies[index].nameservers.as_ref()))
     }
 
-    fn nameservers_for(
-        &self,
-        query: &ClassifiedDnsQuery,
-    ) -> Result<&[DnsNameserver], RuntimeDnsError> {
-        Ok(self.policy_for(query)?.unwrap_or(&self.nameservers))
-    }
-
     fn fallback_domain(&self, host: &str) -> Result<bool, RuntimeDnsError> {
         let snapshot = self.geo_matcher.routing_snapshot();
         Ok(self.fallback_filter.domain(
@@ -2910,10 +2903,50 @@ impl RuntimeDns {
         let upstream_query = rewrite_query_id(query, self.next_upstream_id());
         let upstream_classified =
             classify_query(&upstream_query).map_err(RuntimeDnsError::InvalidQuery)?;
-        let nameservers = self.nameservers_for(classified)?;
-        let response = self
-            .exchange_opaque_upstreams(nameservers, &upstream_query, &upstream_classified, deadline)
-            .await?;
+        let response = if let Some(policy) = self.policy_for(classified)? {
+            super::trace::record("nameserver-policy");
+            self.exchange_opaque_upstreams(policy, &upstream_query, &upstream_classified, deadline)
+                .await?
+        } else if !self.fallback.nameservers.is_empty()
+            && self.fallback_domain(&classified.question.name)?
+        {
+            super::trace::record("fallback-domain");
+            self.exchange_opaque_upstreams(
+                &self.fallback.nameservers,
+                &upstream_query,
+                &upstream_classified,
+                deadline,
+            )
+            .await?
+        } else {
+            super::trace::record("nameserver");
+            match self
+                .exchange_opaque_upstreams(
+                    &self.nameservers,
+                    &upstream_query,
+                    &upstream_classified,
+                    deadline,
+                )
+                .await
+            {
+                Ok(response) => response,
+                Err(error)
+                    if !self.fallback.nameservers.is_empty()
+                        && !matches!(error, RuntimeDnsError::RuleEvaluation(_))
+                        && TokioInstant::now() < deadline =>
+                {
+                    super::trace::record("fallback");
+                    self.exchange_opaque_upstreams(
+                        &self.fallback.nameservers,
+                        &upstream_query,
+                        &upstream_classified,
+                        deadline,
+                    )
+                    .await?
+                }
+                Err(error) => return Err(error),
+            }
+        };
         {
             let current_epoch = self.read_epoch().await;
             if *current_epoch == epoch {
@@ -9443,6 +9476,68 @@ dns:
         ));
         let resolver = RuntimeDns::new(&config.dns, dispatcher);
         assert_eq!(resolver.resolve("empty.example").await.unwrap(), [accepted]);
+    }
+
+    #[tokio::test]
+    async fn opaque_queries_respect_policy_fallback_domain_and_primary_failure_fallback() {
+        let config = crate::config::Config::parse_yaml(
+            br#"
+mixed-port: 1080
+dns:
+  enable: true
+  use-system-hosts: false
+  nameserver: [192.0.2.1]
+  fallback: [192.0.2.2]
+  fallback-filter:
+    geoip: false
+    domain: ['+.fallback.example']
+  nameserver-policy:
+    policy.fallback.example: 192.0.2.3
+"#,
+        )
+        .unwrap();
+        let endpoint = |last| Destination::Ip(SocketAddr::from(([192, 0, 2, last], 53)));
+        for qtype in [16_u16, 33, 64, 65] {
+            for (host, expected_endpoint) in [
+                ("only.fallback.example", 2),
+                ("policy.fallback.example", 3),
+                ("ordinary.example", 1),
+            ] {
+                let query = opaque_query(100 + qtype, host, qtype);
+                let dispatcher = Arc::new(MockDispatcher::with_replies(
+                    vec![MockReply::Response(ResponseSpec::rcode(RCODE_NOERROR))],
+                    vec![],
+                ));
+                let resolver = RuntimeDns::new(&config.dns, dispatcher.clone());
+                let response = resolver.exchange(&query).await.unwrap();
+                let classified = classify_query(&query).unwrap();
+                assert!(validate_opaque_response(&classified, &response).is_ok());
+                assert_eq!(
+                    *dispatcher.udp_destinations.lock().unwrap(),
+                    vec![endpoint(expected_endpoint)],
+                    "qtype={qtype} host={host}"
+                );
+            }
+
+            // Primary failure on a non-policy ordinary domain falls back to fallback nameservers.
+            let query = opaque_query(200 + qtype, "failing.example", qtype);
+            let dispatcher = Arc::new(MockDispatcher::with_replies(
+                vec![
+                    MockReply::TransportError,
+                    MockReply::Response(ResponseSpec::rcode(RCODE_NOERROR)),
+                ],
+                vec![],
+            ));
+            let resolver = RuntimeDns::new(&config.dns, dispatcher.clone());
+            let response = resolver.exchange(&query).await.unwrap();
+            let classified = classify_query(&query).unwrap();
+            assert!(validate_opaque_response(&classified, &response).is_ok());
+            assert_eq!(
+                *dispatcher.udp_destinations.lock().unwrap(),
+                vec![endpoint(1), endpoint(2)],
+                "qtype={qtype} primary failure should fall back"
+            );
+        }
     }
 
     #[tokio::test]

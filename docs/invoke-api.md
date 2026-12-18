@@ -204,7 +204,7 @@ stopped -> preparing -> prepared -> starting -> running
 ```
 
 `asn` 使用相同的 `required`、`available`、`updating`、`lastSuccess`、`nextCheck`、
-`lastError`、`etag` 和 `hash` 字段。
+`lastError`、`etag` 和 `hash` 字段。正在执行本进程下载或激活更新时，对应资源额外包含只读的 `progress` 对象：`{"phase":"downloading"|"verifying"|"saving","downloadedBytes":1234,"totalBytes":5678,"bytesPerSecond":65536}`（响应未提供 `Content-Length` 时 `totalBytes` 为 `null`）；空闲或更新完成后省略该字段。
 时间使用 Unix 秒，hash 为小写 SHA-256。活动会话只报告所引用类型及当前下载来源的状态，不合并其他来源的记录。调用不会创建实例、联网或改变更新调度。
 
 ### `createInstance`
@@ -346,7 +346,7 @@ Apple 由系统 JavaScriptCore 执行，其他平台由 QuickJS-NG 执行。两�
 ```
 
 `prepare` 方法、`tunFd` 与 `tunFraming` 旧顶层 payload 已删除，提交这些旧输入会失败。
-宿主既可在 YAML 的 `tun` 中声明资源参数，也可通过可选的 `runtimeOverrides`（`mode`、`ipv6`、`tun: {enable, fileDescriptor, mtu, autoRoute}`、`controller: {http, tls, unix, secret}`）在启动时以结构化方式覆写，避免在扩展进程内解析与回写 YAML；其中除 `mode` 外的宿主绑定会在后续在线 `PUT /configs` 热更新时自动重放，且启动前原始声明的 `tun.mtu` 仍作为热更新兼容基线参与校验。平台包格式由内核选择。配置了 HTTP `external-controller`（含 `127.0.0.1:0` 临时端口）时，`start` 与 `reconnect` 成功响应的 `data` 中包含实际绑定的 `"controllerHttp": "<ip>:<port>"` 字段；未配置时返回 `{}`。
+宿主既可在 YAML 的 `tun` 中声明资源参数，也可通过可选的 `runtimeOverrides`（`mode`、`ipv6`、`tun: {enable, fileDescriptor, mtu, autoRoute, includeUid, includeUidRange, excludeUid, excludeUidRange}`、`controller: {http, tls, unix, secret}`）在启动时以结构化方式覆写，避免在扩展进程内解析与回写 YAML；其中除 `mode` 外的宿主绑定会在后续在线 `PUT /configs` 热更新时自动重放，且启动前原始声明的 `tun.mtu` 仍作为热更新兼容基线参与校验。平台包格式由内核选择。配置了 HTTP `external-controller`（含 `127.0.0.1:0` 临时端口）时，`start` 与 `reconnect` 成功响应的 `data` 中包含实际绑定的 `"controllerHttp": "<ip>:<port>"` 字段；未配置时返回 `{}`。
 
 同一命令内先准备配置，再获取平台资源并启动：
 
@@ -522,7 +522,8 @@ reconnect required 的本地摘要并保留当前会话，HUP 不自动 Stop/sta
   "payload": {
     "configYamls": ["proxies:\n  - name: edge\n    ...\n"],
     "timeout": 5,
-    "url": "https://cp.cloudflare.com/"
+    "url": "https://cp.cloudflare.com/generate_204",
+    "warm": false
   }
 }
 ```
@@ -538,7 +539,7 @@ reconnect required 的本地摘要并保留当前会话，HUP 不自动 Stop/sta
 }
 ```
 
-- `configYamls` 接受 1–5 份非空节点配置，`timeout` 为 1–30 秒。
+- `configYamls` 接受 1–5 份非空节点配置，`timeout` 为 1–30 秒，`warm` 可选（默认 `false`；为 `true` 时复用已建立的 TCP/TLS 连接发送第二次 HTTP/1.1 HEAD 并仅计测第二次往返耗时）。
 - 同一运行时一次只允许一个测速批次，最多并发五个私有工作器。
 - 测速 YAML 顶层只允许 `proxies` 和 `tls`，其中 `tls` 只允许客户端信任字段 `custom-certifactes`。节点使用共享解析器，忽略协议未识别的字段，仍须使用受支持的节点类型。
 - `dialer-proxy` 可指定 DIRECT 或引用具体节点。Vole 推导唯一链头，且该链必须覆盖全部节点。
@@ -574,8 +575,9 @@ public final class NativeVole {
 ```
 
 宿主声明必须与原生库一致；
-代码压缩和混淆必须保留该类、这些 native 方法以及 controller 的 `boolean protect(int)`
-方法名。`nativeInvoke` 的请求与响应均为标准 UTF-8 JSON `byte[]`，由 JVM 管理，
+代码压缩和混淆必须保留该类、这些 native 方法以及 controller 的 `boolean protect(int)` 与可选的
+`int resolveConnectionOwnerUid(int protocol, byte[] srcIp, int srcPort, byte[] dstIp, int dstPort)`
+方法名。当配置了 `tun.include-uid` / `tun.include-uid-range` / `tun.exclude-uid` / `tun.exclude-uid-range` 且 controller 实现了 `resolveConnectionOwnerUid` 时，Android TUN 会在 TCP、UDP 与 TUN DNS 会话建链前核验来源 socket UID 并直接丢弃未授权应用的流量，以防止排除应用通过 `SO_BINDTODEVICE` 绕过分应用代理策略。`nativeInvoke` 的请求与响应均为标准 UTF-8 JSON `byte[]`，由 JVM 管理，
 不使用 C ABI 的 `VoleFree` 释放。
 
 Android TUN 通过 Invoke 之外的运行时本地回调注册：

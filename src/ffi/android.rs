@@ -52,6 +52,7 @@ const JNI_DELETE_LOCAL_REF: usize = 23;
 const JNI_GET_OBJECT_CLASS: usize = 31;
 const JNI_GET_METHOD_ID: usize = 33;
 const JNI_CALL_BOOLEAN_METHOD_A: usize = 39;
+const JNI_CALL_INT_METHOD_A: usize = 51;
 const JNI_GET_ARRAY_LENGTH: usize = 171;
 const JNI_NEW_BYTE_ARRAY: usize = 176;
 const JNI_GET_BYTE_ARRAY_REGION: usize = 200;
@@ -125,6 +126,7 @@ struct JniSocketProtector {
     vm: usize,
     controller: usize,
     protect_method: usize,
+    owner_uid_method: Option<usize>,
     network: RwLock<Option<BoundNetwork>>,
 }
 
@@ -242,6 +244,74 @@ impl SocketProtector for JniSocketProtector {
                 "Android protect controller rejected the socket",
             ))
         }
+    }
+
+    fn connection_owner_uid(
+        &self,
+        network: crate::config::Network,
+        source: std::net::SocketAddr,
+        destination: std::net::SocketAddr,
+    ) -> Option<u32> {
+        let method = self.owner_uid_method?;
+        let vm = self.vm as JavaVm;
+        let (env, attached) = unsafe { current_env(vm) }?;
+
+        let protocol: JInt = match network {
+            crate::config::Network::Tcp => libc::IPPROTO_TCP,
+            crate::config::Network::Udp => libc::IPPROTO_UDP,
+        };
+        let src_bytes: &[u8] = match source.ip() {
+            std::net::IpAddr::V4(ip) => &ip.octets()[..],
+            std::net::IpAddr::V6(ip) => &ip.octets()[..],
+        };
+        let dst_bytes: &[u8] = match destination.ip() {
+            std::net::IpAddr::V4(ip) => &ip.octets()[..],
+            std::net::IpAddr::V6(ip) => &ip.octets()[..],
+        };
+
+        let mut uid: JInt = -1;
+        let had_exception;
+        let src_array = unsafe { new_byte_array(env, src_bytes) };
+        let dst_array = if src_array.is_some() {
+            unsafe { new_byte_array(env, dst_bytes) }
+        } else {
+            None
+        };
+        if let (Some(src_array), Some(dst_array)) = (src_array, dst_array) {
+            let arguments = [
+                JValue { i: protocol },
+                JValue { l: src_array },
+                JValue {
+                    i: JInt::from(source.port()),
+                },
+                JValue { l: dst_array },
+                JValue {
+                    i: JInt::from(destination.port()),
+                },
+            ];
+            uid = unsafe {
+                call_int_method(
+                    env,
+                    self.controller as JObject,
+                    method as JMethodId,
+                    arguments.as_ptr(),
+                )
+            };
+            had_exception = unsafe { clear_pending_exception(env) };
+        } else {
+            had_exception = unsafe { clear_pending_exception(env) };
+        }
+        if let Some(array) = dst_array {
+            unsafe { delete_local_ref(env, array) };
+        }
+        if let Some(array) = src_array {
+            unsafe { delete_local_ref(env, array) };
+        }
+        if attached && !retain_worker_attachment(vm) {
+            let _ = unsafe { detach_current_thread(vm) };
+        }
+
+        (!had_exception && uid >= 0).then_some(uid as u32)
     }
 }
 
@@ -437,6 +507,8 @@ unsafe fn register_controller(
     if unsafe { clear_pending_exception(env) } {
         return Err(());
     }
+    let owner_uid_method = unsafe { find_owner_uid_method(env, controller) }.map(|m| m as usize);
+    let _ = unsafe { clear_pending_exception(env) };
     let Some(global_controller) = (unsafe { new_global_ref(env, controller) }) else {
         let _ = unsafe { clear_pending_exception(env) };
         return Err(());
@@ -450,6 +522,7 @@ unsafe fn register_controller(
         vm,
         controller: global_controller as usize,
         protect_method: protect_method as usize,
+        owner_uid_method,
         network: RwLock::new(network),
     });
     replace_android_socket_protector(Some(protector)).map_err(|_| ())
@@ -459,6 +532,15 @@ unsafe fn find_protect_method(env: JniEnv, controller: JObject) -> Option<JMetho
     let class = unsafe { get_object_class(env, controller) }?;
     let name = c"protect";
     let signature = c"(I)Z";
+    let method = unsafe { get_method_id(env, class, name.as_ptr(), signature.as_ptr()) };
+    unsafe { delete_local_ref(env, class) };
+    method
+}
+
+unsafe fn find_owner_uid_method(env: JniEnv, controller: JObject) -> Option<JMethodId> {
+    let class = unsafe { get_object_class(env, controller) }?;
+    let name = c"resolveConnectionOwnerUid";
+    let signature = c"(I[BI[BI)I";
     let method = unsafe { get_method_id(env, class, name.as_ptr(), signature.as_ptr()) };
     unsafe { delete_local_ref(env, class) };
     method
@@ -627,6 +709,21 @@ unsafe fn call_boolean_method(
     };
     // SAFETY: function-table slot is specified by JNINativeInterface.
     let function: unsafe extern "system" fn(JniEnv, JObject, JMethodId, *const JValue) -> JBoolean =
+        unsafe { transmute(pointer) };
+    unsafe { function(env, object, method, arguments) }
+}
+
+unsafe fn call_int_method(
+    env: JniEnv,
+    object: JObject,
+    method: JMethodId,
+    arguments: *const JValue,
+) -> JInt {
+    let Some(pointer) = (unsafe { env_function(env, JNI_CALL_INT_METHOD_A) }) else {
+        return -1;
+    };
+    // SAFETY: function-table slot is specified by JNINativeInterface.
+    let function: unsafe extern "system" fn(JniEnv, JObject, JMethodId, *const JValue) -> JInt =
         unsafe { transmute(pointer) };
     unsafe { function(env, object, method, arguments) }
 }

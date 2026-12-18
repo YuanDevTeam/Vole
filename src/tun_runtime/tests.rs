@@ -779,6 +779,7 @@ async fn quic_prepared_datagrams_forward_flow_identity_only_on_the_marked_send()
         last_activity: Arc::new(AtomicU64::new(0)),
         tun_mtu: TUN_MTU,
         sniffer: None,
+        uid_filter: None,
         cancellation: CancellationToken::new(),
     };
     let mut transport = RecordingFlowTransport::default();
@@ -1289,6 +1290,7 @@ async fn quic_association_holds_the_first_fragment_then_sends_the_original_fligh
                         end: 443,
                     }],
                 )),
+                uid_filter: None,
                 cancellation: child,
             },
             move || ScriptedQuicSniffer {
@@ -1393,6 +1395,7 @@ async fn quic_association_applies_h3_fallback_without_routing_sniffing() {
         last_activity: Arc::new(AtomicU64::new(0)),
         tun_mtu: TUN_MTU,
         sniffer: None,
+        uid_filter: None,
         cancellation: CancellationToken::new(),
     };
     timeout(
@@ -1466,6 +1469,7 @@ async fn quic_ready_response_is_processed_before_the_next_replay_send_blocks() {
                         end: 443,
                     }],
                 )),
+                uid_filter: None,
                 cancellation: child,
             },
             move || ScriptedQuicSniffer {
@@ -1864,6 +1868,7 @@ async fn assert_ready_udp_receive_bursts(sources: usize, consumer: UdpBurstConsu
             tun_mtu: TUN_MTU,
             udp_timeout: Duration::from_secs(30),
             sniffer: None,
+            uid_filter: None,
             cancellation: cancellation.clone(),
         };
         producers.push(tokio::spawn(async move {
@@ -1951,6 +1956,7 @@ async fn default_udp_response_queue_absorbs_bounded_bursts_without_blocking_dns(
             sniffer: None,
             limits: ResourceLimits::default(),
             resource_stats: stats.clone(),
+            uid_filter: None,
         },
         cancellation.clone(),
     );
@@ -2999,6 +3005,7 @@ async fn android_tun_dns_copies_share_the_original_until_delivery() {
             limits: ResourceLimits::default(),
             config: test_tun_config(),
             resource_stats: RuntimeResourceStats::new("tun_runtime_test"),
+            uid_filter: None,
         },
         CancellationToken::new(),
     );
@@ -3166,6 +3173,7 @@ async fn queued_dns_response_is_bounded_and_a_full_queue_drops_the_new_response(
                 ..ResourceLimits::default()
             },
             resource_stats: stats.clone(),
+            uid_filter: None,
         },
         CancellationToken::new(),
     );
@@ -3475,6 +3483,7 @@ async fn queued_udp_response_is_drained_before_a_same_source_ingress_burst() {
                 last_activity: Arc::new(AtomicU64::new(0)),
                 tun_mtu: TUN_MTU,
                 sniffer: None,
+                uid_filter: None,
                 cancellation: child,
             },
         )
@@ -3767,6 +3776,7 @@ async fn full_tcp_ingress_drops_only_that_packet_and_keeps_udp_and_dns_responsiv
             sniffer: None,
             limits,
             resource_stats: resources.clone(),
+            uid_filter: None,
         },
         cancellation.clone(),
     );
@@ -4156,6 +4166,7 @@ async fn udp_ingress_stop_releases_associations_without_cancelling_caller() {
             sniffer: None,
             limits: ResourceLimits::default(),
             resource_stats: stats.clone(),
+            uid_filter: None,
         },
         cancellation.clone(),
     );
@@ -4430,6 +4441,7 @@ async fn configured_udp_idle_timeout_controls_real_association_cleanup() {
                 limits: ResourceLimits::default(),
                 config,
                 resource_stats: RuntimeResourceStats::new("configured_udp_idle_test"),
+                uid_filter: None,
             },
             cancellation,
         );
@@ -4469,6 +4481,7 @@ async fn configured_udp_dns_targets_match_exact_endpoints_and_empty_disables_hij
                 ..test_tun_config()
             },
             resource_stats: RuntimeResourceStats::new("configured_dns_targets_test"),
+            uid_filter: None,
         },
         CancellationToken::new(),
     );
@@ -4494,4 +4507,159 @@ async fn configured_udp_dns_targets_match_exact_endpoints_and_empty_disables_hij
     });
     assert!(ingress.associations.contains_key(&first));
     ingress.stop().await;
+}
+
+#[tokio::test]
+async fn tun_uid_filter_blocks_disallowed_flows_and_admits_allowed_uids() {
+    struct StaticUidResolver {
+        uid_by_port: HashMap<u16, u32>,
+    }
+
+    impl crate::dialer::SocketProtector for StaticUidResolver {
+        fn protect(&self, _socket: i32) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn connection_owner_uid(
+            &self,
+            _network: crate::config::Network,
+            source: SocketAddr,
+            _destination: SocketAddr,
+        ) -> Option<u32> {
+            self.uid_by_port.get(&source.port()).copied()
+        }
+    }
+
+    let resolver = Arc::new(StaticUidResolver {
+        uid_by_port: HashMap::from([(12001, 10050), (12002, 10099), (12003, 1051)]),
+    });
+    let dialer = crate::dialer::Dialer::default().with_protector(resolver);
+
+    // Exclude mode: reject excluded UID 10099, admit allowed UID 10050 and unowned port 12004.
+    let mut exclude_config = test_tun_config();
+    exclude_config.network.exclude_uid = vec![crate::config::UidRange {
+        start: 10099,
+        end: 10099,
+    }];
+    let exclude_filter = TunUidFilter::from_config(&exclude_config, dialer.clone()).unwrap();
+    let dest: SocketAddr = "198.51.100.20:443".parse().unwrap();
+    let cancel = CancellationToken::new();
+    assert!(
+        exclude_filter
+            .admits(
+                crate::config::Network::Tcp,
+                "192.0.2.10:12001".parse().unwrap(),
+                dest,
+                &cancel,
+            )
+            .await
+    );
+    assert!(
+        !exclude_filter
+            .admits(
+                crate::config::Network::Tcp,
+                "192.0.2.10:12002".parse().unwrap(),
+                dest,
+                &cancel,
+            )
+            .await
+    );
+    assert!(
+        exclude_filter
+            .admits(
+                crate::config::Network::Udp,
+                "192.0.2.10:12004".parse().unwrap(),
+                dest,
+                &cancel,
+            )
+            .await
+    );
+
+    // Include mode: admit 0..=9999 (system/netd) and explicit 10050, reject 10099.
+    let mut include_config = test_tun_config();
+    include_config.network.include_uid = vec![
+        crate::config::UidRange {
+            start: 0,
+            end: 9999,
+        },
+        crate::config::UidRange {
+            start: 10050,
+            end: 10050,
+        },
+    ];
+    let include_filter = TunUidFilter::from_config(&include_config, dialer.clone()).unwrap();
+    assert!(
+        include_filter
+            .admits(
+                crate::config::Network::Udp,
+                "192.0.2.10:12003".parse().unwrap(),
+                "198.51.100.20:53".parse().unwrap(),
+                &cancel,
+            )
+            .await
+    );
+    assert!(
+        include_filter
+            .admits(
+                crate::config::Network::Tcp,
+                "192.0.2.10:12001".parse().unwrap(),
+                dest,
+                &cancel,
+            )
+            .await
+    );
+    assert!(
+        !include_filter
+            .admits(
+                crate::config::Network::Udp,
+                "192.0.2.10:12002".parse().unwrap(),
+                dest,
+                &cancel,
+            )
+            .await
+    );
+
+    // End-to-end UDP association drop before dispatcher.open_datagram is invoked.
+    let dispatcher = Arc::new(MockDispatcher::default());
+    let (mut ingress, mut ordinary_rx, _dns_rx) = UdpIngress::new(
+        UdpIngressContext {
+            resources: None,
+            dispatcher: dispatcher.clone(),
+            dns: None,
+            sniffer: None,
+            limits: ResourceLimits::default(),
+            config: exclude_config,
+            resource_stats: RuntimeResourceStats::new("uid_filter_udp_test"),
+            uid_filter: Some(exclude_filter),
+        },
+        cancel.clone(),
+    );
+    // Disallowed UID 10099 must be dropped before opening outbound transport.
+    ingress.offer(UdpPacketView {
+        source: "192.0.2.10:12002".parse().unwrap(),
+        destination: dest,
+        payload: b"blocked-bypass",
+    });
+    // Allowed UID 10050 proceeds normally and echoes back.
+    ingress.offer(UdpPacketView {
+        source: "192.0.2.10:12001".parse().unwrap(),
+        destination: dest,
+        payload: b"allowed-udp",
+    });
+    let reply = timeout(Duration::from_secs(2), ordinary_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reply.datagram.destination,
+        "192.0.2.10:12001".parse().unwrap()
+    );
+    assert_eq!(reply.datagram.payload.as_ref(), b"allowed-udp");
+    ingress.stop().await;
+    assert_eq!(dispatcher.udp_sessions.lock().unwrap().len(), 1);
+    assert_eq!(
+        dispatcher.udp_sessions.lock().unwrap()[0].source,
+        "192.0.2.10:12001".parse().unwrap()
+    );
+    dialer.shutdown().await;
 }

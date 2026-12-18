@@ -777,10 +777,17 @@ fn parse_delay(target: &str, group: bool) -> Result<crate::resource::control::De
     let expected =
         crate::config::status_ranges(values.get("expected").map_or("", |value| value.as_ref()))
             .map_err(|_| ())?;
+    let unified = match values.get("warm").map(AsRef::as_ref) {
+        None => None,
+        Some("true" | "1") => Some(true),
+        Some("false" | "0") => Some(false),
+        Some(_) => return Err(()),
+    };
     Ok(crate::resource::control::DelayRequest {
         url,
         timeout: Duration::from_millis(millis.max(0) as u64),
         expected,
+        unified,
     })
 }
 
@@ -1420,6 +1427,32 @@ mod tests {
         let request = parse_delay(base, false).unwrap();
         assert_eq!(request.timeout, Duration::from_secs(30));
         assert_eq!(request.expected, [(200, 204), (302, 302)]);
+        assert_eq!(request.unified, None);
+        assert_eq!(
+            parse_delay(&format!("{base}&warm=true"), false)
+                .unwrap()
+                .unified,
+            Some(true)
+        );
+        assert_eq!(
+            parse_delay(&format!("{base}&warm=1"), false)
+                .unwrap()
+                .unified,
+            Some(true)
+        );
+        assert_eq!(
+            parse_delay(&format!("{base}&warm=false"), false)
+                .unwrap()
+                .unified,
+            Some(false)
+        );
+        assert_eq!(
+            parse_delay(&format!("{base}&warm=0"), false)
+                .unwrap()
+                .unified,
+            Some(false)
+        );
+        assert!(parse_delay(&format!("{base}&warm=invalid"), false).is_err());
         assert!(parse_delay(&base.replace("30000", "40000"), false).is_err());
         assert!(parse_delay(&base.replace("30000", "40000"), true).is_ok());
         assert_eq!(

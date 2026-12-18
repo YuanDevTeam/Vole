@@ -212,6 +212,97 @@ impl GeoDataLoadReport {
     }
 }
 
+/// In-process phase of an active GeoData update session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeoDownloadPhase {
+    Downloading,
+    Verifying,
+    Saving,
+}
+
+impl GeoDownloadPhase {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Downloading => "downloading",
+            Self::Verifying => "verifying",
+            Self::Saving => "saving",
+        }
+    }
+}
+
+/// Live in-process download/activation progress for one GeoData resource.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeoResourceProgress {
+    pub phase: GeoDownloadPhase,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub bytes_per_second: u64,
+}
+
+#[derive(Debug)]
+struct ActiveGeoProgress {
+    phase: GeoDownloadPhase,
+    transfer: Arc<crate::resource::http::TransferProgress>,
+    started_at: Instant,
+    window_started: Instant,
+    window_bytes: u64,
+    bytes_per_second: u64,
+}
+
+impl ActiveGeoProgress {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            phase: GeoDownloadPhase::Downloading,
+            transfer: Arc::new(crate::resource::http::TransferProgress::new()),
+            started_at: now,
+            window_started: now,
+            window_bytes: 0,
+            bytes_per_second: 0,
+        }
+    }
+
+    fn snapshot(&mut self) -> GeoResourceProgress {
+        let (downloaded_bytes, total_bytes) = self.transfer.snapshot();
+        let now = Instant::now();
+        let window_elapsed = now.saturating_duration_since(self.window_started);
+        if window_elapsed >= Duration::from_millis(500) {
+            let delta = downloaded_bytes.saturating_sub(self.window_bytes);
+            let millis = window_elapsed.as_millis().max(1);
+            self.bytes_per_second =
+                ((u128::from(delta) * 1000) / millis).min(u128::from(u64::MAX)) as u64;
+            self.window_started = now;
+            self.window_bytes = downloaded_bytes;
+        } else if self.bytes_per_second == 0 && downloaded_bytes > 0 {
+            let total_elapsed = now.saturating_duration_since(self.started_at);
+            if total_elapsed >= Duration::from_millis(50) {
+                let millis = total_elapsed.as_millis().max(1);
+                self.bytes_per_second = ((u128::from(downloaded_bytes) * 1000) / millis)
+                    .min(u128::from(u64::MAX)) as u64;
+            }
+        }
+        GeoResourceProgress {
+            phase: self.phase,
+            downloaded_bytes,
+            total_bytes,
+            bytes_per_second: if self.phase == GeoDownloadPhase::Downloading {
+                self.bytes_per_second
+            } else {
+                0
+            },
+        }
+    }
+}
+
+const fn kind_index(kind: GeoDataKind) -> usize {
+    match kind {
+        GeoDataKind::GeoSite => 0,
+        GeoDataKind::GeoIp => 1,
+        GeoDataKind::Asn => 2,
+    }
+}
+
 /// Durable update state for one resource. `required` is process-local and is
 /// overlaid from the manager's active registration; the other fields are read
 /// from the cross-process state file.
@@ -225,6 +316,7 @@ pub struct GeoResourceState {
     pub last_error: Option<String>,
     pub etag: Option<String>,
     pub hash: Option<String>,
+    pub progress: Option<GeoResourceProgress>,
     pub(crate) source_url: Option<String>,
     pub(crate) source_identity: Option<String>,
     pub(crate) asset_identity: Option<String>,
@@ -251,7 +343,7 @@ impl GeoDataStatus {
     #[must_use]
     pub fn to_json(&self) -> serde_json::Value {
         fn resource_json(state: &GeoResourceState) -> serde_json::Value {
-            serde_json::json!({
+            let mut value = serde_json::json!({
                 "required": state.required,
                 "available": state.available,
                 "updating": state.updating,
@@ -260,7 +352,16 @@ impl GeoDataStatus {
                 "lastError": state.last_error,
                 "etag": state.etag,
                 "hash": state.hash,
-            })
+            });
+            if let Some(progress) = &state.progress {
+                value["progress"] = serde_json::json!({
+                    "phase": progress.phase.as_str(),
+                    "downloadedBytes": progress.downloaded_bytes,
+                    "totalBytes": progress.total_bytes,
+                    "bytesPerSecond": progress.bytes_per_second,
+                });
+            }
+            value
         }
         serde_json::json!({
             "geosite": resource_json(&self.geosite),
@@ -340,6 +441,7 @@ impl PersistentResourceState {
                 .or_else(|| self.last_error.clone()),
             etag: self.etag.clone(),
             hash: self.hash.clone(),
+            progress: None,
             source_url: self
                 .source_url
                 .as_deref()
@@ -546,6 +648,7 @@ pub struct GeoDataManager {
     update_interval: AtomicU64,
     state: Mutex<PersistentState>,
     registration: Mutex<Option<RegistrationEntry>>,
+    live_progress: Mutex<[Option<ActiveGeoProgress>; 3]>,
 }
 
 impl GeoDataManager {
@@ -567,6 +670,7 @@ impl GeoDataManager {
             update_interval: AtomicU64::new(update_interval.as_secs()),
             state: Mutex::new(state),
             registration: Mutex::new(None),
+            live_progress: Mutex::new([None, None, None]),
         });
         manager.recover_interrupted_state()?;
         Ok(manager)
@@ -755,9 +859,34 @@ impl GeoDataManager {
         Ok(())
     }
 
+    fn overlay_live_progress(&self, mut status: GeoDataStatus) -> GeoDataStatus {
+        let mut live = lock(&self.live_progress);
+        for (kind, resource) in [
+            (GeoDataKind::GeoSite, &mut status.geosite),
+            (GeoDataKind::GeoIp, &mut status.geoip),
+            (GeoDataKind::Asn, &mut status.asn),
+        ] {
+            if let Some(active) = live[kind_index(kind)].as_mut() {
+                resource.updating = true;
+                resource.progress = Some(active.snapshot());
+            }
+        }
+        status
+    }
+
+    fn set_progress_phase(&self, kind: GeoDataKind, phase: GeoDownloadPhase) {
+        if let Some(active) = lock(&self.live_progress)[kind_index(kind)].as_mut() {
+            active.phase = phase;
+        }
+    }
+
+    fn clear_progress(&self, kind: GeoDataKind) {
+        lock(&self.live_progress)[kind_index(kind)] = None;
+    }
+
     pub fn status(&self) -> Result<GeoDataStatus, GeoDataManagerError> {
         let disk = self.refresh_durable_state(&CancellationToken::new())?;
-        Ok(status_for_entry(&disk, lock(&self.registration).as_ref()))
+        Ok(self.overlay_live_progress(status_for_entry(&disk, lock(&self.registration).as_ref())))
     }
 
     /// Returns the durable scheduling state for the active registration.
@@ -772,7 +901,7 @@ impl GeoDataManager {
         Ok(registration
             .as_ref()
             .filter(|entry| lease.matches(entry))
-            .map(|entry| scoped_status(&disk, entry)))
+            .map(|entry| self.overlay_live_progress(scoped_status(&disk, entry))))
     }
 
     /// Returns required resources whose durable next-check time has elapsed.
@@ -1029,6 +1158,9 @@ impl GeoDataManager {
             return Err(error);
         }
         *lock(&self.state) = state;
+        let progress = ActiveGeoProgress::new();
+        let transfer = progress.transfer.clone();
+        lock(&self.live_progress)[kind_index(kind)] = Some(progress);
 
         Ok(GeoUpdateSession {
             manager: self.clone(),
@@ -1040,6 +1172,7 @@ impl GeoDataManager {
             source_url: source.url,
             request_etag: source.etag,
             validation_lease,
+            transfer,
             completed: false,
         })
     }
@@ -1134,10 +1267,12 @@ impl GeoDataManager {
         resource.asset_identity = Some(assets.identity(kind));
         persist_state(&self.store_dir, &state)?;
         *lock(&self.state) = state;
+        self.clear_progress(kind);
         Ok(())
     }
 
     fn finish_failure(&self, kind: GeoDataKind, assets: &AssetPaths, error: &str) {
+        self.clear_progress(kind);
         let Ok(mut state) = read_state(&self.store_dir) else {
             return;
         };
@@ -1238,6 +1373,7 @@ pub struct GeoUpdateSession {
     source_url: Option<String>,
     request_etag: Option<String>,
     validation_lease: Option<GeoDataRegistrationLease>,
+    transfer: Arc<crate::resource::http::TransferProgress>,
     completed: bool,
 }
 
@@ -1250,6 +1386,11 @@ impl GeoUpdateSession {
     #[must_use]
     pub fn temporary_path(&self) -> &Path {
         &self.staging_path
+    }
+
+    #[must_use]
+    pub(crate) fn transfer_progress(&self) -> Arc<crate::resource::http::TransferProgress> {
+        self.transfer.clone()
     }
 
     #[must_use]
@@ -1371,6 +1512,8 @@ impl GeoUpdateSession {
         cancellation: &CancellationToken,
     ) -> Result<GeoDataReloadReport, GeoDataManagerError> {
         check_cancellation(cancellation)?;
+        self.manager
+            .set_progress_phase(self.kind, GeoDownloadPhase::Verifying);
         let metadata = fs::symlink_metadata(&self.staging_path)
             .map_err(|source| io_at(&self.staging_path, source))?;
         if !metadata.file_type().is_file() {
@@ -1431,6 +1574,8 @@ impl GeoUpdateSession {
             None
         };
         check_cancellation(cancellation)?;
+        self.manager
+            .set_progress_phase(self.kind, GeoDownloadPhase::Saving);
         let destination = self.assets.path(self.kind);
         fs::rename(&self.staging_path, destination).map_err(|source| io_at(destination, source))?;
         sync_directory(destination.parent().unwrap())?;
@@ -1498,6 +1643,8 @@ impl GeoUpdateSession {
                 None
             };
             check_cancellation(cancellation)?;
+            self.manager
+                .set_progress_phase(self.kind, GeoDownloadPhase::Saving);
             fs::rename(&self.staging_path, destination)
                 .map_err(|source| io_at(destination, source))?;
             file_published = true;
@@ -3504,5 +3651,46 @@ mod tests {
             .unwrap();
         assert_eq!(registration.initial_report().allocation_capacity, 0);
         assert_eq!(registration.initial_report().peak_allocation_capacity, 0);
+    }
+
+    #[test]
+    fn update_session_exposes_live_download_progress_and_clears_on_completion() {
+        let root = tempdir().unwrap();
+        let manager = GeoDataManager::open(root.path(), Duration::from_secs(60)).unwrap();
+        let _registration = manager
+            .register(requirements(&[rule(RuleKind::GeoSite("cn".to_owned()))]))
+            .unwrap();
+        assert!(manager.status().unwrap().geosite.progress.is_none());
+        assert!(
+            manager.status().unwrap().to_json()["geosite"]
+                .get("progress")
+                .is_none()
+        );
+
+        let update = manager.begin_update(GeoDataKind::GeoSite).unwrap();
+        let transfer = update.transfer_progress();
+        transfer.set_total(Some(1024));
+        transfer.add_downloaded(256);
+
+        let mid = manager.status().unwrap();
+        assert!(mid.geosite.updating);
+        let progress = mid.geosite.progress.as_ref().unwrap();
+        assert_eq!(progress.phase, GeoDownloadPhase::Downloading);
+        assert_eq!(progress.downloaded_bytes, 256);
+        assert_eq!(progress.total_bytes, Some(1024));
+        let json = mid.to_json();
+        assert_eq!(json["geosite"]["progress"]["phase"], "downloading");
+        assert_eq!(json["geosite"]["progress"]["downloadedBytes"], 256);
+        assert_eq!(json["geosite"]["progress"]["totalBytes"], 1024);
+
+        let (hash, size) = stage_candidate(&update, &site_file("cn", "example.cn"));
+        update
+            .commit(Some("\"v1\"".to_owned()), hash, size)
+            .unwrap();
+
+        let done = manager.status().unwrap();
+        assert!(!done.geosite.updating);
+        assert!(done.geosite.progress.is_none());
+        assert!(done.to_json()["geosite"].get("progress").is_none());
     }
 }

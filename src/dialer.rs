@@ -347,6 +347,19 @@ pub trait SocketProtector: Send + Sync {
     ) -> Option<i64> {
         None
     }
+
+    /// Resolves the local OS UID owning a TUN socket tuple when supported by
+    /// the host platform (for example Android `ConnectivityManager.getConnectionOwnerUid`).
+    #[cfg(any(target_os = "android", test))]
+    #[doc(hidden)]
+    fn connection_owner_uid(
+        &self,
+        _network: crate::config::Network,
+        _source: SocketAddr,
+        _destination: SocketAddr,
+    ) -> Option<u32> {
+        None
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -1397,8 +1410,36 @@ impl Dialer {
         &self,
         query: crate::process::Query,
     ) -> io::Result<crate::process::Identity> {
+        #[cfg(target_os = "android")]
+        if let Some(uid) = self
+            .connection_owner_uid(query.network, query.source, query.destination)
+            .await
+        {
+            return Ok(crate::process::Identity {
+                uid: Some(uid),
+                name: None,
+                path: None,
+            });
+        }
         self.inspect_process(move |check| crate::process::lookup(query, check))
             .await
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) async fn connection_owner_uid(
+        &self,
+        network: crate::config::Network,
+        source: SocketAddr,
+        destination: SocketAddr,
+    ) -> Option<u32> {
+        let protector = self.protector.clone()?;
+        let result = tokio::time::timeout(
+            Duration::from_millis(50),
+            self.initialization
+                .run(move |_| Ok(protector.connection_owner_uid(network, source, destination))),
+        )
+        .await;
+        result.ok().and_then(Result::ok).flatten()
     }
     async fn inspect_process<F>(&self, operation: F) -> io::Result<crate::process::Identity>
     where

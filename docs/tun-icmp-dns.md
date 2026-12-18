@@ -282,20 +282,21 @@ Apple 使用宿主快照和 `IP_BOUND_IF`/`IPV6_BOUND_IF`；App 负责取得真�
 
 ## Fallback
 
-`fallback` 只作用于主 resolver 的 A/AAAA。先应用 nameserver-policy；命中的 policy
+`fallback` 作用于主 resolver。先应用 nameserver-policy；命中的 policy
 独立查询自己的上游，不再进入 fallback。否则，`fallback-filter.domain` 的 Clash 通配
-命中时直接查询 fallback，不启动主组。旧的 `fallback-filter.geosite` 字段会被忽略。
-GeoSite 分流使用 `nameserver-policy` 配置。
+命中时直接查询 fallback，不启动主组（包括 A/AAAA 以及 `HTTPS`/`SVCB`/`TXT`/`SRV` 等非地址 qtype）。
+旧的 `fallback-filter.geosite` 字段会被忽略。GeoSite 分流使用 `nameserver-policy` 配置。
 
-其余查询先取主组结果。主组失败、没有地址，或任一地址命中 `ipcidr` / GeoIP 条件时
+其余 A/AAAA 查询先取主组结果。主组失败、没有地址，或任一地址命中 `ipcidr` / GeoIP 条件时
 使用 fallback 的结果。`geoip` 默认 true、`geoip-code` 默认 CN：非本地且不属于该分类的
 地址触发 fallback；私有、回环、链路本地、多播和未指定地址不触发 GeoIP 条件，
 但仍可被显式 `ipcidr` 匹配。GeoData 与业务规则共用快照；缺失分类不当作反选全匹配。
+其余非地址 qtype 查询优先走主组，主组全部失败且未超总期限时回退至 fallback。
 
-`fallback-lazy-query` 默认 false，两组并发查询，主组结果可接受时立即返回并取消剩余尝试；
+`fallback-lazy-query` 默认 false，A/AAAA 两组并发查询，主组结果可接受时立即返回并取消剩余尝试；
 true 只在确定需要时发起 fallback。fallback 返回后不再次套用过滤条件。
 选定的最终结果进入主 resolver 缓存，fake-IP 回答和 hosts 不触发上游查询。
-bootstrap、单独配置的节点/直连 resolver，以及非地址 qtype 不使用这组 fallback。
+bootstrap 与单独配置的节点/直连 resolver 不使用这组 fallback。
 
 ## Wire 校验
 

@@ -790,6 +790,8 @@ impl PreparedCore {
             traffic_stats.clone(),
         )?
         .with_resources(control);
+        #[cfg(target_os = "android")]
+        let tun_runtime = tun_runtime.with_uid_filter(proxy_graph.dialer.clone());
         #[cfg(target_os = "linux")]
         let tun_runtime = tun_runtime
             .with_real_echo(
