@@ -577,7 +577,7 @@ public final class NativeVole {
 宿主声明必须与原生库一致；
 代码压缩和混淆必须保留该类、这些 native 方法以及 controller 的 `boolean protect(int)` 与可选的
 `int resolveConnectionOwnerUid(int protocol, byte[] srcIp, int srcPort, byte[] dstIp, int dstPort)`
-方法名。当配置了 `tun.include-uid` / `tun.include-uid-range` / `tun.exclude-uid` / `tun.exclude-uid-range` 且 controller 实现了 `resolveConnectionOwnerUid` 时，Android TUN 会在 TCP、UDP 与 TUN DNS 会话建链前核验来源 socket UID 并直接丢弃未授权应用的流量，以防止排除应用通过 `SO_BINDTODEVICE` 绕过分应用代理策略。`nativeInvoke` 的请求与响应均为标准 UTF-8 JSON `byte[]`，由 JVM 管理，
+方法名。当配置了 `tun.include-uid` / `tun.include-uid-range` / `tun.exclude-uid` / `tun.exclude-uid-range` 且 controller 实现了 `resolveConnectionOwnerUid` 时，Android TUN 会在 TCP、UDP 与 TUN DNS 会话建链前核验来源 socket UID 并直接丢弃未授权应用的流量，以防止排除应用通过 `SO_BINDTODEVICE` 绕过分应用代理策略；当回调返回负值（例如 `Process.INVALID_UID`，Android 在来源 UID 不属于当前 VPN 作用域时也会返回该值）时按 fail-closed 丢弃该流。`nativeInvoke` 的请求与响应均为标准 UTF-8 JSON `byte[]`，由 JVM 管理，
 不使用 C ABI 的 `VoleFree` 释放。
 
 Android TUN 通过 Invoke 之外的运行时本地回调注册：

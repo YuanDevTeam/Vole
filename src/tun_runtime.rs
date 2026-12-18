@@ -129,10 +129,20 @@ impl TunUidFilter {
             return None;
         }
         Some(Self {
-            dialer,
+            // Own a TUN-lifetime initialization barrier so retiring a live
+            // config generation never cancels owner-UID lookups.
+            dialer: dialer.with_fresh_initialization(),
             include_uid: Arc::from(config.network.include_uid.as_slice()),
             exclude_uid: Arc::from(config.network.exclude_uid.as_slice()),
         })
+    }
+
+    fn begin_shutdown(&self) {
+        self.dialer.begin_shutdown();
+    }
+
+    async fn shutdown(&self) {
+        self.dialer.shutdown().await;
     }
 
     fn permits_uid(&self, uid: u32) -> bool {
@@ -161,23 +171,34 @@ impl TunUidFilter {
         destination: SocketAddr,
         cancellation: &CancellationToken,
     ) -> bool {
-        let uid = tokio::select! {
+        let lookup = tokio::select! {
             biased;
             () = cancellation.cancelled() => return false,
-            uid = self.dialer.connection_owner_uid(network, source, destination) => uid,
+            lookup = self.dialer.connection_owner_uid(network, source, destination) => lookup,
         };
-        let Some(uid) = uid else {
-            return true;
-        };
-        let permitted = self.permits_uid(uid);
-        if !permitted {
-            tracing::debug!(
-                uid,
-                ?network,
-                "dropping TUN flow rejected by configured UID policy"
-            );
+        match lookup {
+            crate::dialer::ConnectionOwnerUid::Unavailable => true,
+            crate::dialer::ConnectionOwnerUid::Resolved(uid) => {
+                let permitted = self.permits_uid(uid);
+                if !permitted {
+                    tracing::debug!(
+                        uid,
+                        ?network,
+                        destination_port = destination.port(),
+                        "dropping TUN flow rejected by configured UID policy"
+                    );
+                }
+                permitted
+            }
+            crate::dialer::ConnectionOwnerUid::Unknown => {
+                tracing::debug!(
+                    ?network,
+                    destination_port = destination.port(),
+                    "dropping TUN flow with unresolved owner UID under configured UID policy"
+                );
+                false
+            }
         }
-        permitted
     }
 }
 
@@ -401,13 +422,27 @@ impl TunRuntime {
             cancellation.clone(),
         )));
         let sniffer = self.sniffer;
+        #[cfg(any(target_os = "android", test))]
+        let uid_filter = self.uid_filter;
+        #[cfg(any(target_os = "android", test))]
+        struct UidFilterShutdownGuard(Option<TunUidFilter>);
+        #[cfg(any(target_os = "android", test))]
+        impl Drop for UidFilterShutdownGuard {
+            fn drop(&mut self) {
+                if let Some(filter) = &self.0 {
+                    filter.begin_shutdown();
+                }
+            }
+        }
+        #[cfg(any(target_os = "android", test))]
+        let uid_filter_guard = UidFilterShutdownGuard(uid_filter.clone());
         tasks.spawn(observation::task(tcp_loop(
             parts.tcp_listener,
             self.dispatcher.clone(),
             sniffer.clone(),
             resource_stats.clone(),
             #[cfg(any(target_os = "android", test))]
-            self.uid_filter,
+            uid_filter,
             cancellation.clone(),
         )));
 
@@ -418,11 +453,19 @@ impl TunRuntime {
         };
 
         cancellation.cancel();
+        #[cfg(any(target_os = "android", test))]
+        if let Some(filter) = &uid_filter_guard.0 {
+            filter.begin_shutdown();
+        }
         control.stop().await;
         while let Some(joined) = tasks.join_next().await {
             if first_error.is_none() {
                 first_error = join_result(joined);
             }
+        }
+        #[cfg(any(target_os = "android", test))]
+        if let Some(filter) = &uid_filter_guard.0 {
+            filter.shutdown().await;
         }
         log_netstack_stats(TUN_NETSTACK_STATS_FINAL_EVENT, &netstack_stats);
         resource_stats.log_final();

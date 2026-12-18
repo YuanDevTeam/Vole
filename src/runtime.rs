@@ -744,6 +744,8 @@ impl PreparedCore {
                 "start_tun requires an enabled TUN configuration",
             ));
         }
+        #[cfg(target_os = "android")]
+        let tun_uid_dialer = dialer.clone();
         let BuiltRuntimeParts {
             dispatcher,
             dns,
@@ -791,7 +793,7 @@ impl PreparedCore {
         )?
         .with_resources(control);
         #[cfg(target_os = "android")]
-        let tun_runtime = tun_runtime.with_uid_filter(proxy_graph.dialer.clone());
+        let tun_runtime = tun_runtime.with_uid_filter(tun_uid_dialer);
         #[cfg(target_os = "linux")]
         let tun_runtime = tun_runtime
             .with_real_echo(

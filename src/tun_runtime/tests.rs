@@ -4525,8 +4525,11 @@ async fn tun_uid_filter_blocks_disallowed_flows_and_admits_allowed_uids() {
             _network: crate::config::Network,
             source: SocketAddr,
             _destination: SocketAddr,
-        ) -> Option<u32> {
-            self.uid_by_port.get(&source.port()).copied()
+        ) -> crate::dialer::ConnectionOwnerUid {
+            self.uid_by_port.get(&source.port()).copied().map_or(
+                crate::dialer::ConnectionOwnerUid::Unknown,
+                crate::dialer::ConnectionOwnerUid::Resolved,
+            )
         }
     }
 
@@ -4535,7 +4538,8 @@ async fn tun_uid_filter_blocks_disallowed_flows_and_admits_allowed_uids() {
     });
     let dialer = crate::dialer::Dialer::default().with_protector(resolver);
 
-    // Exclude mode: reject excluded UID 10099, admit allowed UID 10050 and unowned port 12004.
+    // Exclude mode: reject excluded UID 10099 and unresolved/hidden UID (port 12004),
+    // admit allowed UID 10050.
     let mut exclude_config = test_tun_config();
     exclude_config.network.exclude_uid = vec![crate::config::UidRange {
         start: 10099,
@@ -4565,7 +4569,7 @@ async fn tun_uid_filter_blocks_disallowed_flows_and_admits_allowed_uids() {
             .await
     );
     assert!(
-        exclude_filter
+        !exclude_filter
             .admits(
                 crate::config::Network::Udp,
                 "192.0.2.10:12004".parse().unwrap(),
@@ -4574,6 +4578,22 @@ async fn tun_uid_filter_blocks_disallowed_flows_and_admits_allowed_uids() {
             )
             .await
     );
+
+    // Protector without owner-UID lookup stays available/pass-through.
+    let no_lookup_dialer = crate::dialer::Dialer::default();
+    let no_lookup_filter =
+        TunUidFilter::from_config(&exclude_config, no_lookup_dialer.clone()).unwrap();
+    assert!(
+        no_lookup_filter
+            .admits(
+                crate::config::Network::Tcp,
+                "192.0.2.10:12004".parse().unwrap(),
+                dest,
+                &cancel,
+            )
+            .await
+    );
+    no_lookup_dialer.shutdown().await;
 
     // Include mode: admit 0..=9999 (system/netd) and explicit 10050, reject 10099.
     let mut include_config = test_tun_config();
@@ -4619,6 +4639,56 @@ async fn tun_uid_filter_blocks_disallowed_flows_and_admits_allowed_uids() {
             .await
     );
 
+    // Retiring the originating dialer (e.g. during a live config reload) must
+    // not cancel the filter's own lookup initialization or fail open.
+    dialer.begin_shutdown();
+    dialer.shutdown().await;
+    assert!(
+        include_filter
+            .admits(
+                crate::config::Network::Tcp,
+                "192.0.2.10:12001".parse().unwrap(),
+                dest,
+                &cancel,
+            )
+            .await
+    );
+    assert!(
+        !include_filter
+            .admits(
+                crate::config::Network::Tcp,
+                "192.0.2.10:12002".parse().unwrap(),
+                dest,
+                &cancel,
+            )
+            .await
+    );
+    assert!(
+        !include_filter
+            .admits(
+                crate::config::Network::Tcp,
+                "192.0.2.10:12004".parse().unwrap(),
+                dest,
+                &cancel,
+            )
+            .await
+    );
+
+    // Once the filter's own initialization shuts down, configured UID checks
+    // must fail closed rather than admitting unverified flows.
+    include_filter.begin_shutdown();
+    include_filter.shutdown().await;
+    assert!(
+        !include_filter
+            .admits(
+                crate::config::Network::Tcp,
+                "192.0.2.10:12001".parse().unwrap(),
+                dest,
+                &cancel,
+            )
+            .await
+    );
+
     // End-to-end UDP association drop before dispatcher.open_datagram is invoked.
     let dispatcher = Arc::new(MockDispatcher::default());
     let (mut ingress, mut ordinary_rx, _dns_rx) = UdpIngress::new(
@@ -4630,7 +4700,7 @@ async fn tun_uid_filter_blocks_disallowed_flows_and_admits_allowed_uids() {
             limits: ResourceLimits::default(),
             config: exclude_config,
             resource_stats: RuntimeResourceStats::new("uid_filter_udp_test"),
-            uid_filter: Some(exclude_filter),
+            uid_filter: Some(exclude_filter.clone()),
         },
         cancel.clone(),
     );
@@ -4661,5 +4731,8 @@ async fn tun_uid_filter_blocks_disallowed_flows_and_admits_allowed_uids() {
         dispatcher.udp_sessions.lock().unwrap()[0].source,
         "192.0.2.10:12001".parse().unwrap()
     );
-    dialer.shutdown().await;
+    exclude_filter.begin_shutdown();
+    exclude_filter.shutdown().await;
+    no_lookup_filter.begin_shutdown();
+    no_lookup_filter.shutdown().await;
 }

@@ -17,7 +17,7 @@ use std::{
     },
 };
 
-use crate::dialer::SocketProtector;
+use crate::dialer::{ConnectionOwnerUid, SocketProtector};
 use tokio_util::sync::CancellationToken;
 
 use crate::invoke::{
@@ -251,10 +251,14 @@ impl SocketProtector for JniSocketProtector {
         network: crate::config::Network,
         source: std::net::SocketAddr,
         destination: std::net::SocketAddr,
-    ) -> Option<u32> {
-        let method = self.owner_uid_method?;
+    ) -> ConnectionOwnerUid {
+        let Some(method) = self.owner_uid_method else {
+            return ConnectionOwnerUid::Unavailable;
+        };
         let vm = self.vm as JavaVm;
-        let (env, attached) = unsafe { current_env(vm) }?;
+        let Some((env, attached)) = (unsafe { current_env(vm) }) else {
+            return ConnectionOwnerUid::Unavailable;
+        };
 
         let protocol: JInt = match network {
             crate::config::Network::Tcp => libc::IPPROTO_TCP,
@@ -270,6 +274,7 @@ impl SocketProtector for JniSocketProtector {
         };
 
         let mut uid: JInt = -1;
+        let mut invoked = false;
         let had_exception;
         let src_array = unsafe { new_byte_array(env, src_bytes) };
         let dst_array = if src_array.is_some() {
@@ -289,6 +294,7 @@ impl SocketProtector for JniSocketProtector {
                     i: JInt::from(destination.port()),
                 },
             ];
+            invoked = true;
             uid = unsafe {
                 call_int_method(
                     env,
@@ -311,7 +317,13 @@ impl SocketProtector for JniSocketProtector {
             let _ = unsafe { detach_current_thread(vm) };
         }
 
-        (!had_exception && uid >= 0).then_some(uid as u32)
+        if !invoked || had_exception {
+            ConnectionOwnerUid::Unavailable
+        } else if uid >= 0 {
+            ConnectionOwnerUid::Resolved(uid as u32)
+        } else {
+            ConnectionOwnerUid::Unknown
+        }
     }
 }
 

@@ -320,6 +320,20 @@ impl Resolver for SystemResolver {
     }
 }
 
+/// Result of querying the host platform for the local OS UID owning a TUN socket.
+#[cfg(any(target_os = "android", test))]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionOwnerUid {
+    /// Host platform or protector does not support owner-UID resolution.
+    Unavailable,
+    /// Host resolved the socket to a concrete local UID.
+    Resolved(u32),
+    /// Host resolver ran but reported no visible owner (for example when the
+    /// OS hides sockets outside the active VPN's configured UID scope).
+    Unknown,
+}
+
 /// Platform hook invoked after socket creation and before connect.
 pub trait SocketProtector: Send + Sync {
     fn protect(&self, socket: i32) -> io::Result<()>;
@@ -357,8 +371,8 @@ pub trait SocketProtector: Send + Sync {
         _network: crate::config::Network,
         _source: SocketAddr,
         _destination: SocketAddr,
-    ) -> Option<u32> {
-        None
+    ) -> ConnectionOwnerUid {
+        ConnectionOwnerUid::Unavailable
     }
 }
 
@@ -1411,7 +1425,7 @@ impl Dialer {
         query: crate::process::Query,
     ) -> io::Result<crate::process::Identity> {
         #[cfg(target_os = "android")]
-        if let Some(uid) = self
+        if let ConnectionOwnerUid::Resolved(uid) = self
             .connection_owner_uid(query.network, query.source, query.destination)
             .await
         {
@@ -1431,15 +1445,20 @@ impl Dialer {
         network: crate::config::Network,
         source: SocketAddr,
         destination: SocketAddr,
-    ) -> Option<u32> {
-        let protector = self.protector.clone()?;
+    ) -> ConnectionOwnerUid {
+        let Some(protector) = self.protector.clone() else {
+            return ConnectionOwnerUid::Unavailable;
+        };
         let result = tokio::time::timeout(
-            Duration::from_millis(50),
+            Duration::from_millis(200),
             self.initialization
                 .run(move |_| Ok(protector.connection_owner_uid(network, source, destination))),
         )
         .await;
-        result.ok().and_then(Result::ok).flatten()
+        result
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(ConnectionOwnerUid::Unknown)
     }
     async fn inspect_process<F>(&self, operation: F) -> io::Result<crate::process::Identity>
     where
