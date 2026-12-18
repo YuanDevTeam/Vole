@@ -33,11 +33,13 @@ impl Pattern {
     }
 }
 
+const MAX_EXCLUDE_DOMAINS: usize = 512;
+
 pub(super) struct Patterns(Box<[Pattern]>);
 
 impl Patterns {
     pub(super) fn compile(raw: &[String]) -> io::Result<Self> {
-        if raw.len() > 64 {
+        if raw.len() > MAX_EXCLUDE_DOMAINS {
             return Err(invalid());
         }
         let mut seen = BTreeSet::new();
@@ -242,6 +244,15 @@ mod tests {
             assert!(Pattern::compile(name).is_err());
         }
         assert!(Patterns::compile(&["*.example.com".into(), "*.EXAMPLE.COM.".into()]).is_err());
+
+        let max_valid: Vec<String> = (0..super::MAX_EXCLUDE_DOMAINS)
+            .map(|i| format!("host-{i}.example.com"))
+            .collect();
+        assert!(Patterns::compile(&max_valid).is_ok());
+
+        let mut over_limit = max_valid;
+        over_limit.push("overflow.example.com".into());
+        assert!(Patterns::compile(&over_limit).is_err());
     }
 
     #[test]
