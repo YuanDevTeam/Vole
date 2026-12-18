@@ -3870,8 +3870,10 @@ async fn exchange_tcp_framed(
     query: &[u8],
 ) -> Result<Vec<u8>, AttemptError> {
     let query_length = u16::try_from(query.len()).map_err(|_| AttemptError::MessageTooLarge)?;
-    stream.write_all(&query_length.to_be_bytes()).await?;
-    stream.write_all(query).await?;
+    let mut framed = Vec::with_capacity(2 + query.len());
+    framed.extend_from_slice(&query_length.to_be_bytes());
+    framed.extend_from_slice(query);
+    stream.write_all(&framed).await?;
     stream.flush().await?;
 
     let response_length = stream.read_u16().await? as usize;
@@ -5802,6 +5804,70 @@ dns:
             *dispatcher.tcp_queries.lock().unwrap(),
             vec![QueryType::A as u16]
         );
+    }
+
+    #[tokio::test]
+    async fn exchange_tcp_framed_coalesces_length_prefix_and_payload_into_one_write() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct SingleWriteRecordingStream {
+            writes: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+            response: Vec<u8>,
+            read_offset: usize,
+        }
+
+        impl tokio::io::AsyncRead for SingleWriteRecordingStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let remaining = &self.response[self.read_offset..];
+                let count = remaining.len().min(buf.remaining());
+                buf.put_slice(&remaining[..count]);
+                self.read_offset += count;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl tokio::io::AsyncWrite for SingleWriteRecordingStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.writes.lock().unwrap().push(buf.to_vec());
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let query = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01];
+        let payload = vec![0x12, 0x34, 0x81, 0x80];
+        let mut framed_response = (payload.len() as u16).to_be_bytes().to_vec();
+        framed_response.extend_from_slice(&payload);
+
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut stream: BoxStream = Box::new(SingleWriteRecordingStream {
+            writes: Arc::clone(&writes),
+            response: framed_response,
+            read_offset: 0,
+        });
+
+        let response = exchange_tcp_framed(&mut stream, &query).await.unwrap();
+        assert_eq!(response, payload);
+        let recorded = writes.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(&recorded[0][..2], &(query.len() as u16).to_be_bytes());
+        assert_eq!(&recorded[0][2..], query.as_slice());
     }
 
     #[test]
