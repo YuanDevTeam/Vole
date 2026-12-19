@@ -242,6 +242,10 @@ pub struct GeoResourceProgress {
 
 #[derive(Debug)]
 struct ActiveGeoProgress {
+    kind: GeoDataKind,
+    // Last published metadata while activation owns the registration lock.
+    // Never retain the old matcher or its readers here.
+    activation: Option<Box<GeoDataStatus>>,
     phase: GeoDownloadPhase,
     transfer: Arc<crate::resource::http::TransferProgress>,
     started_at: Instant,
@@ -251,9 +255,11 @@ struct ActiveGeoProgress {
 }
 
 impl ActiveGeoProgress {
-    fn new() -> Self {
+    fn new(kind: GeoDataKind) -> Self {
         let now = Instant::now();
         Self {
+            kind,
+            activation: None,
             phase: GeoDownloadPhase::Downloading,
             transfer: Arc::new(crate::resource::http::TransferProgress::new()),
             started_at: now,
@@ -263,7 +269,17 @@ impl ActiveGeoProgress {
         }
     }
 
-    fn snapshot(&mut self) -> GeoResourceProgress {
+    fn overlay(&mut self, status: &mut GeoDataStatus) {
+        let resource = match self.kind {
+            GeoDataKind::GeoSite => &mut status.geosite,
+            GeoDataKind::GeoIp => &mut status.geoip,
+            GeoDataKind::Asn => &mut status.asn,
+        };
+        if !resource.updating && self.activation.is_none() {
+            // The registration may have changed to another source mid-download.
+            return;
+        }
+        resource.updating = true;
         let (downloaded_bytes, total_bytes) = self.transfer.snapshot();
         let now = Instant::now();
         let window_elapsed = now.saturating_duration_since(self.window_started);
@@ -282,7 +298,7 @@ impl ActiveGeoProgress {
                     .min(u128::from(u64::MAX)) as u64;
             }
         }
-        GeoResourceProgress {
+        resource.progress = Some(GeoResourceProgress {
             phase: self.phase,
             downloaded_bytes,
             total_bytes,
@@ -291,15 +307,7 @@ impl ActiveGeoProgress {
             } else {
                 0
             },
-        }
-    }
-}
-
-const fn kind_index(kind: GeoDataKind) -> usize {
-    match kind {
-        GeoDataKind::GeoSite => 0,
-        GeoDataKind::GeoIp => 1,
-        GeoDataKind::Asn => 2,
+        });
     }
 }
 
@@ -648,7 +656,11 @@ pub struct GeoDataManager {
     update_interval: AtomicU64,
     state: Mutex<PersistentState>,
     registration: Mutex<Option<RegistrationEntry>>,
-    live_progress: Mutex<[Option<ActiveGeoProgress>; 3]>,
+    // Serialize a durable status read with the handoff to the activation
+    // snapshot. Never hold this gate while draining readers or committing.
+    status_gate: Mutex<()>,
+    // The cross-process update lock permits only one local session at a time.
+    live_progress: Mutex<Option<ActiveGeoProgress>>,
 }
 
 impl GeoDataManager {
@@ -670,7 +682,8 @@ impl GeoDataManager {
             update_interval: AtomicU64::new(update_interval.as_secs()),
             state: Mutex::new(state),
             registration: Mutex::new(None),
-            live_progress: Mutex::new([None, None, None]),
+            status_gate: Mutex::new(()),
+            live_progress: Mutex::new(None),
         });
         manager.recover_interrupted_state()?;
         Ok(manager)
@@ -860,31 +873,28 @@ impl GeoDataManager {
     }
 
     fn overlay_live_progress(&self, mut status: GeoDataStatus) -> GeoDataStatus {
-        let mut live = lock(&self.live_progress);
-        for (kind, resource) in [
-            (GeoDataKind::GeoSite, &mut status.geosite),
-            (GeoDataKind::GeoIp, &mut status.geoip),
-            (GeoDataKind::Asn, &mut status.asn),
-        ] {
-            if let Some(active) = live[kind_index(kind)].as_mut() {
-                resource.updating = true;
-                resource.progress = Some(active.snapshot());
-            }
+        if let Some(active) = lock(&self.live_progress).as_mut() {
+            active.overlay(&mut status);
         }
         status
     }
 
-    fn set_progress_phase(&self, kind: GeoDataKind, phase: GeoDownloadPhase) {
-        if let Some(active) = lock(&self.live_progress)[kind_index(kind)].as_mut() {
-            active.phase = phase;
+    fn mark_saving(&self) {
+        if let Some(active) = lock(&self.live_progress).as_mut() {
+            active.phase = GeoDownloadPhase::Saving;
         }
     }
 
-    fn clear_progress(&self, kind: GeoDataKind) {
-        lock(&self.live_progress)[kind_index(kind)] = None;
-    }
-
     pub fn status(&self) -> Result<GeoDataStatus, GeoDataManagerError> {
+        let _gate = lock(&self.status_gate);
+        // Even refreshing the state file takes the registration lock. During
+        // activation it must not stall observers behind reader drain or fsync.
+        if let Some(active) = lock(&self.live_progress).as_mut()
+            && let Some(mut status) = active.activation.as_deref().cloned()
+        {
+            active.overlay(&mut status);
+            return Ok(status);
+        }
         let disk = self.refresh_durable_state(&CancellationToken::new())?;
         Ok(self.overlay_live_progress(status_for_entry(&disk, lock(&self.registration).as_ref())))
     }
@@ -1158,9 +1168,9 @@ impl GeoDataManager {
             return Err(error);
         }
         *lock(&self.state) = state;
-        let progress = ActiveGeoProgress::new();
+        let progress = ActiveGeoProgress::new(kind);
         let transfer = progress.transfer.clone();
-        lock(&self.live_progress)[kind_index(kind)] = Some(progress);
+        *lock(&self.live_progress) = Some(progress);
 
         Ok(GeoUpdateSession {
             manager: self.clone(),
@@ -1267,12 +1277,12 @@ impl GeoDataManager {
         resource.asset_identity = Some(assets.identity(kind));
         persist_state(&self.store_dir, &state)?;
         *lock(&self.state) = state;
-        self.clear_progress(kind);
+        *lock(&self.live_progress) = None;
         Ok(())
     }
 
     fn finish_failure(&self, kind: GeoDataKind, assets: &AssetPaths, error: &str) {
-        self.clear_progress(kind);
+        *lock(&self.live_progress) = None;
         let Ok(mut state) = read_state(&self.store_dir) else {
             return;
         };
@@ -1464,8 +1474,7 @@ impl GeoUpdateSession {
         cancellation: &CancellationToken,
     ) -> Result<(), GeoDataManagerError> {
         check_cancellation(cancellation)?;
-        let mut registration = lock(&self.manager.registration);
-        self.validate_active_lease(registration.as_ref())?;
+        let mut registration = self.begin_activation()?;
         let candidate = if let Some(entry) = registration.as_mut()
             && GeoDataKind::ALL.into_iter().any(|kind| {
                 let report = entry.report.resource(kind);
@@ -1478,6 +1487,7 @@ impl GeoUpdateSession {
             None
         };
         check_cancellation(cancellation)?;
+        self.manager.mark_saving();
         self.manager.finish_success(
             self.kind,
             &self.assets,
@@ -1512,8 +1522,6 @@ impl GeoUpdateSession {
         cancellation: &CancellationToken,
     ) -> Result<GeoDataReloadReport, GeoDataManagerError> {
         check_cancellation(cancellation)?;
-        self.manager
-            .set_progress_phase(self.kind, GeoDownloadPhase::Verifying);
         let metadata = fs::symlink_metadata(&self.staging_path)
             .map_err(|source| io_at(&self.staging_path, source))?;
         if !metadata.file_type().is_file() {
@@ -1531,8 +1539,7 @@ impl GeoUpdateSession {
 
         // Keep the validated registration and candidate stable until both the
         // durable commit and publication finish. No routing read takes this lock.
-        let mut registration = lock(&self.manager.registration);
-        self.validate_active_lease(registration.as_ref())?;
+        let mut registration = self.begin_activation()?;
         // Framing checks and disk staging do not allocate matchers. Keep the
         // old rules until this boundary, then release every old reader before
         // constructing the new generation.
@@ -1574,8 +1581,7 @@ impl GeoUpdateSession {
             None
         };
         check_cancellation(cancellation)?;
-        self.manager
-            .set_progress_phase(self.kind, GeoDownloadPhase::Saving);
+        self.manager.mark_saving();
         let destination = self.assets.path(self.kind);
         fs::rename(&self.staging_path, destination).map_err(|source| io_at(destination, source))?;
         sync_directory(destination.parent().unwrap())?;
@@ -1643,8 +1649,7 @@ impl GeoUpdateSession {
                 None
             };
             check_cancellation(cancellation)?;
-            self.manager
-                .set_progress_phase(self.kind, GeoDownloadPhase::Saving);
+            self.manager.mark_saving();
             fs::rename(&self.staging_path, destination)
                 .map_err(|source| io_at(destination, source))?;
             file_published = true;
@@ -1718,6 +1723,20 @@ impl GeoUpdateSession {
             return Err(original);
         }
         result
+    }
+
+    fn begin_activation(
+        &self,
+    ) -> Result<MutexGuard<'_, Option<RegistrationEntry>>, GeoDataManagerError> {
+        let _gate = lock(&self.manager.status_gate);
+        let registration = lock(&self.manager.registration);
+        self.validate_active_lease(registration.as_ref())?;
+        let status = status_for_entry(&lock(&self.manager.state), registration.as_ref());
+        if let Some(active) = lock(&self.manager.live_progress).as_mut() {
+            active.activation = Some(Box::new(status));
+            active.phase = GeoDownloadPhase::Verifying;
+        }
+        Ok(registration)
     }
 
     fn validate_active_lease(
@@ -3037,6 +3056,31 @@ mod tests {
 
         let update = manager.begin_update(GeoDataKind::GeoSite).unwrap();
         let (hash, size) = stage_candidate(&update, &site_file("cn", "new.example"));
+        // Poll across the handoff from the durable state to the live snapshot.
+        let observer = manager.clone();
+        let (phase_tx, phases) = std::sync::mpsc::channel();
+        let poll = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut previous = None;
+            while Instant::now() < deadline {
+                let status = observer.status().unwrap().geosite;
+                let Some(progress) = status.progress else {
+                    break;
+                };
+                if previous != Some(progress.phase) {
+                    phase_tx.send(progress.phase).unwrap();
+                    previous = Some(progress.phase);
+                }
+                if progress.phase == GeoDownloadPhase::Saving {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        assert_eq!(
+            phases.recv_timeout(Duration::from_secs(1)).unwrap(),
+            GeoDownloadPhase::Downloading
+        );
         let (send, receive) = std::sync::mpsc::channel();
         let worker =
             std::thread::spawn(move || send.send(update.commit(None, hash, size)).unwrap());
@@ -3051,7 +3095,17 @@ mod tests {
         assert!(old_snapshot.matches_geosite("cn", "www.old.example"));
         assert!(!old_snapshot.matches_geosite("cn", "www.new.example"));
         assert!(old_snapshot.matches_geoip("private", address));
+
+        // Hold the final publication after releasing the reader so even a
+        // fast filesystem exposes the saving phase to a concurrent observer.
+        let publication = lock(&manager.state);
+        let verifying = phases.recv_timeout(Duration::from_secs(1));
         drop(old_snapshot);
+        let saving = phases.recv_timeout(Duration::from_secs(1));
+        drop(publication);
+        poll.join().unwrap();
+        assert_eq!(verifying.unwrap(), GeoDownloadPhase::Verifying);
+        assert_eq!(saving.unwrap(), GeoDownloadPhase::Saving);
         let report = receive
             .recv_timeout(Duration::from_secs(2))
             .unwrap()

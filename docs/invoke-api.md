@@ -204,7 +204,7 @@ stopped -> preparing -> prepared -> starting -> running
 ```
 
 `asn` 使用相同的 `required`、`available`、`updating`、`lastSuccess`、`nextCheck`、
-`lastError`、`etag` 和 `hash` 字段。正在执行本进程下载或激活更新时，对应资源额外包含只读的 `progress` 对象：`{"phase":"downloading"|"verifying"|"saving","downloadedBytes":1234,"totalBytes":5678,"bytesPerSecond":65536}`（响应未提供 `Content-Length` 时 `totalBytes` 为 `null`）；空闲或更新完成后省略该字段。
+`lastError`、`etag` 和 `hash` 字段。正在执行本进程下载或激活更新时，对应资源额外包含只读的 `progress` 对象：`{"phase":"downloading"|"verifying"|"saving","downloadedBytes":1234,"totalBytes":5678,"bytesPerSecond":65536}`（响应未提供 `Content-Length` 时 `totalBytes` 为 `null`）；空闲或更新完成后省略该字段。校验、保存期间可读取进度，资源元数据保持提交前的快照。轮询可能跳过短暂阶段。
 时间使用 Unix 秒，hash 为小写 SHA-256。活动会话只报告所引用类型及当前下载来源的状态，不合并其他来源的记录。调用不会创建实例、联网或改变更新调度。
 
 ### `createInstance`
