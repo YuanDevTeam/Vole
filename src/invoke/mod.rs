@@ -1036,10 +1036,8 @@ fn decode_update_input(payload: &str) -> Result<ConfigYamlPayload, InvokeFailure
         .map_err(|_| InvokeFailure::invalid_request("invalid configuration update payload"))?;
     check_json_string_limit(raw.yaml.get(), crate::config::MAX_CONFIG_BYTES)?;
     http::check_document_values(raw.http, raw.http_documents)?;
-    if raw.context.is_some_and(|raw| raw.get().len() > 8192) {
-        return Err(InvokeFailure::invalid_request(
-            "HTTP context exceeds input limit",
-        ));
+    if let Some(context) = raw.context {
+        http::check_context(context, false)?;
     }
     Ok(ConfigYamlPayload {
         config_yaml: serde_json::from_str(raw.yaml.get())

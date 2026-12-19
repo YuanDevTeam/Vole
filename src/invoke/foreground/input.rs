@@ -243,9 +243,14 @@ pub(super) fn check_envelope(payload: &str) -> Result<(), InvokeFailure> {
         secret: Option<&'a RawValue>,
         #[serde(borrow)]
         http_parameter_overrides: Option<&'a RawValue>,
+        #[serde(borrow)]
+        http_context: Option<&'a RawValue>,
     }
     let input: Input<'_> =
         serde_json::from_str(payload).map_err(|_| failure("invalid foreground input"))?;
+    if let Some(context) = input.http_context {
+        crate::invoke::http::check_context(context, false)?;
+    }
     if input.http_parameter_overrides.is_some_and(|raw| {
         raw.get().len() > 6 * crate::http_processing::config::MAX_PARAMETER_OVERRIDES
     }) {

@@ -19,12 +19,11 @@ use crate::http_processing::{
     config::{Document, HttpSettings, PluginInput},
     private_context::CaMaterial,
 };
+use crate::invoke::http::{MAX_HTTP_SETTINGS_BYTES, MAX_RUNTIME_OVERRIDES_BYTES};
 
 pub(crate) const SESSION_DIRECTORY: &str = "vole/windows/sessions";
 const SESSION_TOKEN_PREFIX: &str = "vole-session-v2:";
 const SESSION_REVISION: u32 = 2;
-const MAX_HTTP_SETTINGS_SNAPSHOT_BYTES: usize = 64 * 1024;
-const MAX_RUNTIME_OVERRIDES_SNAPSHOT_BYTES: usize = 16 * 1024;
 // Backend validation limits paths to 8 KiB and arguments to 128 KiB in total.
 // Their worst-case JSON escaping, process fields and separators fit in 1 MiB.
 const MAX_BACKEND_SNAPSHOT_BYTES: usize = 1024 * 1024;
@@ -33,8 +32,8 @@ const MAX_BACKEND_SNAPSHOT_BYTES: usize = 1024 * 1024;
 // This is only a read ceiling: publication allocates the exact encoded size.
 const MAX_SESSION_SNAPSHOT_BYTES: usize = MAX_CONFIG_BYTES * 6
     + crate::invoke::http::MAX_MANAGED_INPUT_BYTES
-    + MAX_HTTP_SETTINGS_SNAPSHOT_BYTES
-    + MAX_RUNTIME_OVERRIDES_SNAPSHOT_BYTES
+    + MAX_HTTP_SETTINGS_BYTES
+    + MAX_RUNTIME_OVERRIDES_BYTES
     + MAX_BACKEND_SNAPSHOT_BYTES
     + 1024;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -436,10 +435,10 @@ impl SessionSnapshot {
     fn to_canonical_json(&self) -> Result<Vec<u8>> {
         validate_config_yaml(&self.config_yaml)?;
         if let Some(overrides) = &self.runtime_overrides {
-            serialized_size(overrides, MAX_RUNTIME_OVERRIDES_SNAPSHOT_BYTES)?;
+            serialized_size(overrides, MAX_RUNTIME_OVERRIDES_BYTES)?;
         }
         if let Some(http) = &self.http {
-            serialized_size(&http.settings, MAX_HTTP_SETTINGS_SNAPSHOT_BYTES)?;
+            serialized_size(&http.settings, MAX_HTTP_SETTINGS_BYTES)?;
         }
         if let Some(backend) = &self.session_backend {
             serialized_size(backend, MAX_BACKEND_SNAPSHOT_BYTES)?;
@@ -490,7 +489,7 @@ pub(crate) fn validate_windows_runtime_overrides(
     let Some(overrides) = overrides else {
         return Ok(());
     };
-    serialized_size(overrides, MAX_RUNTIME_OVERRIDES_SNAPSHOT_BYTES)?;
+    serialized_size(overrides, MAX_RUNTIME_OVERRIDES_BYTES)?;
     if let Some(tun) = &overrides.tun {
         if tun.file_descriptor.is_some_and(|fd| fd != 0) {
             return Err(Error::new(
@@ -521,7 +520,7 @@ pub(crate) fn validate_windows_runtime_overrides(
 
 fn validate_http_snapshot(input: Option<&HttpSessionSnapshot>) -> Result<()> {
     if let Some(input) = input {
-        serialized_size(&input.settings, MAX_HTTP_SETTINGS_SNAPSHOT_BYTES)?;
+        serialized_size(&input.settings, MAX_HTTP_SETTINGS_BYTES)?;
         let document = match (!input.documents.is_empty(), !input.plugins.is_empty()) {
             (true, false) => Document::parse_documents(&input.documents),
             (false, true) => Document::parse_managed(&input.plugins),
@@ -688,6 +687,9 @@ mod tests {
         ];
         let settings = HttpSettings {
             rewrite_enabled: false,
+            exclude_domains: (0..512)
+                .map(|n| format!("h{n}.{}.{}.example.org", "a".repeat(60), "b".repeat(60)))
+                .collect(),
             ..Default::default()
         };
         let snapshot = SessionSnapshot {

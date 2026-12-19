@@ -346,7 +346,7 @@ Apple 由系统 JavaScriptCore 执行，其他平台由 QuickJS-NG 执行。两�
 ```
 
 `prepare` 方法、`tunFd` 与 `tunFraming` 旧顶层 payload 已删除，提交这些旧输入会失败。
-宿主既可在 YAML 的 `tun` 中声明资源参数，也可通过可选的 `runtimeOverrides`（`mode`、`ipv6`、`tun: {enable, fileDescriptor, mtu, autoRoute, includeUid, includeUidRange, excludeUid, excludeUidRange}`、`controller: {http, tls, unix, secret}`）在启动时以结构化方式覆写，避免在扩展进程内解析与回写 YAML；其中除 `mode` 外的宿主绑定会在后续在线 `PUT /configs` 热更新时自动重放，且启动前原始声明的 `tun.mtu` 仍作为热更新兼容基线参与校验。平台包格式由内核选择。配置了 HTTP `external-controller`（含 `127.0.0.1:0` 临时端口）时，`start` 与 `reconnect` 成功响应的 `data` 中包含实际绑定的 `"controllerHttp": "<ip>:<port>"` 字段；未配置时返回 `{}`。
+宿主既可在 YAML 的 `tun` 中声明资源参数，也可通过可选的 `runtimeOverrides`（`mode`、`ipv6`、`tun: {enable, fileDescriptor, mtu, autoRoute, includeUid, includeUidRange, excludeUid, excludeUidRange}`、`controller: {http, tls, unix, secret}`）在启动时以结构化方式覆写，避免在扩展进程内解析与回写 YAML；其中除 `mode` 外的宿主绑定会在后续在线 `PUT /configs` 热更新时自动重放，且启动前原始声明的 `tun.mtu` 仍作为热更新兼容基线参与校验。`runtimeOverrides` 的 JSON 编码在 Android 上限为 128 KiB，其他平台为 16 KiB。平台包格式由内核选择。配置了 HTTP `external-controller`（含 `127.0.0.1:0` 临时端口）时，`start` 与 `reconnect` 成功响应的 `data` 中包含实际绑定的 `"controllerHttp": "<ip>:<port>"` 字段；未配置时返回 `{}`。
 
 同一命令内先准备配置，再获取平台资源并启动：
 
@@ -738,10 +738,12 @@ Android 发行工具默认启用 `http-js-quickjs`，HTTP 脚本复用 Core 进�
 | `httpContext` 字段 | 默认值 | 用途 |
 | --- | --- | --- |
 | `mitmEnabled` | false | 允许从已启用插件的 HTTPS origins 选择性解密 |
-| `excludeDomains` | [] | 按域名排除所有插件的各个 HTTPS 端口 |
+| `excludeDomains` | [] | 最多 512 项，按域名排除所有插件的各个 HTTPS 端口 |
 | `rewriteEnabled` | true | 执行内置动作 |
 | `allowInterceptOnly` | false | 允许显式标为 `intercept-only: true` 的目标 |
 | `ca` | 省略 | 私密 CA 与私钥，MITM 开启且存在有效 HTTPS 目标时必需 |
+
+`httpContext` 的非私密设置和 Windows 会话快照中的 HTTP 设置上限均为 160 KiB。私密 CA 单独计量，证书和私钥各最多 32 KiB。
 
 `ca` 仅由 `start`、`reconnect` 和 Windows `startVpn` 接受。私密 DTO 的 Debug 输出脱敏，临时密钥输入在释放时零化。`validateConfig` 静态校验提交的数据，返回 `httpResourcesValidated: true`、`httpsReady: false` 和有序的 `httpTargets`。每个目标报告来源及目标组索引、可选显示名、规范化的协议／主机／端口，以及内置动作、JS 和仅解密声明。静态校验无需 CA 或脚本后端。
 
@@ -799,6 +801,6 @@ method 默认 GET，response.status 必填。headers 保留顺序与重复项。
 
 `httpConfigPaths` 是有序的原始插件文件路径数组，合计最多 1 MiB。`httpParameterOverrides` 使用从 0 开始的文件序号绑定原始输入的参数覆盖，`httpContext` 提供本机开关和排除项。
 
-`httpPluginsPath` 读取私密 JSON 对象，包含非空 `httpPlugins` 数组及可选 `httpContext`。数组沿用托管启动输入的原文、摘要、参数和权限格式及边界。文件内 `httpContext` 仅含设置，编码上限 64 KiB。指定该路径时，省略独立的 `httpConfigPaths`、`httpParameterOverrides` 和 `httpContext`。`validate` 读取并静态验证插件文件。
+`httpPluginsPath` 读取私密 JSON 对象，包含非空 `httpPlugins` 数组及可选 `httpContext`。数组沿用托管启动输入的原文、摘要、参数和权限格式及边界。文件内 `httpContext` 仅含设置，编码上限 160 KiB。指定该路径时，省略独立的 `httpConfigPaths`、`httpParameterOverrides` 和 `httpContext`。`validate` 读取并静态验证插件文件。
 
 `httpCaPath` 是可选私密 CA 路径，格式为 `{"certificate":"...PEM...","privateKey":"...PEM..."}`。`run` 在实际需要 HTTPS 解密时读取。两个私密文件均拒绝空路径和 `-`，按启动工作目录解析相对路径。Unix 要求当前有效用户所有、group／other 权限全关闭，并拒绝符号链接。

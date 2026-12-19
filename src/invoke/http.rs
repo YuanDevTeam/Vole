@@ -14,6 +14,57 @@ use tokio_util::sync::CancellationToken;
 mod evaluation;
 pub(super) use evaluation::{TestPayload, TestResources, evaluate};
 
+pub(crate) const MAX_HTTP_SETTINGS_BYTES: usize = 160 * 1024;
+// Android can supply up to 4096 UID ranges (two u32 values each).
+pub(crate) const MAX_RUNTIME_OVERRIDES_BYTES: usize = if cfg!(target_os = "android") {
+    128 * 1024
+} else {
+    16 * 1024
+};
+
+pub(crate) fn check_context(
+    raw: &serde_json::value::RawValue,
+    allow_ca: bool,
+) -> Result<(), InvokeFailure> {
+    use crate::http_processing::private_context::{MAX_CA_INPUT, MAX_CA_PEM_BYTES};
+    use serde_json::value::RawValue;
+    #[derive(Deserialize)]
+    struct Context<'a> {
+        #[serde(borrow)]
+        ca: Option<&'a RawValue>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Ca<'a> {
+        #[serde(borrow)]
+        certificate: &'a RawValue,
+        #[serde(borrow)]
+        private_key: &'a RawValue,
+    }
+
+    let invalid = || InvokeFailure::invalid_request("invalid HTTP context or input limit exceeded");
+    if raw.get().len() > MAX_HTTP_SETTINGS_BYTES + MAX_CA_INPUT {
+        return Err(invalid());
+    }
+    let context: Context<'_> = serde_json::from_str(raw.get()).map_err(|_| invalid())?;
+    let ca_bytes = context.ca.map_or(0, |ca| ca.get().len());
+    if raw.get().len() - ca_bytes > MAX_HTTP_SETTINGS_BYTES || ca_bytes > MAX_CA_INPUT {
+        return Err(invalid());
+    }
+    if let Some(raw) = context.ca {
+        if !allow_ca {
+            return Err(InvokeFailure::invalid_request(
+                "this operation does not accept CA material",
+            ));
+        }
+        let ca: Ca<'_> = serde_json::from_str(raw.get()).map_err(|_| invalid())?;
+        for raw in [ca.certificate, ca.private_key] {
+            super::check_json_string_limit(raw.get(), MAX_CA_PEM_BYTES)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn check_envelope(
     envelope: &super::RawRequestEnvelope<'_>,
     len: usize,
@@ -41,19 +92,6 @@ pub(super) fn check_envelope(
         execute_scripts: Option<bool>,
         #[serde(borrow)]
         runtime_overrides: Option<&'a RawValue>,
-    }
-    #[derive(Deserialize)]
-    struct Context<'a> {
-        #[serde(borrow)]
-        ca: Option<&'a RawValue>,
-    }
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Ca<'a> {
-        #[serde(borrow)]
-        certificate: &'a RawValue,
-        #[serde(borrow)]
-        private_key: &'a RawValue,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -92,7 +130,7 @@ pub(super) fn check_envelope(
         ));
     }
     if let Some(raw) = input.runtime_overrides
-        && raw.get().len() > 16 * 1024
+        && raw.get().len() > MAX_RUNTIME_OVERRIDES_BYTES
     {
         return Err(InvokeFailure::invalid_request(
             "runtimeOverrides exceeds size limit",
@@ -132,30 +170,7 @@ pub(super) fn check_envelope(
         check_managed_values(plugins)?;
     }
     if let Some(raw) = input.http_context {
-        if raw.get().len()
-            > super::MAX_ERROR_BYTES
-                + super::MAX_ERROR_BYTES
-                + crate::http_processing::private_context::MAX_CA_INPUT
-        {
-            return Err(InvokeFailure::invalid_request(
-                "HTTP context exceeds input limit",
-            ));
-        }
-        let context: Context<'_> = serde_json::from_str(raw.get()).map_err(invalid)?;
-        if let Some(raw) = context.ca {
-            if !matches!(method.as_str(), "start" | "reconnect") {
-                return Err(InvokeFailure::invalid_request(
-                    "this operation does not accept CA material",
-                ));
-            }
-            let ca: Ca<'_> = serde_json::from_str(raw.get()).map_err(invalid)?;
-            for raw in [ca.certificate, ca.private_key] {
-                super::check_json_string_limit(
-                    raw.get(),
-                    crate::http_processing::private_context::MAX_CA_PEM_BYTES,
-                )?;
-            }
-        }
+        check_context(raw, matches!(method.as_str(), "start" | "reconnect"))?;
     }
     for raw in [input.request, input.response].into_iter().flatten() {
         let sample: Sample<'_> = serde_json::from_str(raw.get()).map_err(invalid)?;
@@ -562,6 +577,25 @@ pub(super) fn static_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_exclusion_list_uses_the_settings_budget_independently_of_ca() {
+        use serde_json::{json, value::to_raw_value};
+        let domains: Vec<_> = (0..512)
+            .map(|n| format!("h{n}.{}.{}.example.org", "a".repeat(60), "b".repeat(60)))
+            .collect();
+        let mut settings = json!({"mitmEnabled":true, "excludeDomains":domains});
+        let raw = to_raw_value(&settings).unwrap();
+        assert!(raw.get().len() > 64 * 1024);
+        let payload =
+            json!({"configYaml":"rules: ['MATCH,DIRECT']", "httpContext":settings}).to_string();
+        super::super::decode_update_input(&payload).unwrap();
+        super::super::foreground::check_envelope(&payload).unwrap();
+        settings["ca"] = json!({"certificate":"cert","privateKey":"key"});
+        check_context(&to_raw_value(&settings).unwrap(), true).unwrap();
+        settings["excludeDomains"] = json!(["a".repeat(MAX_HTTP_SETTINGS_BYTES)]);
+        assert!(check_context(&to_raw_value(&settings).unwrap(), true).is_err());
+    }
 
     #[test]
     fn private_material_is_bounded_before_value_deserialization() {

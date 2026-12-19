@@ -424,4 +424,4 @@ Stopped { version, packet_counters, transport_counters }
 
 Session Host 完成 token 握手后初始化 `LocalState/vole` 数据目录与 Provider 路径上下文，读取并解密 sidecar，复验 token、CA 身份和证私匹配，根据快照中的原文或托管插件编译规则。私密 sidecar 随当前／上一份快照保留并同步清理。
 
-主配置上限 8 MiB，独立 HTTP 插件原文合计最多 1 MiB，`runtimeOverrides` 最多 16 KiB。普通 Session Snapshot 在写出前精确计算 JSON 转义后的大小，只预留实际所需字节。`startVpn` 按字段有界准入，其余控制方法上限 64 KiB。公开 CA 身份使用证书 DER 的 SHA-256，使用时验证有效期、CA 约束和证私匹配。实际 Windows DPAPI 与 VPN 需在目标平台验证。
+主配置上限 8 MiB，独立 HTTP 插件原文合计最多 1 MiB，`runtimeOverrides` 最多 16 KiB。非私密 HTTP 设置最多 160 KiB，包含最多 512 个 MITM 排除域名。普通 Session Snapshot 在写出前精确计算 JSON 转义后的大小，只预留实际所需字节。`startVpn` 按字段有界准入，其余控制方法上限 64 KiB。公开 CA 身份使用证书 DER 的 SHA-256，使用时验证有效期、CA 约束和证私匹配。实际 Windows DPAPI 与 VPN 需在目标平台验证。
