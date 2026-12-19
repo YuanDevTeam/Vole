@@ -118,7 +118,7 @@ Unix 的 SIGHUP 通过同一候选工作器重载主配置：文件源重读该�
 
 - `vole compose < payload.json > candidate.yaml`：调用 `composeConfig`，按顺序组合全局与当前配置的覆写声明及内联脚本，输出完整 YAML。宿主写入 TUN、Controller 等本机设置后可用 `vole -t -f final.yaml` 校验最终启动配置。 [请求示例与执行顺序](invoke-api.md#composeconfig)
 - `vole explain-route < payload.json`：调用 `explainRoute`，离线试算指定目标在配置中的命中规则与转发链。
-- `vole measure-delay -d <dir> < payload.json`：调用 `measureDelay`，离线测试候选节点延迟。
+- `vole measure-delay -d <dir> < payload.json`：调用 `measureDelay`，连接候选节点并发送 HTTP HEAD 测量延迟。使用 `warm: true` 时要求同一连接上的第二次请求成功。
 - `vole validate-config < payload.json`：调用 `validateConfig`，校验主配置及可选独立 HTTP 插件 YAML，返回结构化 `httpPlugins`、`httpTargets` 与配置摘要。
 - `vole test-http < payload.json`：调用 `testHttp`，使用显式请求／响应样本离线演算已启用的 HTTP 插件（可选执行内联脚本）。
 - `vole generate-ca < payload.json`：调用 `generateCertificateAuthority`，生成本地自签名根 CA（PEM、DER Base64 与私钥），输出由调用方妥善保存在受保护目录。

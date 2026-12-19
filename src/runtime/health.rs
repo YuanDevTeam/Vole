@@ -288,7 +288,7 @@ impl HealthRuntime {
                 &target,
                 dispatcher,
                 request.timeout,
-                request.unified.unwrap_or(self.unified),
+                probe::DelayMode::select(request.unified, self.unified),
                 &request.expected,
                 cancel,
                 &self.security,
@@ -1113,6 +1113,27 @@ proxy-groups:
         assert_eq!(group("auto-longer").health.timeout, 5000);
         assert!(group("auto-inherit").health.enable);
         assert_eq!(group("auto-inherit").health.interval, 0);
+    }
+
+    #[tokio::test]
+    async fn warm_override_requires_reuse_even_with_unified_delay_enabled() {
+        let (mut runtime, nodes) = shared_status_runtime();
+        Arc::get_mut(&mut runtime).unwrap().unified = true;
+        // These peers answer the first HEAD and immediately close the stream.
+        let cancel = CancellationToken::new();
+        let mut request = DelayRequest {
+            url: "http://example.test/health".into(),
+            timeout: Duration::from_secs(1),
+            expected: vec![(204, 204)],
+            unified: None,
+        };
+        runtime.node_delay("b", &request, &cancel).await.unwrap();
+        request.unified = Some(true);
+        assert_eq!(
+            runtime.node_delay("b", &request, &cancel).await,
+            Err(ProbeError::Failed)
+        );
+        finish_peers(&nodes).await;
     }
 
     #[tokio::test]

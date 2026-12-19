@@ -539,7 +539,7 @@ reconnect required 的本地摘要并保留当前会话，HUP 不自动 Stop/sta
 }
 ```
 
-- `configYamls` 接受 1–5 份非空节点配置，`timeout` 为 1–30 秒，`warm` 可选（默认 `false`；为 `true` 时复用已建立的 TCP/TLS 连接发送第二次 HTTP/1.1 HEAD 并仅计测第二次往返耗时）。
+- `configYamls` 接受 1–5 份非空节点配置，`timeout` 为 1–30 秒，`warm` 可选（默认 `false`；为 `true` 时复用已建立的 TCP/TLS 连接发送第二次 HTTP/1.1 HEAD 并仅计测第二次往返耗时。第二次请求失败时，该节点测速失败）。
 - 同一运行时一次只允许一个测速批次，最多并发五个私有工作器。
 - 测速 YAML 顶层只允许 `proxies` 和 `tls`，其中 `tls` 只允许客户端信任字段 `custom-certifactes`。节点使用共享解析器，忽略协议未识别的字段，仍须使用受支持的节点类型。
 - `dialer-proxy` 可指定 DIRECT 或引用具体节点。Vole 推导唯一链头，且该链必须覆盖全部节点。

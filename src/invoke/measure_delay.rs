@@ -525,6 +525,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn warm_probe_rejects_eof_after_first_response() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        server
+            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        server.shutdown().await.unwrap();
+        let dispatcher = Arc::new(TestDispatcher {
+            stream: Mutex::new(Some(Box::new(client))),
+            session: Mutex::new(None),
+        });
+        let result = run_probe(
+            &Target::parse("http://example.test/").unwrap(),
+            dispatcher,
+            Duration::from_secs(1),
+            true,
+            &crate::security::SecurityContext::new(),
+        )
+        .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
     async fn warm_probe_reuses_connection_and_payload_defaults_warm_false() {
         let default_payload: MeasureDelayPayload = serde_json::from_value(serde_json::json!({
             "configYamls": ["proxies: []"],
