@@ -66,6 +66,8 @@ pub use domain_regex::{DomainRegex, MatchFailure, RuleDecision};
 pub use ip_suffix::IpSuffix;
 mod scalar;
 pub use rule_provider::RuleCollection;
+#[cfg(any(feature = "inbound-http", feature = "invoke", test))]
+pub(crate) mod i18n;
 pub(crate) mod yaml;
 pub use rules::RuleInboundType;
 use rules::parse_rule;

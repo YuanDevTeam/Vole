@@ -36,13 +36,13 @@ fn flat_rules_keep_defaults_and_reject_action_parameter_confusion() {
         "{url: '.', action: request-header-set, header: Host, value: example.com}",
         "{url: '.', action: response-header-add, header: X-Test, value: \"a\\r\\nb\"}",
         "{url: '.', action: response-body-replace, search: '', replacement: x}",
-        "{url: '.', action: reject, pattern: '.'}",
         "{url: '.', match: {type: regex, value: '.'}, action: reject}",
         "{url: 123, action: reject}",
         "{url: '.', action: response-body-set, value: true}",
     ] {
         assert!(compile(input).is_err(), "accepted invalid rule: {input}");
     }
+    assert!(compile("{url: '.', action: reject, pattern: '.'}").is_ok());
     let disabled = compile("{url: '.', action: reject, enabled: false}").unwrap();
     assert!(
         disabled
@@ -178,8 +178,13 @@ fn body_values_are_not_limited_to_url_size_and_json_patch_is_strict() {
             ..
         }
     ));
+    assert!(
+        compile(
+            "{url: '.', action: response-body-json-patch, patch: [{op: remove, path: /x, future: false}]}"
+        )
+        .is_ok()
+    );
     for input in [
-        "{url: '.', action: response-body-json-patch, patch: [{op: remove, path: /x, value: false}]}",
         "{url: '.', action: response-body-json-patch, patch: [{op: add, path: /x}]}",
         "{url: '.', action: response-body-json-patch, patch: [{op: move, from: /x, path: /bad~2}]}",
         "{url: '.', action: response-body-json-patch, patch: null}",

@@ -120,8 +120,9 @@ fn document_schema_rejects_invalid_input_without_publishing_a_partial_merge() {
         "name: Alone",
         "name: ' '\nmerge: {}",
         "name: 1\nmerge: {}",
+        "description: 123\nmerge: {}",
+        "i18n:\n  bad_tag:\n    name: Bad\nmerge: {}",
         "rules: []",
-        "version: 1\nmerge: {}",
         "merge: null",
         "merge: []",
         "merge: {1: value}",
@@ -134,7 +135,6 @@ fn document_schema_rejects_invalid_input_without_publishing_a_partial_merge() {
         "js: {source: '  '}",
         "js: {source: 123}",
         "js: {url: https://example.test/script}",
-        "js: {source: code, body: text}",
     ] {
         let failed = call(
             SOURCE,
@@ -172,6 +172,14 @@ fn document_schema_rejects_invalid_input_without_publishing_a_partial_merge() {
     let out = candidate(SOURCE, json!([anchored]));
     assert_eq!(out["second"]["label"], "Document");
     assert_eq!(out["js"]["source"], "data");
+
+    // Unknown fields at root and inside js are ignored; optional description and i18n are accepted.
+    let tolerant = document(
+        "tolerant",
+        "name: Direct Private\ndescription: Route private traffic directly\nversion: 1\ni18n:\n  zh-CN:\n    name: 私网直连\n    description: 私网直连规则\n    extra: true\nmerge:\n  ipv6: true\njs:\n  source: 'function main(c){return c;}'\n  extra-js-meta: ignored\n",
+    );
+    let out = candidate(SOURCE, json!([tolerant]));
+    assert_eq!(out["ipv6"], true);
 }
 
 #[test]

@@ -48,7 +48,7 @@ impl MediaType {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub(crate) struct ProtobufRemoveSpec {
     paths: Vec<Vec<u32>>,
     #[serde(default = "default_media_types")]

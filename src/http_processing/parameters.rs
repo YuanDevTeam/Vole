@@ -1,5 +1,6 @@
 //! Literal parameter declarations and the effective values of one installation.
 use super::{invalid, optional, valid_name};
+use crate::config::i18n::{LocalizedParamMap, validate_localized_param_map};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -42,7 +43,6 @@ enum ParameterType {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct ParameterDeclaration {
     #[serde(rename = "type")]
     kind: ParameterType,
@@ -59,6 +59,8 @@ pub(crate) struct ParameterDeclaration {
         skip_serializing_if = "Option::is_none"
     )]
     description: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    i18n: LocalizedParamMap,
     #[serde(
         default,
         deserialize_with = "optional",
@@ -91,6 +93,7 @@ impl ParameterDeclaration {
         {
             return Err(invalid());
         }
+        validate_localized_param_map(&self.i18n).map_err(|_| invalid())?;
         if let Some(choices) = &self.choices {
             let mut seen = BTreeSet::new();
             if self.kind == ParameterType::Boolean
@@ -182,7 +185,6 @@ pub(super) enum TextValue {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct ParameterReference {
     param: String,
 }

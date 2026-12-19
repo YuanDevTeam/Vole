@@ -7,7 +7,6 @@ use serde::Deserialize;
 use std::{io, sync::Arc};
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct HeaderCondition {
     name: String,
     #[serde(default, deserialize_with = "optional")]

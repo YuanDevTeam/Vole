@@ -168,12 +168,11 @@ fn local_exclusions_cover_every_https_port_but_leave_http_active() {
 
 #[cfg(feature = "inbound-http")]
 #[test]
-fn shared_rewrite_document_rejects_host_controls_and_invalid_selectors() {
+fn shared_rewrite_document_rejects_invalid_selectors_and_ignores_unknown_fields() {
     for invalid in [
         "null".to_owned(),
         "targets: null".to_owned(),
         "targets: []".to_owned(),
-        format!("{RULES}\nmitm: {{enabled: true}}\n"),
         RULES.replace("https://api.example.test:8443", "https://*.com:8443"),
         RULES.replace("https://api.example.test:8443", "https://192.0.2.2:8443"),
         RULES.replace(
@@ -189,9 +188,61 @@ fn shared_rewrite_document_rejects_host_controls_and_invalid_selectors() {
         RULES.replace("path-prefix: /v1/", "path-prefix: v1/"),
         RULES.replace("request:", "response:"),
         RULES.replace("    rules:", "    intercept-only: true\n    rules:"),
+        format!("{RULES}\ni18n:\n  bad_locale:\n    name: Invalid\n"),
     ] {
         assert!(Document::parse(&invalid).is_err(), "accepted {invalid}");
     }
+
+    // Unknown fields at every YAML level are ignored without error, and optional i18n is exported.
+    let extended = r#"name: Example Rewrite
+description: English fallback purpose
+future-top-key: ignored
+i18n:
+  zh-CN:
+    name: 示例重写
+    description: 中文用途说明
+    extra-locale-field: ignored
+parameters:
+  mode:
+    type: string
+    default: fast
+    label: Mode
+    unknown-param-field: 123
+    i18n:
+      zh-CN:
+        label: 模式
+        description: 运行模式
+        future: true
+targets:
+  - origins:
+      - https://api.example.test:8443
+    future-group-field: true
+    rules:
+      - name: rewrite-rule
+        future-rule-field: true
+        match:
+          method: GET
+          path-prefix: /v1/
+          future-match-field: ok
+        request:
+          future-request-field: ok
+          url:
+            replace: https://api.example.test:8443/v2/
+            future-url-field: ok
+          headers:
+            - set: { x-mode: { param: mode, future-param-ref: 1 } }
+              future-header-field: ok
+"#;
+    let doc = Document::parse(extended).expect("unknown fields and i18n should be accepted");
+    let plugins = serde_json::to_value(doc.plugin_summary()).unwrap();
+    assert_eq!(plugins[0]["name"], "Example Rewrite");
+    assert_eq!(plugins[0]["description"], "English fallback purpose");
+    assert_eq!(plugins[0]["i18n"]["zh-CN"]["name"], "示例重写");
+    assert_eq!(plugins[0]["i18n"]["zh-CN"]["description"], "中文用途说明");
+    assert_eq!(
+        plugins[0]["parameters"]["mode"]["i18n"]["zh-CN"]["label"],
+        "模式"
+    );
 }
 
 #[cfg(feature = "inbound-http")]

@@ -18,6 +18,7 @@ pub(crate) use parameters::ParameterValue;
 use parameters::{ParameterDeclarations, ParameterValues, TextValue};
 #[path = "rule_conditions.rs"]
 mod rule_conditions;
+use crate::config::i18n::{LocalizedMap, validate_localized_map};
 use crate::http_processing::{
     body::ProtobufRemoveSpec,
     headers,
@@ -98,6 +99,7 @@ impl Group {
 struct SourceMetadata {
     name: Option<String>,
     description: Option<String>,
+    i18n: LocalizedMap,
     parameters: ParameterDeclarations,
     upstream_origins: Vec<String>,
 }
@@ -108,6 +110,8 @@ pub(crate) struct PluginSummary<'a> {
     source: usize,
     name: Option<&'a str>,
     description: Option<&'a str>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    i18n: &'a LocalizedMap,
     parameters: &'a ParameterDeclarations,
     upstream_origins: &'a [String],
 }
@@ -158,19 +162,20 @@ struct PhaseSummary {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawDocument {
     #[serde(default, deserialize_with = "optional")]
     name: Option<String>,
     #[serde(default, deserialize_with = "optional")]
     description: Option<String>,
     #[serde(default)]
+    i18n: LocalizedMap,
+    #[serde(default)]
     parameters: ParameterDeclarations,
     targets: Vec<RawGroup>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 struct RawGroup {
     origins: Vec<String>,
     #[serde(default)]
@@ -197,7 +202,6 @@ impl TryFrom<serde_yaml_ng::Value> for RuleDefinition {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawEntry {
     #[serde(default, deserialize_with = "optional")]
     id: Option<String>,
@@ -212,7 +216,7 @@ struct RawEntry {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 struct Selection {
     #[serde(default, deserialize_with = "optional")]
     method: Option<String>,
@@ -229,7 +233,6 @@ struct Selection {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Request {
     #[serde(default, deserialize_with = "optional")]
     respond: Option<Respond>,
@@ -244,7 +247,6 @@ struct Request {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Response {
     #[serde(default, deserialize_with = "optional")]
     when: Option<ResponseWhen>,
@@ -257,7 +259,6 @@ struct Response {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ResponseWhen {
     #[serde(default, deserialize_with = "optional")]
     status: Option<u16>,
@@ -266,7 +267,6 @@ struct ResponseWhen {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Respond {
     status: u16,
     #[serde(default)]
@@ -276,27 +276,69 @@ struct Respond {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RespondHeader {
     name: String,
     value: String,
 }
 
 #[derive(Deserialize)]
-struct RespondBody(#[serde(with = "serde_yaml_ng::with::singleton_map")] RespondContent);
+#[serde(try_from = "RespondBodySpec")]
+struct RespondBody(RespondContent);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
+struct RespondBodySpec {
+    #[serde(default, deserialize_with = "optional")]
+    text: Option<TextValue>,
+    #[serde(default, deserialize_with = "optional")]
+    base64: Option<String>,
+}
+
+impl TryFrom<RespondBodySpec> for RespondBody {
+    type Error = &'static str;
+
+    fn try_from(spec: RespondBodySpec) -> Result<Self, Self::Error> {
+        match (spec.text, spec.base64) {
+            (Some(text), None) => Ok(Self(RespondContent::Text(text))),
+            (None, Some(base64)) => Ok(Self(RespondContent::Base64(base64))),
+            _ => Err("respond.body requires exactly one of text or base64"),
+        }
+    }
+}
+
 enum RespondContent {
     Text(TextValue),
     Base64(String),
 }
 
 #[derive(Deserialize)]
-struct UrlTransform(#[serde(with = "serde_yaml_ng::with::singleton_map")] UrlOperation);
+#[serde(try_from = "UrlTransformSpec")]
+struct UrlTransform(UrlOperation);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
+struct UrlTransformSpec {
+    #[serde(default, deserialize_with = "optional")]
+    replace: Option<ReplaceUrl>,
+    #[serde(default, deserialize_with = "optional")]
+    redirect: Option<RedirectUrl>,
+    #[serde(default, deserialize_with = "optional")]
+    reject: Option<bool>,
+}
+
+impl TryFrom<UrlTransformSpec> for UrlTransform {
+    type Error = &'static str;
+
+    fn try_from(spec: UrlTransformSpec) -> Result<Self, Self::Error> {
+        match (spec.replace, spec.redirect, spec.reject) {
+            (Some(replace), None, None) => Ok(Self(UrlOperation::Replace(replace))),
+            (None, Some(redirect), None) => Ok(Self(UrlOperation::Redirect(redirect))),
+            (None, None, Some(reject)) => Ok(Self(UrlOperation::Reject(reject))),
+            _ => Err("request.url requires exactly one of replace, redirect, or reject"),
+        }
+    }
+}
+
 enum UrlOperation {
     Replace(ReplaceUrl),
     Redirect(RedirectUrl),
@@ -315,7 +357,6 @@ fn whole_url() -> ReplacementMode {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct DetailedReplaceUrl {
     value: String,
     #[serde(default = "whole_url")]
@@ -323,7 +364,6 @@ struct DetailedReplaceUrl {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RedirectUrl {
     status: u16,
     to: String,
@@ -332,10 +372,36 @@ struct RedirectUrl {
 }
 
 #[derive(Deserialize)]
-struct HeaderTransform(#[serde(with = "serde_yaml_ng::with::singleton_map")] HeaderOperation);
+#[serde(try_from = "HeaderTransformSpec")]
+struct HeaderTransform(HeaderOperation);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
+struct HeaderTransformSpec {
+    #[serde(default, deserialize_with = "optional")]
+    set: Option<BTreeMap<String, TextValue>>,
+    #[serde(default, deserialize_with = "optional")]
+    add: Option<BTreeMap<String, TextValue>>,
+    #[serde(default, deserialize_with = "optional")]
+    remove: Option<String>,
+    #[serde(default, deserialize_with = "optional")]
+    replace: Option<ReplaceHeader>,
+}
+
+impl TryFrom<HeaderTransformSpec> for HeaderTransform {
+    type Error = &'static str;
+
+    fn try_from(spec: HeaderTransformSpec) -> Result<Self, Self::Error> {
+        match (spec.set, spec.add, spec.remove, spec.replace) {
+            (Some(set), None, None, None) => Ok(Self(HeaderOperation::Set(set))),
+            (None, Some(add), None, None) => Ok(Self(HeaderOperation::Add(add))),
+            (None, None, Some(remove), None) => Ok(Self(HeaderOperation::Remove(remove))),
+            (None, None, None, Some(replace)) => Ok(Self(HeaderOperation::Replace(replace))),
+            _ => Err("header operation requires exactly one of set, add, remove, or replace"),
+        }
+    }
+}
+
 enum HeaderOperation {
     Set(BTreeMap<String, TextValue>),
     Add(BTreeMap<String, TextValue>),
@@ -344,7 +410,7 @@ enum HeaderOperation {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 struct ReplaceHeader {
     name: String,
     search: String,
@@ -356,10 +422,49 @@ struct ReplaceHeader {
 }
 
 #[derive(Deserialize)]
-struct BodyTransform(#[serde(with = "serde_yaml_ng::with::singleton_map")] BodyOperation);
+#[serde(try_from = "BodyTransformSpec")]
+struct BodyTransform(BodyOperation);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
+struct BodyTransformSpec {
+    #[serde(default, deserialize_with = "optional")]
+    set: Option<TextValue>,
+    #[serde(default, deserialize_with = "optional")]
+    replace: Option<ReplaceBody>,
+    #[serde(default, deserialize_with = "optional")]
+    json_patch: Option<Vec<PatchOperation>>,
+    #[serde(default, deserialize_with = "optional")]
+    json_filter: Option<JsonFilterSpec>,
+    #[serde(default, deserialize_with = "optional")]
+    protobuf_remove: Option<ProtobufRemoveSpec>,
+}
+
+impl TryFrom<BodyTransformSpec> for BodyTransform {
+    type Error = &'static str;
+
+    fn try_from(spec: BodyTransformSpec) -> Result<Self, Self::Error> {
+        match (
+            spec.set,
+            spec.replace,
+            spec.json_patch,
+            spec.json_filter,
+            spec.protobuf_remove,
+        ) {
+            (Some(set), None, None, None, None) => Ok(Self(BodyOperation::Set(set))),
+            (None, Some(replace), None, None, None) => Ok(Self(BodyOperation::Replace(replace))),
+            (None, None, Some(patch), None, None) => Ok(Self(BodyOperation::JsonPatch(patch))),
+            (None, None, None, Some(filter), None) => Ok(Self(BodyOperation::JsonFilter(filter))),
+            (None, None, None, None, Some(remove)) => {
+                Ok(Self(BodyOperation::ProtobufRemove(remove)))
+            }
+            _ => Err(
+                "body operation requires exactly one of set, replace, json-patch, json-filter, or protobuf-remove",
+            ),
+        }
+    }
+}
+
 enum BodyOperation {
     Set(TextValue),
     Replace(ReplaceBody),
@@ -369,7 +474,7 @@ enum BodyOperation {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 struct ReplaceBody {
     search: String,
     replacement: String,
@@ -380,7 +485,6 @@ struct ReplaceBody {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Script {
     source: String,
     #[serde(default)]
@@ -570,6 +674,7 @@ impl Document {
             {
                 return Err(invalid_at(index, ".targets"));
             }
+            validate_localized_map(&raw.i18n).map_err(|_| invalid_at(index, ".i18n"))?;
 
             let parameters = parameters::resolve(&raw.parameters, entry.overrides)
                 .map_err(|_| invalid_at(index, ".parameters"))?;
@@ -625,6 +730,7 @@ impl Document {
             sources.push(SourceMetadata {
                 name: raw.name,
                 description: raw.description,
+                i18n: raw.i18n,
                 parameters: raw.parameters,
                 upstream_origins,
             });
@@ -696,6 +802,7 @@ impl Document {
                 source,
                 name: metadata.name.as_deref(),
                 description: metadata.description.as_deref(),
+                i18n: &metadata.i18n,
                 parameters: &metadata.parameters,
                 upstream_origins: &metadata.upstream_origins,
             })

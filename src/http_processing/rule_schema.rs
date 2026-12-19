@@ -14,7 +14,7 @@ fn enabled() -> bool {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub(crate) struct RawRule {
     pub(crate) url: String,
     #[serde(default, rename = "match")]
@@ -171,7 +171,7 @@ pub(crate) enum Phase {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-#[serde(tag = "op", deny_unknown_fields, rename_all = "lowercase")]
+#[serde(tag = "op", rename_all = "lowercase")]
 pub(crate) enum PatchOperation {
     Add {
         path: String,
@@ -202,14 +202,13 @@ pub(crate) enum PatchOperation {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub(crate) struct JsonFilterSpec {
     pub(crate) path: String,
     pub(crate) remove_where: FilterPredicateSpec,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct FilterPredicateSpec {
     pub(crate) path: String,
     #[serde(default, deserialize_with = "present_scalar")]

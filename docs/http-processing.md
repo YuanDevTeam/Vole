@@ -50,11 +50,11 @@ targets:
 - `name` 是可选显示名。`targets` 中每组必须声明 `origins`。每个 origin 绑定协议、主机和端口。省略端口时 HTTP 为 80、HTTPS 为 443。HTTPS 使用 DNS 名，HTTP 可使用字面 IP。origin 使用 `scheme://host[:port]`。`https://*.cdn.example.com:8443` 匹配该端口的一层及多层子域。根域须单列。通配只接受完整左侧 `*.` 标签和带可注册域的 DNS 后缀。按 IDNA、大小写和尾点规范化后检查同组重复。
 - `rules` 按声明顺序执行。省略 `match` 时匹配组内全部请求。`path-exact` 和 `path-prefix` 匹配原始 URL 路径，`url-regex` 匹配原始规范化完整 URL。三种选择器互斥，可与单个 `method` 合用。规则可指定可选 `name`。
 - `request` 支持 `url`、`headers`、`body`、`js` 或独立的 `respond`，`response` 支持 `when`、`headers`、`body`、`js`。编译后的规则只匹配所属组的 origins。
-- 未知字段、旧格式、重复键、类型错误与以显式 `null` 代替省略值均拒绝。最多 64 份插件，原文合计最多 1 MiB。目标组、origin 和规则各最多 64 项，展开后的操作和脚本另受编译预算约束。此能力需要 `inbound-http` 构建功能。
+- 重复键、类型错误、缺失必填字段、无效操作组合与以显式 `null` 代替省略值均拒绝；未知字段统一忽略，不因未来或扩展字段报错。最多 64 份插件，原文合计最多 1 MiB。目标组、origin 和规则各最多 64 项，展开后的操作和脚本另受编译预算约束。此能力需要 `inbound-http` 构建功能。
 
-## 参数与分阶段条件
+## 参数、国际化与分阶段条件
 
-`description` 和 `parameters` 是可选的插件字段。每个参数指定 `type`（boolean、integer 或 string）和同类型的 `default`，可选 `label`、`description` 和同类型的 `choices`（字符串或整数）。整数须在安全整数范围内。每文件最多 32 项，字符串最多 2 KiB。本机参数覆盖合计最多 64 KiB，Core 校验后冻结有效值。参数键和可选规则 `id` 为小写 ASCII 字母起始，后续允许小写字母、数字及连字符，长度最多 64。规则 ID 在单文件内唯一。
+`name`、`description`、`i18n` 和 `parameters` 是可选的插件字段。顶层 `name` 与 `description` 约定使用英文作为默认回落；可选 `i18n` 为 BCP-47 语言标签映射（最多 32 个语言项，如 `zh-CN`、`zh-TW`、`ru`、`fa`），每项可提供 `name`（≤ 256 字节、非空白无控制字符）和 `description`（≤ 2048 字节），省略 `i18n` 或其中任意字段不影响校验。每个参数指定 `type`（boolean、integer 或 string）和同类型的 `default`，可选 `label`、`description`、`i18n`（每项可提供 `label` 与 `description`）和同类型的 `choices`（字符串或整数）。整数须在安全整数范围内。每文件最多 32 项，字符串最多 2 KiB。本机参数覆盖合计最多 64 KiB，Core 校验后冻结有效值。参数键和可选规则 `id` 为小写 ASCII 字母起始，后续允许小写字母、数字及连字符，长度最多 64。规则 ID 在单文件内唯一。
 
 `match.request-headers` 按原始请求头筛选，`match.parameters` 按已解析参数精确匹配。响应的 `when.status` 和 `when.headers` 按上游最终响应的改写前状态及头判断。所有条件合取。头条件由 `name` 和 `exists`、`equals` 或 `regex` 中之一组成。头名按 ASCII 忽略大小写，值逐项比较，重复值不合并。无法解码为 UTF-8 的字段值可匹配存在条件。H1 入口仍使用其现有头解析约束。请求和响应各自在改写前冻结匹配条件结果，脚本继续看到前序动作的当前提交值。
 

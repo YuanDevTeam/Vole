@@ -8,7 +8,7 @@ mod tests;
 
 use super::{InvokeFailure, InvokeResponse, RawRequestEnvelope};
 use crate::{
-    config::{MAX_CONFIG_BYTES, yaml},
+    config::{MAX_CONFIG_BYTES, i18n, yaml},
     http_processing::scripts,
 };
 use serde::{
@@ -206,13 +206,23 @@ impl Document {
         {
             return Err(fail(&self.id, "name must be a nonblank string"));
         }
+        if let Some(description) = fields.shift_remove("description")
+            && !description.is_null()
+            && !description.as_str().is_some_and(i18n::valid_description)
+        {
+            return Err(fail(&self.id, "description must be a valid string"));
+        }
+        if let Some(localized) = fields.shift_remove("i18n") {
+            i18n::validate_localized_yaml_value(localized)
+                .map_err(|_| fail(&self.id, "i18n must be a valid locale mapping"))?;
+        }
         let merge = match fields.shift_remove("merge") {
             Some(Value::Mapping(map)) => Some(map),
             Some(_) => return Err(fail(&self.id, "merge must be a mapping")),
             None => None,
         };
         let script = match fields.shift_remove("js") {
-            Some(Value::Mapping(mut js)) if js.len() == 1 => match js.shift_remove("source") {
+            Some(Value::Mapping(mut js)) => match js.shift_remove("source") {
                 Some(Value::String(source))
                     if !source.trim().is_empty() && source.len() <= MAX_SCRIPT =>
                 {
@@ -225,12 +235,10 @@ impl Document {
                     ));
                 }
             },
-            Some(_) => return Err(fail(&self.id, "js must contain only an inline source")),
+            Some(_) => return Err(fail(&self.id, "js must be a mapping with inline source")),
             None => None,
         };
-        if !fields.is_empty() {
-            return Err(fail(&self.id, "unknown override document field"));
-        }
+        // Unknown fields at the override root and inside `js` are ignored by design.
         if merge.is_none() && script.is_none() {
             return Err(fail(
                 &self.id,
