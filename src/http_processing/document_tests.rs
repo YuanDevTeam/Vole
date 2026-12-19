@@ -246,6 +246,30 @@ targets:
 }
 
 #[cfg(feature = "inbound-http")]
+#[test]
+fn localized_metadata_requires_well_formed_tags_and_present_values() {
+    for invalid in [
+        "i18n: null",
+        "i18n: {en: null}",
+        "i18n: {en: {name: null}}",
+        "i18n: {en-x: {name: Invalid}}",
+        "parameters: {flag: {type: boolean, default: true, i18n: null}}",
+        "parameters: {flag: {type: boolean, default: true, i18n: {en: {label: null}}}}",
+    ] {
+        assert!(
+            Document::parse(&format!("{RULES}{invalid}")).is_err(),
+            "accepted {invalid}"
+        );
+    }
+
+    let yaml = format!("{RULES}i18n: {{x-product: {{name: Custom}}, zh-Hant-TW: {{name: 範例}}}}");
+    let document = Document::parse(&yaml).unwrap();
+    let summary = serde_json::to_value(document.plugin_summary()).unwrap();
+    assert_eq!(summary[0]["i18n"]["x-product"]["name"], "Custom");
+    assert_eq!(summary[0]["i18n"]["zh-Hant-TW"]["name"], "範例");
+}
+
+#[cfg(feature = "inbound-http")]
 const SCOPED_PLUGIN: &str = r#"name: Scoped responses
 description: Verify scoped rules and local responses
 parameters:

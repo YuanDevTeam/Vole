@@ -18,7 +18,7 @@ pub(crate) use parameters::ParameterValue;
 use parameters::{ParameterDeclarations, ParameterValues, TextValue};
 #[path = "rule_conditions.rs"]
 mod rule_conditions;
-use crate::config::i18n::{LocalizedMap, validate_localized_map};
+use crate::config::i18n::{LocalizedMap, localized_map};
 use crate::http_processing::{
     body::ProtobufRemoveSpec,
     headers,
@@ -167,7 +167,7 @@ struct RawDocument {
     name: Option<String>,
     #[serde(default, deserialize_with = "optional")]
     description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "localized_map")]
     i18n: LocalizedMap,
     #[serde(default)]
     parameters: ParameterDeclarations,
@@ -674,7 +674,6 @@ impl Document {
             {
                 return Err(invalid_at(index, ".targets"));
             }
-            validate_localized_map(&raw.i18n).map_err(|_| invalid_at(index, ".i18n"))?;
 
             let parameters = parameters::resolve(&raw.parameters, entry.overrides)
                 .map_err(|_| invalid_at(index, ".parameters"))?;

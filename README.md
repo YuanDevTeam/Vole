@@ -139,6 +139,7 @@ One public instance follows `initialize → createInstance → start(configYaml)
 Vole builds on and learns from public dependencies, protocol implementations and platform references:
 
 - TUN dependencies: the local [`vole-netstack`](crates/vole-netstack/README.md) uses [smoltcp](https://github.com/smoltcp-rs/smoltcp); Unix and Windows Wintun packet I/O use [tun-rs](https://github.com/tun-rs/tun-rs) (Apache-2.0).
+- Localized plugin and override metadata use [oxilangtag](https://crates.io/crates/oxilangtag) (MIT) for language tag validation.
 - Provider case mapping uses Rust's standard Unicode case conversion through a bounded adapter.
 - HTTP/2 uses the official [h2](https://github.com/hyperium/h2) registry release (MIT).
 - HTTP JavaScript uses JavaScriptCore on Apple platforms. Android, Linux, and Windows use [QuickJS-NG](https://github.com/quickjs-ng/quickjs) through [libquickjs-ng-sys](https://crates.io/crates/libquickjs-ng-sys) (both MIT).

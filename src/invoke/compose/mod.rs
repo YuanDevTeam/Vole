@@ -207,13 +207,12 @@ impl Document {
             return Err(fail(&self.id, "name must be a nonblank string"));
         }
         if let Some(description) = fields.shift_remove("description")
-            && !description.is_null()
             && !description.as_str().is_some_and(i18n::valid_description)
         {
             return Err(fail(&self.id, "description must be a valid string"));
         }
         if let Some(localized) = fields.shift_remove("i18n") {
-            i18n::validate_localized_yaml_value(localized)
+            i18n::localized_map::<_, i18n::LocalizedEntry>(localized)
                 .map_err(|_| fail(&self.id, "i18n must be a valid locale mapping"))?;
         }
         let merge = match fields.shift_remove("merge") {

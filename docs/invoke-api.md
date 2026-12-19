@@ -285,7 +285,7 @@ stopped -> preparing -> prepared -> starting -> running
 
 `globalOverrides` 和 `profileOverrides` 分别对应继承的全局覆写、当前配置（订阅或本地配置）的覆写。两个作用域及其列表皆可省略，含义为空。每个作用域接受 `subscriptions`、`local` 两个列表。调用方以界面的顺序传入每项的唯一 `id` 和整份 `yaml` 文本，最高优先级在首项。关闭全局继承时，调用方省略 `globalOverrides`。
 
-Core 从来源开始，依次求值全局订阅、全局本地、当前配置订阅、当前配置本地。各列表从末项向首项执行。每个文件为单个 UTF-8 YAML 映射，可含可选英文默认显示名 `name`、说明 `description` 与多语言映射 `i18n`（BCP-47 语言标签到 `{name, description}`），至少提供 `merge` 映射或 `js: {source: …}` 其中一项。根和 `js` 内的未知字段统一忽略；非法已知字段类型、空脚本、重复键或多文档均失败。`merge: {}` 合法。逐份处理时固定先合并 `merge`，再执行同一文件的 `js.source`，字段书写顺序无关。下一份文件可读到上一份的完整结果，所有文件完成后统一核对引用。
+Core 从来源开始，依次求值全局订阅、全局本地、当前配置订阅、当前配置本地。各列表从末项向首项执行。语言标签及本地化字段的校验与 [HTTP 插件](http-processing.md) 相同，显示字段可省略，显式 `null` 会导致校验失败。每个文件为单个 UTF-8 YAML 映射，可含可选英文默认显示名 `name`、说明 `description` 与多语言映射 `i18n`（BCP-47 语言标签到 `{name, description}`），至少提供 `merge` 映射或 `js: {source: …}` 其中一项。根和 `js` 内的未知字段统一忽略；非法已知字段类型、空脚本、重复键或多文档均失败。`merge: {}` 合法。逐份处理时固定先合并 `merge`，再执行同一文件的 `js.source`，字段书写顺序无关。下一份文件可读到上一份的完整结果，所有文件完成后统一核对引用。
 
 | `merge` 下的字段 | 合并方式 |
 | --- | --- |

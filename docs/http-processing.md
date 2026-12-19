@@ -54,7 +54,11 @@ targets:
 
 ## 参数、国际化与分阶段条件
 
-`name`、`description`、`i18n` 和 `parameters` 是可选的插件字段。顶层 `name` 与 `description` 约定使用英文作为默认回落；可选 `i18n` 为 BCP-47 语言标签映射（最多 32 个语言项，如 `zh-CN`、`zh-TW`、`ru`、`fa`），每项可提供 `name`（≤ 256 字节、非空白无控制字符）和 `description`（≤ 2048 字节），省略 `i18n` 或其中任意字段不影响校验。每个参数指定 `type`（boolean、integer 或 string）和同类型的 `default`，可选 `label`、`description`、`i18n`（每项可提供 `label` 与 `description`）和同类型的 `choices`（字符串或整数）。整数须在安全整数范围内。每文件最多 32 项，字符串最多 2 KiB。本机参数覆盖合计最多 64 KiB，Core 校验后冻结有效值。参数键和可选规则 `id` 为小写 ASCII 字母起始，后续允许小写字母、数字及连字符，长度最多 64。规则 ID 在单文件内唯一。
+插件可以省略 `name`、`description`、`i18n` 和 `parameters`。顶层 `name` 与 `description` 约定使用英文作为默认回落。插件和参数的 `i18n` 分别接受最多 32 个语言项。每个标签最多 35 字节，按 [BCP 47 语法](https://www.rfc-editor.org/rfc/rfc5646.html#section-2.1)校验并保留原始大小写，例如 `zh-Hant-TW` 与私用标签 `x-product`。Core 不查询语言注册表，超长或不完整的标签会导致校验失败。
+
+插件语言项可提供 `name`，参数语言项可提供 `label`。两者均限 256 字节，须包含非空白字符且不能含控制字符。各语言项可选的 `description` 最多 2048 字节。这些字段都可省略，显式将 `i18n`、语言项或已知显示字段设为 `null` 会导致校验失败。
+
+每个参数指定 `type`（boolean、integer 或 string）和同类型的 `default`，可选 `label`、`description`、`i18n` 和同类型的 `choices`（字符串或整数）。整数须在安全整数范围内。每文件最多 32 项，字符串最多 2 KiB。本机参数覆盖合计最多 64 KiB，Core 校验后冻结有效值。参数键和可选规则 `id` 为小写 ASCII 字母起始，后续允许小写字母、数字及连字符，长度最多 64。规则 ID 在单文件内唯一。
 
 `match.request-headers` 按原始请求头筛选，`match.parameters` 按已解析参数精确匹配。响应的 `when.status` 和 `when.headers` 按上游最终响应的改写前状态及头判断。所有条件合取。头条件由 `name` 和 `exists`、`equals` 或 `regex` 中之一组成。头名按 ASCII 忽略大小写，值逐项比较，重复值不合并。无法解码为 UTF-8 的字段值可匹配存在条件。H1 入口仍使用其现有头解析约束。请求和响应各自在改写前冻结匹配条件结果，脚本继续看到前序动作的当前提交值。
 
