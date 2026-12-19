@@ -2118,16 +2118,17 @@ where
     };
     #[cfg(not(any(target_os = "android", test)))]
     let mut initial_datagram = None;
-    // Keep one pending lookup across select iterations. Receiving a reply or
-    // expiring a QUIC timer must neither lose a datagram nor restart its lookup.
+    // Keep lookups across select iterations so replies and QUIC deadlines
+    // never restart a query. Overlap two Android calls per source, but release
+    // packets in order and stop at the first owner change, even for one tuple.
     #[cfg(any(target_os = "android", test))]
     let mut requests = {
-        use futures_util::{future::Either, stream};
+        use futures_util::{StreamExt, future::Either, stream};
+        let packets = stream::poll_fn(|cx| inbound.poll_recv(cx));
         match owner {
-            None => Either::Left(stream::poll_fn(move |cx| inbound.poll_recv(cx))),
+            None => Either::Left(packets.map(Some)),
             Some((filter, expected)) => {
-                Either::Right(Box::pin(stream::unfold(inbound, move |rx| async move {
-                    let packet = rx.recv().await?;
+                let checks = packets.map(move |packet| async move {
                     let current = filter
                         .owner(
                             crate::config::Network::Udp,
@@ -2136,14 +2137,9 @@ where
                             &context.cancellation,
                         )
                         .await;
-                    // A source port can change owners even when the remote tuple
-                    // stays the same. Do not carry over the old cached routes.
-                    if current != expected {
-                        rx.close();
-                        return None;
-                    }
-                    Some((packet, rx))
-                })))
+                    (current == expected).then_some(packet)
+                });
+                Either::Right(Box::pin(checks.buffered(2)))
             }
         }
     };
@@ -2192,7 +2188,7 @@ where
             AssociationEvent::Inbound(Some(datagram))
         } else {
             #[cfg(any(target_os = "android", test))]
-            let next_request = futures_util::StreamExt::next(&mut requests);
+            let next_request = async { futures_util::StreamExt::next(&mut requests).await.flatten() };
             #[cfg(not(any(target_os = "android", test)))]
             let next_request = inbound.recv();
             #[cfg(target_vendor = "apple")]
@@ -2357,6 +2353,11 @@ where
     }
     Ok(())
     }.await;
+    #[cfg(any(target_os = "android", test))]
+    {
+        drop(requests);
+        inbound.close();
+    }
     #[cfg(target_vendor = "apple")]
     if let Some(pending) = owned_send.take() {
         // Also covers receive errors, response closure, sniff errors and cancel.

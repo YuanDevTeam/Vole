@@ -581,6 +581,8 @@ public final class NativeVole {
 `int resolveConnectionOwnerUid(int protocol, byte[] srcIp, int srcPort, byte[] dstIp, int dstPort)`
 方法名。当配置了 `tun.include-uid` / `tun.include-uid-range` / `tun.exclude-uid` / `tun.exclude-uid-range` 且 controller 实现了 `resolveConnectionOwnerUid` 时，Android TUN 在建立 TCP 连接和处理每个 UDP 请求（含 DNS）时核验来源 socket UID。四类 UID 选择器合计最多 4096 项，排除优先。回调返回负值、抛出异常、执行超时或 JNI 调用失败时丢弃对应连接或请求。普通 UDP 关联的归属变化或无法确认时关闭旧关联，避免端口复用继承授权。未实现可选回调的宿主继续通过 `VpnService` 管理应用范围。
 
+同一 UDP 关联的来源 UID 回调可以并发执行，宿主应按每次传入的地址独立查询。Core 按[数据报入队顺序](tun-icmp-dns.md)处理核验结果，单次查询的 200 毫秒期限包含排队时间，超期结果无效。
+
 `nativeInvoke` 的请求与响应均为标准 UTF-8 JSON `byte[]`，由 JVM 管理，
 不使用 C ABI 的 `VoleFree` 释放。
 

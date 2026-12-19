@@ -1448,16 +1448,16 @@ impl Dialer {
         let Some(protector) = self.protector.clone() else {
             return ConnectionOwnerUid::Unavailable;
         };
-        let result = tokio::time::timeout(
-            Duration::from_millis(200),
-            self.initialization
-                .run(move |_| Ok(protector.connection_owner_uid(network, source, destination))),
-        )
-        .await;
-        result
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(ConnectionOwnerUid::Unknown)
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        let lookup = self
+            .initialization
+            .run(move |_| Ok(protector.connection_owner_uid(network, source, destination)));
+        // A previous datagram's send may delay polling past the deadline.
+        // Tokio polls a ready result before its timer, so reject stale replies too.
+        match tokio::time::timeout_at(deadline, lookup).await {
+            Ok(Ok(owner)) if tokio::time::Instant::now() < deadline => owner,
+            _ => ConnectionOwnerUid::Unknown,
+        }
     }
     async fn inspect_process<F>(&self, operation: F) -> io::Result<crate::process::Identity>
     where
@@ -2975,6 +2975,50 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn owner_uid_rejects_a_ready_result_polled_after_its_deadline() {
+        struct Owner(Mutex<std::sync::mpsc::Receiver<()>>);
+        impl SocketProtector for Owner {
+            fn protect(&self, _: i32) -> io::Result<()> {
+                unreachable!()
+            }
+            fn connection_owner_uid(
+                &self,
+                _: crate::config::Network,
+                _: SocketAddr,
+                _: SocketAddr,
+            ) -> ConnectionOwnerUid {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
+                ConnectionOwnerUid::Resolved(10)
+            }
+        }
+        let (release, held) = std::sync::mpsc::channel();
+        let dialer = Dialer::default().with_protector(Arc::new(Owner(Mutex::new(held))));
+        let lookup = dialer.connection_owner_uid(
+            crate::config::Network::Udp,
+            "192.0.2.10:12001".parse().unwrap(),
+            "198.51.100.20:443".parse().unwrap(),
+        );
+        tokio::pin!(lookup);
+        assert!(futures_util::poll!(&mut lookup).is_pending());
+        release.send(()).unwrap();
+        // The response is ready once the blocking job has released its admission.
+        let _slots = dialer
+            .initialization
+            .submissions
+            .clone()
+            .acquire_many_owned(MAX_SOCKET_INITIALIZATIONS as u32)
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_millis(201)).await;
+        assert_eq!(lookup.await, ConnectionOwnerUid::Unknown);
+        dialer.shutdown().await;
     }
 
     #[tokio::test(start_paused = true)]
