@@ -4509,6 +4509,128 @@ async fn configured_udp_dns_targets_match_exact_endpoints_and_empty_disables_hij
     ingress.stop().await;
 }
 
+fn uid_test_ingress(
+    resolve: impl Fn() -> ConnectionOwnerUid + Send + Sync + 'static,
+) -> (UdpIngress, mpsc::Receiver<QueuedUdpResponse>) {
+    struct Resolver<F>(F);
+    impl<F: Fn() -> ConnectionOwnerUid + Send + Sync> crate::dialer::SocketProtector for Resolver<F> {
+        fn protect(&self, _: i32) -> io::Result<()> {
+            Ok(())
+        }
+        fn connection_owner_uid(
+            &self,
+            _: crate::config::Network,
+            _: SocketAddr,
+            _: SocketAddr,
+        ) -> ConnectionOwnerUid {
+            (self.0)()
+        }
+    }
+
+    let dialer = crate::dialer::Dialer::default().with_protector(Arc::new(Resolver(resolve)));
+    let mut config = test_tun_config();
+    config.network.exclude_uid = vec![crate::config::UidRange { start: 20, end: 20 }];
+    let (ingress, replies, _) = UdpIngress::new(
+        UdpIngressContext {
+            resources: None,
+            dispatcher: Arc::new(MockDispatcher::default()),
+            dns: None,
+            sniffer: None,
+            limits: ResourceLimits {
+                tun_udp_response_queue_capacity: 1,
+                ..ResourceLimits::default()
+            },
+            uid_filter: TunUidFilter::from_config(&config, dialer),
+            config,
+            resource_stats: RuntimeResourceStats::new("uid_reuse_test"),
+        },
+        CancellationToken::new(),
+    );
+    (ingress, replies)
+}
+
+#[tokio::test]
+async fn tun_uid_filter_rechecks_udp_owners_when_a_source_port_is_reused() {
+    use ConnectionOwnerUid::{Resolved, Unknown};
+    let source = "192.0.2.10:12001".parse().unwrap();
+    let peer = "198.51.100.20:443".parse().unwrap();
+    let other = "203.0.113.20:443".parse().unwrap();
+    for (destination, owner) in [(peer, Resolved(20)), (other, Resolved(20)), (peer, Unknown)] {
+        let owners = Mutex::new(VecDeque::from([Resolved(10), owner, Resolved(11)]));
+        let (mut ingress, mut replies) =
+            uid_test_ingress(move || owners.lock().unwrap().pop_front().unwrap());
+        timeout(Duration::from_secs(2), async {
+            ingress.offer(UdpPacketView {
+                source,
+                destination: peer,
+                payload: b"original",
+            });
+            assert_eq!(&replies.recv().await.unwrap().payload[..], b"original");
+            let previous = ingress.associations[&source].sender.clone();
+            ingress.offer(UdpPacketView {
+                source,
+                destination,
+                payload: b"denied",
+            });
+            previous.closed().await;
+            // Offer before processing the old generation's completion.
+            ingress.offer(UdpPacketView {
+                source,
+                destination,
+                payload: b"new owner",
+            });
+            let closed = ingress.tasks.join_next().await;
+            ingress.complete_association(closed);
+            assert_eq!(&replies.recv().await.unwrap().payload[..], b"new owner");
+            ingress.stop().await;
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn tun_uid_filter_slow_lookup_does_not_stall_same_source_replies() {
+    let started = Arc::new(Notify::new());
+    let entered = started.clone();
+    let (allow, held) = std::sync::mpsc::channel();
+    let held = Mutex::new(held);
+    let queries = AtomicUsize::new(0);
+    let (mut ingress, mut replies) = uid_test_ingress(move || {
+        // The first reply fills the channel. The second waits for capacity
+        // in the association while the third request is being checked.
+        match queries.fetch_add(1, Ordering::Relaxed) {
+            0 | 1 => {}
+            2 => {
+                entered.notify_one();
+                held.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
+            }
+            _ => return ConnectionOwnerUid::Unknown,
+        }
+        ConnectionOwnerUid::Resolved(10)
+    });
+    for value in 1..=3 {
+        ingress.offer(UdpPacketView {
+            source: "192.0.2.10:12001".parse().unwrap(),
+            destination: "198.51.100.20:443".parse().unwrap(),
+            payload: &[value],
+        });
+    }
+    timeout(Duration::from_secs(2), async {
+        started.notified().await;
+        assert_eq!(&replies.recv().await.unwrap().payload[..], &[1]);
+        assert_eq!(&replies.recv().await.unwrap().payload[..], &[2]);
+        allow.send(()).unwrap();
+        assert_eq!(&replies.recv().await.unwrap().payload[..], &[3]);
+        ingress.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn tun_uid_filter_blocks_disallowed_flows_and_admits_allowed_uids() {
     struct StaticUidResolver {

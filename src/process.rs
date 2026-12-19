@@ -22,6 +22,20 @@ impl std::fmt::Debug for Identity {
     }
 }
 impl Identity {
+    /// Procfs may be restricted, or the socket may have changed hands
+    /// between the exact tuple lookup and the host's owner lookup.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn with_socket_owner(self, uid: u32) -> Self {
+        if self.uid == Some(uid) {
+            self
+        } else {
+            Self {
+                uid: Some(uid),
+                ..Self::default()
+            }
+        }
+    }
+
     fn from_path(path: String) -> Option<Self> {
         if path.is_empty() || path.len() > MAX_PATH || path.contains('\0') {
             return None;
@@ -131,6 +145,18 @@ fn platform(_: Query, _: &mut Budget<'_>) -> io::Result<Identity> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socket_owner_keeps_only_verified_process_details() {
+        let mut identity = Identity::from_path("/system/bin/example".to_owned()).unwrap();
+        identity.uid = Some(10042);
+        assert_eq!(identity.clone().with_socket_owner(10042), identity);
+        let new_owner = identity.with_socket_owner(10043);
+        assert_eq!(new_owner.uid, Some(10043));
+        assert!(new_owner.name.is_none() && new_owner.path.is_none());
+        assert_eq!(Identity::default().with_socket_owner(10043), new_owner);
+    }
+
     #[test]
     fn query_uses_preserved_ingress_tuple_not_sniff_or_proxy_target() {
         let mut session = crate::session::StreamSession {

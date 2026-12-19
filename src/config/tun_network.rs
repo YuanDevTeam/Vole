@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::net::{IpAddr, Ipv6Addr};
 
 pub(crate) const MAX_NETWORK_ITEMS: usize = 256;
-pub(crate) const MAX_UID_ITEMS: usize = 4_096;
+const MAX_ANDROID_UID_ITEMS: usize = 4_096;
 pub const DEFAULT_TUN_TABLE: u32 = 2022;
 pub const DEFAULT_TUN_RULE: u32 = 9000;
 
@@ -93,7 +93,14 @@ impl RawTunNetworkConfig {
             + self.include_uid_range.len()
             + self.exclude_uid.len()
             + self.exclude_uid_range.len();
-        if count > MAX_NETWORK_ITEMS || uid_count > MAX_UID_ITEMS {
+        // Android checks socket owners in Core. On other platforms keep
+        // counting UID selectors towards the bounded network plan.
+        let over_budget = if cfg!(target_os = "android") {
+            count > MAX_NETWORK_ITEMS || uid_count > MAX_ANDROID_UID_ITEMS
+        } else {
+            count + uid_count > MAX_NETWORK_ITEMS
+        };
+        if over_budget {
             return invalid("TUN network configuration exceeds its route-object budget");
         }
         let table_index = if self.table_index == 0 {
@@ -284,6 +291,23 @@ fn port_ranges(values: Vec<u16>, ranges: Vec<String>) -> Result<Vec<PortRange>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tun_uid_selectors_respect_the_platform_network_budget() {
+        let max = if cfg!(target_os = "android") {
+            4096
+        } else {
+            255
+        };
+        let settings = |n| RawTunNetworkConfig {
+            exclude_src_port: vec![5353],
+            include_uid: (0..n).map(|n| 10000 + 2 * n).collect(),
+            ..Default::default()
+        };
+        assert!(settings(max).normalize().is_ok());
+        assert!(settings(max + 1).normalize().is_err());
+    }
+
     #[test]
     fn tun_network_fields_keep_host_addresses_and_real_mihomo_range_syntax() {
         let value = super::super::Config::parse_yaml(

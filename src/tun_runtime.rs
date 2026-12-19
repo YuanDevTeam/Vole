@@ -48,6 +48,9 @@ mod dns_flights;
 #[cfg(any(target_os = "android", all(unix, test)))]
 use dns_flights::{DnsFlight, DnsFlights};
 
+#[cfg(any(target_os = "android", test))]
+use crate::dialer::ConnectionOwnerUid;
+
 #[cfg(target_os = "linux")]
 #[path = "tun_echo.rs"]
 mod echo;
@@ -171,14 +174,33 @@ impl TunUidFilter {
         destination: SocketAddr,
         cancellation: &CancellationToken,
     ) -> bool {
-        let lookup = tokio::select! {
+        let owner = self.owner(network, source, destination, cancellation).await;
+        self.permits_owner(owner, network, destination)
+    }
+
+    async fn owner(
+        &self,
+        network: crate::config::Network,
+        source: SocketAddr,
+        destination: SocketAddr,
+        cancellation: &CancellationToken,
+    ) -> ConnectionOwnerUid {
+        tokio::select! {
             biased;
-            () = cancellation.cancelled() => return false,
+            () = cancellation.cancelled() => ConnectionOwnerUid::Unknown,
             lookup = self.dialer.connection_owner_uid(network, source, destination) => lookup,
-        };
-        match lookup {
-            crate::dialer::ConnectionOwnerUid::Unavailable => true,
-            crate::dialer::ConnectionOwnerUid::Resolved(uid) => {
+        }
+    }
+
+    fn permits_owner(
+        &self,
+        owner: ConnectionOwnerUid,
+        network: crate::config::Network,
+        destination: SocketAddr,
+    ) -> bool {
+        match owner {
+            ConnectionOwnerUid::Unavailable => true,
+            ConnectionOwnerUid::Resolved(uid) => {
                 let permitted = self.permits_uid(uid);
                 if !permitted {
                     tracing::debug!(
@@ -190,7 +212,7 @@ impl TunUidFilter {
                 }
                 permitted
             }
-            crate::dialer::ConnectionOwnerUid::Unknown => {
+            ConnectionOwnerUid::Unknown => {
                 tracing::debug!(
                     ?network,
                     destination_port = destination.port(),
@@ -1556,7 +1578,20 @@ impl UdpIngress {
             return;
         }
         let source = datagram.source;
-        if let Entry::Vacant(entry) = self.associations.entry(source) {
+        let entry = self.associations.entry(source);
+        // A UID change closes input before the old transport finishes
+        // draining. Its completion cannot remove the next generation.
+        #[cfg(any(target_os = "android", test))]
+        let entry = match entry {
+            Entry::Occupied(previous)
+                if self.context.uid_filter.is_some() && previous.get().sender.is_closed() =>
+            {
+                previous.remove().cancellation.cancel();
+                self.associations.entry(source)
+            }
+            other => other,
+        };
+        if let Entry::Vacant(entry) = entry {
             let association_id = next_diagnostic_session_id();
             tracing::debug!(association_id, "TUN UDP association created");
             let (sender, receiver) =
@@ -2053,7 +2088,7 @@ where
     let association_id = context.association_id;
     let source = context.source;
     #[cfg(any(target_os = "android", test))]
-    let mut initial_datagram = if let Some(filter) = &context.uid_filter {
+    let (mut initial_datagram, owner) = if let Some(filter) = &context.uid_filter {
         let first = tokio::select! {
             biased;
             () = context.cancellation.cancelled() => return Ok(()),
@@ -2062,20 +2097,55 @@ where
                 None => return Ok(()),
             },
         };
-        if !filter
-            .admits(
+        let owner = filter
+            .owner(
                 crate::config::Network::Udp,
                 first.source,
                 first.destination,
                 &context.cancellation,
             )
-            .await
-        {
+            .await;
+        if !filter.permits_owner(owner, crate::config::Network::Udp, first.destination) {
             return Ok(());
         }
-        Some(first)
+        let verify = match owner {
+            ConnectionOwnerUid::Resolved(_) => Some((filter, owner)),
+            _ => None,
+        };
+        (Some(first), verify)
     } else {
-        None
+        (None, None)
+    };
+    #[cfg(not(any(target_os = "android", test)))]
+    let mut initial_datagram = None;
+    // Keep one pending lookup across select iterations. Receiving a reply or
+    // expiring a QUIC timer must neither lose a datagram nor restart its lookup.
+    #[cfg(any(target_os = "android", test))]
+    let mut requests = {
+        use futures_util::{future::Either, stream};
+        match owner {
+            None => Either::Left(stream::poll_fn(move |cx| inbound.poll_recv(cx))),
+            Some((filter, expected)) => {
+                Either::Right(Box::pin(stream::unfold(inbound, move |rx| async move {
+                    let packet = rx.recv().await?;
+                    let current = filter
+                        .owner(
+                            crate::config::Network::Udp,
+                            packet.source,
+                            packet.destination,
+                            &context.cancellation,
+                        )
+                        .await;
+                    // A source port can change owners even when the remote tuple
+                    // stays the same. Do not carry over the old cached routes.
+                    if current != expected {
+                        rx.close();
+                        return None;
+                    }
+                    Some((packet, rx))
+                })))
+            }
+        }
     };
     let session = DatagramSession::for_tun(source, context.tun_mtu);
     let opened = tokio::select! {
@@ -2118,85 +2188,46 @@ where
     let result: io::Result<()> = async {
     loop {
         let sniff_deadline = quic_sniff.next_deadline();
-        #[cfg(any(target_os = "android", test))]
         let event = if let Some(datagram) = initial_datagram.take() {
             AssociationEvent::Inbound(Some(datagram))
         } else {
+            #[cfg(any(target_os = "android", test))]
+            let next_request = futures_util::StreamExt::next(&mut requests);
+            #[cfg(not(any(target_os = "android", test)))]
+            let next_request = inbound.recv();
             #[cfg(target_vendor = "apple")]
-            {
-                tokio::select! {
-                    biased;
-                    () = context.cancellation.cancelled() => AssociationEvent::Cancelled,
-                    () = wait_for_quic_sniff_deadline(sniff_deadline), if sniff_deadline.is_some() => {
-                        AssociationEvent::SniffDeadline
-                    }
-                    // Drain a ready response before accepting another datagram from
-                    // this same source. Fairness between the ordinary and DNS TUN
-                    // response queues is handled independently by the sole TUN writer.
-                    permit = context.responses.reserve(), if pending_response.datagram.is_some() => {
-                        AssociationEvent::ResponseCapacity(permit)
-                    }
-                    outcome = wait_tun_send(&mut owned_send) => AssociationEvent::SendFinished(outcome),
-                    datagram = async { transport.receive().await }, if pending_response.datagram.is_none() => AssociationEvent::Outbound(datagram),
-                    () = std::future::ready(()), if (pending_send.is_some() || !ready.is_empty()) && owned_send.is_none() => AssociationEvent::ReadySend,
-                    datagram = inbound.recv(), if owned_send.is_none() => AssociationEvent::Inbound(datagram),
+            let event = tokio::select! {
+                biased;
+                () = context.cancellation.cancelled() => AssociationEvent::Cancelled,
+                () = wait_for_quic_sniff_deadline(sniff_deadline), if sniff_deadline.is_some() => {
+                    AssociationEvent::SniffDeadline
                 }
-            }
+                // Drain a ready response before accepting another datagram from
+                // this same source. Fairness between the ordinary and DNS TUN
+                // response queues is handled independently by the sole TUN writer.
+                permit = context.responses.reserve(), if pending_response.datagram.is_some() => {
+                    AssociationEvent::ResponseCapacity(permit)
+                }
+                outcome = wait_tun_send(&mut owned_send) => AssociationEvent::SendFinished(outcome),
+                datagram = async { transport.receive().await }, if pending_response.datagram.is_none() => AssociationEvent::Outbound(datagram),
+                () = std::future::ready(()), if (pending_send.is_some() || !ready.is_empty()) && owned_send.is_none() => AssociationEvent::ReadySend,
+                datagram = next_request, if owned_send.is_none() => AssociationEvent::Inbound(datagram),
+            };
             #[cfg(not(target_vendor = "apple"))]
-            {
-                tokio::select! {
-                    biased;
-                    () = context.cancellation.cancelled() => AssociationEvent::Cancelled,
-                    () = wait_for_quic_sniff_deadline(sniff_deadline), if sniff_deadline.is_some() => {
-                        AssociationEvent::SniffDeadline
-                    }
-                    permit = context.responses.reserve(), if pending_response.datagram.is_some() => {
-                        AssociationEvent::ResponseCapacity(permit)
-                    }
-                    datagram = async { transport.receive().await }, if pending_response.datagram.is_none() => AssociationEvent::Outbound(datagram),
-                    () = std::future::ready(()), if pending_send.is_some() || !ready.is_empty() => AssociationEvent::ReadySend,
-                    datagram = inbound.recv() => AssociationEvent::Inbound(datagram),
+            let event = tokio::select! {
+                biased;
+                () = context.cancellation.cancelled() => AssociationEvent::Cancelled,
+                () = wait_for_quic_sniff_deadline(sniff_deadline), if sniff_deadline.is_some() => {
+                    AssociationEvent::SniffDeadline
                 }
-            }
-        };
-        #[cfg(not(any(target_os = "android", test)))]
-        let event = {
-            #[cfg(target_vendor = "apple")]
-            {
-                tokio::select! {
-                    biased;
-                    () = context.cancellation.cancelled() => AssociationEvent::Cancelled,
-                    () = wait_for_quic_sniff_deadline(sniff_deadline), if sniff_deadline.is_some() => {
-                        AssociationEvent::SniffDeadline
-                    }
-                    // Drain a ready response before accepting another datagram from
-                    // this same source. Fairness between the ordinary and DNS TUN
-                    // response queues is handled independently by the sole TUN writer.
-                    permit = context.responses.reserve(), if pending_response.datagram.is_some() => {
-                        AssociationEvent::ResponseCapacity(permit)
-                    }
-                    outcome = wait_tun_send(&mut owned_send) => AssociationEvent::SendFinished(outcome),
-                    datagram = async { transport.receive().await }, if pending_response.datagram.is_none() => AssociationEvent::Outbound(datagram),
-                    () = std::future::ready(()), if (pending_send.is_some() || !ready.is_empty()) && owned_send.is_none() => AssociationEvent::ReadySend,
-                    datagram = inbound.recv(), if owned_send.is_none() => AssociationEvent::Inbound(datagram),
+                permit = context.responses.reserve(), if pending_response.datagram.is_some() => {
+                    AssociationEvent::ResponseCapacity(permit)
                 }
-            }
-            #[cfg(not(target_vendor = "apple"))]
-            {
-                tokio::select! {
-                    biased;
-                    () = context.cancellation.cancelled() => AssociationEvent::Cancelled,
-                    () = wait_for_quic_sniff_deadline(sniff_deadline), if sniff_deadline.is_some() => {
-                        AssociationEvent::SniffDeadline
-                    }
-                    permit = context.responses.reserve(), if pending_response.datagram.is_some() => {
-                        AssociationEvent::ResponseCapacity(permit)
-                    }
-                    datagram = async { transport.receive().await }, if pending_response.datagram.is_none() => AssociationEvent::Outbound(datagram),
-                    () = std::future::ready(()), if pending_send.is_some() || !ready.is_empty() => AssociationEvent::ReadySend,
-                    datagram = inbound.recv() => AssociationEvent::Inbound(datagram),
-                }
-            }
+                datagram = async { transport.receive().await }, if pending_response.datagram.is_none() => AssociationEvent::Outbound(datagram),
+                () = std::future::ready(()), if pending_send.is_some() || !ready.is_empty() => AssociationEvent::ReadySend,
+                datagram = next_request => AssociationEvent::Inbound(datagram),
+            };
+            event
         };
         match event {
             AssociationEvent::Cancelled | AssociationEvent::Inbound(None) => break,

@@ -180,7 +180,9 @@ tun:
   # strict-route: false # 自动路由时，阻止所选输入绕过未捕获的 IPv6 地址族
   # include-interface: [lo, veth-client] # Linux ingress接口；本机output为lo；非空时忽略exclude-interface
   # exclude-interface: [veth-bypass] # 仅include为空时使用；两者均空保持仅本机捕获
-  # include-uid: [1001] # Linux 本机应用捕获范围；不解析 Android 包名
+  # Linux 按 UID 控制本机应用捕获范围。Android 可通过宿主提供的 UID 回调额外核验 TUN 流量。
+  # Android 四类 UID 条目合计最多 4096 项，其他平台与网络输入共享 256 项总额。范围计一项。
+  # include-uid: [1001]
   # include-uid-range: ["1001:1010"]
   # exclude-uid: [1005] # exclude 优先于 include
   # exclude-uid-range: ["2000:2010"]
@@ -993,7 +995,7 @@ dns:
 # Linux 查询当前网络 namespace 的完整源/目标元组，再以 inode 找进程；macOS 使用公开 libproc，
 # Windows 使用 owner-PID 表与普通 limited-information 句柄。权限不足、LAN/跨 namespace、
 # wildcard/复用归属不明确或查询预算耗尽时身份未知，不提权；iOS/tvOS 无跨 App 进程信息。
-# Android 不新增宿主回调；受平台 /proc 权限约束，不承诺包名或任意应用身份可得。
+# Android 可由宿主回调确认 UID。若 /proc 可读，仅保留与已确认 UID 一致的进程名和路径。
 # 同时最多四个扫描，许可最多等待 100 ms，每扫描最多 100 ms/16384 项/1 MiB 表。
 # strict 无身份条件及 off 不扫描；一次决策不重试，Stop 等待已开始的系统查询结束。
 # CIDR 两种别名都按 payload 实际地址族解析；GEOIP/IP-ASN/CIDR/IP-SUFFIX/RULE-SET 可追加 src，自动禁止 DNS。

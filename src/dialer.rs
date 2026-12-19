@@ -1425,18 +1425,17 @@ impl Dialer {
         query: crate::process::Query,
     ) -> io::Result<crate::process::Identity> {
         #[cfg(target_os = "android")]
-        if let ConnectionOwnerUid::Resolved(uid) = self
+        let owner = self
             .connection_owner_uid(query.network, query.source, query.destination)
-            .await
-        {
-            return Ok(crate::process::Identity {
-                uid: Some(uid),
-                name: None,
-                path: None,
-            });
+            .await;
+        let identity = self
+            .inspect_process(move |check| crate::process::lookup(query, check))
+            .await?;
+        #[cfg(target_os = "android")]
+        if let ConnectionOwnerUid::Resolved(uid) = owner {
+            return Ok(identity.with_socket_owner(uid));
         }
-        self.inspect_process(move |check| crate::process::lookup(query, check))
-            .await
+        Ok(identity)
     }
 
     #[cfg(any(target_os = "android", test))]

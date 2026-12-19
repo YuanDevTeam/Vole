@@ -124,6 +124,16 @@ netstack 启动时继续要求每方向总预算为至少 4 KiB 的偶数。
 
 Linux 创建或借用的 raw-IP TUN 保留原 MTU、包格式及 fd 标志，GRO、GSO 与 VNET header 均关闭；`recv_multiple` 本身只使用现有设备能力。
 
+## Android 应用范围
+
+宿主通过 `VpnService` 设置应用捕获范围。若宿主提供[来源 UID 回调](invoke-api.md#android-protect)
+且配置了 `include-uid`、`include-uid-range`、`exclude-uid` 或 `exclude-uid-range`，
+Core 会额外核验交给 TUN 的 TCP 连接和 UDP 请求，包括 DNS。排除优先于包含。
+回调抛错、超时、返回负值或 JNI 调用失败时丢弃对应请求。未实现回调的宿主继续自行管理应用范围。
+
+Android 的四类 UID 选择器合计最多 4096 项，每个范围计一项，其他网络输入合计最多 256 项。
+其他平台仍将 UID 选择器计入 256 项总额。
+
 ## Linux 自建 TUN 的系统网络
 
 `tun.file-descriptor: 0` 的 Linux 路径支持 `auto-route` 和 `auto-detect-interface`，

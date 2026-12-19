@@ -44,12 +44,14 @@ const JNI_FALSE: JBoolean = 0;
 const JNI_TRUE: JBoolean = 1;
 
 // JNINativeInterface function-table indices from the JNI specification.
+const JNI_FIND_CLASS: usize = 6;
 const JNI_EXCEPTION_OCCURRED: usize = 15;
 const JNI_EXCEPTION_CLEAR: usize = 17;
 const JNI_NEW_GLOBAL_REF: usize = 21;
 const JNI_DELETE_GLOBAL_REF: usize = 22;
 const JNI_DELETE_LOCAL_REF: usize = 23;
 const JNI_GET_OBJECT_CLASS: usize = 31;
+const JNI_IS_INSTANCE_OF: usize = 32;
 const JNI_GET_METHOD_ID: usize = 33;
 const JNI_CALL_BOOLEAN_METHOD_A: usize = 39;
 const JNI_CALL_INT_METHOD_A: usize = 51;
@@ -257,7 +259,7 @@ impl SocketProtector for JniSocketProtector {
         };
         let vm = self.vm as JavaVm;
         let Some((env, attached)) = (unsafe { current_env(vm) }) else {
-            return ConnectionOwnerUid::Unavailable;
+            return ConnectionOwnerUid::Unknown;
         };
 
         let protocol: JInt = match network {
@@ -273,16 +275,13 @@ impl SocketProtector for JniSocketProtector {
             std::net::IpAddr::V6(ip) => &ip.octets()[..],
         };
 
-        let mut uid: JInt = -1;
-        let mut invoked = false;
-        let had_exception;
         let src_array = unsafe { new_byte_array(env, src_bytes) };
         let dst_array = if src_array.is_some() {
             unsafe { new_byte_array(env, dst_bytes) }
         } else {
             None
         };
-        if let (Some(src_array), Some(dst_array)) = (src_array, dst_array) {
+        let uid = if let (Some(src_array), Some(dst_array)) = (src_array, dst_array) {
             let arguments = [
                 JValue { i: protocol },
                 JValue { l: src_array },
@@ -294,19 +293,18 @@ impl SocketProtector for JniSocketProtector {
                     i: JInt::from(destination.port()),
                 },
             ];
-            invoked = true;
-            uid = unsafe {
+            unsafe {
                 call_int_method(
                     env,
                     self.controller as JObject,
                     method as JMethodId,
                     arguments.as_ptr(),
                 )
-            };
-            had_exception = unsafe { clear_pending_exception(env) };
+            }
         } else {
-            had_exception = unsafe { clear_pending_exception(env) };
-        }
+            -1
+        };
+        let had_exception = unsafe { clear_pending_exception(env) };
         if let Some(array) = dst_array {
             unsafe { delete_local_ref(env, array) };
         }
@@ -317,9 +315,7 @@ impl SocketProtector for JniSocketProtector {
             let _ = unsafe { detach_current_thread(vm) };
         }
 
-        if !invoked || had_exception {
-            ConnectionOwnerUid::Unavailable
-        } else if uid >= 0 {
+        if !had_exception && uid >= 0 {
             ConnectionOwnerUid::Resolved(uid as u32)
         } else {
             ConnectionOwnerUid::Unknown
@@ -519,8 +515,11 @@ unsafe fn register_controller(
     if unsafe { clear_pending_exception(env) } {
         return Err(());
     }
-    let owner_uid_method = unsafe { find_owner_uid_method(env, controller) }.map(|m| m as usize);
-    let _ = unsafe { clear_pending_exception(env) };
+    let owner_uid_method = unsafe { find_owner_uid_method(env, controller) };
+    if unsafe { clear_pending_exception(env) } {
+        return Err(());
+    }
+    let owner_uid_method = owner_uid_method?.map(|m| m as usize);
     let Some(global_controller) = (unsafe { new_global_ref(env, controller) }) else {
         let _ = unsafe { clear_pending_exception(env) };
         return Err(());
@@ -549,13 +548,41 @@ unsafe fn find_protect_method(env: JniEnv, controller: JObject) -> Option<JMetho
     method
 }
 
-unsafe fn find_owner_uid_method(env: JniEnv, controller: JObject) -> Option<JMethodId> {
-    let class = unsafe { get_object_class(env, controller) }?;
+unsafe fn find_owner_uid_method(env: JniEnv, controller: JObject) -> Result<Option<JMethodId>, ()> {
+    let class = unsafe { get_object_class(env, controller) }.ok_or(())?;
     let name = c"resolveConnectionOwnerUid";
     let signature = c"(I[BI[BI)I";
     let method = unsafe { get_method_id(env, class, name.as_ptr(), signature.as_ptr()) };
     unsafe { delete_local_ref(env, class) };
-    method
+    if method.is_some() {
+        return Ok(method);
+    }
+    // Only a genuinely absent method permits a legacy protector. In
+    // particular an allocation failure must not silently disable the guard.
+    let exception = unsafe { take_pending_exception(env) }?.ok_or(())?;
+    let missing = unsafe { is_missing_method(env, exception) };
+    unsafe { delete_local_ref(env, exception) };
+    if missing { Ok(None) } else { Err(()) }
+}
+
+unsafe fn is_missing_method(env: JniEnv, exception: JObject) -> bool {
+    let (Some(find), Some(check)) = (unsafe { env_function(env, JNI_FIND_CLASS) }, unsafe {
+        env_function(env, JNI_IS_INSTANCE_OF)
+    }) else {
+        return false;
+    };
+    // SAFETY: FindClass and IsInstanceOf have these JNINativeInterface signatures.
+    let find: unsafe extern "system" fn(JniEnv, *const c_char) -> JObject =
+        unsafe { transmute(find) };
+    let check: unsafe extern "system" fn(JniEnv, JObject, JObject) -> JBoolean =
+        unsafe { transmute(check) };
+    let class = unsafe { find(env, c"java/lang/NoSuchMethodError".as_ptr()) };
+    if class.is_null() {
+        return false;
+    }
+    let missing = unsafe { check(env, exception, class) } == JNI_TRUE;
+    unsafe { delete_local_ref(env, class) };
+    missing
 }
 
 unsafe fn current_env(vm: JavaVm) -> Option<(JniEnv, bool)> {
@@ -742,23 +769,30 @@ unsafe fn call_int_method(
 
 /// Returns true for an exception or for an unusable exception API.
 unsafe fn clear_pending_exception(env: JniEnv) -> bool {
-    let Some(occurred_pointer) = (unsafe { env_function(env, JNI_EXCEPTION_OCCURRED) }) else {
-        return true;
-    };
+    match unsafe { take_pending_exception(env) } {
+        Ok(None) => false,
+        Ok(Some(exception)) => {
+            unsafe { delete_local_ref(env, exception) };
+            true
+        }
+        Err(()) => true,
+    }
+}
+
+unsafe fn take_pending_exception(env: JniEnv) -> Result<Option<JObject>, ()> {
+    let occurred_pointer = unsafe { env_function(env, JNI_EXCEPTION_OCCURRED) }.ok_or(())?;
     // SAFETY: function-table slot is specified by JNINativeInterface.
     let occurred: unsafe extern "system" fn(JniEnv) -> JObject =
         unsafe { transmute(occurred_pointer) };
     let exception = unsafe { occurred(env) };
     if exception.is_null() {
-        return false;
+        return Ok(None);
     }
-    if let Some(clear_pointer) = unsafe { env_function(env, JNI_EXCEPTION_CLEAR) } {
-        // SAFETY: function-table slot is specified by JNINativeInterface.
-        let clear: unsafe extern "system" fn(JniEnv) = unsafe { transmute(clear_pointer) };
-        unsafe { clear(env) };
-    }
-    unsafe { delete_local_ref(env, exception) };
-    true
+    let clear_pointer = unsafe { env_function(env, JNI_EXCEPTION_CLEAR) }.ok_or(())?;
+    // SAFETY: function-table slot is specified by JNINativeInterface.
+    let clear: unsafe extern "system" fn(JniEnv) = unsafe { transmute(clear_pointer) };
+    unsafe { clear(env) };
+    Ok(Some(exception))
 }
 
 unsafe fn env_function(env: JniEnv, index: usize) -> Option<*const c_void> {
