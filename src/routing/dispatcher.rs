@@ -1121,6 +1121,8 @@ impl RoutingDispatcher {
         let chain = resolved_target
             .as_ref()
             .map_or_else(Vec::new, |target| target.chain.clone());
+        let direct = decision.action == RuleAction::Direct
+            || resolved_target.as_ref().is_some_and(|target| target.direct);
         let connection = self.connection(
             Network::Tcp,
             session.inbound,
@@ -1128,11 +1130,10 @@ impl RoutingDispatcher {
             &session.destination,
             session.sniffed_domain.as_deref(),
             &decision,
+            direct,
             chain,
         );
         let setup = async {
-            let direct = decision.action == RuleAction::Direct
-                || resolved_target.as_ref().is_some_and(|target| target.direct);
             #[cfg(all(feature = "inbound-http", feature = "tun"))]
             if let Some(plan) = bound_leaf {
                 let result = plan.connect().await;
@@ -1204,6 +1205,7 @@ impl RoutingDispatcher {
         original: &Destination,
         sniffed: Option<&str>,
         decision: &RouteDecision,
+        direct: bool,
         chain: Vec<String>,
     ) -> Option<crate::connections::Connection> {
         if !business(inbound) {
@@ -1241,6 +1243,7 @@ impl RoutingDispatcher {
             diagnostics
                 .connections
                 .open(crate::connections::ConnectionInfo {
+                    direct,
                     metadata: crate::connections::ConnectionMetadata {
                         network: if network == Network::Tcp {
                             "tcp"
@@ -1710,6 +1713,7 @@ impl RoutedDatagramTransport {
                     &key,
                     datagram.sniffed_domain.as_deref(),
                     &decision,
+                    direct,
                     chain,
                 )
                 .expect("tracked business flow");

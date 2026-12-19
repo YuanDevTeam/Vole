@@ -1691,6 +1691,49 @@ impl Dialer {
         // nodes retain their existing exemption.
         self.validate_connected_endpoint(endpoint)?;
         let addresses = self.ordered_connected_addresses(&endpoint.addresses);
+        self.guard_tcp_dial(&addresses, self.connect_candidates(endpoint, &addresses))
+            .await
+    }
+
+    // One reset generation covers a full dial, including sequential retries
+    // and a connected fallback waiting for its preferred address family.
+    async fn guard_tcp_dial<T>(
+        &self,
+        addresses: &[SocketAddr],
+        dial: impl Future<Output = io::Result<T>>,
+    ) -> io::Result<T> {
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
+        if let Some(reset) = self.connection_reset.as_deref()
+            && addresses
+                .iter()
+                .any(|address| reset.tracks_destination(address.ip()))
+        {
+            let token = reset.dial_token();
+            return tokio::select! {
+                biased;
+                () = token.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
+                result = dial => if token.is_cancelled() {
+                    Err(io::ErrorKind::ConnectionAborted.into())
+                } else {
+                    result
+                },
+            };
+        }
+        let _ = addresses;
+        dial.await
+    }
+
+    async fn connect_candidates(
+        &self,
+        endpoint: &ResolvedEndpoint,
+        addresses: &[SocketAddr],
+    ) -> io::Result<PhysicalStream> {
         if self.connections.tcp_concurrent && !addresses.is_empty() {
             let preferred = match self.ip_version {
                 crate::config::IpVersion::Ipv4Prefer => Some(false),
@@ -1699,7 +1742,7 @@ impl Dialer {
             };
             // A successful fallback can still lose to the preferred family.
             // Only the returned socket belongs to the caller's carrier.
-            let race = race_connections(&addresses, preferred, |address| self.connect_one(address));
+            let race = race_connections(addresses, preferred, |address| self.connect_one(address));
             #[cfg(any(
                 feature = "invoke",
                 all(
@@ -1725,7 +1768,7 @@ impl Dialer {
             return race.await;
         }
         let mut last_error = None;
-        for address in addresses {
+        for &address in addresses {
             match self.connect_one(address).await {
                 Ok(stream) => return Ok(stream),
                 Err(error) => last_error = Some(error),
@@ -1746,7 +1789,8 @@ impl Dialer {
     /// Connects a direct TCP socket while applying the same platform protect
     /// hook and timeout used for the proxy-server dial path.
     pub async fn connect_address(&self, address: SocketAddr) -> io::Result<PhysicalStream> {
-        self.connect_one(address).await
+        self.guard_tcp_dial(&[address], self.connect_one(address))
+            .await
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -2140,18 +2184,6 @@ impl Dialer {
     }
 
     async fn connect_one(&self, address: SocketAddr) -> io::Result<PhysicalStream> {
-        #[cfg(any(
-            feature = "invoke",
-            all(
-                feature = "tun",
-                any(target_os = "linux", target_vendor = "apple", windows, test)
-            )
-        ))]
-        let reset_dial = self
-            .connection_reset
-            .as_deref()
-            .filter(|reset| reset.tracks_destination(address.ip()))
-            .map(crate::egress::ConnectionReset::dial_token);
         #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
         let pinned = self.pin_egress(self.connected_address(address)?)?;
         #[cfg(target_os = "android")]
@@ -2188,12 +2220,6 @@ impl Dialer {
                 && let Some(reset) = self.connection_reset.as_deref()
                 && reset.tracks_destination(address.ip())
             {
-                if reset_dial
-                    .as_ref()
-                    .is_some_and(CancellationToken::is_cancelled)
-                {
-                    return Err(io::ErrorKind::ConnectionAborted.into());
-                }
                 let local_ip = stream.local_addr().ok().map(|addr| addr.ip());
                 stream.track_path(Some(reset.lease_for(local_ip)))?
             } else {
@@ -2225,20 +2251,6 @@ impl Dialer {
             all(feature = "tun", any(target_os = "linux", windows))
         )))]
         let run_guarded = operation;
-        #[cfg(any(
-            feature = "invoke",
-            all(
-                feature = "tun",
-                any(target_os = "linux", target_vendor = "apple", windows, test)
-            )
-        ))]
-        if let Some(dial_token) = reset_dial.as_ref() {
-            return tokio::select! {
-                biased;
-                () = dial_token.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
-                result = run_guarded => result,
-            };
-        }
         run_guarded.await
     }
 
@@ -2499,6 +2511,49 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(all(unix, feature = "tun"))]
+    #[tokio::test]
+    async fn reset_cancels_queued_serial_and_concurrent_dials_without_retrying() {
+        let reset = Arc::new(crate::egress::ConnectionReset::default());
+        let dialer = Dialer::default()
+            .with_protector(Arc::new(CountingProtector(AtomicUsize::new(0))))
+            .with_connection_reset(reset.clone());
+        // Hold all setup slots. Neither candidate can create a real socket.
+        let _occupied = dialer
+            .initialization
+            .submissions
+            .clone()
+            .acquire_many_owned(MAX_SOCKET_INITIALIZATIONS as u32)
+            .await
+            .unwrap();
+        let endpoint = ResolvedEndpoint {
+            logical_host: "peer.example".into(),
+            port: 443,
+            addresses: vec![
+                "192.0.2.1:443".parse().unwrap(),
+                "192.0.2.2:443".parse().unwrap(),
+            ],
+        };
+        let local = dialer.connect_address("127.0.0.1:443".parse().unwrap());
+        tokio::pin!(local);
+        for tcp_concurrent in [false, true] {
+            let dialer = dialer
+                .clone()
+                .with_connections(crate::config::ConnectionSettings {
+                    tcp_concurrent,
+                    ..Default::default()
+                });
+            let pending = dialer.connect(&endpoint);
+            tokio::pin!(pending);
+            assert!(futures_util::poll!(&mut pending).is_pending());
+            assert!(futures_util::poll!(&mut local).is_pending());
+            reset.reset(&["192.0.2.10".parse().unwrap()]);
+            assert!(matches!(futures_util::poll!(&mut pending),
+                std::task::Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionAborted));
+            assert!(futures_util::poll!(&mut local).is_pending());
+        }
+    }
 
     #[cfg(unix)]
     struct CountingProtector(AtomicUsize);

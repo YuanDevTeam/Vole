@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Only owned presentation data is retained, never its resource generation.
 pub(crate) struct ConnectionInfo {
+    pub direct: bool,
     pub metadata: ConnectionMetadata,
     pub chains: Vec<Arc<str>>,
     pub provider_chains: Vec<Arc<str>>,
@@ -110,6 +111,7 @@ pub(crate) struct Registry {
     closed: AtomicBool,
 }
 struct Entry {
+    local_only: bool,
     id: uuid::Uuid,
     details: Arc<Details>,
     dns_path: Mutex<Arc<[&'static str]>>,
@@ -212,6 +214,12 @@ impl Registry {
     }
     fn open_counted(self: &Arc<Self>, info: ConnectionInfo, business_totals: bool) -> Connection {
         let entry = Arc::new(Entry {
+            // A proxy to a loopback target can still use an external physical hop.
+            local_only: info.direct
+                && info
+                    .metadata
+                    .destination_ip
+                    .is_some_and(|ip| ip.is_loopback()),
             id: uuid::Builder::from_random_bytes(rand::random()).into_uuid(),
             details: Arc::new(Details {
                 metadata: info.metadata,
@@ -297,7 +305,21 @@ impl Registry {
         }
     }
     pub fn close_all(&self) {
-        let entries = std::mem::take(&mut *self.entries.lock().unwrap());
+        self.close_matching(false);
+    }
+    #[cfg(feature = "invoke")]
+    pub(crate) fn reset_outbound(&self) {
+        self.close_matching(true);
+    }
+    fn close_matching(&self, keep_loopback: bool) {
+        let entries = {
+            let mut entries = self.entries.lock().unwrap();
+            let mut closing = std::mem::take(&mut *entries);
+            if keep_loopback {
+                entries.extend(closing.extract_if(.., |_, entry| entry.local_only));
+            }
+            closing
+        };
         for entry in entries.into_values() {
             entry.cancel.cancel();
         }
@@ -472,6 +494,7 @@ mod tests {
 
     fn info() -> ConnectionInfo {
         ConnectionInfo {
+            direct: false,
             metadata: ConnectionMetadata {
                 network: "tcp",
                 inbound_type: "Socks5",
@@ -494,6 +517,27 @@ mod tests {
     fn view(registry: &Registry) -> Value {
         serde_json::to_value(registry.snapshot()).unwrap()
     }
+    #[cfg(feature = "invoke")]
+    #[test]
+    fn reset_preserves_only_direct_loopback_sessions_until_shutdown() {
+        let registry = Arc::new(Registry::default());
+        let open = |ip: &str, direct| {
+            let mut session = info();
+            session.direct = direct;
+            session.metadata.destination_ip = Some(ip.parse().unwrap());
+            registry.open(session)
+        };
+        let local = open("127.0.0.1", true);
+        let local_v6 = open("::1", true);
+        let proxied = open("127.0.0.1", false);
+        let external = open("192.0.2.1", true);
+        registry.reset_outbound();
+        assert!(proxied.cancelled() && external.cancelled());
+        assert!(!local.cancelled() && !local_v6.cancelled());
+        registry.shutdown();
+        assert!(local.cancelled() && local_v6.cancelled());
+    }
+
     #[tokio::test]
     async fn connection_query_counts_and_close_wakes_blocked_io() {
         let registry = Arc::new(Registry::default());

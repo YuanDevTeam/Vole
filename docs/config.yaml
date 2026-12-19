@@ -944,8 +944,10 @@ dns:
   ipv6-timeout: 100 # 毫秒；内部 A/AAAA 并发，A 完成后最多等待 AAAA；0 同缺省 100
   cache-max-size: 4096 # 每个 DNS 角色的结果总条目数；0 同缺省 4096，A/AAAA 和 wire 共用
   cache-algorithm: lru # 精确 arc 使用 ARC；缺省与其他字符串使用 LRU，与 Mihomo 一致
-  fallback: [] # A/AAAA 的备用解析组；不是 nameserver 内部的故障转移
-  fallback-lazy-query: false # false：与主组同时查询；true：确定需要时才查询
+  # nameserver-policy 优先。domain 命中时直接走备用组，包含非地址查询。
+  # 其余 A/AAAA 按主组结果与地址过滤条件回退，其他类型在主组全部失败且尚未超时时回退。
+  fallback: []
+  fallback-lazy-query: false # A/AAAA 默认两组并发，true 时按需查询备用组
   fallback-filter:
     geoip: true # 非本地地址且不属于 geoip-code 时使用 fallback
     geoip-code: CN

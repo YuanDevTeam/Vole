@@ -1924,7 +1924,7 @@ impl ResetConnectionsHandle {
         if keep_local_addrs.is_empty()
             && let Some(connections) = &self.connections
         {
-            connections.close_all();
+            connections.reset_outbound();
         }
     }
 }

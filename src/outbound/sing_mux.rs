@@ -304,6 +304,7 @@ impl SingMuxConnector {
             Some(tracking) => tracking
                 .registry
                 .open_inner(crate::connections::ConnectionInfo {
+                    direct: false,
                     metadata: crate::connections::ConnectionMetadata {
                         network: "tcp",
                         inbound_type: "Inner",

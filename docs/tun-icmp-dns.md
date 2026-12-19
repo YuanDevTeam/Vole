@@ -192,6 +192,7 @@ DoT/DoH/DoQ 的 `skip-cert-verify=true` 和 `name-cert-verify` 接共享 TLS 安
 `udp-reuse=true` 在 Linux 和 Android 上支持显式 `#DIRECT` 的 RFC 1918 私网 IPv4 UDP 上游。Linux 也支持 IPv4 环回上游。
 例如 `"udp://192.168.1.53:53#DIRECT&udp-reuse=true"`。该选项在同一解析角色的固定上游复用
 一个物理 socket，会减少 UDP 源端口的随机性，仅可用于可信网络中的上游。
+`resetConnections` 按绑定完成后的实际 socket 路径淘汰旧连接，即使没有启用自动选卡也生效。
 默认 `udp-reuse=false`，公网 DNS 及未启用复用的上游沿用每次尝试独立的 UDP socket。
 Linux 自动选卡按实际出口隔离 socket，显式接口绑定仍使用独立 socket。共享 socket 内每个事务 ID
 只分配一次。ID 用完或 DNS 网络代际变化时，新查询切到新 socket，旧 socket 处理完在途查询后释放。

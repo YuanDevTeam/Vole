@@ -1499,7 +1499,7 @@ impl RuntimeDns {
                 .unwrap()
                 .retain(|(key, _)| current(key));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         self.udp_pool.retire_changed().await;
     }
 
@@ -3272,7 +3272,13 @@ impl RuntimeDns {
         M: Fn(&[u8]) -> Result<bool, AttemptError>,
         V: Fn(&[u8]) -> Result<R, AttemptError>,
     {
-        #[cfg(feature = "tun")]
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
         if !server.path.current(self.sources.revision()) {
             return Err(super::source::unavailable().into());
         }
@@ -5937,17 +5943,20 @@ dns:
             ],
             vec![TcpScriptReply::Response(ResponseSpec::answer(new))],
         ]));
-        let resolver = Arc::new(RuntimeDns::new(
-            &config(false, vec![nameserver(1, DnsTransport::Tcp)]),
-            dispatcher.clone(),
-        ));
-        let (tx, rx) = tokio::sync::watch::channel(0);
-        resolver.sources.observe(rx);
+        let reset = Arc::new(crate::egress::ConnectionReset::default());
+        let dialer = crate::dialer::Dialer::default().with_connection_reset(reset.clone());
+        let resolver = Arc::new(
+            RuntimeDns::new(
+                &config(false, vec![nameserver(1, DnsTransport::Tcp)]),
+                dispatcher.clone(),
+            )
+            .with_network_sources(dialer, Default::default()),
+        );
         resolver.sources.register(&resolver);
         assert_eq!(resolver.resolve("swap.example").await.unwrap(), [old]);
         // No watcher task is scheduled. The next query must still see the
         // change before reading the cache or checking out the old connection.
-        tx.send(1).unwrap();
+        reset.reset(&[]);
         assert_eq!(resolver.resolve("swap.example").await.unwrap(), [new]);
         assert_eq!(dispatcher.tcp_calls.load(Ordering::Acquire), 2);
         assert!(resolver.domain_hint(old).await.is_none());

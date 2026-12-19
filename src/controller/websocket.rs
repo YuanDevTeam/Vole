@@ -396,6 +396,7 @@ mod tests {
     }
     fn info() -> crate::connections::ConnectionInfo {
         crate::connections::ConnectionInfo {
+            direct: false,
             metadata: crate::connections::ConnectionMetadata {
                 network: "tcp",
                 inbound_type: "Tun",
