@@ -790,9 +790,10 @@ fn parse_delay(target: &str, group: bool) -> Result<crate::resource::control::De
         Some("false" | "0") => Some(false),
         Some(_) => return Err(()),
     };
+    const MAX_DELAY_TIMEOUT_MS: i64 = 10_000;
     Ok(crate::resource::control::DelayRequest {
         url,
-        timeout: Duration::from_millis(millis.max(0) as u64),
+        timeout: Duration::from_millis(millis.clamp(0, MAX_DELAY_TIMEOUT_MS) as u64),
         expected,
         unified,
     })
@@ -1430,9 +1431,9 @@ mod tests {
 
     #[test]
     fn delay_query_preserves_reference_timeout_width_and_expected_ranges() {
-        let base = "/proxies/edge/delay?url=http%3A%2F%2Fexample.test%2F&timeout=30000&expected=200-204%2F302";
+        let base = "/proxies/edge/delay?url=http%3A%2F%2Fexample.test%2F&timeout=10000&expected=200-204%2F302";
         let request = parse_delay(base, false).unwrap();
-        assert_eq!(request.timeout, Duration::from_secs(30));
+        assert_eq!(request.timeout, Duration::from_secs(10));
         assert_eq!(request.expected, [(200, 204), (302, 302)]);
         assert_eq!(request.unified, None);
         assert_eq!(
@@ -1460,10 +1461,21 @@ mod tests {
             Some(false)
         );
         assert!(parse_delay(&format!("{base}&warm=invalid"), false).is_err());
-        assert!(parse_delay(&base.replace("30000", "40000"), false).is_err());
-        assert!(parse_delay(&base.replace("30000", "40000"), true).is_ok());
         assert_eq!(
-            parse_delay(&base.replace("30000", "-1"), false)
+            parse_delay(&base.replace("10000", "30000"), false)
+                .unwrap()
+                .timeout,
+            Duration::from_secs(10)
+        );
+        assert!(parse_delay(&base.replace("10000", "40000"), false).is_err());
+        assert_eq!(
+            parse_delay(&base.replace("10000", "40000"), true)
+                .unwrap()
+                .timeout,
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            parse_delay(&base.replace("10000", "-1"), false)
                 .unwrap()
                 .timeout,
             Duration::ZERO

@@ -445,7 +445,7 @@ impl HealthRuntime {
             timeout: Duration::from_millis(if spec.timeout == 0 {
                 5000
             } else {
-                spec.timeout
+                spec.timeout.min(10_000)
             }),
             expected: status_ranges(&spec.expected_status).expect("validated provider health"),
             unified: None,
@@ -568,7 +568,7 @@ impl HealthRuntime {
                 timeout: Duration::from_millis(if spec.timeout == 0 {
                     5000
                 } else {
-                    spec.timeout
+                    spec.timeout.min(10_000)
                 }),
                 expected: status_ranges(&spec.expected_status).expect("validated health status"),
                 unified: None,

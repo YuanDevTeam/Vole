@@ -36,7 +36,7 @@ use std::io;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const MIN_TIMEOUT_SECONDS: u32 = 1;
-const MAX_TIMEOUT_SECONDS: u32 = 30;
+const MAX_TIMEOUT_SECONDS: u32 = 10;
 pub(super) const MAX_MEASURE_CONFIGS: usize = 5;
 const MAX_MEASURE_WORKERS: usize = 5;
 const MAX_ITEM_ERROR_BYTES: usize = 1_024;
@@ -377,7 +377,16 @@ mod tests {
         assert!(
             MeasureRequest::parse(MeasureDelayPayload {
                 config_yamls: vec!["proxies: []".to_owned()],
-                timeout: 31,
+                timeout: 10,
+                url: "https://example.com/".to_owned(),
+                warm: false,
+            })
+            .is_ok()
+        );
+        assert!(
+            MeasureRequest::parse(MeasureDelayPayload {
+                config_yamls: vec!["proxies: []".to_owned()],
+                timeout: 11,
                 url: "https://example.com/".to_owned(),
                 warm: false,
             })
