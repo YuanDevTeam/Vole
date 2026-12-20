@@ -1123,6 +1123,10 @@ impl RoutingDispatcher {
             .map_or_else(Vec::new, |target| target.chain.clone());
         let direct = decision.action == RuleAction::Direct
             || resolved_target.as_ref().is_some_and(|target| target.direct);
+        let local_direct = direct
+            || resolved_target
+                .as_ref()
+                .is_some_and(|target| target.dispatcher.is_direct());
         let connection = self.connection(
             Network::Tcp,
             session.inbound,
@@ -1130,7 +1134,7 @@ impl RoutingDispatcher {
             &session.destination,
             session.sniffed_domain.as_deref(),
             &decision,
-            direct,
+            local_direct,
             chain,
         );
         let setup = async {
@@ -1704,6 +1708,7 @@ impl RoutedDatagramTransport {
                     *port,
                 ));
             }
+            let local_direct = direct || dispatcher.is_direct();
             let connection = self
                 .router
                 .connection(
@@ -1713,7 +1718,7 @@ impl RoutedDatagramTransport {
                     &key,
                     datagram.sniffed_domain.as_deref(),
                     &decision,
-                    direct,
+                    local_direct,
                     chain,
                 )
                 .expect("tracked business flow");

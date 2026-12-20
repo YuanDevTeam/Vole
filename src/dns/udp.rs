@@ -281,25 +281,53 @@ impl Socket {
         #[cfg(target_os = "android")] network_stop: CancellationToken,
         state: Arc<Mutex<State>>,
     ) {
+        #[cfg(any(
+            feature = "invoke",
+            all(feature = "tun", any(target_os = "linux", test))
+        ))]
+        let revoked = io.path().map(|path| path.revoked().clone());
         // Read one extra byte to distinguish an oversized datagram from an
         // exactly full DNS message even if recv_from truncates the datagram.
         let mut buffer = vec![0; MAX_MESSAGE_SIZE + 1];
         loop {
+            let path_revoked = async {
+                #[cfg(any(
+                    feature = "invoke",
+                    all(feature = "tun", any(target_os = "linux", test))
+                ))]
+                if let Some(token) = &revoked {
+                    token.cancelled().await;
+                    return;
+                }
+                std::future::pending::<()>().await;
+            };
             #[cfg(target_os = "android")]
             let datagram = tokio::select! {
                 biased;
                 () = stop.cancelled() => break,
                 () = network_stop.cancelled() => break,
+                () = path_revoked => break,
                 packet = io.recv_from(&mut buffer) => packet,
             };
             #[cfg(not(target_os = "android"))]
             let datagram = tokio::select! {
                 biased;
                 () = stop.cancelled() => break,
+                () = path_revoked => break,
                 packet = io.recv_from(&mut buffer) => packet,
             };
             let Ok((len, source)) = datagram else { break };
             if stop.is_cancelled() {
+                break;
+            }
+            #[cfg(any(
+                feature = "invoke",
+                all(feature = "tun", any(target_os = "linux", test))
+            ))]
+            if revoked
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
                 break;
             }
             #[cfg(target_os = "android")]

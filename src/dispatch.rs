@@ -535,6 +535,13 @@ pub trait DatagramTransport: Send {
 
 #[async_trait]
 pub trait Dispatcher: Send + Sync {
+    /// True for built-in and named direct connectors whose connections do not
+    /// traverse an upstream proxy server.
+    #[doc(hidden)]
+    fn is_direct(&self) -> bool {
+        false
+    }
+
     /// Structural proof of immutable egress, including every proxy dependency
     /// and security identity. Opaque nodes and dynamic paths keep the default.
     #[cfg(feature = "inbound-http")]

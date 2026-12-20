@@ -4551,13 +4551,17 @@ fn uid_test_ingress(
     (ingress, replies)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tun_uid_filter_rechecks_udp_owners_when_a_source_port_is_reused() {
     use ConnectionOwnerUid::{Resolved, Unknown};
     let source = "192.0.2.10:12001".parse().unwrap();
     let peer = "198.51.100.20:443".parse().unwrap();
     let other = "203.0.113.20:443".parse().unwrap();
-    for (destination, owner) in [(peer, Resolved(20)), (other, Resolved(20)), (peer, Unknown)] {
+    for (destination, owner, advance_interval) in [
+        (peer, Resolved(20), true),
+        (other, Resolved(20), false),
+        (peer, Unknown, true),
+    ] {
         let owners = Mutex::new(VecDeque::from([Resolved(10), owner, Resolved(11)]));
         let (mut ingress, mut replies) =
             uid_test_ingress(move |_| owners.lock().unwrap().pop_front().unwrap());
@@ -4568,6 +4572,9 @@ async fn tun_uid_filter_rechecks_udp_owners_when_a_source_port_is_reused() {
                 payload: b"original",
             });
             assert_eq!(&replies.recv().await.unwrap().payload[..], b"original");
+            if advance_interval {
+                tokio::time::advance(UDP_SAME_DEST_OWNER_RECHECK_INTERVAL).await;
+            }
             let previous = ingress.associations[&source].sender.clone();
             ingress.offer(UdpPacketView {
                 source,
@@ -4589,6 +4596,43 @@ async fn tun_uid_filter_rechecks_udp_owners_when_a_source_port_is_reused() {
         .await
         .unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn tun_uid_filter_coalesces_same_destination_bursts_and_rechecks_after_interval() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = calls.clone();
+    let source = "192.0.2.10:12001".parse().unwrap();
+    let peer = "198.51.100.20:443".parse().unwrap();
+    let (mut ingress, mut replies) = uid_test_ingress(move |_| {
+        count.fetch_add(1, Ordering::AcqRel);
+        ConnectionOwnerUid::Resolved(10)
+    });
+    timeout(Duration::from_secs(2), async {
+        // Burst of 5 packets to the same peer within 500 ms triggers only 1 lookup.
+        for value in 1..=5_u8 {
+            ingress.offer(UdpPacketView {
+                source,
+                destination: peer,
+                payload: &[value],
+            });
+            assert_eq!(&replies.recv().await.unwrap().payload[..], &[value]);
+        }
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+
+        // Once the recheck interval elapses, the next packet rechecks ownership.
+        tokio::time::advance(UDP_SAME_DEST_OWNER_RECHECK_INTERVAL).await;
+        ingress.offer(UdpPacketView {
+            source,
+            destination: peer,
+            payload: &[6],
+        });
+        assert_eq!(&replies.recv().await.unwrap().payload[..], &[6]);
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        ingress.stop().await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

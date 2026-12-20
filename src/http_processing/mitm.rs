@@ -128,17 +128,16 @@ mod enabled {
             let Ok(name) = dns_name(name) else {
                 return false;
             };
-            !self.exclusions.matches(&name)
-                && self
-                    .origins
-                    .iter()
-                    .any(|origin| origin.port() == port && origin.matches_host(&name))
+            self.origins
+                .iter()
+                .any(|origin| origin.port() == port && origin.matches_host(&name))
+                && !self.exclusions.matches(&name)
         }
 
         pub(super) fn permits_url(&self, url: &Url, destination_port: u16) -> bool {
-            !self.exclusions.excludes_url(url)
-                && url.port_or_known_default() == Some(destination_port)
+            url.port_or_known_default() == Some(destination_port)
                 && self.origins.iter().any(|origin| origin.matches_url(url))
+                && !self.exclusions.excludes_url(url)
         }
     }
     impl HttpContext {

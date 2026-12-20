@@ -331,6 +331,11 @@ impl HealthRuntime {
         }
     }
 
+    pub(crate) fn records_health(&self, request: &DelayRequest) -> bool {
+        probe::DelayMode::select(request.unified, self.unified)
+            == probe::DelayMode::select(None, self.unified)
+    }
+
     pub async fn node_delay(
         &self,
         name: &str,
@@ -340,7 +345,7 @@ impl HealthRuntime {
         let result = self.run_probe(name, request, cancel).await;
         if !cancel.is_cancelled()
             && result != Err(ProbeError::NotFound)
-            && request.unified.is_none_or(|warm| warm == self.unified)
+            && self.records_health(request)
         {
             self.record_manual(name, &request.url, &result);
             self.apply_group_health();
@@ -376,7 +381,7 @@ impl HealthRuntime {
             expected: request.expected.clone(),
             unified: request.unified,
         };
-        let record_health = request.unified.is_none_or(|warm| warm == self.unified);
+        let record_health = self.records_health(&request);
         let request = &request;
         let work = state.all.into_iter().map(|name| async move {
             let result = self.run_probe(&name, request, cancel).await;
@@ -388,16 +393,27 @@ impl HealthRuntime {
         let operation = async {
             let mut results = stream::iter(work).buffer_unordered(10);
             let mut delays = BTreeMap::new();
+            let mut saw_failed = false;
+            let mut saw_timeout = false;
             while let Some((name, result)) = results.next().await {
-                if let Ok(delay) = result {
-                    delays.insert(name, delay.delay);
+                match result {
+                    Ok(delay) => {
+                        delays.insert(name, delay.delay);
+                    }
+                    Err(ProbeError::Timeout) => saw_timeout = true,
+                    Err(ProbeError::Failed) => saw_failed = true,
+                    Err(_) => {}
                 }
             }
             if record_health {
                 self.apply_group_health();
             }
             if delays.is_empty() {
-                Err(ProbeError::Timeout)
+                if saw_failed && !saw_timeout {
+                    Err(ProbeError::Failed)
+                } else {
+                    Err(ProbeError::Timeout)
+                }
             } else {
                 Ok(delays)
             }
@@ -1127,12 +1143,21 @@ proxy-groups:
             expected: vec![(204, 204)],
             unified: None,
         };
-        runtime.node_delay("b", &request, &cancel).await.unwrap();
+        let delay = runtime.node_delay("b", &request, &cancel).await.unwrap();
+        assert!(delay >= 1);
+        assert!(runtime.states()["b"]["alive"].as_bool().unwrap());
         request.unified = Some(true);
         assert_eq!(
             runtime.node_delay("b", &request, &cancel).await,
             Err(ProbeError::Failed)
         );
+        // Explicit warm=true failure must not poison healthy unified-delay samples.
+        assert!(runtime.states()["b"]["alive"].as_bool().unwrap());
+        assert_eq!(
+            runtime.group_delay("any", &request, &cancel).await,
+            Err(ProbeError::Failed)
+        );
+        assert!(runtime.states()["b"]["alive"].as_bool().unwrap());
         finish_peers(&nodes).await;
     }
 

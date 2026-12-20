@@ -333,7 +333,10 @@ impl EgressManager {
                 let Some(path) = entry.upgrade() else {
                     return false;
                 };
-                if keep_local_addrs.contains(&path.route.address) {
+                if keep_local_addrs
+                    .iter()
+                    .any(|addr| addr.to_canonical() == path.route.address.to_canonical())
+                {
                     return true;
                 }
                 path.retired.store(true, Ordering::Release);
@@ -344,7 +347,10 @@ impl EgressManager {
                 let Some(path) = entry.upgrade() else {
                     return false;
                 };
-                if keep_local_addrs.contains(&path.route.address) {
+                if keep_local_addrs
+                    .iter()
+                    .any(|addr| addr.to_canonical() == path.route.address.to_canonical())
+                {
                     return true;
                 }
                 path.retired.store(true, Ordering::Release);
@@ -374,6 +380,7 @@ pub(crate) struct ConnectionReset {
 }
 
 struct ResetState {
+    generation: u64,
     active: HashMap<Option<IpAddr>, Weak<Path>>,
     dial_cancel: CancellationToken,
 }
@@ -382,6 +389,7 @@ impl Default for ConnectionReset {
     fn default() -> Self {
         Self {
             state: RwLock::new(ResetState {
+                generation: 0,
                 active: HashMap::new(),
                 dial_cancel: CancellationToken::new(),
             }),
@@ -409,13 +417,14 @@ impl ConnectionReset {
     }
 
     pub(crate) fn tracks_destination(&self, ip: IpAddr) -> bool {
+        let loopback = ip.to_canonical().is_loopback();
         #[cfg(test)]
         {
-            !ip.is_loopback() || self.track_loopback.load(Ordering::Acquire)
+            !loopback || self.track_loopback.load(Ordering::Acquire)
         }
         #[cfg(not(test))]
         {
-            !ip.is_loopback()
+            !loopback
         }
     }
 
@@ -427,23 +436,60 @@ impl ConnectionReset {
             .clone()
     }
 
-    pub(crate) fn lease_for(&self, local_ip: Option<IpAddr>) -> Lease {
-        if let Some(path) = self
+    pub(crate) fn dial_guard(&self) -> (u64, CancellationToken) {
+        let state = self
             .state
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active
-            .get(&local_ip)
-            .and_then(Weak::upgrade)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.generation, state.dial_cancel.clone())
+    }
+
+    fn canonical_local(local_ip: Option<IpAddr>) -> Option<IpAddr> {
+        local_ip.map(|ip| ip.to_canonical())
+    }
+
+    pub(crate) fn lease_for(&self, local_ip: Option<IpAddr>) -> Lease {
+        self.lease_inner(None, local_ip)
+            .expect("unconditional lease always succeeds")
+    }
+
+    /// Atomically returns a lease only if `generation` is still the current
+    /// reset generation, eliminating TOCTOU races between socket setup and reset.
+    pub(crate) fn lease_if_current(
+        &self,
+        generation: u64,
+        local_ip: Option<IpAddr>,
+    ) -> Option<Lease> {
+        self.lease_inner(Some(generation), local_ip)
+    }
+
+    fn lease_inner(
+        &self,
+        expected_generation: Option<u64>,
+        local_ip: Option<IpAddr>,
+    ) -> Option<Lease> {
+        let local_ip = Self::canonical_local(local_ip);
         {
-            return Lease(path);
+            let state = self
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if expected_generation.is_some_and(|generation| state.generation != generation) {
+                return None;
+            }
+            if let Some(path) = state.active.get(&local_ip).and_then(Weak::upgrade) {
+                return Some(Lease(path));
+            }
         }
         let mut state = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if expected_generation.is_some_and(|generation| state.generation != generation) {
+            return None;
+        }
         if let Some(path) = state.active.get(&local_ip).and_then(Weak::upgrade) {
-            return Lease(path);
+            return Some(Lease(path));
         }
         state.active.retain(|_, weak| weak.strong_count() != 0);
         let address = local_ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
@@ -464,7 +510,7 @@ impl ConnectionReset {
             revoked: CancellationToken::new(),
         });
         state.active.insert(local_ip, Arc::downgrade(&path));
-        Lease(path)
+        Some(Lease(path))
     }
 
     /// Cancels in-flight dials, revokes tracked leases whose local IP is not in
@@ -476,12 +522,17 @@ impl ConnectionReset {
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.generation = state.generation.wrapping_add(1);
             let old_dial = std::mem::replace(&mut state.dial_cancel, CancellationToken::new());
             state.active.retain(|local_ip, entry| {
                 let Some(path) = entry.upgrade() else {
                     return false;
                 };
-                if local_ip.is_some_and(|ip| keep_local_addrs.contains(&ip)) {
+                if local_ip.is_some_and(|ip| {
+                    keep_local_addrs
+                        .iter()
+                        .any(|keep| keep.to_canonical() == ip.to_canonical())
+                }) {
                     return true;
                 }
                 path.retired.store(true, Ordering::Release);
@@ -641,6 +692,19 @@ mod tests {
         let fresh = tracker.lease_for(Some(new_ip));
         assert!(fresh.is_current() && !fresh.revoked().is_cancelled());
         assert!(!fresh.same(&kept));
+
+        // Atomic generation guard rejects stale dials and canonicalizes mapped IPs.
+        let (generation, token) = tracker.dial_guard();
+        let mapped_new: IpAddr = "::ffff:198.51.100.20".parse().unwrap();
+        let kept_mapped = tracker
+            .lease_if_current(generation, Some(mapped_new))
+            .unwrap();
+        assert!(kept_mapped.same(&fresh));
+        assert!(!tracker.tracks_destination("::ffff:127.0.0.1".parse().unwrap()));
+        tracker.reset(&[mapped_new]);
+        assert!(token.is_cancelled());
+        assert!(kept_mapped.is_current());
+        assert!(tracker.lease_if_current(generation, Some(new_ip)).is_none());
     }
 
     #[test]

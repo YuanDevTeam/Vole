@@ -259,6 +259,21 @@ fn range(text: &str, maximum: u32) -> Result<(u32, u32)> {
         _ => invalid("TUN ranges require ordered start:end values"),
     }
 }
+pub(crate) fn merge_uid_ranges(mut ranges: Vec<UidRange>) -> Vec<UidRange> {
+    ranges.sort_unstable_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<UidRange> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end.saturating_add(1)
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
+}
+
 fn uid_ranges(values: Vec<u32>, ranges: Vec<String>) -> Result<Vec<UidRange>> {
     let mut result: Vec<_> = values
         .into_iter()
@@ -268,7 +283,7 @@ fn uid_ranges(values: Vec<u32>, ranges: Vec<String>) -> Result<Vec<UidRange>> {
         let (start, end) = range(&text, u32::MAX)?;
         result.push(UidRange { start, end });
     }
-    Ok(result)
+    Ok(merge_uid_ranges(result))
 }
 fn port_ranges(values: Vec<u16>, ranges: Vec<String>) -> Result<Vec<PortRange>> {
     let mut result: Vec<_> = values
@@ -306,6 +321,29 @@ mod tests {
         };
         assert!(settings(max).normalize().is_ok());
         assert!(settings(max + 1).normalize().is_err());
+
+        // Overlapping/unsorted UID ranges normalize canonically without u32::MAX overflow.
+        let merged = merge_uid_ranges(vec![
+            UidRange {
+                start: u32::MAX - 1,
+                end: u32::MAX,
+            },
+            UidRange { start: 10, end: 12 },
+            UidRange { start: 13, end: 15 },
+            UidRange { start: 1, end: 1 },
+            UidRange { start: 11, end: 14 },
+        ]);
+        assert_eq!(
+            merged,
+            vec![
+                UidRange { start: 1, end: 1 },
+                UidRange { start: 10, end: 15 },
+                UidRange {
+                    start: u32::MAX - 1,
+                    end: u32::MAX
+                },
+            ]
+        );
     }
 
     #[test]

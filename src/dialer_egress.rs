@@ -35,10 +35,22 @@ impl Dialer {
         self.connection_reset.as_ref()
     }
 
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     pub(crate) fn capture_datagram_peer(&self, peer: SocketAddr) -> io::Result<()> {
         if let Some(path) = self.egress_lease(peer)? {
             crate::resources::CarrierPaths::record(&path);
+        } else if let Some(reset) = self.connection_reset.as_deref()
+            && reset.tracks_destination(peer.ip())
+        {
+            crate::resources::CarrierPaths::record(
+                &reset.lease_for(self.configured_source_ip(peer)),
+            );
         }
         Ok(())
     }
@@ -94,7 +106,7 @@ impl Dialer {
         let Some(manager) = self.egress_manager() else {
             return Ok(None);
         };
-        if addr.ip().is_loopback() && self.dns_binding.is_none() {
+        if addr.ip().to_canonical().is_loopback() && self.dns_binding.is_none() {
             return Ok(None);
         }
         #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]

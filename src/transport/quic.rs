@@ -315,7 +315,7 @@ pub(crate) async fn attach_quinn(
         .map_err(dispatch_error)?
     {
         let shared = Arc::new(Shared::default());
-        #[cfg(feature = "tun")]
+        #[cfg(any(feature = "invoke", feature = "tun"))]
         let revoked = lease.socket.path().map(|path| path.revoked().clone());
         let physical = match physical::Socket::new(lease, peer, budget, shared.clone()) {
             Ok(Some(socket)) => socket,
@@ -343,7 +343,7 @@ pub(crate) async fn attach_quinn(
             // no packet queue, auxiliary receive pump, or keepalive is added.
             // QUIC reads the native UDP socket directly. Wake the endpoint
             // on source loss, while still allowing a retired route to drain.
-            #[cfg(feature = "tun")]
+            #[cfg(any(feature = "invoke", feature = "tun"))]
             let error = match revoked {
                 Some(token) => tokio::select! {
                     () = task_cancel.cancelled() => None,
@@ -354,7 +354,7 @@ pub(crate) async fn attach_quinn(
                     None
                 }
             };
-            #[cfg(not(feature = "tun"))]
+            #[cfg(not(any(feature = "invoke", feature = "tun")))]
             let error = {
                 task_cancel.cancelled().await;
                 None

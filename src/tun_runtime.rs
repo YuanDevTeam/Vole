@@ -50,6 +50,8 @@ use dns_flights::{DnsFlight, DnsFlights};
 
 #[cfg(any(target_os = "android", test))]
 use crate::dialer::ConnectionOwnerUid;
+#[cfg(any(target_os = "android", test))]
+use std::sync::atomic::AtomicBool;
 
 #[cfg(target_os = "linux")]
 #[path = "tun_echo.rs"]
@@ -118,11 +120,15 @@ fn tun_netstack_config(limits: ResourceLimits, fake_icmp_echo: bool) -> NetStack
 }
 
 #[cfg(any(target_os = "android", test))]
+const UDP_SAME_DEST_OWNER_RECHECK_INTERVAL: Duration = Duration::from_millis(500);
+
+#[cfg(any(target_os = "android", test))]
 #[derive(Clone)]
 struct TunUidFilter {
     dialer: crate::dialer::Dialer,
     include_uid: Arc<[crate::config::UidRange]>,
     exclude_uid: Arc<[crate::config::UidRange]>,
+    warned_unavailable: Arc<AtomicBool>,
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -131,12 +137,15 @@ impl TunUidFilter {
         if config.network.include_uid.is_empty() && config.network.exclude_uid.is_empty() {
             return None;
         }
+        let include_uid = crate::config::merge_uid_ranges(config.network.include_uid.clone());
+        let exclude_uid = crate::config::merge_uid_ranges(config.network.exclude_uid.clone());
         Some(Self {
             // Own a TUN-lifetime initialization barrier so retiring a live
             // config generation never cancels owner-UID lookups.
             dialer: dialer.with_fresh_initialization(),
-            include_uid: Arc::from(config.network.include_uid.as_slice()),
-            exclude_uid: Arc::from(config.network.exclude_uid.as_slice()),
+            include_uid: Arc::from(include_uid),
+            exclude_uid: Arc::from(exclude_uid),
+            warned_unavailable: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -148,20 +157,16 @@ impl TunUidFilter {
         self.dialer.shutdown().await;
     }
 
+    fn range_contains(ranges: &[crate::config::UidRange], uid: u32) -> bool {
+        let index = ranges.partition_point(|range| range.start <= uid);
+        index > 0 && uid <= ranges[index - 1].end
+    }
+
     fn permits_uid(&self, uid: u32) -> bool {
-        if self
-            .exclude_uid
-            .iter()
-            .any(|range| range.start <= uid && uid <= range.end)
-        {
+        if Self::range_contains(&self.exclude_uid, uid) {
             return false;
         }
-        if !self.include_uid.is_empty()
-            && !self
-                .include_uid
-                .iter()
-                .any(|range| range.start <= uid && uid <= range.end)
-        {
+        if !self.include_uid.is_empty() && !Self::range_contains(&self.include_uid, uid) {
             return false;
         }
         true
@@ -199,7 +204,14 @@ impl TunUidFilter {
         destination: SocketAddr,
     ) -> bool {
         match owner {
-            ConnectionOwnerUid::Unavailable => true,
+            ConnectionOwnerUid::Unavailable => {
+                if !self.warned_unavailable.swap(true, Ordering::AcqRel) {
+                    tracing::warn!(
+                        "TUN UID filter is configured, but Android owner-UID lookup is unavailable; flows will pass through"
+                    );
+                }
+                true
+            }
             ConnectionOwnerUid::Resolved(uid) => {
                 let permitted = self.permits_uid(uid);
                 if !permitted {
@@ -2109,35 +2121,54 @@ where
             return Ok(());
         }
         let verify = match owner {
-            ConnectionOwnerUid::Resolved(_) => Some((filter, owner)),
+            ConnectionOwnerUid::Resolved(_) => Some((
+                filter,
+                owner,
+                first.destination,
+                TokioInstant::now() + UDP_SAME_DEST_OWNER_RECHECK_INTERVAL,
+            )),
             _ => None,
         };
         (Some(first), verify)
     } else {
         (None, None)
     };
-    #[cfg(not(any(target_os = "android", test)))]
-    let mut initial_datagram = None;
     // Keep lookups across select iterations so replies and QUIC deadlines
-    // never restart a query. Overlap two Android calls per source, but release
-    // packets in order and stop at the first owner change, even for one tuple.
+    // never restart a query. Coalesce hot same-destination bursts within the
+    // recheck interval, immediately recheck destination changes, overlap up to
+    // two Android calls in FIFO order, and stop at the first owner change.
     #[cfg(any(target_os = "android", test))]
     let mut requests = {
         use futures_util::{StreamExt, future::Either, stream};
         let packets = stream::poll_fn(|cx| inbound.poll_recv(cx));
         match owner {
             None => Either::Left(packets.map(Some)),
-            Some((filter, expected)) => {
-                let checks = packets.map(move |packet| async move {
-                    let current = filter
-                        .owner(
-                            crate::config::Network::Udp,
-                            packet.source,
+            Some((filter, expected, initial_dest, initial_recheck)) => {
+                let mut verified = (initial_dest, initial_recheck);
+                let cancellation = context.cancellation.clone();
+                let checks = packets.map(move |packet| {
+                    let now = TokioInstant::now();
+                    if packet.destination == verified.0 && now < verified.1 {
+                        Either::Left(std::future::ready(Some(packet)))
+                    } else {
+                        verified = (
                             packet.destination,
-                            &context.cancellation,
-                        )
-                        .await;
-                    (current == expected).then_some(packet)
+                            now + UDP_SAME_DEST_OWNER_RECHECK_INTERVAL,
+                        );
+                        let filter = filter.clone();
+                        let cancellation = cancellation.clone();
+                        Either::Right(async move {
+                            let current = filter
+                                .owner(
+                                    crate::config::Network::Udp,
+                                    packet.source,
+                                    packet.destination,
+                                    &cancellation,
+                                )
+                                .await;
+                            (current == expected).then_some(packet)
+                        })
+                    }
                 });
                 Either::Right(Box::pin(checks.buffered(2)))
             }
@@ -2184,8 +2215,14 @@ where
     let result: io::Result<()> = async {
     loop {
         let sniff_deadline = quic_sniff.next_deadline();
-        let event = if let Some(datagram) = initial_datagram.take() {
-            AssociationEvent::Inbound(Some(datagram))
+        #[cfg(any(target_os = "android", test))]
+        let initial_event = initial_datagram
+            .take()
+            .map(|datagram| AssociationEvent::Inbound(Some(datagram)));
+        #[cfg(not(any(target_os = "android", test)))]
+        let initial_event: Option<AssociationEvent> = None;
+        let event = if let Some(event) = initial_event {
+            event
         } else {
             #[cfg(any(target_os = "android", test))]
             let next_request = async { futures_util::StreamExt::next(&mut requests).await.flatten() };

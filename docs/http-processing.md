@@ -50,11 +50,11 @@ targets:
 - `name` 是可选显示名。`targets` 中每组必须声明 `origins`。每个 origin 绑定协议、主机和端口。省略端口时 HTTP 为 80、HTTPS 为 443。HTTPS 使用 DNS 名，HTTP 可使用字面 IP。origin 使用 `scheme://host[:port]`。`https://*.cdn.example.com:8443` 匹配该端口的一层及多层子域。根域须单列。通配只接受完整左侧 `*.` 标签和带可注册域的 DNS 后缀。按 IDNA、大小写和尾点规范化后检查同组重复。
 - `rules` 按声明顺序执行。省略 `match` 时匹配组内全部请求。`path-exact` 和 `path-prefix` 匹配原始 URL 路径，`url-regex` 匹配原始规范化完整 URL。三种选择器互斥，可与单个 `method` 合用。规则可指定可选 `name`。
 - `request` 支持 `url`、`headers`、`body`、`js` 或独立的 `respond`，`response` 支持 `when`、`headers`、`body`、`js`。编译后的规则只匹配所属组的 origins。
-- 重复键、类型错误、缺失必填字段、无效操作组合与以显式 `null` 代替省略值均拒绝；未知字段统一忽略，不因未来或扩展字段报错。最多 64 份插件，原文合计最多 1 MiB。目标组、origin 和规则各最多 64 项，展开后的操作和脚本另受编译预算约束。此能力需要 `inbound-http` 构建功能。
+- 重复键、类型错误、缺失必填字段、无效操作组合与以显式 `null` 代替省略值均拒绝；顶层文档、目标组（`targets[]`）与 `i18n` 语言项的未知元数据字段忽略，规则体（`rules[]`）、匹配条件（`match`/`when`）、参数声明与改写动作内部仍拒绝未知字段，避免拼写错误静默放宽匹配或跳过校验。最多 64 份插件，原文合计最多 1 MiB。目标组、origin 和规则各最多 64 项，展开后的操作和脚本另受编译预算约束。此能力需要 `inbound-http` 构建功能。
 
 ## 参数、国际化与分阶段条件
 
-插件可以省略 `name`、`description`、`i18n` 和 `parameters`。顶层 `name` 与 `description` 约定使用英文作为默认回落。插件和参数的 `i18n` 分别接受最多 32 个语言项。每个标签最多 35 字节，按 [BCP 47 语法](https://www.rfc-editor.org/rfc/rfc5646.html#section-2.1)校验并保留原始大小写，例如 `zh-Hant-TW` 与私用标签 `x-product`。Core 不查询语言注册表，超长或不完整的标签会导致校验失败。
+插件可以省略 `name`、`description`、`i18n` 和 `parameters`。顶层 `name` 与 `description` 约定使用英文作为默认回落。插件和参数的 `i18n` 分别接受最多 32 个语言项。每个标签最多 35 字节，按 [BCP 47 语法](https://www.rfc-editor.org/rfc/rfc5646.html#section-2.1)校验、保留原始大小写并按 ASCII 忽略大小写判重（例如同时出现 `zh-CN` 与 `zh-cn` 会被拒绝），例如 `zh-Hant-TW` 与私用标签 `x-product`。Core 不查询语言注册表，超长或不完整的标签会导致校验失败。
 
 插件语言项可提供 `name`，参数语言项可提供 `label`。两者均限 256 字节，须包含非空白字符且不能含控制字符。各语言项可选的 `description` 最多 2048 字节。这些字段都可省略，显式将 `i18n`、语言项或已知显示字段设为 `null` 会导致校验失败。
 

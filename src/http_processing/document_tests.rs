@@ -193,7 +193,8 @@ fn shared_rewrite_document_rejects_invalid_selectors_and_ignores_unknown_fields(
         assert!(Document::parse(&invalid).is_err(), "accepted {invalid}");
     }
 
-    // Unknown fields at every YAML level are ignored without error, and optional i18n is exported.
+    // Unknown metadata fields on top-level document, targets[] and i18n entries
+    // are ignored, while inner rule selectors/actions/parameters fail closed on typos.
     let extended = r#"name: Example Rewrite
 description: English fallback purpose
 future-top-key: ignored
@@ -207,7 +208,6 @@ parameters:
     type: string
     default: fast
     label: Mode
-    unknown-param-field: 123
     i18n:
       zh-CN:
         label: 模式
@@ -219,21 +219,17 @@ targets:
     future-group-field: true
     rules:
       - name: rewrite-rule
-        future-rule-field: true
         match:
           method: GET
           path-prefix: /v1/
-          future-match-field: ok
         request:
-          future-request-field: ok
           url:
             replace: https://api.example.test:8443/v2/
-            future-url-field: ok
           headers:
-            - set: { x-mode: { param: mode, future-param-ref: 1 } }
-              future-header-field: ok
+            - set: { x-mode: { param: mode } }
 "#;
-    let doc = Document::parse(extended).expect("unknown fields and i18n should be accepted");
+    let doc =
+        Document::parse(extended).expect("unknown metadata fields and i18n should be accepted");
     let plugins = serde_json::to_value(doc.plugin_summary()).unwrap();
     assert_eq!(plugins[0]["name"], "Example Rewrite");
     assert_eq!(plugins[0]["description"], "English fallback purpose");
@@ -243,6 +239,25 @@ targets:
         plugins[0]["parameters"]["mode"]["i18n"]["zh-CN"]["label"],
         "模式"
     );
+
+    // Typos inside rule selectors, response guards, actions, and parameter declarations
+    // must be rejected instead of silently widening matches.
+    for typo in [
+        RULES.replace("match:", "matches:"),
+        RULES.replace("path-prefix: /v1/", "path: /v1/"),
+        RULES.replace(
+            "url:\n            replace: https://api.example.test:8443/v2/",
+            "url:\n            replace: {value: https://api.example.test:8443/v2/, modes: path}",
+        ),
+        format!(
+            "{RULES}parameters:\n  mode:\n    type: string\n    default: fast\n    options: [fast]\n"
+        ),
+    ] {
+        assert!(
+            Document::parse(&typo).is_err(),
+            "accepted rule/parameter typo: {typo}"
+        );
+    }
 }
 
 #[cfg(feature = "inbound-http")]
@@ -253,6 +268,8 @@ fn localized_metadata_requires_well_formed_tags_and_present_values() {
         "i18n: {en: null}",
         "i18n: {en: {name: null}}",
         "i18n: {en-x: {name: Invalid}}",
+        "i18n: {zh-CN: {name: A}, zh-cn: {name: B}}",
+        "i18n: {en: {name: \"Bad\\u0085Control\"}}",
         "parameters: {flag: {type: boolean, default: true, i18n: null}}",
         "parameters: {flag: {type: boolean, default: true, i18n: {en: {label: null}}}}",
     ] {

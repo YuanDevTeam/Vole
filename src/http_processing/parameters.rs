@@ -43,6 +43,7 @@ enum ParameterType {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ParameterDeclaration {
     #[serde(rename = "type")]
     kind: ParameterType,
@@ -188,6 +189,7 @@ pub(super) enum TextValue {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ParameterReference {
     param: String,
 }

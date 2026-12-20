@@ -219,7 +219,7 @@ impl Registry {
                 && info
                     .metadata
                     .destination_ip
-                    .is_some_and(|ip| ip.is_loopback()),
+                    .is_some_and(|ip| ip.to_canonical().is_loopback()),
             id: uuid::Builder::from_random_bytes(rand::random()).into_uuid(),
             details: Arc::new(Details {
                 metadata: info.metadata,
@@ -529,13 +529,14 @@ mod tests {
         };
         let local = open("127.0.0.1", true);
         let local_v6 = open("::1", true);
+        let local_mapped = open("::ffff:127.0.0.1", true);
         let proxied = open("127.0.0.1", false);
         let external = open("192.0.2.1", true);
         registry.reset_outbound();
         assert!(proxied.cancelled() && external.cancelled());
-        assert!(!local.cancelled() && !local_v6.cancelled());
+        assert!(!local.cancelled() && !local_v6.cancelled() && !local_mapped.cancelled());
         registry.shutdown();
-        assert!(local.cancelled() && local_v6.cancelled());
+        assert!(local.cancelled() && local_v6.cancelled() && local_mapped.cancelled());
     }
 
     #[tokio::test]

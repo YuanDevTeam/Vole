@@ -742,7 +742,7 @@ async fn dns_quic_h3_goaway_drains_existing_query_and_opens_new_connection() {
         let old_lease = dns
             .start_quic(&server, super::super::quic::Kind::H3)
             .unwrap()
-            .finish()
+            .finish(|| true)
             .await
             .unwrap();
         let request_dns = dns.clone();

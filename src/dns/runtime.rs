@@ -517,7 +517,18 @@ impl TcpConnectionPool {
         Ok(())
     }
 
-    async fn check_in(self: &Arc<Self>, mut lease: TcpLease) {
+    async fn check_in(
+        self: &Arc<Self>,
+        mut lease: TcpLease,
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
+        revision: Option<u64>,
+    ) {
         let Some(connection) = lease.connection.take() else {
             return;
         };
@@ -529,7 +540,8 @@ impl TcpConnectionPool {
                 any(target_os = "linux", target_vendor = "apple", windows, test)
             )
         ))]
-        if matches!(&lease.key.path, DnsPath::Direct(path) if !path.is_current()) {
+        if !lease.key.path.current(revision) {
+            drop(connection);
             return;
         }
         if self.http2.is_closed() || self.max_idle == 0 || dot_reuse_disabled(&lease.key.upstream) {
@@ -2354,7 +2366,12 @@ impl RuntimeDns {
                 any(target_os = "linux", target_vendor = "apple", windows, test)
             )
         ))]
-        let path = if let Some(dialer) = physical.as_ref().or_else(|| {
+        let path = if config.route == DnsRoute::Direct
+            && endpoint.ip().to_canonical().is_loopback()
+            && source_binding.is_none()
+        {
+            DnsPath::Stable
+        } else if let Some(dialer) = physical.as_ref().or_else(|| {
             self.source_dialer.as_ref().filter(|_| {
                 config.route == DnsRoute::Direct && matches!(self.egress, DnsEgress::Routed { .. })
             })
@@ -2920,12 +2937,18 @@ impl RuntimeDns {
             .await?
         } else {
             super::trace::record("nameserver");
+            let primary_deadline = if self.fallback.nameservers.is_empty() {
+                deadline
+            } else {
+                // Keep fallback headroom when > 4 primary nameservers hang.
+                deadline.min(TokioInstant::now() + UPSTREAM_TIMEOUT)
+            };
             match self
                 .exchange_opaque_upstreams(
                     &self.nameservers,
                     &upstream_query,
                     &upstream_classified,
-                    deadline,
+                    primary_deadline,
                 )
                 .await
             {
@@ -3459,7 +3482,19 @@ impl RuntimeDns {
 
         let (response, validated, reusable) = result?;
         if reusable {
-            self.tcp_pool.check_in(lease).await;
+            self.tcp_pool
+                .check_in(
+                    lease,
+                    #[cfg(any(
+                        feature = "invoke",
+                        all(
+                            feature = "tun",
+                            any(target_os = "linux", target_vendor = "apple", windows, test)
+                        )
+                    ))]
+                    self.sources.revision(),
+                )
+                .await;
         }
         Ok((response, validated))
     }
@@ -3571,7 +3606,9 @@ impl RuntimeDns {
                     Ok(lease) => {
                         drop(tcp);
                         quic.cancel().await;
-                        self.tcp_pool.select_tcp(lease.key.clone());
+                        if self.path_is_current(&lease.key) {
+                            self.tcp_pool.select_tcp(lease.key.clone());
+                        }
                         lease
                     }
                     Err(_) => {
@@ -3580,7 +3617,7 @@ impl RuntimeDns {
                             quic.cancel().await;
                             return Err(error.into());
                         }
-                        let lease = quic.publish()?;
+                        let lease = quic.publish(|| self.path_is_current(&key))?;
                         drop(gate);
                         return lease
                             .exchange(&nameserver.config, query, |wire| {
@@ -3595,7 +3632,7 @@ impl RuntimeDns {
                     result = quic.wait_ready() => match result {
                     Ok(()) => {
                         drop(tcp);
-                        let lease = quic.publish()?;
+                        let lease = quic.publish(|| self.path_is_current(&key))?;
                         drop(gate);
                         return lease
                             .exchange(&nameserver.config, query, |wire| {
@@ -3610,7 +3647,9 @@ impl RuntimeDns {
                         let tcp = tcp.await;
                         quic.cancel().await;
                         let lease = tcp?;
-                        self.tcp_pool.select_tcp(lease.key.clone());
+                        if self.path_is_current(&lease.key) {
+                            self.tcp_pool.select_tcp(lease.key.clone());
+                        }
                         lease
                     }
                 }
@@ -3638,10 +3677,13 @@ impl RuntimeDns {
                     _observation,
                     ..
                 } = connection;
+                let h2_key = lease.key.clone();
                 let h2 = self
                     .tcp_pool
                     .http2
-                    .connect(lease.key.clone(), stream, (_slot, _observation))
+                    .connect(h2_key.clone(), stream, (_slot, _observation), || {
+                        self.path_is_current(&h2_key)
+                    })
                     .await?;
                 drop(gate);
                 let result = h2
@@ -3689,11 +3731,47 @@ impl RuntimeDns {
             }
             let (response, validated, reusable) = result?;
             if reusable {
-                self.tcp_pool.check_in(lease).await;
+                self.tcp_pool
+                    .check_in(
+                        lease,
+                        #[cfg(any(
+                            feature = "invoke",
+                            all(
+                                feature = "tun",
+                                any(target_os = "linux", target_vendor = "apple", windows, test)
+                            )
+                        ))]
+                        self.sources.revision(),
+                    )
+                    .await;
             }
             return Ok((response, validated));
         }
         unreachable!("stale HTTP/1 reuse retries once")
+    }
+
+    fn path_is_current(&self, key: &TcpPoolKey) -> bool {
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
+        {
+            key.path.current(self.sources.revision())
+        }
+        #[cfg(not(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        )))]
+        {
+            let _ = key;
+            true
+        }
     }
 
     #[cfg(feature = "dns-quic")]
@@ -3796,7 +3874,9 @@ impl RuntimeDns {
             if let Some(lease) = self.tcp_pool.quic.get(&key) {
                 lease
             } else {
-                self.start_quic(nameserver, kind)?.finish().await?
+                self.start_quic(nameserver, kind)?
+                    .finish(|| self.path_is_current(&key))
+                    .await?
             }
         };
         lease
@@ -3880,6 +3960,7 @@ async fn exchange_tcp_framed(
     framed.extend_from_slice(&query_length.to_be_bytes());
     framed.extend_from_slice(query);
     stream.write_all(&framed).await?;
+    drop(framed);
     stream.flush().await?;
 
     let response_length = stream.read_u16().await? as usize;

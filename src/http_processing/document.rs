@@ -202,6 +202,7 @@ impl TryFrom<serde_yaml_ng::Value> for RuleDefinition {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawEntry {
     #[serde(default, deserialize_with = "optional")]
     id: Option<String>,
@@ -216,7 +217,7 @@ struct RawEntry {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct Selection {
     #[serde(default, deserialize_with = "optional")]
     method: Option<String>,
@@ -233,6 +234,7 @@ struct Selection {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Request {
     #[serde(default, deserialize_with = "optional")]
     respond: Option<Respond>,
@@ -247,6 +249,7 @@ struct Request {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Response {
     #[serde(default, deserialize_with = "optional")]
     when: Option<ResponseWhen>,
@@ -259,6 +262,7 @@ struct Response {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ResponseWhen {
     #[serde(default, deserialize_with = "optional")]
     status: Option<u16>,
@@ -267,6 +271,7 @@ struct ResponseWhen {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Respond {
     status: u16,
     #[serde(default)]
@@ -276,6 +281,7 @@ struct Respond {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RespondHeader {
     name: String,
     value: String,
@@ -286,7 +292,7 @@ struct RespondHeader {
 struct RespondBody(RespondContent);
 
 #[derive(Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct RespondBodySpec {
     #[serde(default, deserialize_with = "optional")]
     text: Option<TextValue>,
@@ -316,7 +322,7 @@ enum RespondContent {
 struct UrlTransform(UrlOperation);
 
 #[derive(Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct UrlTransformSpec {
     #[serde(default, deserialize_with = "optional")]
     replace: Option<ReplaceUrl>,
@@ -357,6 +363,7 @@ fn whole_url() -> ReplacementMode {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DetailedReplaceUrl {
     value: String,
     #[serde(default = "whole_url")]
@@ -364,6 +371,7 @@ struct DetailedReplaceUrl {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RedirectUrl {
     status: u16,
     to: String,
@@ -376,7 +384,7 @@ struct RedirectUrl {
 struct HeaderTransform(HeaderOperation);
 
 #[derive(Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct HeaderTransformSpec {
     #[serde(default, deserialize_with = "optional")]
     set: Option<BTreeMap<String, TextValue>>,
@@ -410,7 +418,7 @@ enum HeaderOperation {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct ReplaceHeader {
     name: String,
     search: String,
@@ -426,7 +434,7 @@ struct ReplaceHeader {
 struct BodyTransform(BodyOperation);
 
 #[derive(Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct BodyTransformSpec {
     #[serde(default, deserialize_with = "optional")]
     set: Option<TextValue>,
@@ -474,7 +482,7 @@ enum BodyOperation {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct ReplaceBody {
     search: String,
     replacement: String,
@@ -485,6 +493,7 @@ struct ReplaceBody {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Script {
     source: String,
     #[serde(default)]

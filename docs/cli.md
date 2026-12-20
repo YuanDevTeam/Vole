@@ -112,16 +112,16 @@ Unix 的 SIGHUP 通过同一候选工作器重载主配置：文件源重读该�
 退出或引擎停止会取消并等待已开始的重载工作；宿主原 TUN fd 不被替换或关闭。
 具体请求格式见 [Invoke API](invoke-api.md)。
 
-## 离线子命令
+## JSON 子命令
 
-除前台运行与 `-t` 校验外，CLI 还提供一组无状态 JSON 子命令，通过标准输入接收对应的 Invoke payload，成功时向标准输出返回结果并退出 0，失败时向标准错误写入诊断并退出非零：
+除前台运行与 `-t` 校验外，CLI 还提供一组无状态 JSON 子命令（除 `measure-delay` 需访问网络与 `-d <dir>` 外均离线执行），通过标准输入接收对应的 Invoke payload，成功时向标准输出返回结果并退出 0，失败时向标准错误写入诊断并退出非零：
 
 - `vole compose < payload.json > candidate.yaml`：调用 `composeConfig`，按顺序组合全局与当前配置的覆写声明及内联脚本，输出完整 YAML。宿主写入 TUN、Controller 等本机设置后可用 `vole -t -f final.yaml` 校验最终启动配置。 [请求示例与执行顺序](invoke-api.md#composeconfig)
 - `vole explain-route < payload.json`：调用 `explainRoute`，离线试算指定目标在配置中的命中规则与转发链。
 - `vole measure-delay -d <dir> < payload.json`：调用 `measureDelay`，连接候选节点并发送 HTTP HEAD 测量延迟。使用 `warm: true` 时要求同一连接上的第二次请求成功。
 - `vole validate-config < payload.json`：调用 `validateConfig`，校验主配置及可选独立 HTTP 插件 YAML，返回结构化 `httpPlugins`、`httpTargets` 与配置摘要。
 - `vole test-http < payload.json`：调用 `testHttp`，使用显式请求／响应样本离线演算已启用的 HTTP 插件（可选执行内联脚本）。
-- `vole generate-ca < payload.json`：调用 `generateCertificateAuthority`，生成本地自签名根 CA（PEM、DER Base64 与私钥），输出由调用方妥善保存在受保护目录。
+- `vole generate-ca < payload.json`：调用 `generateCertificateAuthority`，生成本地自签名根 CA（PEM、DER Base64 与明文私钥 `privateKeyPem`）。标准输出包含私钥，重定向落盘前应设置 `umask 077` 或通过受保护的管道/IPC 直接接收，并保存在受保护目录。
 
 ## TUN 与发布
 

@@ -2,6 +2,8 @@
 mod anytls;
 mod fake_ip;
 mod tun_network;
+#[cfg(any(target_os = "android", test))]
+pub(crate) use tun_network::merge_uid_ranges;
 pub use tun_network::{TunAddress6, TunNetworkConfig};
 pub(crate) mod live_update;
 pub use anytls::AnyTlsSessionOptions;

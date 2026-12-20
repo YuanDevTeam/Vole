@@ -31,6 +31,11 @@ use zeroize::Zeroizing;
 
 const HELP: &str = "Vole standalone proxy core\n\
 Usage: vole compose < payload.json  (write composed YAML to stdout)\n\
+       vole explain-route < payload.json  (explain offline route selection)\n\
+       vole measure-delay -d <data-dir> < payload.json  (measure proxy latency)\n\
+       vole validate-config < payload.json  (validate config and HTTP plugins)\n\
+       vole test-http < payload.json  (evaluate HTTP plugins offline)\n\
+       vole generate-ca < payload.json  (generate local root CA JSON to stdout)\n\
        vole [-d <data-dir>] [-f <config-file>] [-config <base64>] [-age-secret-key <key>] [-ext-ctl <address>] [-ext-ctl-tls <address>] [-ext-ctl-unix <path>] [-ext-ctl-routing-mark <mark>] [-secret <token>] [-dns-network <file>] [-http-config <file>] [-http-ca <file>] [-t] [-v] [-h]\n\
   -d <data-dir>     Data directory (default: home/.config/vole)\n\
   -f <config-file>  Configuration file; - reads stdin (default: <data-dir>/config.yaml)\n\

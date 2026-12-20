@@ -664,7 +664,8 @@ impl RuntimeResources for ProviderRuntime {
             // Release it before any probe waits or network I/O.
             let _publication = self.publication.lock().unwrap();
             let generation = self.current.load_full();
-            if let Ok(state) = generation.groups.state(name)
+            if generation.health.records_health(request)
+                && let Ok(state) = generation.groups.state(name)
                 && matches!(
                     state.kind,
                     crate::config::GroupKind::UrlTest | crate::config::GroupKind::Fallback

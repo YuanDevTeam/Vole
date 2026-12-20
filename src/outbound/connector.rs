@@ -701,9 +701,20 @@ pub(super) fn test_bound_http_dialer() -> Dialer {
 /// protocols adjust their upstream response budget.
 #[async_trait]
 pub trait OutboundConnector: Send + Sync {
+    #[doc(hidden)]
+    fn is_direct(&self) -> bool {
+        false
+    }
+
     /// A named DIRECT connector can construct its UDP socket later in a
     /// driver task. Record the selected peer before the task is spawned.
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     #[doc(hidden)]
     fn capture_datagram_peer(&self, _peer: SocketAddr) -> Result<(), DispatchError> {
         Ok(())
@@ -1339,14 +1350,26 @@ impl UpstreamPath {
         peer: SocketAddr,
         context: &EstablishContext,
     ) -> Result<(), DispatchError> {
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
         match self.resolve(context)? {
             ResolvedUpstream::Direct(_, dialer) | ResolvedUpstream::LazyDirect(dialer) => {
                 dialer.capture_datagram_peer(peer)?;
             }
             ResolvedUpstream::Proxy(connector) => connector.capture_datagram_peer(peer)?,
         }
-        #[cfg(not(all(feature = "tun", any(target_os = "linux", windows))))]
+        #[cfg(not(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        )))]
         let _ = (peer, context);
         Ok(())
     }
@@ -1415,11 +1438,23 @@ impl UpstreamPath {
                 let peer = dialer
                     .connected_address(address)
                     .map_err(DispatchError::from)?;
-                #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+                #[cfg(any(
+                    feature = "invoke",
+                    all(
+                        feature = "tun",
+                        any(target_os = "linux", target_vendor = "apple", windows, test)
+                    )
+                ))]
                 dialer.capture_datagram_peer(peer)?;
                 Destination::Ip(peer)
             }
-            #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+            #[cfg(any(
+                feature = "invoke",
+                all(
+                    feature = "tun",
+                    any(target_os = "linux", target_vendor = "apple", windows, test)
+                )
+            ))]
             (ResolvedUpstream::Proxy(connector), Destination::Ip(peer)) => {
                 connector.capture_datagram_peer(peer)?;
                 Destination::Ip(peer)
@@ -1449,7 +1484,13 @@ impl UpstreamPath {
             |dialer: &Dialer, address: SocketAddr| -> Result<Destination, DispatchError> {
                 // A QUIC driver can open its UDP socket in a separate task after
                 // the peer has been resolved. Capture the intended physical leg.
-                #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+                #[cfg(any(
+                    feature = "invoke",
+                    all(
+                        feature = "tun",
+                        any(target_os = "linux", target_vendor = "apple", windows, test)
+                    )
+                ))]
                 dialer.capture_datagram_peer(address)?;
                 let _ = dialer;
                 Ok(Destination::Ip(address))
@@ -1491,7 +1532,13 @@ impl UpstreamPath {
                     .and_then(|addr| destination(dialer, addr))
             }
             ResolvedUpstream::Proxy(connector) => {
-                #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+                #[cfg(any(
+                    feature = "invoke",
+                    all(
+                        feature = "tun",
+                        any(target_os = "linux", target_vendor = "apple", windows, test)
+                    )
+                ))]
                 if let Destination::Ip(address) = server {
                     connector.capture_datagram_peer(*address)?;
                 }
@@ -1508,7 +1555,17 @@ pub(crate) struct IpVersionConnector {
 }
 #[async_trait]
 impl OutboundConnector for IpVersionConnector {
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    fn is_direct(&self) -> bool {
+        self.inner.is_direct()
+    }
+
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     fn capture_datagram_peer(&self, peer: SocketAddr) -> Result<(), DispatchError> {
         self.inner.capture_datagram_peer(peer)
     }
@@ -1695,6 +1752,10 @@ impl ConnectorDispatcher {
 
 #[async_trait]
 impl Dispatcher for ConnectorDispatcher {
+    fn is_direct(&self) -> bool {
+        self.inner.is_direct()
+    }
+
     #[cfg(all(feature = "inbound-http", feature = "tun"))]
     fn may_prepare_bound_http_leaf(&self) -> bool {
         #[cfg(target_os = "android")]

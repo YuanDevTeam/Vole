@@ -487,10 +487,17 @@ async fn handle_request<S: ControllerIo>(
     }
 
     if request.target == "/configs/geo" && request.method == "GET" {
-        let Some(value) = resources
-            .as_ref()
-            .and_then(|resources| resources.geodata_state())
-        else {
+        let Some(resources) = resources.as_ref().map(Arc::clone) else {
+            return write_error(&mut stream, 404, "Resource not found", &[]).await;
+        };
+        let value = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Ok(()),
+            result = tokio::task::spawn_blocking(move || resources.geodata_state()) => {
+                result.ok().flatten()
+            }
+        };
+        let Some(value) = value else {
             return write_error(&mut stream, 404, "Resource not found", &[]).await;
         };
         return write_json(&mut stream, 200, &value, &[]).await;

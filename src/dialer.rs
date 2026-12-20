@@ -390,6 +390,9 @@ fn android_network_revoked() -> io::Error {
     )
 }
 
+#[cfg(any(target_os = "android", test))]
+const MAX_OWNER_UID_LOOKUPS: usize = 16;
+
 /// Owns synchronous socket setup and its shutdown barrier. Platform/custom
 /// work stays on blocking workers; verified Linux native setup may instead
 /// hold the same owner through a short, typed executor-local operation.
@@ -407,6 +410,8 @@ struct SocketInitialization {
     tasks: TaskTracker,
     submissions: Arc<Semaphore>,
     process_submissions: Arc<Semaphore>,
+    #[cfg(any(target_os = "android", test))]
+    owner_uid_submissions: Arc<Semaphore>,
 }
 
 impl Default for SocketInitialization {
@@ -419,6 +424,8 @@ impl Default for SocketInitialization {
             tasks: TaskTracker::new(),
             submissions: Arc::new(Semaphore::new(MAX_SOCKET_INITIALIZATIONS)),
             process_submissions: Arc::new(Semaphore::new(4)),
+            #[cfg(any(target_os = "android", test))]
+            owner_uid_submissions: Arc::new(Semaphore::new(MAX_OWNER_UID_LOOKUPS)),
         }
     }
 }
@@ -443,11 +450,16 @@ impl SocketAdmission {
 }
 
 impl SocketInitialization {
+    #[cfg(test)]
     async fn admit(&self) -> io::Result<SocketAdmission> {
+        self.admit_with(&self.submissions).await
+    }
+
+    async fn admit_with(&self, capacity: &Arc<Semaphore>) -> io::Result<SocketAdmission> {
         let permit = tokio::select! {
             biased;
             () = self.cancellation.cancelled() => return Err(socket_initialization_cancelled()),
-            permit = Arc::clone(&self.submissions).acquire_owned() => {
+            permit = Arc::clone(capacity).acquire_owned() => {
                 permit.map_err(|_| socket_initialization_cancelled())?
             }
         };
@@ -476,7 +488,15 @@ impl SocketInitialization {
         T: Send + 'static,
         F: FnOnce(&dyn Fn() -> io::Result<()>) -> io::Result<T> + Send + 'static,
     {
-        let admission = self.admit().await?;
+        self.run_with(&self.submissions, operation).await
+    }
+
+    async fn run_with<T, F>(&self, capacity: &Arc<Semaphore>, operation: F) -> io::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&dyn Fn() -> io::Result<()>) -> io::Result<T> + Send + 'static,
+    {
+        let admission = self.admit_with(capacity).await?;
         let (response, receiver) = tokio::sync::oneshot::channel();
         // Drop the operation and its response before releasing admission,
         // including when Tokio aborts the blocking job before it starts.
@@ -1425,17 +1445,22 @@ impl Dialer {
         query: crate::process::Query,
     ) -> io::Result<crate::process::Identity> {
         #[cfg(target_os = "android")]
-        let owner = self
+        match self
             .connection_owner_uid(query.network, query.source, query.destination)
-            .await;
-        let identity = self
-            .inspect_process(move |check| crate::process::lookup(query, check))
-            .await?;
-        #[cfg(target_os = "android")]
-        if let ConnectionOwnerUid::Resolved(uid) = owner {
-            return Ok(identity.with_socket_owner(uid));
+            .await
+        {
+            ConnectionOwnerUid::Resolved(uid) => {
+                return Ok(crate::process::Identity {
+                    uid: Some(uid),
+                    name: None,
+                    path: None,
+                });
+            }
+            ConnectionOwnerUid::Unknown => return Ok(crate::process::Identity::default()),
+            ConnectionOwnerUid::Unavailable => {}
         }
-        Ok(identity)
+        self.inspect_process(move |check| crate::process::lookup(query, check))
+            .await
     }
 
     #[cfg(any(target_os = "android", test))]
@@ -1449,13 +1474,21 @@ impl Dialer {
             return ConnectionOwnerUid::Unavailable;
         };
         let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
-        let lookup = self
-            .initialization
-            .run(move |_| Ok(protector.connection_owner_uid(network, source, destination)));
-        // A previous datagram's send may delay polling past the deadline.
-        // Tokio polls a ready result before its timer, so reject stale replies too.
+        let lookup =
+            self.initialization
+                .run_with(&self.initialization.owner_uid_submissions, move |_| {
+                    let owner = protector.connection_owner_uid(network, source, destination);
+                    // Enforce the lookup deadline at blocking-call completion so a
+                    // genuinely slow callback is rejected even if polling was
+                    // delayed, without penalizing a fast lookup behind a slow send.
+                    if tokio::time::Instant::now() < deadline {
+                        Ok(owner)
+                    } else {
+                        Ok(ConnectionOwnerUid::Unknown)
+                    }
+                });
         match tokio::time::timeout_at(deadline, lookup).await {
-            Ok(Ok(owner)) if tokio::time::Instant::now() < deadline => owner,
+            Ok(Ok(owner)) => owner,
             _ => ConnectionOwnerUid::Unknown,
         }
     }
@@ -1852,6 +1885,98 @@ impl Dialer {
             .await
     }
 
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
+    pub(super) fn configured_source_ip(&self, destination: SocketAddr) -> Option<IpAddr> {
+        let binding = self.source_binding?;
+        if destination.is_ipv6() {
+            binding.ipv6.map(IpAddr::V6)
+        } else {
+            binding.ipv4.map(IpAddr::V4)
+        }
+    }
+
+    #[cfg(all(
+        target_vendor = "apple",
+        any(
+            feature = "outbound-masque",
+            feature = "outbound-wireguard",
+            feature = "outbound-tuic"
+        )
+    ))]
+    pub(crate) async fn bind_connected_udp_for_with_options(
+        &self,
+        destination: SocketAddr,
+        options: UdpSocketOptions,
+    ) -> io::Result<PhysicalDatagram> {
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
+        let reset_dial = self
+            .connection_reset
+            .as_deref()
+            .filter(|reset| reset.tracks_destination(destination.ip()))
+            .map(crate::egress::ConnectionReset::dial_guard);
+        let operation = async {
+            let socket = self.bind_udp_socket(destination, options).await?;
+            socket.connect(destination).await?;
+            #[cfg(any(
+                feature = "invoke",
+                all(
+                    feature = "tun",
+                    any(target_os = "linux", target_vendor = "apple", windows, test)
+                )
+            ))]
+            let socket = if socket.path().is_none()
+                && let Some(reset) = self.connection_reset.as_deref()
+                && let Some((generation, _)) = reset_dial.as_ref()
+            {
+                let local_ip = socket
+                    .local_addr()
+                    .ok()
+                    .map(|addr| addr.ip())
+                    .filter(|ip| !ip.is_unspecified());
+                let lease = reset
+                    .lease_if_current(*generation, local_ip)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::ConnectionAborted))?;
+                socket.track_path(Some(lease))?
+            } else {
+                socket
+            };
+            Ok(socket)
+        };
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
+        if let Some((_, dial_token)) = reset_dial.as_ref() {
+            return tokio::select! {
+                biased;
+                () = dial_token.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
+                result = operation => {
+                    if dial_token.is_cancelled() {
+                        Err(io::ErrorKind::ConnectionAborted.into())
+                    } else {
+                        result
+                    }
+                }
+            };
+        }
+        operation.await
+    }
+
     async fn bind_udp(
         &self,
         destination: SocketAddr,
@@ -1869,7 +1994,7 @@ impl Dialer {
             .connection_reset
             .as_deref()
             .filter(|reset| reset.tracks_destination(destination.ip()))
-            .map(crate::egress::ConnectionReset::dial_token);
+            .map(crate::egress::ConnectionReset::dial_guard);
         let operation = async {
             #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
             let socket = {
@@ -1897,20 +2022,17 @@ impl Dialer {
             ))]
             let socket = if socket.path().is_none()
                 && let Some(reset) = self.connection_reset.as_deref()
-                && reset.tracks_destination(destination.ip())
+                && let Some((generation, _)) = reset_dial.as_ref()
             {
-                if reset_dial
-                    .as_ref()
-                    .is_some_and(CancellationToken::is_cancelled)
-                {
-                    return Err(io::ErrorKind::ConnectionAborted.into());
-                }
                 let local_ip = socket
                     .local_addr()
                     .ok()
                     .map(|addr| addr.ip())
                     .filter(|ip| !ip.is_unspecified());
-                socket.track_path(Some(reset.lease_for(local_ip)))?
+                let lease = reset
+                    .lease_if_current(*generation, local_ip)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::ConnectionAborted))?;
+                socket.track_path(Some(lease))?
             } else {
                 socket
             };
@@ -1923,11 +2045,17 @@ impl Dialer {
                 any(target_os = "linux", target_vendor = "apple", windows, test)
             )
         ))]
-        if let Some(dial_token) = reset_dial.as_ref() {
+        if let Some((_, dial_token)) = reset_dial.as_ref() {
             return tokio::select! {
                 biased;
                 () = dial_token.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
-                result = operation => result,
+                result = operation => {
+                    if dial_token.is_cancelled() {
+                        Err(io::ErrorKind::ConnectionAborted.into())
+                    } else {
+                        result
+                    }
+                }
             };
         }
         operation.await
@@ -2158,10 +2286,17 @@ impl Dialer {
         deadline: tokio::time::Instant,
     ) -> io::Result<(ObservedIo<fast_open::PendingFastOpen>, SocketAddr)> {
         let deadline = deadline.min(tokio::time::Instant::now() + self.connect_timeout);
+        let converted = self.connected_address(address)?;
         #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
-        let pinned = self.pin_egress(self.connected_address(address)?)?;
+        let pinned = self.pin_egress(converted)?;
         #[cfg(not(all(feature = "tun", any(target_os = "linux", windows))))]
         let pinned = self;
+        #[cfg(any(feature = "invoke", feature = "tun"))]
+        let reset_dial = self
+            .connection_reset
+            .as_deref()
+            .filter(|reset| reset.tracks_destination(converted.ip()))
+            .map(crate::egress::ConnectionReset::dial_guard);
         let operation = async {
             let (socket, guard, address) = pinned.prepare_tcp_socket(address).await?;
             let stream = tokio_tfo::TfoStream::connect_with_socket(socket, address).await?;
@@ -2170,10 +2305,44 @@ impl Dialer {
             let stream = ObservedIo::with_guard(stream, guard);
             #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
             let stream = stream.track_path(pinned.bound_path.clone())?;
+            #[cfg(any(feature = "invoke", feature = "tun"))]
+            let stream = if stream.path().is_none()
+                && let Some(reset) = self.connection_reset.as_deref()
+                && let Some((generation, _)) = reset_dial.as_ref()
+            {
+                let local_ip = stream
+                    .local_addr()
+                    .ok()
+                    .map(|addr| addr.ip())
+                    .filter(|ip| !ip.is_unspecified());
+                let lease = reset
+                    .lease_if_current(*generation, local_ip)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::ConnectionAborted))?;
+                stream.track_path(Some(lease))?
+            } else {
+                stream
+            };
             Ok((stream, address))
         };
         #[cfg(feature = "tun")]
         let operation = pinned.guard_setup(operation);
+        #[cfg(any(feature = "invoke", feature = "tun"))]
+        let operation = async {
+            if let Some((_, dial_token)) = reset_dial.as_ref() {
+                return tokio::select! {
+                    biased;
+                    () = dial_token.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
+                    result = operation => {
+                        if dial_token.is_cancelled() {
+                            Err(io::ErrorKind::ConnectionAborted.into())
+                        } else {
+                            result
+                        }
+                    }
+                };
+            }
+            operation.await
+        };
         tokio::select! {
             biased;
             () = self.initialization.cancellation.cancelled() => Err(socket_initialization_cancelled()),
@@ -2198,6 +2367,18 @@ impl Dialer {
             all(feature = "tun", any(target_os = "linux", windows))
         )))]
         let pinned = self;
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
+        let reset_generation = self
+            .connection_reset
+            .as_deref()
+            .filter(|reset| reset.tracks_destination(address.ip()))
+            .map(|reset| reset.dial_guard().0);
         let operation = async {
             let (socket, guard, address) = pinned.prepare_tcp_socket(address).await?;
             let stream = timeout(self.connect_timeout, socket.connect(address))
@@ -2218,10 +2399,17 @@ impl Dialer {
             ))]
             let stream = if stream.path().is_none()
                 && let Some(reset) = self.connection_reset.as_deref()
-                && reset.tracks_destination(address.ip())
+                && let Some(generation) = reset_generation
             {
-                let local_ip = stream.local_addr().ok().map(|addr| addr.ip());
-                stream.track_path(Some(reset.lease_for(local_ip)))?
+                let local_ip = stream
+                    .local_addr()
+                    .ok()
+                    .map(|addr| addr.ip())
+                    .filter(|ip| !ip.is_unspecified());
+                let lease = reset
+                    .lease_if_current(generation, local_ip)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::ConnectionAborted))?;
+                stream.track_path(Some(lease))?
             } else {
                 stream
             };
@@ -2978,7 +3166,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn owner_uid_rejects_a_ready_result_polled_after_its_deadline() {
+    async fn owner_uid_keeps_fast_result_when_polled_late_and_rejects_slow_completion() {
         struct Owner(Mutex<std::sync::mpsc::Receiver<()>>);
         impl SocketProtector for Owner {
             fn protect(&self, _: i32) -> io::Result<()> {
@@ -2998,27 +3186,62 @@ mod tests {
                 ConnectionOwnerUid::Resolved(10)
             }
         }
+        // 1. A fast lookup (completed before deadline) remains valid even if
+        //    a previous outbound send delays polling past 200 ms, and is
+        //    isolated from the 4-slot socket-setup semaphore.
         let (release, held) = std::sync::mpsc::channel();
         let dialer = Dialer::default().with_protector(Arc::new(Owner(Mutex::new(held))));
-        let lookup = dialer.connection_owner_uid(
-            crate::config::Network::Udp,
-            "192.0.2.10:12001".parse().unwrap(),
-            "198.51.100.20:443".parse().unwrap(),
-        );
-        tokio::pin!(lookup);
-        assert!(futures_util::poll!(&mut lookup).is_pending());
-        release.send(()).unwrap();
-        // The response is ready once the blocking job has released its admission.
-        let _slots = dialer
+        let _socket_slots = dialer
             .initialization
             .submissions
             .clone()
             .acquire_many_owned(MAX_SOCKET_INITIALIZATIONS as u32)
             .await
             .unwrap();
+        let fast = dialer.connection_owner_uid(
+            crate::config::Network::Udp,
+            "192.0.2.10:12001".parse().unwrap(),
+            "198.51.100.20:443".parse().unwrap(),
+        );
+        tokio::pin!(fast);
+        assert!(futures_util::poll!(&mut fast).is_pending());
+        release.send(()).unwrap();
+        let _owner_slots = dialer
+            .initialization
+            .owner_uid_submissions
+            .clone()
+            .acquire_many_owned(MAX_OWNER_UID_LOOKUPS as u32)
+            .await
+            .unwrap();
+        drop(_owner_slots);
         tokio::time::advance(Duration::from_millis(201)).await;
-        assert_eq!(lookup.await, ConnectionOwnerUid::Unknown);
+        assert_eq!(fast.await, ConnectionOwnerUid::Resolved(10));
+
+        // 2. A lookup that itself completes after the 200 ms deadline is
+        //    rejected as Unknown even if polled after it becomes ready.
+        let (release_slow, held_slow) = std::sync::mpsc::channel();
+        let slow_dialer = Dialer::default().with_protector(Arc::new(Owner(Mutex::new(held_slow))));
+        let slow = slow_dialer.connection_owner_uid(
+            crate::config::Network::Udp,
+            "192.0.2.10:12001".parse().unwrap(),
+            "198.51.100.20:443".parse().unwrap(),
+        );
+        tokio::pin!(slow);
+        assert!(futures_util::poll!(&mut slow).is_pending());
+        tokio::time::advance(Duration::from_millis(201)).await;
+        release_slow.send(()).unwrap();
+        let _slow_slots = slow_dialer
+            .initialization
+            .owner_uid_submissions
+            .clone()
+            .acquire_many_owned(MAX_OWNER_UID_LOOKUPS as u32)
+            .await
+            .unwrap();
+        assert_eq!(slow.await, ConnectionOwnerUid::Unknown);
+
+        drop(_socket_slots);
         dialer.shutdown().await;
+        slow_dialer.shutdown().await;
     }
 
     #[tokio::test(start_paused = true)]

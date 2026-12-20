@@ -134,6 +134,10 @@ impl Dispatcher for DirectOutbound {
         ))))
     }
 
+    fn is_direct(&self) -> bool {
+        true
+    }
+
     async fn connect_tcp(&self, session: StreamSession) -> Result<BoxStream, DispatchError> {
         OutboundConnector::connect_stream(self, session, &EstablishContext::default())
             .await
@@ -166,7 +170,17 @@ impl Dispatcher for DirectOutbound {
 
 #[async_trait]
 impl OutboundConnector for DirectOutbound {
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    fn is_direct(&self) -> bool {
+        true
+    }
+
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     fn capture_datagram_peer(&self, peer: std::net::SocketAddr) -> Result<(), DispatchError> {
         self.dialer.capture_datagram_peer(peer)?;
         Ok(())
@@ -327,12 +341,24 @@ impl DirectDatagramTransport {
                 any(target_os = "linux", target_vendor = "apple", windows, test)
             )
         ))]
-        self.sockets.retain(|entry| {
-            entry
-                .socket
-                .path()
-                .is_none_or(crate::egress::Lease::is_current)
-        });
+        {
+            let mut revoked = false;
+            self.sockets.retain(|entry| {
+                if let Some(path) = entry.socket.path() {
+                    if path.revoked().is_cancelled() {
+                        revoked = true;
+                        return false;
+                    }
+                    return path.is_current();
+                }
+                true
+            });
+            if revoked {
+                return Err(DispatchError::from(io::Error::from(
+                    io::ErrorKind::ConnectionAborted,
+                )));
+            }
+        }
         if let Some(index) = self
             .sockets
             .iter()
@@ -537,6 +563,9 @@ impl DatagramTransport for DirectDatagramTransport {
             let Ok(Some(socket)) = path.ready(address) else {
                 return Err(datagram);
             };
+            if !self.same_path(&socket, address) {
+                return Err(datagram);
+            }
             return Ok(Box::pin(async move {
                 Self::send_connected(&socket, &datagram.payload).await
             }));
@@ -580,6 +609,9 @@ impl DatagramTransport for DirectDatagramTransport {
             let Ok(Some(socket)) = path.ready(peer) else {
                 return Err(datagrams);
             };
+            if !self.same_path(&socket, peer) {
+                return Err(datagrams);
+            }
             return send_batch::send_connected_owned(socket, peer, datagrams);
         }
         let class = self.socket_class(peer);
@@ -606,33 +638,46 @@ impl DatagramTransport for DirectDatagramTransport {
                 feature = "outbound-tuic"
             )
         ))]
-        if let Some(path) = &mut self.fixed_peer {
-            let dialer = self.dialer.clone();
-            let options = self.socket_options;
-            let socket = path
-                .initialize_with(
-                    address,
-                    move |peer| async move {
-                        // This existing Dialer call completes bind, protect,
-                        // interface policy and its cancellation checks first.
-                        dialer
-                            .bind_udp_for_with_options(peer, options)
-                            .await
-                            .map_err(DispatchError::from)
-                    },
-                    |socket, peer| async move {
-                        socket.connect(peer).await.map_err(DispatchError::from)?;
-                        Ok(socket)
-                    },
-                )
-                .await?;
-            if self.sockets.is_empty() {
-                // Retain the original recv_from path and its source/oversize
-                // checks on this exact connected, protected socket.
-                self.sockets
-                    .push(SocketEntry::new(self.socket_class(address), socket.clone()));
+        {
+            let stale_fixed_peer = match &self.fixed_peer {
+                Some(path) => matches!(
+                    path.ready(address)?,
+                    Some(existing) if !self.same_path(&existing, address)
+                ),
+                None => false,
+            };
+            if let Some(path) = &mut self.fixed_peer {
+                if stale_fixed_peer {
+                    path.close();
+                    self.sockets.clear();
+                    return Err(DispatchError::from(io::Error::from(
+                        io::ErrorKind::ConnectionAborted,
+                    )));
+                }
+                let dialer = self.dialer.clone();
+                let options = self.socket_options;
+                let socket = path
+                    .initialize_with(
+                        address,
+                        move |peer| async move {
+                            // Connect before attaching the reset lease so local_addr()
+                            // reflects the OS-selected source IP for keepLocalAddrs.
+                            dialer
+                                .bind_connected_udp_for_with_options(peer, options)
+                                .await
+                                .map_err(DispatchError::from)
+                        },
+                        |socket, _peer| async move { Ok(socket) },
+                    )
+                    .await?;
+                if self.sockets.is_empty() {
+                    // Retain the original recv_from path and its source/oversize
+                    // checks on this exact connected, protected socket.
+                    self.sockets
+                        .push(SocketEntry::new(self.socket_class(address), socket.clone()));
+                }
+                return Self::send_connected(&socket, &datagram.payload).await;
             }
-            return Self::send_connected(&socket, &datagram.payload).await;
         }
         let socket = self.socket_for(address).await?;
         Self::send_on(socket, &datagram.payload, address).await

@@ -3,7 +3,11 @@ use serde::{
     Deserialize, Deserializer, Serialize,
     de::{Error as _, MapAccess, Visitor},
 };
-use std::{collections::BTreeMap, fmt, marker::PhantomData};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    marker::PhantomData,
+};
 
 const MAX_I18N_LOCALES: usize = 32;
 const MAX_I18N_NAME_BYTES: usize = 256;
@@ -48,7 +52,7 @@ fn display_name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Er
     let value = String::deserialize(d)?;
     if value.trim().is_empty()
         || value.len() > MAX_I18N_NAME_BYTES
-        || value.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || value.chars().any(char::is_control)
     {
         return Err(D::Error::custom("invalid i18n name or label"));
     }
@@ -82,12 +86,16 @@ pub(crate) fn localized_map<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 
         fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
             let mut result = BTreeMap::new();
+            let mut seen = BTreeSet::new();
             while let Some(tag) = entries.next_key::<String>()? {
                 if result.len() >= MAX_I18N_LOCALES
                     || tag.len() > 35
                     || oxilangtag::LanguageTag::parse(tag.as_str()).is_err()
                 {
                     return Err(A::Error::custom("invalid or excessive i18n locale"));
+                }
+                if !seen.insert(tag.to_ascii_lowercase()) {
+                    return Err(A::Error::custom("duplicate i18n locale"));
                 }
                 let entry = entries
                     .next_value::<Option<T>>()?

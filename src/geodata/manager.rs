@@ -685,7 +685,7 @@ impl GeoDataManager {
             status_gate: Mutex::new(()),
             live_progress: Mutex::new(None),
         });
-        manager.recover_interrupted_state()?;
+        let _ = manager.recover_interrupted_state()?;
         Ok(manager)
     }
 
@@ -835,12 +835,13 @@ impl GeoDataManager {
     ) -> Result<PersistentState, GeoDataManagerError> {
         check_cancellation(cancellation)?;
         let mut disk = read_state(&self.store_dir)?;
-        if disk.geosite.updating
+        if (disk.geosite.updating
             || disk.geoip.updating
             || disk.asn.updating
-            || disk.cache.values().any(|s| s.updating)
+            || disk.cache.values().any(|s| s.updating))
+            && lock(&self.live_progress).is_none()
+            && self.recover_interrupted_state()?
         {
-            self.recover_interrupted_state()?;
             disk = read_state(&self.store_dir)?;
         }
         self.observe_durable_state(&disk, cancellation)?;
@@ -883,6 +884,10 @@ impl GeoDataManager {
         if let Some(active) = lock(&self.live_progress).as_mut() {
             active.phase = GeoDownloadPhase::Saving;
         }
+    }
+
+    fn clear_live_progress(&self) {
+        *lock(&self.live_progress) = None;
     }
 
     pub fn status(&self) -> Result<GeoDataStatus, GeoDataManagerError> {
@@ -1187,7 +1192,7 @@ impl GeoDataManager {
         })
     }
 
-    fn recover_interrupted_state(&self) -> Result<(), GeoDataManagerError> {
+    fn recover_interrupted_state(&self) -> Result<bool, GeoDataManagerError> {
         let lock_path = self.store_dir.join(UPDATE_LOCK_FILE);
         let lock_file = OpenOptions::new()
             .read(true)
@@ -1197,7 +1202,7 @@ impl GeoDataManager {
             .open(&lock_path)
             .map_err(|source| io_at(&lock_path, source))?;
         if lock_file.try_lock().is_err() {
-            return Ok(());
+            return Ok(false);
         }
         let mut state = read_state(&self.store_dir)?;
         let mut changed = false;
@@ -1216,7 +1221,7 @@ impl GeoDataManager {
             *lock(&self.state) = state;
         }
         let _ = lock_file.unlock();
-        Ok(())
+        Ok(changed)
     }
 
     fn stage_candidate(
@@ -1277,7 +1282,6 @@ impl GeoDataManager {
         resource.asset_identity = Some(assets.identity(kind));
         persist_state(&self.store_dir, &state)?;
         *lock(&self.state) = state;
-        *lock(&self.live_progress) = None;
         Ok(())
     }
 
@@ -1501,6 +1505,7 @@ impl GeoUpdateSession {
         {
             entry.publish(snapshot, report);
         }
+        self.manager.clear_live_progress();
         Ok(())
     }
 
@@ -1599,6 +1604,7 @@ impl GeoUpdateSession {
         {
             entry.publish(snapshot, report);
         }
+        self.manager.clear_live_progress();
         Ok(reload_report(registration.as_ref()))
     }
 
@@ -1646,6 +1652,7 @@ impl GeoUpdateSession {
                 }
                 Some((snapshot, report))
             } else {
+                drop(candidate);
                 None
             };
             check_cancellation(cancellation)?;
@@ -1667,6 +1674,7 @@ impl GeoUpdateSession {
             {
                 entry.publish(snapshot, report);
             }
+            self.manager.clear_live_progress();
             Ok(reload_report(registration.as_ref()))
         })();
         if let Err(original) = result {

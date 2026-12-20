@@ -65,8 +65,8 @@ impl TransferProgress {
     }
 
     pub(crate) fn reset(&self) {
-        self.downloaded.store(0, Ordering::Relaxed);
-        self.total.store(UNKNOWN_TOTAL_BYTES, Ordering::Relaxed);
+        self.downloaded.store(0, Ordering::Release);
+        self.total.store(UNKNOWN_TOTAL_BYTES, Ordering::Release);
     }
 
     pub(crate) fn set_total(&self, total: Option<u64>) {
@@ -74,16 +74,16 @@ impl TransferProgress {
             Some(value) if value != UNKNOWN_TOTAL_BYTES => value,
             _ => UNKNOWN_TOTAL_BYTES,
         };
-        self.total.store(encoded, Ordering::Relaxed);
+        self.total.store(encoded, Ordering::Release);
     }
 
     pub(crate) fn add_downloaded(&self, bytes: u64) {
-        self.downloaded.fetch_add(bytes, Ordering::Relaxed);
+        self.downloaded.fetch_add(bytes, Ordering::Release);
     }
 
     pub(crate) fn snapshot(&self) -> (u64, Option<u64>) {
-        let downloaded = self.downloaded.load(Ordering::Relaxed);
-        let raw_total = self.total.load(Ordering::Relaxed);
+        let downloaded = self.downloaded.load(Ordering::Acquire);
+        let raw_total = self.total.load(Ordering::Acquire);
         let total = (raw_total != UNKNOWN_TOTAL_BYTES).then_some(raw_total);
         (downloaded, total)
     }

@@ -2,7 +2,6 @@
 //! selective compact CIDR projection across Meta, MaxMind, and Sing schemas.
 
 use std::{
-    collections::{HashMap, HashSet},
     fmt,
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -23,10 +22,11 @@ use super::{
 };
 
 const METADATA_MARKER: &[u8] = b"\xab\xcd\xefMaxMind.com";
-const METADATA_MAX_SCAN_BYTES: usize = 128 * 1024;
+const METADATA_MAX_SCAN_BYTES: usize = 128 * 1024 + METADATA_MARKER.len();
 const DATA_SECTION_SEPARATOR_SIZE: usize = 16;
 const MAX_STREAMING_DATA_SECTION_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SKIP_DEPTH: u16 = 128;
+const DECODED_CACHE_SLOTS: usize = 4096;
 
 // 64 KiB fixed block cache (8 x 8 KiB LRU slots): matches Vole's streaming DAT
 // read budget while achieving ~1.00x sequential I/O on DFS-ordered MMDB trees.
@@ -264,8 +264,9 @@ impl<'de> Deserialize<'de> for BorrowedCodes<'de> {
     }
 }
 
-/// Verified candidate pinned to an open file descriptor (~8 KiB in RAM instead
-/// of retaining the entire MMDB file across old-reader drain).
+/// Verified candidate pinned to an open file descriptor plus the bounded
+/// (<= 2 MiB) streaming data section, avoiding full MMDB retention across
+/// old-reader drain.
 pub(super) struct CountryCandidate {
     file: File,
     path: std::path::PathBuf,
@@ -524,40 +525,43 @@ struct CacheSlot {
     block: usize,
     valid: usize,
     tick: u64,
-    data: Box<[u8; BLOCK_SIZE]>,
 }
 
 struct FileMmdbSource<'a> {
     file: &'a mut File,
     file_len: usize,
     path: &'a Path,
-    slots: Vec<CacheSlot>,
+    slots: [CacheSlot; CACHE_SLOTS],
+    buffer: Vec<u8>,
     clock: u64,
 }
 
 impl<'a> FileMmdbSource<'a> {
     fn new(file: &'a mut File, file_len: usize, path: &'a Path) -> Result<Self, GeoDataError> {
-        let mut slots = Vec::new();
-        slots
-            .try_reserve_exact(CACHE_SLOTS)
-            .map_err(|_| GeoDataError::AllocationFailed {
-                bytes: CACHE_SLOTS * std::mem::size_of::<CacheSlot>(),
-            })?;
-        for _ in 0..CACHE_SLOTS {
-            slots.push(CacheSlot {
-                block: usize::MAX,
-                valid: 0,
-                tick: 0,
-                data: Box::new([0_u8; BLOCK_SIZE]),
-            });
-        }
+        let total = CACHE_SLOTS * BLOCK_SIZE;
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(total)
+            .map_err(|_| GeoDataError::AllocationFailed { bytes: total })?;
+        buffer.resize(total, 0);
+        let slots = std::array::from_fn(|_| CacheSlot {
+            block: usize::MAX,
+            valid: 0,
+            tick: 0,
+        });
         Ok(Self {
             file,
             file_len,
             path,
             slots,
+            buffer,
             clock: 0,
         })
+    }
+
+    fn slot_bytes(&self, idx: usize) -> &[u8] {
+        let start = idx * BLOCK_SIZE;
+        &self.buffer[start..start + BLOCK_SIZE]
     }
 
     fn load_block(&mut self, block: usize) -> Result<usize, GeoDataError> {
@@ -580,14 +584,17 @@ impl<'a> FileMmdbSource<'a> {
             .filter(|&offset| offset < self.file_len)
             .ok_or_else(|| invalid("country MMDB block out of bounds"))?;
         let to_read = (self.file_len - offset).min(BLOCK_SIZE);
+        self.slots[victim].block = usize::MAX;
+        self.slots[victim].valid = 0;
         self.file
             .seek(SeekFrom::Start(offset as u64))
             .map_err(|source| GeoDataError::Io {
                 path: self.path.into(),
                 source,
             })?;
+        let start = victim * BLOCK_SIZE;
         self.file
-            .read_exact(&mut self.slots[victim].data[..to_read])
+            .read_exact(&mut self.buffer[start..start + to_read])
             .map_err(|source| GeoDataError::Io {
                 path: self.path.into(),
                 source,
@@ -615,7 +622,7 @@ impl<'a> FileMmdbSource<'a> {
                 return Err(invalid("country MMDB unexpected EOF"));
             }
             dst[written..written + take]
-                .copy_from_slice(&self.slots[slot_idx].data[in_block..in_block + take]);
+                .copy_from_slice(&self.slot_bytes(slot_idx)[in_block..in_block + take]);
             cursor += take;
             written += take;
         }
@@ -673,7 +680,7 @@ impl MmdbSource for FileMmdbSource<'_> {
                 return Err(invalid("country MMDB unexpected EOF in search tree"));
             }
             buf.copy_from_slice(
-                &self.slots[slot_idx].data[in_block..in_block + layout.node_byte_size],
+                &self.slot_bytes(slot_idx)[in_block..in_block + layout.node_byte_size],
             );
         } else {
             let _ = end;
@@ -735,7 +742,7 @@ fn read_and_verify_header<S: MmdbSource>(
     let metadata_bytes = &tail[meta_rel..];
 
     // Verify complete metadata value graph (including unknown fields and pointers).
-    let mut meta_state = VerifyState::new(metadata_bytes.len());
+    let mut meta_state = VerifyState::new(metadata_bytes.len())?;
     verify_value_at(metadata_bytes, 0, &mut meta_state)?;
 
     let meta = parse_metadata(metadata_bytes)?;
@@ -820,6 +827,44 @@ enum DecodedRecord {
     Many(Vec<usize>),
 }
 
+/// Fixed-capacity direct-mapped cache for decoded data-section records.
+/// Bounds peak temporary RAM regardless of data-section cardinality.
+struct DecodedCache {
+    slots: Vec<Option<(usize, DecodedRecord)>>,
+}
+
+impl DecodedCache {
+    fn new() -> Result<Self, GeoDataError> {
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(DECODED_CACHE_SLOTS).map_err(|_| {
+            GeoDataError::AllocationFailed {
+                bytes: DECODED_CACHE_SLOTS * std::mem::size_of::<Option<(usize, DecodedRecord)>>(),
+            }
+        })?;
+        slots.resize_with(DECODED_CACHE_SLOTS, || None);
+        Ok(Self { slots })
+    }
+
+    fn slot_index(offset: usize) -> usize {
+        // Golden-ratio multiplicative mixing maps nearby byte offsets cleanly.
+        let mixed = offset.wrapping_mul(0x9e37_79b9_usize);
+        (mixed ^ (mixed >> 12)) & (DECODED_CACHE_SLOTS - 1)
+    }
+
+    fn get_or_decode<F>(&mut self, offset: usize, decode: F) -> &DecodedRecord
+    where
+        F: FnOnce() -> DecodedRecord,
+    {
+        let idx = Self::slot_index(offset);
+        if matches!(self.slots[idx], Some((key, _)) if key == offset) {
+            return &self.slots[idx].as_ref().expect("matched slot").1;
+        }
+        let value = decode();
+        self.slots[idx] = Some((offset, value));
+        &self.slots[idx].as_ref().expect("inserted slot").1
+    }
+}
+
 type ProjectedMmdb = (Vec<IpCategory>, Vec<V4Alias>, usize);
 
 /// Single-pass streaming DFS over the MMDB search tree.
@@ -835,13 +880,6 @@ fn walk_tree<S: MmdbSource>(
     verify: bool,
     mut categories: Option<&mut Vec<IpCategory>>,
 ) -> Result<Option<ProjectedMmdb>, GeoDataError> {
-    let bit_count: u8 = if layout.ipv6 { 128 } else { 32 };
-    let (has_ipv4_subtree, ipv4_start) = if layout.ipv6 {
-        find_ipv4_start(source, layout)?
-    } else {
-        (false, 0)
-    };
-
     let mut ledger = AllocationLedger::default();
     if let Some(cats) = categories.as_deref() {
         let initial = cats
@@ -850,13 +888,38 @@ fn walk_tree<S: MmdbSource>(
         ledger.reserve(initial)?;
     }
     let mut projecting = categories.is_some() && ledger.used < layout.file_len;
-    let mut verify_state = verify.then(|| VerifyState::new(data_section.len()));
-    let mut decoded_cache: HashMap<usize, DecodedRecord> = HashMap::new();
+    if !verify && !projecting {
+        return Ok(None);
+    }
+
+    let bit_count: u8 = if layout.ipv6 { 128 } else { 32 };
+    let (has_ipv4_subtree, ipv4_start) = if layout.ipv6 {
+        find_ipv4_start(source, layout)?
+    } else {
+        (false, 0)
+    };
+
+    let mut verify_state = if verify {
+        Some(VerifyState::new(data_section.len())?)
+    } else {
+        None
+    };
+    let mut decoded_cache = if projecting {
+        Some(DecodedCache::new()?)
+    } else {
+        None
+    };
     let mut v4_aliases: Vec<V4Alias> = Vec::new();
     if projecting && has_ipv4_subtree {
         // ::/96 maps directly into category.v4 without duplicating V4 CIDRs as V6.
-        ensure_vec_capacity(&mut v4_aliases, 1, &mut ledger)?;
-        v4_aliases.push(V4Alias { prefix: 0, len: 96 });
+        if ensure_vec_capacity(&mut v4_aliases, 1, &mut ledger).is_ok() {
+            v4_aliases.push(V4Alias { prefix: 0, len: 96 });
+        } else {
+            projecting = false;
+            if !verify {
+                return Ok(None);
+            }
+        }
     }
 
     let max_iterations = layout.node_count.saturating_mul(3);
@@ -867,6 +930,9 @@ fn walk_tree<S: MmdbSource>(
     stack.push((0, 0, 0));
 
     while let Some((node, ip, prefix)) = stack.pop() {
+        if !verify && !projecting {
+            return Ok(None);
+        }
         // Match maxminddb's Within alias check: only treat ipv4_start as an
         // alias outside ::/96 (ip > u32::MAX), never inside the IPv4 subtree
         // itself so cycles returning to ipv4_start on right branches are caught.
@@ -898,12 +964,12 @@ fn walk_tree<S: MmdbSource>(
             stack.push((left, ip, prefix + 1));
         } else if node == layout.node_count {
             leaf_iterations += 1;
-            if verify && leaf_iterations > max_iterations {
+            if leaf_iterations > max_iterations {
                 return Err(invalid("country MMDB search tree exceeded iteration bound"));
             }
         } else {
             leaf_iterations += 1;
-            if verify && leaf_iterations > max_iterations {
+            if leaf_iterations > max_iterations {
                 return Err(invalid("country MMDB search tree exceeded iteration bound"));
             }
             let data_offset = node
@@ -927,14 +993,12 @@ fn walk_tree<S: MmdbSource>(
                 let cats = categories
                     .as_deref_mut()
                     .expect("projecting implies categories");
-                let decoded = match decoded_cache.entry(data_offset) {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(slot) => {
-                        let value =
-                            decode_record_matches(data_section, data_offset, layout.format, cats);
-                        slot.insert(value)
-                    }
-                };
+                let decoded = decoded_cache
+                    .as_mut()
+                    .expect("projecting implies decoded cache")
+                    .get_or_decode(data_offset, || {
+                        decode_record_matches(data_section, data_offset, layout.format, cats)
+                    });
                 match decoded {
                     DecodedRecord::InvalidSchema => {
                         projecting = false;
@@ -948,7 +1012,6 @@ fn walk_tree<S: MmdbSource>(
                             ip,
                             prefix,
                             &mut ledger,
-                            layout.file_len,
                         )? {
                             projecting = false;
                         }
@@ -962,7 +1025,6 @@ fn walk_tree<S: MmdbSource>(
                                 ip,
                                 prefix,
                                 &mut ledger,
-                                layout.file_len,
                             )? {
                                 projecting = false;
                                 break;
@@ -1019,7 +1081,6 @@ fn push_projected_network(
     ip: u128,
     prefix: u8,
     ledger: &mut AllocationLedger,
-    file_len: usize,
 ) -> Result<bool, GeoDataError> {
     let reserve_v4 =
         |cat: &mut IpCategory, ledger: &mut AllocationLedger| -> Result<bool, GeoDataError> {
@@ -1075,7 +1136,6 @@ fn push_projected_network(
             });
         }
     }
-    let _ = file_len;
     Ok(true)
 }
 
@@ -1097,18 +1157,59 @@ fn compact_projection(
 // ---------------------------------------------------------------------------
 
 struct VerifyState {
-    validated: HashSet<usize>,
-    active: HashSet<usize>,
+    // 1 bit per byte offset in the section (<= 256 KiB for <= 2 MiB data section).
+    validated: Vec<u64>,
+    // Pointer recursion stack bounded by MAX_SKIP_DEPTH + 1 (~1 KiB).
+    active: Vec<usize>,
     work_remaining: usize,
 }
 
 impl VerifyState {
-    fn new(section_len: usize) -> Self {
-        Self {
-            validated: HashSet::new(),
-            active: HashSet::new(),
+    fn new(section_len: usize) -> Result<Self, GeoDataError> {
+        let words = section_len.div_ceil(64);
+        let mut validated = Vec::new();
+        validated
+            .try_reserve_exact(words)
+            .map_err(|_| GeoDataError::AllocationFailed {
+                bytes: words.saturating_mul(std::mem::size_of::<u64>()),
+            })?;
+        validated.resize(words, 0);
+        let active_cap = usize::from(MAX_SKIP_DEPTH) + 2;
+        let mut active = Vec::new();
+        active
+            .try_reserve_exact(active_cap)
+            .map_err(|_| GeoDataError::AllocationFailed {
+                bytes: active_cap.saturating_mul(std::mem::size_of::<usize>()),
+            })?;
+        Ok(Self {
+            validated,
+            active,
             work_remaining: section_len.saturating_mul(8),
+        })
+    }
+
+    fn is_validated(&self, offset: usize) -> bool {
+        self.validated
+            .get(offset / 64)
+            .is_some_and(|word| (word & (1_u64 << (offset % 64))) != 0)
+    }
+
+    fn mark_validated(&mut self, offset: usize) {
+        if let Some(word) = self.validated.get_mut(offset / 64) {
+            *word |= 1_u64 << (offset % 64);
         }
+    }
+
+    fn push_active(&mut self, offset: usize) -> bool {
+        if self.active.contains(&offset) {
+            return false;
+        }
+        self.active.push(offset);
+        true
+    }
+
+    fn pop_active(&mut self) {
+        let _ = self.active.pop();
     }
 
     fn charge(&mut self, amount: usize) -> Result<(), GeoDataError> {
@@ -1276,25 +1377,31 @@ impl<'a> WireCursor<'a> {
         }
     }
 
-    fn read_u64_value(&mut self, depth: u16) -> Result<Option<u64>, GeoDataError> {
+    fn read_exact_uint(
+        &mut self,
+        expected_type: usize,
+        depth: u16,
+    ) -> Result<Option<u64>, GeoDataError> {
         let (size, type_num) = self.size_and_type()?;
         match type_num {
-            TYPE_UINT16 if size <= 2 => Ok(Some(read_be_u64(self.take_bytes(size)?))),
-            TYPE_UINT32 if size <= 4 => Ok(Some(read_be_u64(self.take_bytes(size)?))),
-            TYPE_UINT64 if size <= 8 => Ok(Some(read_be_u64(self.take_bytes(size)?))),
-            TYPE_UINT128 if size <= 16 => {
-                let bytes = self.take_bytes(size)?;
-                let mut val = 0_u128;
-                for &b in bytes {
-                    val = (val << 8) | u128::from(b);
+            t if t == expected_type => {
+                let max_bytes = match expected_type {
+                    TYPE_UINT16 => 2,
+                    TYPE_UINT32 => 4,
+                    TYPE_UINT64 => 8,
+                    _ => return Ok(None),
+                };
+                if size <= max_bytes {
+                    Ok(Some(read_be_u64(self.take_bytes(size)?)))
+                } else {
+                    Ok(None)
                 }
-                Ok(u64::try_from(val).ok())
             }
             TYPE_POINTER => {
                 let target = self.decode_pointer(size)?;
                 let next = next_depth(depth)?;
                 let mut sub = WireCursor::new(self.buf, target);
-                sub.read_u64_value(next)
+                sub.read_exact_uint(expected_type, next)
             }
             _ => Ok(None),
         }
@@ -1325,17 +1432,17 @@ fn next_depth(depth: u16) -> Result<u16, GeoDataError> {
 }
 
 fn verify_value_at(buf: &[u8], offset: usize, state: &mut VerifyState) -> Result<(), GeoDataError> {
-    if state.validated.contains(&offset) {
+    if state.is_validated(offset) {
         return Ok(());
     }
-    if !state.active.insert(offset) {
+    if !state.push_active(offset) {
         return Err(invalid("cyclic data pointer in country MMDB"));
     }
     let mut cursor = WireCursor::new(buf, offset);
     let result = verify_cursor_value(&mut cursor, 0, state);
-    state.active.remove(&offset);
+    state.pop_active();
     if result.is_ok() {
-        state.validated.insert(offset);
+        state.mark_validated(offset);
     }
     result
 }
@@ -1360,18 +1467,18 @@ fn verify_cursor_value(
             if target >= cursor.buf.len() {
                 return Err(invalid("country MMDB pointer target out of bounds"));
             }
-            if state.validated.contains(&target) {
+            if state.is_validated(target) {
                 return Ok(());
             }
             let next = next_depth(depth)?;
-            if !state.active.insert(target) {
+            if !state.push_active(target) {
                 return Err(invalid("cyclic data pointer in country MMDB"));
             }
             let mut sub = WireCursor::new(cursor.buf, target);
             let result = verify_cursor_value(&mut sub, next, state);
-            state.active.remove(&target);
+            state.pop_active();
             if result.is_ok() {
-                state.validated.insert(target);
+                state.mark_validated(target);
             }
             result
         }
@@ -1455,55 +1562,82 @@ fn parse_metadata(buf: &[u8]) -> Result<ParsedMetadata, GeoDataError> {
             .ok_or_else(|| invalid("country MMDB metadata key must be a string"))?;
         match key {
             "binary_format_major_version" => {
+                if major.is_some() {
+                    return Err(invalid("duplicate binary_format_major_version"));
+                }
                 let v = cursor
-                    .read_u64_value(0)?
+                    .read_exact_uint(TYPE_UINT16, 0)?
                     .and_then(|n| u16::try_from(n).ok())
                     .ok_or_else(|| invalid("invalid binary_format_major_version"))?;
                 major = Some(v);
             }
             "binary_format_minor_version" => {
+                if minor.is_some() {
+                    return Err(invalid("duplicate binary_format_minor_version"));
+                }
                 let v = cursor
-                    .read_u64_value(0)?
+                    .read_exact_uint(TYPE_UINT16, 0)?
                     .and_then(|n| u16::try_from(n).ok())
                     .ok_or_else(|| invalid("invalid binary_format_minor_version"))?;
                 minor = Some(v);
             }
             "build_epoch" => {
+                if build_epoch.is_some() {
+                    return Err(invalid("duplicate build_epoch"));
+                }
                 let v = cursor
-                    .read_u64_value(0)?
+                    .read_exact_uint(TYPE_UINT64, 0)?
                     .ok_or_else(|| invalid("invalid build_epoch"))?;
                 build_epoch = Some(v);
             }
             "database_type" => {
+                if database_type.is_some() {
+                    return Err(invalid("duplicate database_type"));
+                }
                 let s = cursor
                     .read_str_value(0)?
                     .ok_or_else(|| invalid("invalid database_type"))?;
                 database_type = Some(s.to_owned());
             }
             "description" => {
+                if description_empty.is_some() {
+                    return Err(invalid("duplicate description"));
+                }
                 description_empty = Some(parse_description_is_empty(&mut cursor, 0)?);
             }
             "ip_version" => {
+                if ip_version.is_some() {
+                    return Err(invalid("duplicate ip_version"));
+                }
                 let v = cursor
-                    .read_u64_value(0)?
+                    .read_exact_uint(TYPE_UINT16, 0)?
                     .and_then(|n| u16::try_from(n).ok())
                     .ok_or_else(|| invalid("invalid ip_version"))?;
                 ip_version = Some(v);
             }
             "languages" => {
+                if languages_seen {
+                    return Err(invalid("duplicate languages"));
+                }
                 parse_languages_array(&mut cursor, 0)?;
                 languages_seen = true;
             }
             "node_count" => {
+                if node_count.is_some() {
+                    return Err(invalid("duplicate node_count"));
+                }
                 let v = cursor
-                    .read_u64_value(0)?
+                    .read_exact_uint(TYPE_UINT32, 0)?
                     .and_then(|n| u32::try_from(n).ok())
                     .ok_or_else(|| invalid("invalid node_count"))?;
                 node_count = Some(v);
             }
             "record_size" => {
+                if record_size.is_some() {
+                    return Err(invalid("duplicate record_size"));
+                }
                 let v = cursor
-                    .read_u64_value(0)?
+                    .read_exact_uint(TYPE_UINT16, 0)?
                     .and_then(|n| u16::try_from(n).ok())
                     .ok_or_else(|| invalid("invalid record_size"))?;
                 record_size = Some(v);
@@ -1676,9 +1810,15 @@ fn decode_meta_record(
                         Some(prev) if prev == idx => {}
                         Some(prev) => {
                             if many.is_empty() {
+                                if many.try_reserve(2).is_err() {
+                                    return DecodedRecord::InvalidSchema;
+                                }
                                 many.push(prev);
                             }
                             if !many.contains(&idx) {
+                                if many.try_reserve(1).is_err() {
+                                    return DecodedRecord::InvalidSchema;
+                                }
                                 many.push(idx);
                             }
                         }

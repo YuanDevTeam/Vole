@@ -252,7 +252,7 @@ pub(crate) async fn observe(
             }
         }
         Ok(Observation {
-            delay: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            delay: started.elapsed().as_millis().clamp(1, u64::MAX as u128) as u64,
             status,
             expected_matches: expected.is_empty()
                 || expected
@@ -383,6 +383,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(observation.status, 500);
+        assert!(observation.delay >= 1);
         assert!(!observation.expected_matches);
         peer.await.unwrap();
     }

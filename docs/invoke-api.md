@@ -245,10 +245,10 @@ stopped -> preparing -> prepared -> starting -> running
 }
 ```
 
-- `keepLocalAddrs` 为可选 IP 字面量数组（最多 64 项，省略或空数组 `[]` 表示重置全部非回环出站连接并关闭对应活跃会话）；非空时保留本地地址匹配的已建立出站流，仅撤销其余旧路径。
-- 重置会取消正在进行的非回环拨号，包括同一目标的串行重试和并发地址竞争。下一次拨号使用新的连接代次。
-- 回环连接（如 Controller 和 DIRECT 访问本机回环服务）不受影响。经远端代理访问回环目标的业务连接仍会被重置。
-- 复用的 UDP DNS socket 也按实际出站路径失效，无需等到下一次网络切换。
+- `keepLocalAddrs` 为可选 IP 字面量数组（最多 64 项，省略或空数组 `[]` 表示重置全部非回环出站连接并关闭对应活跃会话）；非空时保留本地地址匹配的已建立出站流（TCP、带 `EgressManager` 的动态出口 UDP，以及已 `connect` 的固定对端 UDP），未绑定特定本机地址的多目标未连接 UDP 及无 `EgressManager` 平台的 DNS 缓存/连接池仍会按新代次重建。
+- 重置会取消正在进行的非回环拨号，包括同一目标的串行重试、并发地址竞争、UDP 建连和 Linux TFO 拨号，并吊销已记录的 UDP/QUIC 载体代次，避免静默重绑存活。下一次拨号使用新的连接代次。
+- 回环连接（如 Controller、内置或命名 `type: direct` 访问本机回环服务，以及直连回环 DNS）不受影响。经远端代理访问回环目标的业务连接仍会被重置。
+- 复用的 UDP DNS socket 直接监听出站路径吊销，重置时立即中断在途查询并失效，无需等到下一次网络切换。
 - 成功返回 `{}`。
 
 ### `composeConfig`
@@ -579,9 +579,9 @@ public final class NativeVole {
 宿主声明必须与原生库一致；
 代码压缩和混淆必须保留该类、这些 native 方法以及 controller 的 `boolean protect(int)` 与可选的
 `int resolveConnectionOwnerUid(int protocol, byte[] srcIp, int srcPort, byte[] dstIp, int dstPort)`
-方法名。当配置了 `tun.include-uid` / `tun.include-uid-range` / `tun.exclude-uid` / `tun.exclude-uid-range` 且 controller 实现了 `resolveConnectionOwnerUid` 时，Android TUN 在建立 TCP 连接和处理每个 UDP 请求（含 DNS）时核验来源 socket UID。四类 UID 选择器合计最多 4096 项，排除优先。回调返回负值、抛出异常、执行超时或 JNI 调用失败时丢弃对应连接或请求。普通 UDP 关联的归属变化或无法确认时关闭旧关联，避免端口复用继承授权。未实现可选回调的宿主继续通过 `VpnService` 管理应用范围。
+方法名。当配置了 `tun.include-uid` / `tun.include-uid-range` / `tun.exclude-uid` / `tun.exclude-uid-range` 且 controller 实现了 `resolveConnectionOwnerUid` 时，Android TUN 在建立 TCP 连接、处理 DNS 及普通 UDP 首包/目的变化/500 毫秒复检时核验来源 socket UID。四类 UID 选择器合计最多 4096 项（规范化时自动排序合并），排除优先。回调返回负值、抛出异常、执行超时或 JNI 调用失败时丢弃对应连接或请求；Android 9（API < 29）宿主不应暴露恒返 `-1` 的该方法，使用 `include-uid` 时应按需包含系统 DNS UID（如 `1051`）。普通 UDP 关联的归属变化或无法确认时关闭旧关联，避免端口复用继承授权。未实现可选回调的宿主继续通过 `VpnService` 管理应用范围并记录一次告警日志。
 
-同一 UDP 关联的来源 UID 回调可以并发执行，宿主应按每次传入的地址独立查询。Core 按[数据报入队顺序](tun-icmp-dns.md)处理核验结果，单次查询的 200 毫秒期限包含排队时间，超期结果无效。
+同一 UDP 关联的来源 UID 回调可以在独立 16 槽并发池上并行执行（不与 4 槽 `protect` 竞争），宿主应按每次传入的地址独立查询。Core 按[数据报入队顺序](tun-icmp-dns.md)处理核验结果；单次查询的 200 毫秒期限按阻塞调用实际完成时刻计算（包含排队时间），超期结果无效。
 
 `nativeInvoke` 的请求与响应均为标准 UTF-8 JSON `byte[]`，由 JVM 管理，
 不使用 C ABI 的 `VoleFree` 释放。

@@ -111,20 +111,14 @@ GeoSite、GeoIP DAT 和 ASN 分别从 `dataDir/geodata` 直接读取 `geosite.da
 `.db`、`.metadb` 和 `.mmdb` 是文件命名；实际 schema 由 MMDB metadata 识别，不使用 SQLite。
 MaxMind 国家代码按 ASCII 大小写折叠，sing/Meta 保留原字符串大小写。国家库与 DAT 二选一，
 GEOIP、来源规则、classical/地址选择器及 DNS fallback 共用一个国家库快照。
-MaxMind/sing 使用 owned Reader，查询借用字符串。Meta 完整校验后优先将配置引用的
-分类投影为与 DAT 共用的紧凑 CIDR，正反选择器共享分类，保留多 code、IPv4/IPv6、
-别名地址及无记录地址的语义；构建完成后释放原始文件缓冲，磁盘资产保持原样。
-投影不更省内存、遍历不适合或记录无法按 Meta schema 解码时，保留原 Reader，
-不截断记录或拒绝原本可用的库。Reader 路径的多 code 临时索引只保存字符串引用。
+国家库采用 64 KiB 固定块缓存流式遍历搜索树，对 MaxMind、sing 和 Meta 三种 schema 均优先在校验后将配置引用的分类投影为与 DAT 共用的紧凑 CIDR，正反选择器共享分类，保留多 code、IPv4/IPv6、别名地址及无记录地址的语义；构建完成后释放临时流式缓冲，磁盘资产保持原样。
+当数据段超过 2 MiB、投影不更省内存、遍历不适合或记录无法按对应 schema 解码时，回退至 owned Reader，不截断记录或拒绝原本可用的库。校验与投影阶段的临时辅助结构均有固定上界并采用可失败分配。Reader 路径的多 code 临时索引只保存字符串引用。
 不建立逐地址缓存。缺库、坏索引和无效记录
 不通过反选成为全匹配；有效库的无记录地址按空 code 集合处理。
-保留 maxminddb 的默认单次解码与索引验证保护；解码错误不当作合法的空记录。
-官方 `sing-geoip` / `Meta-geoip0` 的空 description 可加载：只在元数据图已完整验证且
-唯一错误为描述为空时，以临时描述完成原库的全部索引与数据校验，再恢复原字节和元数据。
-此兼容不改写磁盘资产，不放宽指针、separator 或数据图验证。
+保留 MMDB 2.0 元数据字段类型、指针、separator、树深度与完整数据图验证；解码错误不当作合法的空记录。
+官方 `sing-geoip` / `Meta-geoip0` 的空 description 可在原字节上直接完成全部元数据、索引与数据图校验，不改写磁盘资产，也不放宽其他库的非空描述约束。
 
-国家 MMDB 更新与 ASN 同样先借用候选字节完整校验，旧读者排空后构建国家库表示，
-或将同一缓冲移动到 owned Reader；
+国家 MMDB 更新先基于打开的文件句柄与有界（<= 2 MiB）数据段完成流式校验，不在旧读者排空期间常驻整份文件；旧读者排空后再投影构建国家库表示或按需回退 owned Reader；
 无效候选、取消或提交失败保留/恢复旧代。DAT 与 MMDB 即便指向同一 URL，也各自维护下载文件、ETag 和更新周期。
 暂存与原子替换都在选定来源的目录内完成。
 

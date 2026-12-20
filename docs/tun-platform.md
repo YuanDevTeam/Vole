@@ -129,7 +129,8 @@ Linux 创建或借用的 raw-IP TUN 保留原 MTU、包格式及 fd 标志，GRO
 宿主通过 `VpnService` 设置应用捕获范围。若宿主提供[来源 UID 回调](invoke-api.md#android-protect)
 且配置了 `include-uid`、`include-uid-range`、`exclude-uid` 或 `exclude-uid-range`，
 Core 会额外核验交给 TUN 的 TCP 连接和 UDP 请求，包括 DNS。排除优先于包含。
-回调抛错、超时、返回负值或 JNI 调用失败时丢弃对应请求。未实现回调的宿主继续自行管理应用范围。
+使用 `include-uid` 拦截系统 DNS 时，宿主应按需包含系统解析器 UID（如 `0:9999` 或 `AID_DNS` `1051`），否则劫持到的系统 DNS 请求会被丢弃。
+回调抛错、超时、返回负值或 JNI 调用失败时丢弃对应请求；Android 9（API < 29）无 `getConnectionOwnerUid` 时，宿主不应在 controller 上暴露始终返回 `-1` 的回调方法。未实现回调的宿主继续自行管理应用范围，并在首次命中 UID 过滤时记录告警日志。
 
 Android 的四类 UID 选择器合计最多 4096 项，每个范围计一项，其他网络输入合计最多 256 项。
 其他平台仍将 UID 选择器计入 256 项总额。

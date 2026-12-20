@@ -141,6 +141,8 @@ jobs:
           require(native_manifest.get("overrides") == [{"name": "blake3", "version": "1.8.7", "port-version": 0}], "unapproved official BLAKE3 C version")
           for name, version in (("idna", "1.1.0"), ("url", "2.5.8")):
               require(package(name, version).get("license") == "MIT OR Apache-2.0", f"unapproved {name} license")
+          oxilangtag = package("oxilangtag", "0.1.6")
+          require(oxilangtag.get("license") == "MIT" and not features(oxilangtag), "unapproved oxilangtag license or features")
           for item in packages:
               if item["name"].startswith(("icu_", "unicode-")):
                   require(item.get("source") in registry, f"{item['name']} must use official registry Unicode data")
