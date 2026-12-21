@@ -143,4 +143,57 @@ impl DomainIndex {
             .or_else(|| node.wildcard.and_then(|child| self.find(child, rest)))
             .or(node.suffix)
     }
+
+    /// Returns true when the indexed domain patterns match every strict
+    /// subdomain `<x>.<host>` (one or more arbitrary labels above `host`).
+    pub(crate) fn covers_subdomains(&self, host: &str) -> bool {
+        if host.is_empty() {
+            return false;
+        }
+        let mut active = vec![0_usize];
+        let mut next = Vec::new();
+        for label in host.rsplit('.') {
+            next.clear();
+            for &idx in &active {
+                let node = &self.0[idx];
+                if node.suffix.is_some() {
+                    return true;
+                }
+                if let Some(&child) = node.labels.get(label)
+                    && !next.contains(&child)
+                {
+                    next.push(child);
+                }
+                if let Some(child) = node.wildcard
+                    && !next.contains(&child)
+                {
+                    next.push(child);
+                }
+            }
+            if next.is_empty() {
+                return false;
+            }
+            std::mem::swap(&mut active, &mut next);
+        }
+        while !active.is_empty() {
+            if active.iter().any(|&idx| self.0[idx].suffix.is_some()) {
+                return true;
+            }
+            next.clear();
+            let mut covers_this_depth = false;
+            for &idx in &active {
+                if let Some(wild) = self.0[idx].wildcard {
+                    if !next.contains(&wild) {
+                        next.push(wild);
+                    }
+                    covers_this_depth |= self.0[wild].exact.is_some();
+                }
+            }
+            if !covers_this_depth {
+                return false;
+            }
+            std::mem::swap(&mut active, &mut next);
+        }
+        false
+    }
 }

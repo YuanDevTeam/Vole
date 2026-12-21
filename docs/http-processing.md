@@ -200,7 +200,7 @@ HEAD、无正文状态、206/Content-Range、CONNECT、Upgrade、SSE、gRPC、mu
 
 ## 选择性 HTTPS
 
-HTTPS origins 同时声明目标组的 MITM 范围。Core 只考虑启用且含有效操作的目标。诊断用的 `intercept-only: true` 需要本机明确允许。`httpContext.mitmEnabled` 默认 false，`httpContext.excludeDomains` 默认空，按精确域名或 `*.suffix` 排除所有插件及端口。通配符覆盖多层子域，根域需单独排除。排除只作用于 MITM。启用后若仍有可拦截的 HTTPS origin，宿主通过独立私密入口提供有效的 CA 与匹配私钥，客户端需要信任该 CA。明文规则可以独立运行。
+HTTPS origins 同时声明目标组的 MITM 范围。Core 只考虑启用且含有效操作的目标。诊断用的 `intercept-only: true` 需要本机明确允许。`httpContext.mitmEnabled` 默认 false，`httpContext.excludeDomains` 默认空，采用与主配置一致的 Clash 显式域名语法（`example.com` 仅匹配精确域名、`.example.com` 匹配一层及多层子域且不含根域、`+.example.com` 匹配根域及所有子域、`*` 作为整段标签匹配单层，如 `*.example.com` 或 `api.*.example.com`）排除所有插件及端口；不接受 `geosite:`、`rule-set:`、逗号组合或字面 IP。排除只作用于 MITM。启用后若仍有可拦截的 HTTPS origin，宿主通过独立私密入口提供有效的 CA 与匹配私钥，客户端需要信任该 CA。明文规则可以独立运行。
 
 MITM 在 TCP 上按 ALPN 优先协商 HTTP/2，再接受 HTTP/1.1。开启本机 `mitmEnabled` 和 `rewriteEnabled` 后，有生效原生规则或内联脚本的 HTTPS origins 自动启用 H3 回退。全局排除和每个插件的授权范围优先，仅解密目标继续透传 QUIC。
 

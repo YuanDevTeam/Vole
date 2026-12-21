@@ -734,7 +734,7 @@ Android 发行工具默认启用 `http-js-quickjs`，HTTP 脚本复用 Core 进�
     ],
     "httpContext": {
       "mitmEnabled": true,
-      "excludeDomains": ["*.private.example"],
+      "excludeDomains": ["+.private.example"],
       "ca": {"certificate": "...PEM...", "privateKey": "...PEM..."}
     }
   }
@@ -744,7 +744,7 @@ Android 发行工具默认启用 `http-js-quickjs`，HTTP 脚本复用 Core 进�
 | `httpContext` 字段 | 默认值 | 用途 |
 | --- | --- | --- |
 | `mitmEnabled` | false | 允许从已启用插件的 HTTPS origins 选择性解密 |
-| `excludeDomains` | [] | 最多 512 项，按域名排除所有插件的各个 HTTPS 端口 |
+| `excludeDomains` | [] | 最多 512 项，采用 Clash 显式域名语法（`example.com`、`.example.com`、`+.example.com` 及 `*` 单层通配）排除所有插件的各个 HTTPS 端口 |
 | `rewriteEnabled` | true | 执行内置动作 |
 | `allowInterceptOnly` | false | 允许显式标为 `intercept-only: true` 的目标 |
 | `ca` | 省略 | 私密 CA 与私钥，MITM 开启且存在有效 HTTPS 目标时必需 |

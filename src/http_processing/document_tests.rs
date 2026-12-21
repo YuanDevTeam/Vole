@@ -135,7 +135,8 @@ fn local_exclusions_cover_every_https_port_but_leave_http_active() {
     let first = RULES.replace("api.example.test", "child.example.test");
     let second = first.replace(":8443", ":443").replace(":8080", ":80");
     let root = first.replace("child.example.test", "example.test");
-    let candidate = Document::parse_documents(&[first, second, root])
+    let deep = first.replace("child.example.test", "deep.child.example.test");
+    let candidate = Document::parse_documents(&[first, second, root, deep])
         .unwrap()
         .candidate();
     assert!(!candidate.requires_ca(&Default::default()).unwrap());
@@ -149,17 +150,43 @@ fn local_exclusions_cover_every_https_port_but_leave_http_active() {
     let mitm = policy.mitm().unwrap();
     assert!(mitm.permits("child.example.test", 8443));
     assert!(mitm.permits("child.example.test", 443));
+    assert!(mitm.permits("deep.child.example.test", 8443));
     assert!(!mitm.permits("child.example.test", 8080));
     assert!(!mitm.permits("another.example.test", 443));
-    let excluded = HttpSettings {
+
+    // Single-level '*' matches only one label above the suffix.
+    let single = HttpSettings {
         exclude_domains: vec!["*.example.test".into()],
-        ..allowed
+        ..allowed.clone()
     };
-    let policy = candidate.bind_settings(&excluded, Some(&material)).unwrap();
+    let policy = candidate.bind_settings(&single, Some(&material)).unwrap();
     let mitm = policy.mitm().unwrap();
     assert!(!mitm.permits("child.example.test", 8443));
     assert!(!mitm.permits("child.example.test", 443));
+    assert!(mitm.permits("deep.child.example.test", 8443));
     assert!(mitm.permits("example.test", 8443));
+
+    // Leading '.' matches all subdomain depths while keeping the root active.
+    let subdomains = HttpSettings {
+        exclude_domains: vec![".example.test".into()],
+        ..allowed.clone()
+    };
+    let policy = candidate
+        .bind_settings(&subdomains, Some(&material))
+        .unwrap();
+    let mitm = policy.mitm().unwrap();
+    assert!(!mitm.permits("child.example.test", 8443));
+    assert!(!mitm.permits("deep.child.example.test", 8443));
+    assert!(mitm.permits("example.test", 8443));
+
+    // Leading '+.' matches root and all subdomain depths, while plain HTTP stays active.
+    let root_and_sub = HttpSettings {
+        exclude_domains: vec!["+.example.test".into()],
+        ..allowed
+    };
+    assert!(!candidate.requires_ca(&root_and_sub).unwrap());
+    let policy = candidate.bind_settings(&root_and_sub, None).unwrap();
+    assert!(policy.mitm().is_none());
     assert_eq!(
         forward(&policy, "http://child.example.test:8080/v1/item", "GET"),
         "http://final.example.test/changed"

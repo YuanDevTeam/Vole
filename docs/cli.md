@@ -33,7 +33,7 @@ vole -t -config "$(base64 < config.yaml)"
 | `-http-plugins-file <file>` | 从私密 JSON 文件读取有序的托管 HTTP 插件和本机设置 |
 | `-http-config <file>` | HTTP 插件原文文件，可重复传入，按参数顺序执行 |
 | `-http-mitm` | 开启本机 MITM，默认关闭 |
-| `-http-mitm-exclude <domain>` | 全局 MITM 排除，支持精确域名及 `*.suffix`，可重复传入 |
+| `-http-mitm-exclude <domain>` | 全局 MITM 排除，采用 Clash 显式域名语法（`example.com`、`.example.com`、`+.example.com` 及 `*` 单层通配），可重复传入 |
 | `-http-rewrite=false` | 关闭内置 rewrite，默认开启 |
 | `-http-intercept-only` | 允许插件中明确声明的仅解密目标，默认关闭 |
 | `-http-ca <file>` | 独立私密 CA JSON 路径，交给 Invoke 读取；`-t` 不读取它 |
@@ -81,7 +81,7 @@ Linux 可用 `-dns-network` 提交物理 DNS 快照。文件使用
 
 ```sh
 vole -f ./config.yaml -http-config ./api.yaml -http-config ./other.yaml \
-  -http-mitm -http-mitm-exclude '*.private.example' -http-ca /private/ca.json
+  -http-mitm -http-mitm-exclude '+.private.example' -http-ca /private/ca.json
 ```
 
 用 `-http-param '1:profile="beta"'` 为第一份插件传入字符串参数。布尔、整数和字符串需要是相应的 JSON 字面量，Core 校验声明与选项。使用同一文件两次时，两个序号的参数互相独立。
