@@ -95,7 +95,7 @@ impl Authority {
             certificate,
             not_before,
             not_after,
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: Arc::new(crate::security::ring_crypto_provider()),
             state: Mutex::new(State {
                 leaves: VecDeque::new(),
                 bytes: 0,

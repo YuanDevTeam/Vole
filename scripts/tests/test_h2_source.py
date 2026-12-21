@@ -13,20 +13,20 @@ class H2SourceAuditTests(unittest.TestCase):
         owner = tempfile.TemporaryDirectory()
         self.addCleanup(owner.cleanup)
         self.root = Path(owner.name).resolve()
-        self.manifest = '[dependencies]\nh2 = "0.4.20"\n'
+        self.manifest = '[dependencies]\nh2 = "0.4.21"\n'
         (self.root / "Cargo.toml").write_text(self.manifest)
         self.lock = (
-            'version = 4\n[[package]]\nname = "h2"\nversion = "0.4.20"\n'
+            'version = 4\n[[package]]\nname = "h2"\nversion = "0.4.21"\n'
             'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
             'checksum = "'
-            "7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118"
+            "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
             '"\n'
         )
         (self.root / "Cargo.lock").write_text(self.lock)
         self.package = {
             "id": "synthetic-official-h2",
             "name": "h2",
-            "version": "0.4.20",
+            "version": "0.4.21",
             "source": "registry+https://github.com/rust-lang/crates.io-index",
             "license": "MIT",
         }
@@ -60,7 +60,7 @@ class H2SourceAuditTests(unittest.TestCase):
         for extra in (
             '\n[patch.crates-io]\nh2 = { path = "local-h2" }\n',
             '\n[patch.crates-io]\nh2_local = { package = "h2", path = "local-h2" }\n',
-            '\n[replace]\n"h2:0.4.20" = { path = "local-h2" }\n',
+            '\n[replace]\n"h2:0.4.21" = { path = "local-h2" }\n',
         ):
             (self.root / "Cargo.toml").write_text(self.manifest + extra)
             with self.subTest(extra=extra), self.assertRaises(ValueError):
@@ -71,7 +71,7 @@ class H2SourceAuditTests(unittest.TestCase):
             self.lock.replace(
                 'source = "registry+https://github.com/rust-lang/crates.io-index"\n', ""
             ),
-            self.lock.replace("7d290202", "00000000"),
+            self.lock.replace("b634322c", "00000000"),
         ):
             (self.root / "Cargo.lock").write_text(text)
             with self.subTest(text=text), self.assertRaises(ValueError):

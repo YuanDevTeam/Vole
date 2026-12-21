@@ -94,7 +94,7 @@ fn ech_receiver_algorithms_encrypt_real_rustls_client_hello() {
             crate::config::StaticEchConfig::from_config_list_for_backend(&list, false).unwrap();
         let ech = rustls::client::EchConfig::new(admitted.as_bytes().into(), SUITES).unwrap();
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            crate::security::ring_crypto_provider(),
         ))
         .with_ech(ech.into())
         .unwrap()

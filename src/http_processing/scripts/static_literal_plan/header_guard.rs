@@ -488,12 +488,12 @@ fn early_record(value: &Expression<'_>) -> Option<Early> {
     let ObjectPropertyKind::ObjectProperty(property) = &record.properties[0] else {
         return None;
     };
-    if property.kind != PropertyKind::Init || property.method || property.computed {
+    if property.key.is_computed() {
         return None;
     }
     let key = match &property.key {
         PropertyKey::StaticIdentifier(key) => key.name.as_str(),
-        PropertyKey::StringLiteral(key) => key.value.as_str()?,
+        PropertyKey::StaticStringLiteral(key) => key.value.as_str()?,
         _ => return None,
     };
     if key != "type" {

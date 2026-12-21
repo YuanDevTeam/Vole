@@ -233,7 +233,7 @@ impl Analysis {
                         self.safe = false;
                         return;
                     };
-                    if property.kind != PropertyKind::Init || property.method || property.computed {
+                    if property.key.is_computed() {
                         self.safe = false;
                     }
                     self.expression(&property.value);
@@ -492,12 +492,12 @@ fn object_fields<'a, 'b>(
         let ObjectPropertyKind::ObjectProperty(property) = property else {
             return None;
         };
-        if property.kind != PropertyKind::Init || property.method || property.computed {
+        if property.key.is_computed() {
             return None;
         }
         let key = match &property.key {
             PropertyKey::StaticIdentifier(key) => key.name.as_str(),
-            PropertyKey::StringLiteral(key) => key.value.as_str()?,
+            PropertyKey::StaticStringLiteral(key) => key.value.as_str()?,
             _ => return None,
         };
         if fields.insert(key.to_owned(), &property.value).is_some() {

@@ -174,6 +174,8 @@ impl Request {
     pub(super) fn execute(self) -> Result<InvokeResponse, InvokeFailure> {
         Ok(match self {
             Self::Generate => {
+                // `generateAgeIdentity` is the documented X25519 Invoke API contract.
+                #[allow(deprecated)]
                 let identity = Identity::generate();
                 let secret = identity.to_string();
                 InvokeResponse::sensitive(SensitiveResponse::Identity {
@@ -259,6 +261,7 @@ mod tests {
             json!({"success":true,"data":{"recipient":recipient},"error":""})
         );
 
+        #[allow(deprecated)]
         let recipient: age::x25519::Recipient = recipient.parse().unwrap();
         let plaintext = "# 中文\r\nrules: ['MATCH,DIRECT']\r\n".as_bytes();
         let mut ciphertext = Vec::new();

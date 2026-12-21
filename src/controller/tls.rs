@@ -61,7 +61,7 @@ fn pair(certificate: &[u8], private_key: &[u8]) -> io::Result<Arc<CertifiedKey>>
     if keys.next().is_some() || certs.is_empty() {
         return Err(invalid());
     }
-    CertifiedKey::from_der(certs, key, &rustls::crypto::ring::default_provider())
+    CertifiedKey::from_der(certs, key, &crate::security::ring_crypto_provider())
         .map(Arc::new)
         .map_err(|_| invalid())
 }
@@ -113,7 +113,7 @@ fn generated_pair() -> io::Result<Arc<CertifiedKey>> {
     CertifiedKey::from_der(
         vec![certificate.der().clone()],
         key_der.clone_key(),
-        &rustls::crypto::ring::default_provider(),
+        &crate::security::ring_crypto_provider(),
     )
     .map(Arc::new)
     .map_err(|_| invalid())
@@ -149,7 +149,7 @@ impl ClientCertVerifier for ProofVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &crate::security::ring_crypto_provider().signature_verification_algorithms,
         )
     }
     fn verify_tls13_signature(
@@ -162,11 +162,11 @@ impl ClientCertVerifier for ProofVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &crate::security::ring_crypto_provider().signature_verification_algorithms,
         )
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crate::security::ring_crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -213,7 +213,7 @@ fn verifier(options: &ControllerTls, root: &Path) -> io::Result<Arc<dyn ClientCe
             }
             let mut builder = WebPkiClientVerifier::builder_with_provider(
                 Arc::new(roots),
-                Arc::new(rustls::crypto::ring::default_provider()),
+                Arc::new(crate::security::ring_crypto_provider()),
             );
             if mode == "verify-if-given" {
                 builder = builder.allow_unauthenticated();
@@ -244,7 +244,7 @@ impl ServerTls {
         };
         let resolver = Arc::new(Resolver(RwLock::new(key)));
         let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            crate::security::ring_crypto_provider(),
         ))
         .with_safe_default_protocol_versions()
         .map_err(|_| invalid())?

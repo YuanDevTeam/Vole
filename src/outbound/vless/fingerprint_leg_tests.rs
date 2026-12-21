@@ -43,7 +43,7 @@ fn identity() -> Identity {
 }
 
 fn server(certificate: &rcgen::CertifiedKey<KeyPair>, identity: &Identity) -> Arc<ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::security::ring_crypto_provider());
     let mut roots = RootCertStore::empty();
     roots.add(identity.root.clone()).unwrap();
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(

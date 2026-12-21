@@ -1,7 +1,7 @@
 {
   "name": "vole-native-dependencies",
   "version-string": "0.1.0",
-  "builtin-baseline": "9eec002df1cd109f8f104cd966a763daf9751489",
+  "builtin-baseline": "cc18cfca6967441217c7bacaf215e0c1855c870f",
   "dependencies": [
     {
       "name": "blake3",
@@ -11,7 +11,7 @@
   "overrides": [
     {
       "name": "blake3",
-      "version": "1.8.7",
+      "version": "1.8.9",
       "port-version": 0
     }
   ]

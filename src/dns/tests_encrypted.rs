@@ -73,7 +73,7 @@ impl Peer {
 async fn encrypted_dns_authenticates_and_reuses_tls_and_https_streams() {
     let certificate = rcgen::generate_simple_self_signed(vec!["dns.example".into()]).unwrap();
     let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        crate::security::ring_crypto_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])
     .unwrap()
@@ -183,7 +183,7 @@ impl Dispatcher for H2Peer {
 async fn doh_h2_negotiates_multiplexes_and_joins_resolver_drivers() {
     let certificate = rcgen::generate_simple_self_signed(vec!["dns.example".into()]).unwrap();
     let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        crate::security::ring_crypto_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])
     .unwrap()
@@ -227,7 +227,7 @@ async fn doh_h2_negotiates_multiplexes_and_joins_resolver_drivers() {
 async fn upstream_tls_options_verify_names_skip_roots_and_disable_only_dot_reuse() {
     let certificate = rcgen::generate_simple_self_signed(vec!["dns.example".into()]).unwrap();
     let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        crate::security::ring_crypto_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])
     .unwrap()

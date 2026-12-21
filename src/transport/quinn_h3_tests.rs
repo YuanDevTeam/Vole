@@ -118,7 +118,7 @@ pub(crate) struct Pair {
 impl Pair {
     pub(crate) async fn new(server_stream_credit: u32) -> Self {
         let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::security::ring_crypto_provider());
         let mut roots = rustls::RootCertStore::empty();
         roots.add(identity.cert.der().clone()).unwrap();
         let mut client_tls = rustls::ClientConfig::builder_with_provider(provider.clone())

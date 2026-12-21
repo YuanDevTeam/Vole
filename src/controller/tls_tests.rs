@@ -41,7 +41,7 @@ fn identity(issuer: &CertifiedIssuer<'_, KeyPair>) -> CertifiedKey {
     CertifiedKey::from_der(
         vec![cert.der().clone()],
         PrivateKeyDer::Pkcs8(key.serialize_der().into()),
-        &rustls::crypto::ring::default_provider(),
+        &crate::security::ring_crypto_provider(),
     )
     .unwrap()
 }
@@ -79,7 +79,7 @@ async fn handshake(
     let mut roots = rustls::RootCertStore::empty();
     roots.add(trust.clone()).unwrap();
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        crate::security::ring_crypto_provider(),
     ))
     .with_protocol_versions(&[version])
     .unwrap()

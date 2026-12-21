@@ -7,7 +7,7 @@ Callers own input/output secrets and their erasure policy. The C adapter clears
 its hasher with volatile stores; it cannot guarantee erasure of upstream
 internal temporaries.
 
-The official Rust 1.8.7 derive API takes `&str`. Arbitrary binary protocol
+The official Rust 1.8.9 derive API takes `&str`. Arbitrary binary protocol
 contexts may contain invalid UTF-8, so conversion to UTF-8, hex or base64 would
 change the derivation. NUL itself is valid UTF-8 and can occur in a Rust string.
 The official C `blake3_hasher_init_derive_key_raw` accepts a pointer and length.
@@ -19,7 +19,7 @@ not establish the security of VLESS Encryption's protocol design.
 
 ## Dependency and build
 
-The implementation is official [BLAKE3 1.8.7](https://github.com/BLAKE3-team/BLAKE3/tree/1.8.7/c),
+The implementation is official [BLAKE3 1.8.9](https://github.com/BLAKE3-team/BLAKE3/tree/1.8.9/c),
 installed as a static library. Linux musl uses the checksum-pinned upstream
 CMake source. Other targets use the official
 [vcpkg port](https://github.com/microsoft/vcpkg/tree/e456309491fd875487bf02b8a0dca76c1b1b00cc/ports/blake3).
@@ -53,7 +53,7 @@ pairs such as `VOLE_BLAKE3_INCLUDE_DIR_AARCH64_APPLE_IOS` and
 `VOLE_BLAKE3_LIB_DIR_AARCH64_APPLE_IOS`; target-specific paths take precedence.
 The archive must be the matching namespaced static package, built for the same
 architecture, SDK/API and CRT; Unix shared-library consumers require PIC.
-The public header must declare version 1.8.7. Missing paths, a wrong header
+The public header must declare version 1.8.9. Missing paths, a wrong header
 version or a missing archive fail closed. Cargo declares this native identity
 with `links = "blake3"`.
 

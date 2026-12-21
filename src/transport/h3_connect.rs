@@ -1171,7 +1171,7 @@ mod tests {
             let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
             let mut roots = rustls::RootCertStore::empty();
             roots.add(identity.cert.der().clone()).unwrap();
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(crate::security::ring_crypto_provider());
             let client = crate::security::StandardTlsClient::with_options(
                 &crate::security::SecurityContext::with_tls_roots(roots),
                 "localhost",

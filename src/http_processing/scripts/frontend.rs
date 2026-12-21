@@ -464,15 +464,15 @@ impl Emitter {
                     let ObjectPropertyKind::ObjectProperty(property) = property else {
                         return Err(invalid());
                     };
-                    if property.kind != PropertyKind::Init || property.method || property.computed {
+                    if property.key.is_computed() {
                         return Err(invalid());
                     }
                     let key = match &property.key {
                         PropertyKey::StaticIdentifier(key) => key.name.as_str().to_owned(),
-                        PropertyKey::StringLiteral(key) => {
+                        PropertyKey::StaticStringLiteral(key) => {
                             key.value.as_str().ok_or_else(invalid)?.to_owned()
                         }
-                        PropertyKey::NumericLiteral(key) if key.value.is_finite() => {
+                        PropertyKey::StaticNumericLiteral(key) if key.value.is_finite() => {
                             key.value.to_string()
                         }
                         _ => return Err(invalid()),

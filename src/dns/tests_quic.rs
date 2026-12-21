@@ -372,7 +372,7 @@ impl Peer {
     ) -> (Arc<Self>, rustls::RootCertStore) {
         let certificate = rcgen::generate_simple_self_signed(vec!["dns.example".into()]).unwrap();
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            crate::security::ring_crypto_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()

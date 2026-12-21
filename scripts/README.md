@@ -46,7 +46,7 @@ Linux 需要 `clang` 和 `libclang`。Windows 需要同架构 LLVM 的 `clang-cl
 UWP 的 C 编译与绑定生成使用 `WINAPI_FAMILY=WINAPI_FAMILY_APP` 和
 `_WIN32_WINNT=0x0A00`。
 
-所有编译入口自动准备官方 BLAKE3 1.8.7 C 静态库。`native/blake3/vcpkg.json`
+所有编译入口自动准备官方 BLAKE3 1.8.9 C 静态库。`native/blake3/vcpkg.json`
 锁定正式 vcpkg registry/port 和 BLAKE3 版本。Linux musl 构建校验同版本官方源码的
 SHA-512，直接运行上游 CMake。其他目标使用 vcpkg bootstrap 和 install。
 首次准备使用宿主网络及用户缓存。默认缓存位于 macOS 的

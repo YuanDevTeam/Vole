@@ -1,6 +1,6 @@
 use std::{env, fs, path::PathBuf};
 
-const VERSION: &str = "1.8.7";
+const VERSION: &str = "1.8.9";
 
 fn dependency_dir(name: &str, target: &str, host: &str) -> PathBuf {
     let scoped = format!("{name}_{}", target.to_uppercase().replace('-', "_"));

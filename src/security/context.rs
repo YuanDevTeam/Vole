@@ -52,7 +52,7 @@ impl SecurityContext {
         let mut unique = std::collections::HashSet::new();
         roots.roots.retain(|root| unique.insert(root.clone()));
         Self {
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: Arc::new(crate::security::ring_crypto_provider()),
             tls_roots: Arc::new(roots),
             identities: Arc::default(),
         }
@@ -61,7 +61,7 @@ impl SecurityContext {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: Arc::new(crate::security::ring_crypto_provider()),
             tls_roots: Arc::new(webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect()),
             identities: Arc::default(),
         }
@@ -70,7 +70,7 @@ impl SecurityContext {
     #[cfg(any(test, feature = "interop-test"))]
     pub(crate) fn with_tls_roots(tls_roots: RootCertStore) -> Self {
         Self {
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: Arc::new(crate::security::ring_crypto_provider()),
             tls_roots: Arc::new(tls_roots),
             identities: Arc::default(),
         }

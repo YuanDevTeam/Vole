@@ -110,7 +110,7 @@ fn fixture_parts(
     let cert = rcgen::generate_simple_self_signed(vec!["fixture.invalid".into()]).unwrap();
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        vole::security::ring_crypto_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])
     .unwrap()

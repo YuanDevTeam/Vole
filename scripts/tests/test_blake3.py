@@ -239,7 +239,7 @@ class Blake3DependencyTests(unittest.TestCase):
 
         def download(command, environment):
             self.assertEqual(command[0], "curl")
-            self.assertTrue(command[-1].endswith("/1.8.7"))
+            self.assertTrue(command[-1].endswith("/1.8.9"))
             Path(command[command.index("--output") + 1]).write_bytes(b"bad archive")
 
         with (

@@ -27,10 +27,10 @@ ANDROID_ABIS = {
     "x86_64-linux-android": "x86_64",
     "armv7-linux-androideabi": "armeabi-v7a",
 }
-# The official source digest used by the locked vcpkg BLAKE3 1.8.7 port.
+# The official source digest used by the locked vcpkg BLAKE3 1.8.9 port.
 BLAKE3_MUSL_SHA512 = (
-    "02374ce3c4fe11cabaf16ba1fb711058411818778dceccd7723b765aaf5436d2ec"
-    "1419c28ebce6b3085ff96384f80ddccbca10d992bdc997f4e7429320c310de"
+    "7054e5a0ad16c50c35f979a348b237a55d09121300884d9fff5eade5935ae9aa"
+    "343db32606e993f72e752e8a1eafe87aa3b99ea9bf8d5b9b35f3f45432e6c0d1"
 )
 
 

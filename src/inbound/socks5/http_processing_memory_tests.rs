@@ -507,7 +507,7 @@ async fn socks_https_mitm_allowed_and_excluded_use_real_tls_and_correct_identity
                 .unwrap();
         let origin_certificate = identity.cert.der().clone();
         let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            crate::security::ring_crypto_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -556,7 +556,7 @@ async fn socks_https_mitm_allowed_and_excluded_use_real_tls_and_correct_identity
             })
             .unwrap();
         let mut client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            crate::security::ring_crypto_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
