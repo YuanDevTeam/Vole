@@ -12,18 +12,19 @@ fn invalid() -> io::Error {
 /// `*.example.com` and `api.*.example.com`) into its canonical lower-case ASCII
 /// form without a trailing dot.
 fn compile_pattern(raw: &str) -> io::Result<String> {
-    if raw.is_empty()
-        || raw.len() > 1024
-        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
-    {
+    if raw.len() > 1024 || raw.chars().any(char::is_control) {
         return Err(invalid());
     }
-    let (prefix, rest) = if let Some(rest) = raw.strip_prefix("+.") {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return Err(invalid());
+    }
+    let (prefix, rest) = if let Some(rest) = trimmed.strip_prefix("+.") {
         ("+.", rest)
-    } else if let Some(rest) = raw.strip_prefix('.') {
+    } else if let Some(rest) = trimmed.strip_prefix('.') {
         (".", rest)
     } else {
-        ("", raw)
+        ("", trimmed)
     };
     let body = rest.strip_suffix('.').unwrap_or(rest);
     if body.is_empty()
@@ -36,6 +37,7 @@ fn compile_pattern(raw: &str) -> io::Result<String> {
     }
 
     let mut labels = Vec::new();
+    let mut concrete_labels = 0_usize;
     for label in body.split('.') {
         if label == "*" {
             labels.push("*".to_owned());
@@ -44,11 +46,23 @@ fn compile_pattern(raw: &str) -> io::Result<String> {
                 return Err(invalid());
             }
             let normalized = dns_name(label)?;
-            if normalized.contains('.') {
+            if normalized.contains('.')
+                || normalized.is_empty()
+                || normalized.len() > 63
+                || normalized.starts_with('-')
+                || normalized.ends_with('-')
+                || !normalized
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
                 return Err(invalid());
             }
+            concrete_labels += 1;
             labels.push(normalized);
         }
+    }
+    if concrete_labels < 2 {
+        return Err(invalid());
     }
     let Some(tld) = labels.last() else {
         return Err(invalid());
@@ -79,10 +93,9 @@ impl Patterns {
         let mut index = DomainIndex::new();
         for entry in raw {
             let pattern = compile_pattern(entry)?;
-            if !seen.insert(pattern.clone()) {
-                return Err(invalid());
+            if seen.insert(pattern.clone()) {
+                index.insert(&pattern, 0);
             }
-            index.insert(&pattern, 0);
         }
         Ok(Self(index))
     }
@@ -302,6 +315,10 @@ mod tests {
         assert!(!multi.matches("a.example.com"));
         assert!(!multi.matches("a.b.c.example.com"));
 
+        // Leading/trailing ASCII spaces are trimmed; internal spaces and control chars are rejected.
+        let trimmed = Patterns::compile(&["  Example.COM.  ".into()]).unwrap();
+        assert!(trimmed.matches("example.com"));
+
         // IDNA normalization works across prefixes and wildcards.
         let idna = Patterns::compile(&["+.例子.测试.".into()]).unwrap();
         assert!(idna.matches("xn--fsqu00a.xn--0zwm56d"));
@@ -312,6 +329,7 @@ mod tests {
 
         for name in [
             "",
+            "   ",
             ".",
             "..",
             "+.",
@@ -322,6 +340,12 @@ mod tests {
             ".*",
             "+.*",
             "*.*",
+            "localhost",
+            "com",
+            ".com",
+            "+.com",
+            "*.com",
+            "*.*.com",
             "example.*",
             "..example.com",
             "+..example.com",
@@ -348,10 +372,13 @@ mod tests {
             "https://example.com",
             "example.com:443",
             "example.com/path",
-            " example.com",
-            "example.com ",
+            "a b.example.com",
+            "example.com\n",
+            "\texample.com",
+            "例子。测试",
             "-a.example.com",
             "a-.example.com",
+            "_dmarc.example.com",
         ] {
             assert!(
                 compile_pattern(name).is_err(),
@@ -359,10 +386,10 @@ mod tests {
             );
         }
 
-        // Duplicate canonical patterns are rejected; distinct pattern forms are allowed together.
-        assert!(Patterns::compile(&["*.example.com".into(), "*.EXAMPLE.COM.".into()]).is_err());
-        assert!(Patterns::compile(&["+.example.com".into(), "+.EXAMPLE.COM.".into()]).is_err());
-        assert!(Patterns::compile(&[".example.com".into(), ".EXAMPLE.COM.".into()]).is_err());
+        // Duplicate canonical patterns deduplicate idempotently; distinct pattern forms are allowed together.
+        assert!(Patterns::compile(&["*.example.com".into(), "*.EXAMPLE.COM.".into()]).is_ok());
+        assert!(Patterns::compile(&["+.example.com".into(), "+.EXAMPLE.COM.".into()]).is_ok());
+        assert!(Patterns::compile(&[".example.com".into(), ".EXAMPLE.COM.".into()]).is_ok());
         assert!(
             Patterns::compile(&[
                 "example.com".into(),
