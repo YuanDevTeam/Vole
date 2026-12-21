@@ -245,7 +245,7 @@ targets:
     for typo in [
         RULES.replace("match:", "matches:"),
         RULES.replace("path-prefix: /v1/", "path: /v1/"),
-        RULES.replace(
+        extended.replace(
             "url:\n            replace: https://api.example.test:8443/v2/",
             "url:\n            replace: {value: https://api.example.test:8443/v2/, modes: path}",
         ),
@@ -253,6 +253,10 @@ targets:
             "{RULES}parameters:\n  mode:\n    type: string\n    default: fast\n    options: [fast]\n"
         ),
     ] {
+        assert!(
+            typo != RULES && typo != extended,
+            "typo fixture did not modify base document"
+        );
         assert!(
             Document::parse(&typo).is_err(),
             "accepted rule/parameter typo: {typo}"
