@@ -450,7 +450,7 @@ impl SocketAdmission {
 }
 
 impl SocketInitialization {
-    #[cfg(test)]
+    #[cfg(any(target_os = "linux", test))]
     async fn admit(&self) -> io::Result<SocketAdmission> {
         self.admit_with(&self.submissions).await
     }

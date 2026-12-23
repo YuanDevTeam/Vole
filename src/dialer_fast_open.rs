@@ -167,6 +167,11 @@ impl PendingFastOpen {
         })
     }
 
+    #[cfg(any(feature = "invoke", feature = "tun"))]
+    pub(super) fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
+        self.inner.local_addr()
+    }
+
     fn check(&self) -> io::Result<()> {
         self.handshake.status().unwrap_or(Ok(()))
     }
