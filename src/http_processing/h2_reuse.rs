@@ -341,14 +341,9 @@ impl Parent {
     }
 }
 
-#[cfg(any(test, all(target_vendor = "apple", feature = "http-diagnostics")))]
+#[cfg(test)]
 #[path = "h2_reuse_validation.rs"]
 mod validation;
-
-#[cfg(all(target_vendor = "apple", feature = "http-diagnostics"))]
-pub(super) fn validate() -> io::Result<serde_json::Value> {
-    validation::run()
-}
 
 #[cfg(test)]
 #[path = "https_h2_reuse_memory_tests.rs"]

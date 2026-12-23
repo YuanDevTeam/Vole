@@ -424,11 +424,8 @@ struct PersistentResourceState {
     last_error: Option<String>,
     etag: Option<String>,
     hash: Option<String>,
-    #[serde(default)]
     source_url: Option<String>,
-    #[serde(default)]
     source_identity: Option<String>,
-    #[serde(default)]
     asset_identity: Option<String>,
 }
 
@@ -454,16 +451,7 @@ impl PersistentResourceState {
                 .source_url
                 .as_deref()
                 .and_then(crate::resource::http::source_origin),
-            source_identity: self.source_identity.clone().or_else(|| {
-                self.source_url
-                    .as_deref()
-                    .filter(|raw| {
-                        url::Url::parse(raw).ok().is_some_and(|url| {
-                            url.username().is_empty() && url.password().is_none()
-                        })
-                    })
-                    .map(crate::resource::http::source_identity)
-            }),
+            source_identity: self.source_identity.clone(),
             asset_identity: self.asset_identity.clone(),
         }
     }
@@ -472,13 +460,9 @@ impl PersistentResourceState {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PersistentState {
-    #[serde(default = "state_version")]
     version: u8,
-    #[serde(default)]
     geosite: PersistentResourceState,
-    #[serde(default)]
     geoip: PersistentResourceState,
-    #[serde(default)]
     asn: PersistentResourceState,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     cache: std::collections::BTreeMap<String, PersistentResourceState>,
@@ -517,10 +501,6 @@ impl PersistentState {
             GeoDataKind::Asn => &mut self.asn,
         }
     }
-}
-
-const fn state_version() -> u8 {
-    STATE_VERSION
 }
 
 #[derive(Debug)]
@@ -2264,26 +2244,6 @@ mod tests {
         assert_eq!(view.source_url.as_deref(), Some("https://asset.example"));
         assert!(!resource_due(&view, first, "same-asset", 11, 3600));
         assert!(resource_due(&view, second, "same-asset", 11, 3600));
-        let legacy = PersistentResourceState {
-            source_url: Some("https://asset.example/data".into()),
-            source_identity: None,
-            ..resource.clone()
-        }
-        .with_required(true, None);
-        assert!(!resource_due(
-            &legacy,
-            "https://asset.example/data",
-            "same-asset",
-            11,
-            3600
-        ));
-        let legacy_auth = PersistentResourceState {
-            source_url: Some(first.into()),
-            source_identity: None,
-            ..resource
-        }
-        .with_required(true, None);
-        assert!(resource_due(&legacy_auth, first, "same-asset", 11, 3600));
     }
 
     fn varint(mut value: u64) -> Vec<u8> {

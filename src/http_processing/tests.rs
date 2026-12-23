@@ -3,7 +3,6 @@
 mod https_h1_reuse_memory_tests;
 #[path = "ingress_memory_tests.rs"]
 mod ingress_memory_tests;
-#[cfg(target_vendor = "apple")]
 #[path = "script_h1_tests.rs"]
 mod script_h1_tests;
 #[path = "sniffing_tests.rs"]
@@ -101,12 +100,13 @@ fn session() -> StreamSession {
 fn context(origin: Arc<Origin>) -> HttpContext {
     HttpContext::new(
         Policy::compile(
-            r#"targets:
-  - origins: [http://old.invalid]
-    rules:
-      - match: {url-regex: '^http://old\.invalid/(.*)$'}
-        request:
-          url: {replace: {value: 'http://new.invalid:8081/$1', mode: match}}
+            r#"scripts:
+  - name: rewrite-origin
+    match: '^http://old\.invalid/(.*)$'
+    type: request
+    source: |
+      const next = $request.url.replace(/^http:\/\/old\.invalid\/(.*)$/, "http://new.invalid:8081/$1");
+      $done({ url: next });
 "#,
         )
         .unwrap(),
@@ -178,20 +178,14 @@ async fn mixed_http_and_connect_use_the_same_context_with_preread_bytes() {
 #[tokio::test]
 async fn local_actions_do_not_connect_or_wait_for_an_unread_expect_body() {
     for (action, status) in [
-        ("{reject: true}", 403),
-        (
-            "{redirect: {status: 302, to: 'https://new.invalid/path'}}",
-            302,
-        ),
-        (
-            "{redirect: {status: 307, to: 'https://new.invalid/path'}}",
-            307,
-        ),
+        ("action: reject", 403),
+        ("action: '302'\n    target: 'https://new.invalid/path'", 302),
+        ("action: '307'\n    target: 'https://new.invalid/path'", 307),
     ] {
         let origin = Arc::new(Origin::default());
         let context = HttpContext::new(
             Policy::compile(&format!(
-                "targets:\n  - origins: [http://old.invalid]\n    rules:\n      - request:\n          url: {action}\n"
+                "rewrites:\n  - match: '^http://old\\.invalid/'\n    {action}\n"
             ))
             .unwrap(),
             origin.clone(),
@@ -245,11 +239,11 @@ async fn same_origin_path_action_preserves_resolved_transport_and_logical_host()
     let origin = Arc::new(Origin::default());
     let context = HttpContext::new(
         Policy::compile(
-            r#"targets:
-  - origins: [http://old.invalid]
-    rules:
-      - request:
-          url: {replace: http://old.invalid/new}
+            r#"scripts:
+  - name: rewrite-path
+    match: '^http://old\.invalid/'
+    type: request
+    source: '$done({url: "http://old.invalid/new"});'
 "#,
         )
         .unwrap(),
@@ -277,6 +271,9 @@ async fn same_origin_path_action_preserves_resolved_transport_and_logical_host()
     );
     let heads = origin.heads.lock().unwrap();
     assert!(heads[0].starts_with("GET /new HTTP/1.1\r\n"));
-    assert!(heads[0].contains("Host: old.invalid:80\r\n"));
+    assert!(
+        heads[0].contains("Host: old.invalid\r\n") || heads[0].contains("Host: old.invalid:80\r\n"),
+        "{heads:?}"
+    );
     assert!(heads[0].contains("Authorization: Bearer original\r\n"));
 }

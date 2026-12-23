@@ -827,7 +827,7 @@ mod http_tests {
         std::fs::write(&path, "proxies: [{name: first, type: direct}]").unwrap();
         let yaml = "proxy-providers: {fixture: {type: file, path: nodes.yaml}}\nproxy-groups: [{name: chosen, type: select, use: [fixture]}]\nrules: ['MATCH,chosen']\n";
         let mut config = Config::parse_yaml(yaml.as_bytes()).unwrap();
-        let plugin = "targets: [{origins: ['http://example.com'], rules: [{request: {url: {reject: true}}}]}]";
+        let plugin = "rewrites: [{match: '^http://example\\.com/', action: reject}]";
         let policy = crate::http_processing::config::Document::parse(plugin)
             .unwrap()
             .static_policy()

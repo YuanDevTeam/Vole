@@ -29,13 +29,11 @@ vole -t -config "$(base64 < config.yaml)"
 | `-ext-ctl-routing-mark <mark>` | 非零时覆盖 Linux 管理 TCP socket mark |
 | `-secret <token>` | 非空时覆盖 Controller 认证密钥 |
 | `-dns-network <file>` | 读取 Linux 启动时的物理 DNS 快照 |
-| `-http-param <index:key=JSON>` | 指定插件实例的本机参数，可重复传入。文件序号从 1 开始 |
-| `-http-plugins-file <file>` | 从私密 JSON 文件读取有序的托管 HTTP 插件和本机设置 |
+| `-http-plugins-file <file>` | 从私密 JSON 文件读取有序的托管 HTTP 插件（含预取脚本）和本机设置 |
 | `-http-config <file>` | HTTP 插件原文文件，可重复传入，按参数顺序执行 |
 | `-http-mitm` | 开启本机 MITM，默认关闭 |
 | `-http-mitm-exclude <domain>` | 全局 MITM 排除，采用 Clash 显式域名语法（`example.com`、`.example.com`、`+.example.com` 及 `*` 单层通配），可重复传入 |
-| `-http-rewrite=false` | 关闭内置 rewrite，默认开启 |
-| `-http-intercept-only` | 允许插件中明确声明的仅解密目标，默认关闭 |
+| `-http-rewrite=false` | 关闭 HTTP 重写与脚本，默认开启 |
 | `-http-ca <file>` | 独立私密 CA JSON 路径，交给 Invoke 读取；`-t` 不读取它 |
 | `-t` | 校验配置后退出，不初始化数据、联网或启动 TUN |
 | `-v` | 输出内核版本及构建身份 |
@@ -84,9 +82,7 @@ vole -f ./config.yaml -http-config ./api.yaml -http-config ./other.yaml \
   -http-mitm -http-mitm-exclude '+.private.example' -http-ca /private/ca.json
 ```
 
-用 `-http-param '1:profile="beta"'` 为第一份插件传入字符串参数。布尔、整数和字符串需要是相应的 JSON 字面量，Core 校验声明与选项。使用同一文件两次时，两个序号的参数互相独立。
-
-`-http-plugins-file` 读取 `httpPlugins` 和可选 `httpContext`，保留已批准的原文、实例参数和许可范围。它与 `-http-config`、`-http-param` 以及单独的 HTTP 设置开关互斥，可配合 `-http-ca`。`-t` 读取和校验此文件，`-h` 和 `-v` 不读取。 [格式和权限要求](invoke-api.md#foreground-私密文件)
+`-http-plugins-file` 读取 `httpPlugins`（含原文、摘要和可选预取脚本缓存 `scripts`）及可选 `httpContext`。它与 `-http-config` 以及单独的 HTTP 设置开关互斥，可配合 `-http-ca`。`-t` 读取和校验此文件，`-h` 和 `-v` 不读取。 [格式和权限要求](invoke-api.md#foreground-私密文件)
 
 MITM 开启且仍有可拦截的 HTTPS origin 时需要 `-http-ca`，其文件格式为 `{"certificate":"...PEM...","privateKey":"...PEM..."}`。Unix 文件须属于当前用户、关闭 group／other 权限（如 0600），且不能是符号链接。宿主管理客户端证书信任。
 
@@ -116,10 +112,10 @@ Unix 的 SIGHUP 通过同一候选工作器重载主配置：文件源重读该�
 
 除前台运行与 `-t` 校验外，CLI 还提供一组无状态 JSON 子命令（除 `measure-delay` 需访问网络与 `-d <dir>` 外均离线执行），通过标准输入接收对应的 Invoke payload，成功时向标准输出返回结果并退出 0，失败时向标准错误写入诊断并退出非零：
 
-- `vole compose < payload.json > candidate.yaml`：调用 `composeConfig`，按顺序组合全局与当前配置的覆写声明及内联脚本，输出完整 YAML。宿主写入 TUN、Controller 等本机设置后可用 `vole -t -f final.yaml` 校验最终启动配置。 [请求示例与执行顺序](invoke-api.md#composeconfig)
+- `vole compose < payload.json > candidate.yaml`：调用 `composeConfig`，按顺序执行全局与当前配置的纯 JavaScript 覆写脚本，输出完整 YAML。宿主写入 TUN、Controller 等本机设置后可用 `vole -t -f final.yaml` 校验最终启动配置。 [请求示例与执行顺序](invoke-api.md#composeconfig)
 - `vole explain-route < payload.json`：调用 `explainRoute`，离线试算指定目标在配置中的命中规则与转发链。
 - `vole measure-delay -d <dir> < payload.json`：调用 `measureDelay`，连接候选节点并发送 HTTP HEAD 测量延迟。使用 `warm: true` 时要求同一连接上的第二次请求成功。
-- `vole validate-config < payload.json`：调用 `validateConfig`，校验主配置及可选独立 HTTP 插件 YAML，返回结构化 `httpPlugins`、`httpTargets` 与配置摘要。
+- `vole validate-config < payload.json`：调用 `validateConfig`，校验主配置及可选独立 HTTP 插件 YAML，返回结构化 `httpPlugins` 与配置摘要。
 - `vole test-http < payload.json`：调用 `testHttp`，使用显式请求／响应样本离线演算已启用的 HTTP 插件（可选执行内联脚本）。
 - `vole generate-ca < payload.json`：调用 `generateCertificateAuthority`，生成本地自签名根 CA（PEM、DER Base64 与明文私钥 `privateKeyPem`）。标准输出包含私钥，重定向落盘前应设置 `umask 077` 或通过受保护的管道/IPC 直接接收，并保存在受保护目录。
 

@@ -185,26 +185,48 @@ fn session() -> StreamSession {
     }
 }
 fn context(origin: Arc<Origin>, body: bool) -> HttpContext {
-    let request_body = if body {
-        "          body:\n            - {set: changed}\n"
+    let req_script = if body {
+        r#"  - name: rewrite-url
+    match: '^http://old\.invalid/'
+    type: request
+    require-body: true
+    source: '$done({ url: "http://new.invalid/rewritten", body: "changed" });'
+  - name: set-explicit-creds
+    match: '^http://old\.invalid/'
+    type: request
+    source: |
+      const headers = Object.assign({}, $request.headers, {
+        "Authorization": "Bearer explicit",
+        "Cookie": "new=explicit"
+      });
+      $done({ headers });"#
     } else {
-        ""
+        r#"  - name: rewrite-url
+    match: '^http://old\.invalid/'
+    type: request
+    source: '$done({ url: "http://new.invalid/rewritten" });'
+  - name: set-explicit-creds
+    match: '^http://old\.invalid/'
+    type: request
+    source: |
+      const headers = Object.assign({}, $request.headers, {
+        "Authorization": "Bearer explicit",
+        "Cookie": "new=explicit"
+      });
+      $done({ headers });"#
     };
-    let input = format!(
-        r#"targets:
-  - origins: [http://old.invalid]
-    rules:
-      - request:
-          url: {{replace: http://new.invalid/rewritten}}
-          headers:
-            - {{set: {{Authorization: 'Bearer explicit'}}}}
-            - {{set: {{Cookie: 'new=explicit'}}}}
-{request_body}        response:
-          headers:
-            - {{set: {{X-Stage: changed}}}}
-            - {{remove: Server}}
-"#
-    );
+    let resp_script = r#"  - name: rewrite-resp
+    match: '^http://old\.invalid/'
+    type: response
+    source: |
+      const headers = {};
+      for (const k of Object.keys($response.headers)) {
+        if (k.toLowerCase() !== "server") headers[k] = $response.headers[k];
+      }
+      headers["X-Stage"] = "changed";
+      $done({ headers });
+"#;
+    let input = format!("scripts:\n{req_script}\n{resp_script}");
     HttpContext::new(
         Policy::compile(&input).unwrap(),
         origin,
@@ -247,28 +269,31 @@ fn rewritten(head: &str, status: u16) {
 }
 
 #[tokio::test]
-async fn h1_native_local_reply_ends_an_unread_upload() {
+async fn h1_local_reply_ends_an_unread_upload() {
     let origin = Arc::new(Origin::default());
     let yaml = r#"
-targets:
-  - origins: [http://old.invalid]
-    rules:
-      - match:
-          method: POST
-          request-headers:
-            - {name: X-Mode, equals: mock}
-        request:
-          respond:
-            status: 201
-            headers:
-              - {name: set-cookie, value: a=1}
-              - {name: set-cookie, value: b=2}
-            body: {base64: AQAC}
-      - request:
-          url: {reject: true}
-      - response:
-          headers:
-            - {set: {X-Unreachable: yes}}
+scripts:
+  - name: mock
+    match: '^http://old\.invalid/'
+    type: request
+    source: |
+      const vals = $request.headers["X-Mode"] || $request.headers["X-MODE"];
+      const hasMock = Array.isArray(vals) ? vals.includes("mock") : vals === "mock";
+      if ($request.method === "POST" && hasMock) {
+        $done({
+          response: {
+            status: 201,
+            headers: { "set-cookie": ["a=1", "b=2"] },
+            body: new Uint8Array([1, 0, 2])
+          }
+        });
+      } else {
+        $done({ abort: true });
+      }
+  - name: unreachable
+    match: '^http://old\.invalid/'
+    type: response
+    source: '$done({ headers: Object.assign({}, $response.headers, { "X-Unreachable": "yes" }) });'
 "#;
     let context = HttpContext::new(
         Policy::compile(yaml).unwrap(),
@@ -298,43 +323,29 @@ targets:
 }
 
 #[tokio::test]
-async fn h1_staged_conditions_match_original_headers_through_body_rewrite() {
+async fn h1_staged_scripts_observe_headers_and_rewrite_body() {
     let origin = Arc::new(Origin::default());
     let yaml = r#"
-targets:
-  - origins: [http://old.invalid]
-    rules:
-      - request:
-          headers:
-            - {set: {X-Mode: edited}}
-        response:
-          headers:
-            - {set: {X-Stage: edited}}
-      - match:
-          request-headers:
-            - {name: X-MODE, equals: original}
-        request:
-          headers:
-            - {set: {X-Original-Request: '1'}}
-        response:
-          when:
-            status: 200
-            headers:
-              - {name: X-STAGE, equals: original}
-          body:
-            - {set: edited-body}
-      - match:
-          request-headers:
-            - {name: X-Mode, equals: edited}
-        request:
-          headers:
-            - {set: {X-False-Request: '1'}}
-      - response:
-          when:
-            headers:
-              - {name: X-Stage, equals: edited}
-          headers:
-            - {set: {X-False-Response: '1'}}
+scripts:
+  - name: req-check
+    match: '^http://old\.invalid/'
+    type: request
+    source: |
+      const mode = $request.headers["X-Mode"];
+      const headers = Object.assign({}, $request.headers, { "X-Mode": "edited" });
+      if (mode === "original") headers["X-Original-Request"] = "1";
+      $done({ headers });
+  - name: resp-edit
+    match: '^http://old\.invalid/'
+    type: response
+    require-body: true
+    source: |
+      const headers = Object.assign({}, $response.headers, { "X-Stage": "edited" });
+      if ($response.status === 200 && $response.headers["X-Stage"] === "original") {
+        $done({ headers, body: "edited-body" });
+      } else {
+        $done({ headers });
+      }
 "#;
     let context = HttpContext::new(
         Policy::compile(yaml).unwrap(),
@@ -349,7 +360,6 @@ targets:
     assert!(matches!(result.unwrap(), Intercept::Handled));
     let response = String::from_utf8(output).unwrap().to_ascii_lowercase();
     assert!(response.contains("x-stage: edited\r\n"), "{response}");
-    assert!(!response.contains("x-false-response"), "{response}");
     assert!(response.ends_with("\r\n\r\nedited-body"), "{response}");
     origin.join().await;
     let request = String::from_utf8(origin.received.lock().unwrap().clone())
@@ -357,7 +367,6 @@ targets:
         .to_ascii_lowercase();
     assert!(request.contains("x-mode: edited\r\n"), "{request}");
     assert!(request.contains("x-original-request: 1\r\n"), "{request}");
-    assert!(!request.contains("x-false-request"), "{request}");
 }
 
 #[tokio::test]
@@ -465,7 +474,7 @@ async fn local_continue_preserves_original_connection_trailer_blocklist() {
 }
 
 #[tokio::test]
-async fn informational_headers_are_rewritten_and_continue_is_flushed_before_upload() {
+async fn informational_headers_are_flushed_before_upload_and_final_response_is_rewritten() {
     let origin = Arc::new(Origin {
         buffered: true,
         reply: Reply::Continue,
@@ -484,9 +493,9 @@ async fn informational_headers_are_rewritten_and_continue_is_flushed_before_uplo
             .await
     });
     client.write_all(b"POST / HTTP/1.1\r\nHost: old.invalid\r\nContent-Length: 3\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n").await.unwrap();
-    rewritten(&head(&mut client).await, 100);
+    assert!(head(&mut client).await.starts_with("HTTP/1.1 100 "));
     client.write_all(b"old").await.unwrap();
-    rewritten(&head(&mut client).await, 103);
+    assert!(head(&mut client).await.starts_with("HTTP/1.1 103 "));
     rewritten(&head(&mut client).await, 200);
     let mut body = Vec::new();
     timeout(Duration::from_secs(1), client.read_to_end(&mut body))
@@ -500,7 +509,7 @@ async fn informational_headers_are_rewritten_and_continue_is_flushed_before_uplo
 }
 
 #[tokio::test]
-async fn upgrade_headers_are_rewritten_and_flushed_before_tunnel_half_close() {
+async fn upgrade_headers_are_flushed_before_tunnel_half_close() {
     let origin = Arc::new(Origin {
         buffered: true,
         reply: Reply::Upgrade,
@@ -520,7 +529,7 @@ async fn upgrade_headers_are_rewritten_and_flushed_before_tunnel_half_close() {
     });
     client.write_all(b"GET / HTTP/1.1\r\nHost: old.invalid\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
     let response = head(&mut client).await;
-    rewritten(&response, 101);
+    assert!(response.starts_with("HTTP/1.1 101 "));
     assert!(response.contains("Connection: Upgrade\r\nUpgrade: websocket\r\n"));
     client.write_all(b"ping").await.unwrap();
     client.shutdown().await.unwrap();

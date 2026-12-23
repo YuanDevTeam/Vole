@@ -49,7 +49,6 @@ struct Metadata {
     etag: Option<String>,
     hash: String,
     checked: u64,
-    #[serde(default)]
     bundled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     subscription_info: Option<SubscriptionInfo>,

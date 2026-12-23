@@ -1356,10 +1356,10 @@ mod tests {
     fn start_envelope_rejects_mixed_raw_and_managed_http_plugins() {
         let mixed = json!({
             "configYaml": "tun:\n  enable: true\n",
-            "httpConfigYamls": ["targets: []"],
+            "httpConfigYamls": ["rewrites: []"],
             "httpPlugins": [{
                 "id": "p1",
-                "yaml": "targets: []",
+                "yaml": "rewrites: []",
                 "digest": "0".repeat(64)
             }],
             "networkSettings": {

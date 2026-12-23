@@ -1,17 +1,17 @@
-//! Business HTTP policy compiled from shared documents and host-local settings.
+//! Business HTTP policy compiled from shared plugins and host-local settings.
 #[path = "document.rs"]
 mod document;
+pub(crate) use document::Document;
 #[cfg(all(windows, feature = "windows-uwp"))]
 pub(crate) use document::nonnull;
-pub(crate) use document::{Document, ParameterValue};
 
 #[cfg(feature = "inbound-http")]
 use super::mitm;
 use super::{
     mitm::Patterns,
-    origin::Origin,
+    origin::{MitmHost, PortDomainIndex},
     private_context::CaMaterial,
-    rules::{self, Rule, StaticResponse, UrlAction},
+    rules::{RewriteRule, StaticResponse, UrlAction},
     script_config::CompiledScript,
 };
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,12 @@ use url::Url;
 
 pub(crate) const MAX_ADDENDUM: usize = 1024 * 1024;
 pub(crate) const MAX_DOCUMENTS: usize = 64;
-pub(crate) const MAX_PARAMETER_OVERRIDES: usize = 64 * 1024;
+pub(crate) const MAX_PLUGIN_SCRIPT_URLS: usize = 16;
+pub(crate) const MAX_SCRIPT_SOURCE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_PLUGIN_SCRIPTS_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_TOTAL_SCRIPTS_BYTES: usize = 3 * 1024 * 1024;
+
+use super::rules;
 pub(super) use rules::MAX_URL;
 #[cfg(feature = "inbound-http")]
 pub(super) use rules::checked_url;
@@ -54,7 +59,6 @@ pub(crate) struct HttpSettings {
     pub(crate) mitm_enabled: bool,
     pub(crate) exclude_domains: Vec<String>,
     pub(crate) rewrite_enabled: bool,
-    pub(crate) allow_intercept_only: bool,
 }
 
 impl Default for HttpSettings {
@@ -63,12 +67,12 @@ impl Default for HttpSettings {
             mitm_enabled: false,
             exclude_domains: Vec::new(),
             rewrite_enabled: true,
-            allow_intercept_only: false,
         }
     }
 }
 
-/// Host-local installation input. Only the YAML bytes are shared.
+/// Host-local plugin installation input. Only the YAML and pre-fetched scripts are passed;
+/// Core performs zero network I/O for plugins.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct PluginInput {
@@ -76,43 +80,26 @@ pub(crate) struct PluginInput {
     pub(crate) yaml: String,
     pub(crate) digest: String,
     #[serde(default)]
-    pub(crate) parameters: BTreeMap<String, ParameterValue>,
-    #[serde(default)]
-    pub(crate) permissions: PluginPermissions,
-}
-
-#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
-pub(crate) struct PluginPermissions {
-    pub(crate) https_origins: Vec<String>,
-    pub(crate) intercept_only: bool,
-    pub(crate) upstream_origins: Vec<String>,
+    pub(crate) scripts: BTreeMap<String, String>,
 }
 
 pub(crate) struct PolicyCandidate {
     pub(crate) document: Arc<Document>,
-    pub(super) rules: Arc<[Rule]>,
+    pub(super) rules: Arc<[RewriteRule]>,
     pub(crate) scripts: Arc<[CompiledScript]>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct SourceLocation {
-    pub(crate) source: usize,
-    pub(crate) target: usize,
-    pub(crate) index: usize,
-}
-
 struct Effective {
-    origins: BTreeSet<Origin>,
+    mitm_hosts: Arc<PortDomainIndex>,
     exclusions: Arc<Patterns>,
+    plain_ports: Box<[u16]>,
     #[cfg(feature = "inbound-http")]
-    h3_fallback: BTreeSet<Origin>,
+    h3_fallback: Arc<PortDomainIndex>,
 }
 
 impl Effective {
     fn requires_ca(&self) -> bool {
-        self.origins.iter().any(Origin::is_https)
+        !self.mitm_hosts.is_empty()
     }
 }
 
@@ -121,50 +108,33 @@ impl PolicyCandidate {
         self.document.identity()
     }
 
-    pub(crate) fn origin(&self, index: usize) -> Option<&SourceLocation> {
-        self.document.location(index)
-    }
-
     fn effective(&self, settings: &HttpSettings) -> io::Result<Effective> {
         let exclusions = Arc::new(Patterns::compile(&settings.exclude_domains)?);
-        let mut origins = BTreeSet::new();
-        #[cfg(feature = "inbound-http")]
-        let mut h3_fallback = BTreeSet::new();
-        for group in self.document.groups.iter() {
-            let rewrites = (settings.rewrite_enabled && group.rewrite) || group.scripts;
-            if !(rewrites || (settings.allow_intercept_only && group.intercept_only)) {
-                continue;
-            }
-            for origin in group.origins.iter() {
-                let https = origin.is_https();
-                if https && (!settings.mitm_enabled || exclusions.covers(origin)) {
-                    continue;
+        let mut active_mitm: Vec<MitmHost> = Vec::new();
+        let mut plain_ports = BTreeSet::new();
+        if settings.rewrite_enabled {
+            for plugin in self.document.plugins.iter() {
+                for port in &plugin.plain_ports {
+                    plain_ports.insert(*port);
                 }
-                #[cfg(feature = "inbound-http")]
-                if https && settings.rewrite_enabled && rewrites {
-                    h3_fallback.insert(origin.clone());
+                if settings.mitm_enabled {
+                    for host in &plugin.mitm_hosts {
+                        if !exclusions.covers_mitm_host(host) {
+                            active_mitm.push(host.clone());
+                        }
+                    }
                 }
-                origins.insert(origin.clone());
             }
         }
+        let mitm_hosts = Arc::new(PortDomainIndex::compile(active_mitm));
+        #[cfg(feature = "inbound-http")]
+        let h3_fallback = Arc::clone(&mitm_hosts);
         Ok(Effective {
-            origins,
+            mitm_hosts,
             exclusions,
+            plain_ports: plain_ports.into_iter().collect(),
             #[cfg(feature = "inbound-http")]
             h3_fallback,
-        })
-    }
-
-    fn active_scripts<'a>(
-        &'a self,
-        effective: &'a Effective,
-    ) -> impl Iterator<Item = &'a CompiledScript> {
-        self.scripts.iter().filter(move |script| {
-            script
-                .selector
-                .scope()
-                .iter()
-                .any(|origin| effective.origins.contains(origin))
         })
     }
 
@@ -177,15 +147,11 @@ impl PolicyCandidate {
         settings: &HttpSettings,
         cancellation: &CancellationToken,
     ) -> io::Result<()> {
-        let effective = self.effective(settings)?;
-        let mut scripts = self.active_scripts(&effective).peekable();
-        if scripts.peek().is_some() {
+        let _ = self.effective(settings)?;
+        if settings.rewrite_enabled && !self.scripts.is_empty() {
             super::scripts::ensure_available()?;
             if cancellation.is_cancelled() {
                 return Err(io::ErrorKind::Interrupted.into());
-            }
-            if scripts.any(CompiledScript::needs_jsc_for_business) {
-                super::scripts::prepare_platform(cancellation)?;
             }
         }
         Ok(())
@@ -198,16 +164,12 @@ impl PolicyCandidate {
     ) -> io::Result<Arc<Policy>> {
         require_http_adapter()?;
         let effective = self.effective(settings)?;
-        if self.active_scripts(&effective).next().is_some() {
+        if settings.rewrite_enabled && !self.scripts.is_empty() {
             super::scripts::ensure_available()?;
         }
         #[cfg(feature = "inbound-http")]
         let mitm = mitm::Mitm::compile(
-            effective
-                .origins
-                .iter()
-                .filter(|origin| origin.is_https())
-                .cloned(),
+            Arc::clone(&effective.mitm_hosts),
             Arc::clone(&effective.exclusions),
             material,
         )?;
@@ -225,11 +187,11 @@ impl PolicyCandidate {
         Ok(Arc::new(Policy {
             identity: hash.finalize().into(),
             candidate: self.clone(),
-            plain_ports: plain_ports(&effective),
-            effective: effective.origins.into_iter().collect(),
+            plain_ports: effective.plain_ports,
+            mitm_hosts: effective.mitm_hosts,
             exclusions: effective.exclusions,
             #[cfg(feature = "inbound-http")]
-            h3_fallback: effective.h3_fallback.into_iter().collect(),
+            h3_fallback: effective.h3_fallback,
             settings: settings.clone(),
             prepared: true,
             #[cfg(feature = "inbound-http")]
@@ -245,25 +207,14 @@ fn policy_hash(identity: [u8; 32], settings: &HttpSettings) -> io::Result<Sha256
     Ok(hash)
 }
 
-fn plain_ports(effective: &Effective) -> Box<[u16]> {
-    effective
-        .origins
-        .iter()
-        .filter(|origin| !origin.is_https())
-        .map(Origin::port)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
-}
-
 pub(crate) struct Policy {
     identity: [u8; 32],
     candidate: Arc<PolicyCandidate>,
     plain_ports: Box<[u16]>,
-    effective: Box<[Origin]>,
+    mitm_hosts: Arc<PortDomainIndex>,
     exclusions: Arc<Patterns>,
     #[cfg(feature = "inbound-http")]
-    h3_fallback: Box<[Origin]>,
+    h3_fallback: Arc<PortDomainIndex>,
     settings: HttpSettings,
     prepared: bool,
     #[cfg(feature = "inbound-http")]
@@ -274,7 +225,7 @@ impl fmt::Debug for Policy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpPolicy")
             .field("rules", &self.all_rules().len())
-            .field("scripts", &self.scripts().len())
+            .field("scripts", &self.all_scripts().len())
             .field("prepared", &self.is_prepared())
             .finish_non_exhaustive()
     }
@@ -299,18 +250,17 @@ impl Policy {
         settings: &HttpSettings,
     ) -> io::Result<Arc<Self>> {
         let effective = candidate.effective(settings)?;
-        let prepared =
-            !effective.requires_ca() && candidate.active_scripts(&effective).next().is_none();
+        let prepared = !effective.requires_ca() && candidate.scripts.is_empty();
         Ok(Arc::new(Self {
             identity: policy_hash(candidate.identity(), settings)?
                 .finalize()
                 .into(),
             candidate,
-            plain_ports: plain_ports(&effective),
-            effective: effective.origins.into_iter().collect(),
+            plain_ports: effective.plain_ports,
+            mitm_hosts: effective.mitm_hosts,
             exclusions: effective.exclusions,
             #[cfg(feature = "inbound-http")]
-            h3_fallback: effective.h3_fallback.into_iter().collect(),
+            h3_fallback: effective.h3_fallback,
             settings: settings.clone(),
             prepared,
             #[cfg(feature = "inbound-http")]
@@ -318,14 +268,7 @@ impl Policy {
         }))
     }
 
-    #[cfg(any(
-        test,
-        all(
-            feature = "inbound-http",
-            feature = "http-diagnostics",
-            target_vendor = "apple"
-        )
-    ))]
+    #[cfg(test)]
     pub(crate) fn compile(input: &str) -> io::Result<Arc<Self>> {
         Document::parse(input)?.static_policy()
     }
@@ -333,51 +276,64 @@ impl Policy {
     pub(crate) fn document(&self) -> &Arc<Document> {
         &self.candidate.document
     }
-    pub(crate) fn candidate(&self) -> Option<&Arc<PolicyCandidate>> {
-        Some(&self.candidate)
-    }
     pub(crate) fn settings(&self) -> &HttpSettings {
         &self.settings
+    }
+    pub(crate) fn exclusions(&self) -> &Patterns {
+        &self.exclusions
     }
     pub(crate) fn is_prepared(&self) -> bool {
         self.prepared
     }
     pub(crate) fn allows_target(&self, url: &Url) -> bool {
-        !self.exclusions.excludes_url(url)
-            && self.effective.iter().any(|origin| origin.matches_url(url))
+        if !self.settings.rewrite_enabled {
+            return false;
+        }
+        match url.scheme() {
+            "https" => {
+                self.settings.mitm_enabled
+                    && self.mitm_hosts.matches_url(url)
+                    && !self.exclusions.excludes_url(url)
+            }
+            "http" => true,
+            _ => false,
+        }
     }
     #[cfg(feature = "inbound-http")]
     pub(crate) fn h3_fallback_for_url(&self, url: &Url) -> bool {
-        self.h3_fallback
-            .iter()
-            .any(|origin| origin.matches_url(url))
-            && !self.exclusions.excludes_url(url)
+        self.h3_fallback.matches_url(url) && !self.exclusions.excludes_url(url)
     }
 
     #[cfg(feature = "inbound-http")]
     pub(crate) fn h3_fallback_for_udp(&self, port: u16, server_name: Option<&str>) -> bool {
-        // The ClientHello parser supplies a normalized SNI. A candidate port
-        // check comes before the bounded QUIC Initial inspection.
         self.mitm.is_some()
             && server_name.is_none_or(|name| !self.exclusions.matches(name))
-            && self.h3_fallback.iter().any(|origin| {
-                origin.port() == port && server_name.is_none_or(|name| origin.matches_host(name))
-            })
+            && match server_name {
+                Some(name) => self.h3_fallback.matches(name, port),
+                None => self.h3_fallback.candidate_port(port),
+            }
     }
     pub(crate) fn plain_port(&self, port: u16) -> bool {
         self.plain_ports.binary_search(&port).is_ok()
     }
-    pub(crate) fn rules(&self) -> &[Rule] {
+    pub(crate) fn rules(&self) -> &[RewriteRule] {
         if self.settings.rewrite_enabled {
             self.all_rules()
         } else {
             &[]
         }
     }
-    pub(crate) fn all_rules(&self) -> &[Rule] {
+    pub(crate) fn all_rules(&self) -> &[RewriteRule] {
         &self.candidate.rules
     }
     pub(crate) fn scripts(&self) -> &[CompiledScript] {
+        if self.settings.rewrite_enabled {
+            self.all_scripts()
+        } else {
+            &[]
+        }
+    }
+    pub(crate) fn all_scripts(&self) -> &[CompiledScript] {
         &self.candidate.scripts
     }
     #[cfg(feature = "inbound-http")]
@@ -390,32 +346,15 @@ impl Policy {
     pub(super) fn mitm(&self) -> Option<&Arc<mitm::Mitm>> {
         self.mitm.as_ref()
     }
-    pub(crate) fn request_conditions(&self, headers: rules::HeaderView<'_>) -> u64 {
-        self.document().request_conditions(headers)
-    }
-    pub(crate) fn response_conditions(&self, status: u16, headers: rules::HeaderView<'_>) -> u64 {
-        self.document().response_conditions(status, headers)
-    }
-    #[cfg(test)]
-    pub(super) fn evaluate(&self, url: Url, method: &str) -> io::Result<Action> {
-        self.evaluate_selected(url, method, 0, true)
-    }
-    pub(super) fn evaluate_selected(
-        &self,
-        url: Url,
-        method: &str,
-        request: u64,
-        allow_respond: bool,
-    ) -> io::Result<Action> {
+    pub(super) fn evaluate_url(&self, url: Url, allow_respond: bool) -> io::Result<Action> {
         if url.as_str().len() > MAX_URL {
             return Err(invalid());
         }
         for rule in self.rules() {
-            if let Some(action) = rule.evaluate_url(
-                rules::RequestMatch::from((&url, method)).with_conditions(request, 0),
-            )? {
+            if let Some(action) =
+                rule.evaluate(&url, &self.exclusions, self.settings.mitm_enabled)?
+            {
                 return Ok(match action {
-                    UrlAction::Forward(url) => Action::Forward(url),
                     UrlAction::Redirect { status, url } => Action::Redirect { status, url },
                     UrlAction::Reject => Action::Reject,
                     UrlAction::Respond(response) if allow_respond => Action::Respond(response),

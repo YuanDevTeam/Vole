@@ -3,6 +3,7 @@
 //! Only `http-diagnostics` builds retain counters. Concurrent snapshots are
 //! independently sampled atomics, not a transaction; use a quiescent snapshot
 //! after the real stop barrier for lifecycle conservation checks.
+#![allow(dead_code)]
 
 #[derive(Clone, Copy)]
 #[cfg_attr(
@@ -380,17 +381,7 @@ pub(crate) fn evaluation_finished(
 /// configuration, headers, body, certificate or private key is retained.
 #[cfg(feature = "http-diagnostics")]
 pub fn snapshot() -> serde_json::Value {
-    let value = enabled::STATS.snapshot();
-    #[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
-    {
-        let mut value = value;
-        value["scopedScriptOwner"] = super::scripts::scoped_owner_qos_snapshot();
-        value
-    }
-    #[cfg(not(all(feature = "inbound-http", target_vendor = "apple")))]
-    {
-        value
-    }
+    enabled::STATS.snapshot()
 }
 
 #[cfg(feature = "http-diagnostics")]
@@ -552,16 +543,13 @@ mod enabled {
 
     fn reason_index(reason: Bypass) -> usize {
         match reason {
-            Bypass::NoRules => 0,
             Bypass::ForbiddenBody => 1,
             Bypass::Streaming => 2,
             Bypass::Trailers => 3,
-            Bypass::Charset => 4,
             Bypass::Encoding => 5,
             Bypass::IdentityExcluded => 6,
             Bypass::Budget => 7,
             Bypass::Size => 8,
-            Bypass::InvalidText => 9,
             Bypass::Transform => 10,
         }
     }

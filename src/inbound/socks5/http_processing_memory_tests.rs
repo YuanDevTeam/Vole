@@ -33,19 +33,21 @@ use tokio_util::sync::CancellationToken;
 const WAIT: Duration = Duration::from_secs(5);
 const REQUEST: &[u8] = b"POST /path HTTP/1.1\r\nHost: target.test\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nConnection: close\r\n\r\nold";
 const NATIVE: &str = r#"
-targets:
-  - origins: [http://target.test]
-    rules:
-      - request:
-          headers:
-            - {set: {X-Request-Native: yes}}
-          body:
-            - {set: native-request}
-        response:
-          headers:
-            - {set: {X-Response-Native: yes}}
-          body:
-            - {set: native-response}
+scripts:
+  - name: req-edit
+    match: '^http://target\.test/'
+    type: request
+    require-body: true
+    source: |
+      const headers = Object.assign({}, $request.headers, { "X-Request-Native": "yes" });
+      $done({ headers, body: "native-request" });
+  - name: resp-edit
+    match: '^http://target\.test/'
+    type: response
+    require-body: true
+    source: |
+      const headers = Object.assign({}, $response.headers, { "X-Response-Native": "yes" });
+      $done({ headers, body: "native-response" });
 "#;
 
 #[derive(Clone)]
@@ -395,7 +397,9 @@ async fn socks_http_transparent_boundaries_preserve_bytes_and_fixed_context() {
     for (yaml, port, candidate) in [
         (None, 80, false),
         (
-            Some("targets: [{origins: ['https://target.test'], intercept-only: true}]"),
+            Some(
+                "mitm: ['target.test']\nrewrites: [{match: '^https://target\\.test/__unused$', action: reject}]",
+            ),
             80,
             false,
         ),
@@ -519,14 +523,17 @@ async fn socks_https_mitm_allowed_and_excluded_use_real_tls_and_correct_identity
         .unwrap();
         server.alpn_protocols = vec![b"http/1.1".to_vec()];
         let origin = Origin::new(PeerMode::Tls(Arc::new(server)));
-        let yaml = r#"targets:
-  - origins: [https://allowed.test, https://excluded.test]
-    rules:
-      - response:
-          headers:
-            - {set: {X-Mitm: yes}}
-          body:
-            - {set: decrypted}
+        let yaml = r#"mitm:
+  - allowed.test
+  - excluded.test
+scripts:
+  - name: mitm-edit
+    match: '^https://(?:allowed|excluded)\.test/'
+    type: response
+    require-body: true
+    source: |
+      const headers = Object.assign({}, $response.headers, { "X-Mitm": "yes" });
+      $done({ headers, body: "decrypted" });
 "#;
         let policy = Document::parse(yaml)
             .unwrap()
@@ -627,18 +634,19 @@ async fn socks_https_mitm_allowed_and_excluded_use_real_tls_and_correct_identity
     }
 }
 
-#[cfg(target_vendor = "apple")]
 #[tokio::test]
-async fn socks_http_jsc_request_and_response_follow_native_stages() {
+async fn socks_http_js_request_and_response_chain_multiple_scripts() {
     let yaml = format!(
-        r#"{NATIVE}      - request:
-          js:
-            body: text
-            source: 'function rewrite(input) {{return {{type: "modify", body: {{kind: "text", data: input.body.data + ":js"}}}};}}'
-        response:
-          js:
-            body: text
-            source: 'function rewrite(input) {{return {{type: "modify", body: {{kind: "text", data: input.body.data + ":js"}}}};}}'
+        r#"{NATIVE}  - name: req-append
+    match: '^http://target\.test/'
+    type: request
+    require-body: true
+    source: '$done({{ body: $request.body + ":js" }});'
+  - name: resp-append
+    match: '^http://target\.test/'
+    type: response
+    require-body: true
+    source: '$done({{ body: $response.body + ":js" }});'
 "#
     );
     let origin = Origin::new(PeerMode::Http);
@@ -662,17 +670,14 @@ async fn socks_http_jsc_request_and_response_follow_native_stages() {
     assert_eq!(origin.requests.lock().unwrap()[0].1, b"native-request:js");
 }
 
-#[cfg(target_vendor = "apple")]
 #[tokio::test]
-async fn socks_http_jsc_local_response_never_opens_upstream() {
+async fn socks_http_js_local_response_never_opens_upstream() {
     let origin = Origin::new(PeerMode::Http);
-    let yaml = r#"targets:
-  - origins: [http://target.test]
-    rules:
-      - name: local
-        request:
-          js:
-            source: 'function rewrite(input) {return {type:"respond",status:201,body:{kind:"text",data:"local-jsc"}};}'
+    let yaml = r#"scripts:
+  - name: local
+    match: '^http://target\.test/'
+    type: request
+    source: '$done({ response: { status: 201, body: "local-js" } });'
 "#;
     let mut fixture = Fixture::new(Some(context(yaml, origin.clone())), origin.clone(), false);
     let exchange = timeout(WAIT, async {
@@ -687,6 +692,6 @@ async fn socks_http_jsc_local_response_never_opens_upstream() {
     cleanup.unwrap();
     let response = exchange.unwrap().unwrap();
     assert!(response.starts_with("HTTP/1.1 201"));
-    assert!(response.ends_with("\r\n\r\nlocal-jsc"));
+    assert!(response.ends_with("\r\n\r\nlocal-js"));
     assert!(origin.sessions.lock().unwrap().is_empty());
 }

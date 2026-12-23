@@ -240,6 +240,40 @@ def _windows_quickjs_variables(
     return variables
 
 
+def _apple_sdk_path(sdk: str, env: dict[str, str]) -> str:
+    return subprocess.run(
+        ["xcrun", "--sdk", sdk, "--show-sdk-path"],
+        env=env,
+        check=True,
+        stdout=subprocess.PIPE,
+        text=True,
+    ).stdout.strip()
+
+
+def _apple_quickjs_variables(target: str, env: dict[str, str]) -> dict[str, str]:
+    if target not in blake3.APPLE:
+        return {}
+    _, sdk, _, _ = blake3.APPLE[target]
+    sdk_path = _apple_sdk_path(sdk, env)
+    suffix = target.replace("-", "_")
+    target_name = f"BINDGEN_EXTRA_CLANG_ARGS_{target}"
+    underscored_name = f"BINDGEN_EXTRA_CLANG_ARGS_{suffix}"
+    output_name = target_name if target_name in env else underscored_name
+    existing = next(
+        (
+            env[key]
+            for key in (target_name, underscored_name, "BINDGEN_EXTRA_CLANG_ARGS")
+            if key in env
+        ),
+        "",
+    )
+    sysroot_flag = f"-isysroot {shlex.quote(sdk_path)}"
+    if "-isysroot" in existing:
+        return {}
+    combined = " ".join(part for part in (existing, sysroot_flag) if part)
+    return {output_name: combined}
+
+
 def _cargo_build(
     target: str,
     profile_flags: list[str],
@@ -258,6 +292,7 @@ def _cargo_build(
         env,
         backend,
     )
+    env.update(_apple_quickjs_variables(target, env))
     env.update(_windows_quickjs_variables(target, env, backend))
     _run(
         [
@@ -327,6 +362,10 @@ def prepare_native_dependencies(
             entries.extend(
                 f"{name}={env[name]}" for name in WINDOWS_ARM64_TOOLCHAIN_VARIABLES
             )
+    entries.extend(
+        f"{name}={value}"
+        for name, value in _apple_quickjs_variables(target, env).items()
+    )
     entries.extend(
         f"{name}={value}"
         for name, value in _windows_quickjs_variables(target, env, backend).items()
@@ -477,7 +516,8 @@ def build_android() -> Path:
     profile_name, profile_flags = _profile()
     features = _production_features(_env("VOLE_FEATURES", QUICKJS_FFI_FEATURES))
     quickjs = any(
-        name.rsplit("/", 1)[-1] in {"http-js-quickjs", "invoke", "ffi", "cli"}
+        name.rsplit("/", 1)[-1]
+        in {"http-js-quickjs", "inbound-http", "tun", "invoke", "ffi", "cli"}
         for name in re.split(r"[,\s]+", features)
     )
     targets = _env(

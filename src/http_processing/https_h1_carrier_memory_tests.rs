@@ -3,41 +3,36 @@ use super::*;
 
 // Scripts check the native transformations first. Headers and uploaded bytes
 // at the origin and client reveal a script failure or rollback.
-#[cfg(target_vendor = "apple")]
-pub(super) const SCRIPTS: &str = r#"      - match: {url-regex: '^https://a\.test/'}
-        request:
-          headers:
-            - {set: {x-native-request: before-js}}
-      - match: {url-regex: '^https://a\.test/'}
-        name: actual-request-body
-        request:
-          js:
-            body: text
-            source: |
-              function rewrite(input) {
-                let found = false;
-                for (let i = 0; i < input.request.headers.length; i++) {
-                  let header = input.request.headers[i];
-                  if (header.name === "x-native-request" && header.value === "before-js") found = true;
-                }
-                if (!found || input.body.data !== "original") return {type:"abort"};
-                return {type:"modify",headers:[{op:"set",name:"x-js-request",values:["transformed"]}],body:{kind:"text",data:"transformed"}};
-              }
-      - match: {url-regex: '^https://a\.test/'}
-        name: actual-response-body
-        response:
-          js:
-            body: text
-            source: |
-              function rewrite(input) {
-                let found = false;
-                for (let i = 0; i < input.response.headers.length; i++) {
-                  let header = input.response.headers[i];
-                  if (header.name === "x-native-proof" && header.value === "memory-tls") found = true;
-                }
-                if (!found || input.body.data !== "changed") return {type:"abort"};
-                return {type:"modify",headers:[{op:"set",name:"x-js-response",values:["native-then-js"]}],body:{kind:"text",data:"Changed"}};
-              }
+pub(super) const SCRIPTS: &str = r#"  - name: req-before
+    match: '^https://a\.test/'
+    type: request
+    source: '$done({ headers: Object.assign({}, $request.headers, { "x-native-request": "before-js" }) });'
+  - name: actual-request-body
+    match: '^https://a\.test/'
+    type: request
+    require-body: true
+    source: |
+      const found = Object.keys($request.headers).some(
+        (k) => k.toLowerCase() === "x-native-request" && $request.headers[k] === "before-js"
+      );
+      if (!found || $request.body !== "original") { $done({ abort: true }); }
+      else {
+        const headers = Object.assign({}, $request.headers, { "x-js-request": "transformed" });
+        $done({ headers, body: "transformed" });
+      }
+  - name: actual-response-body
+    match: '^https://a\.test/'
+    type: response
+    require-body: true
+    source: |
+      const found = Object.keys($response.headers).some(
+        (k) => k.toLowerCase() === "x-native-proof" && $response.headers[k] === "memory-tls"
+      );
+      if (!found || $response.body !== "changed") { $done({ abort: true }); }
+      else {
+        const headers = Object.assign({}, $response.headers, { "x-js-response": "native-then-js" });
+        $done({ headers, body: "Changed" });
+      }
 "#;
 
 fn response_witness(result: io::Result<(String, Vec<u8>)>, scripted: bool) {

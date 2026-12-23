@@ -21,7 +21,7 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, task::JoinHandle};
 
-const EMPTY_POLICY: &str = "targets: [{origins: ['https://example.test'], intercept-only: true}]";
+const EMPTY_POLICY: &str = "mitm: ['example.test']\nrewrites: [{match: '^https://example\\.test/__unused$', action: reject}]";
 const WAIT: Duration = Duration::from_secs(3);
 const REPLY: &[u8] = b"origin";
 
@@ -248,7 +248,7 @@ async fn completed_post_h2_upload_error_after_final_headers_preserves_reply_and_
             let response = ResponseSlot::new(response);
             let policy = Document::parse(EMPTY_POLICY).map_err(error)?.candidate().bind_settings(&Default::default(), None).map_err(error)?;
             let context = HttpContext::new(policy, Arc::new(UnusedDispatcher), SecurityContext::default());
-            let target = Target { original:url.clone(), original_method:http::Method::POST, url:url.clone(), session:session(), logical_destination:Destination::domain("a.test",443).map_err(error)?, strip_origin_credentials:false, request_conditions:0 };
+            let target = Target { original:url.clone(), original_method:http::Method::POST, url:url.clone(), session:session(), logical_destination:Destination::domain("a.test",443).map_err(error)?, strip_origin_credentials:false };
             let metadata = MessageMeta { original:OriginalRequestMeta::new("POST", &vec![]), length:Some(8), asterisk:false, script:None };
             let request = Request::builder().method("POST").uri(url.as_str()).header("content-length",8).body(source).map_err(error)?;
             let exchange = UPLOAD_ERROR_WITNESS.scope(witness.clone(), context.h2_exchange(UpstreamSender::Shared { lease: &lease, sender }, request, &response, target, metadata));
@@ -436,7 +436,6 @@ fn drop_target(path: &str, original_method: http::Method) -> io::Result<Target> 
         session: session(),
         logical_destination: Destination::domain("a.test", 443).map_err(error)?,
         strip_origin_credentials: false,
-        request_conditions: 0,
     })
 }
 fn drop_metadata(method: &str, length: Option<u64>) -> MessageMeta {

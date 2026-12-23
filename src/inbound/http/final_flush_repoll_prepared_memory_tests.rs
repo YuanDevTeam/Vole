@@ -79,23 +79,9 @@ impl AsyncWrite for LimitLast {
 }
 
 async fn shared(native: Native, case: Case) -> (bool, bool, usize) {
-    let policy = Policy::compile(if native == Native::Shorten {
-        r#"targets:
-  - origins: [http://origin.test]
-    rules:
-      - request:
-          body:
-            - {replace: {search: aa, replacement: b}}
-"#
-    } else {
-        r#"targets:
-  - origins: [http://origin.test]
-    rules:
-      - request:
-          body:
-            - {replace: {search: a, replacement: b}}
-"#
-    })
+    let policy = Policy::compile(
+        "rewrites:\n  - match: '^http://origin\\.test/__unused$'\n    action: reject\n",
+    )
     .unwrap();
     let original = Url::parse("http://origin.test/upload").unwrap();
     let request = parse_request_head(
@@ -124,14 +110,7 @@ async fn shared(native: Native, case: Case) -> (bool, bool, usize) {
             }
         }
     }
-    let transaction = body::Transaction::begin_shared(
-        &budget,
-        policy.rules(),
-        &original,
-        Phase::Request,
-        &wire,
-        true,
-    );
+    let transaction = body::Transaction::begin_shared(&budget, &wire, true);
     let rejected = matches!(&transaction, Err(body::Bypass::Budget));
     let (mut source, source_reader) = tokio::io::duplex(128 * 1024);
     const NEXT_REQUEST: &[u8] = b"GET /next HTTP/1.1\r\nHost: origin.test\r\n\r\n";
@@ -167,11 +146,10 @@ async fn shared(native: Native, case: Case) -> (bool, bool, usize) {
             &original_plan.trailer_blocklist,
             config.body_idle_timeout,
             transaction.ok(),
-            &mut outgoing.headers,
         )),
     )
     .await;
-    let (prepared, entity) = match collected {
+    let (mut prepared, mut entity) = match collected {
         Ok(Ok(value)) => value,
         error => {
             drop(input);
@@ -184,6 +162,21 @@ async fn shared(native: Native, case: Case) -> (bool, bool, usize) {
             );
         }
     };
+    if let Some(collected_entity) = entity.as_mut() {
+        let target_len = if native == Native::Shorten {
+            BODY_BYTES / 2
+        } else {
+            BODY_BYTES
+        };
+        let transformed =
+            body::BudgetedBytes::copy(&budget, &vec![b'b'; target_len]).expect("replacement bytes");
+        body::repair_metadata_kind(&mut outgoing.headers, target_len, true);
+        collected_entity
+            .replace(transformed)
+            .ok()
+            .expect("replace collected entity");
+        prepared.install_entity(collected_entity.clone());
+    }
     let source_after_collection = source_bytes.load(Ordering::Acquire);
     let entity_changed = entity
         .as_ref()
@@ -251,7 +244,6 @@ async fn shared(native: Native, case: Case) -> (bool, bool, usize) {
         policy: &policy,
         original: &original,
         request: &request,
-        request_conditions: 0,
         h3_fallback: false,
         meta: original_meta,
         continued: std::sync::atomic::AtomicBool::new(false),

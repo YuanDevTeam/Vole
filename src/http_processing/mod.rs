@@ -10,9 +10,8 @@ pub mod diagnostics;
 #[cfg(not(feature = "http-diagnostics"))]
 pub(crate) mod diagnostics;
 pub(crate) mod headers;
-mod mitm;
-mod numeric_input;
-mod origin;
+pub(crate) mod mitm;
+pub(crate) mod origin;
 pub(crate) mod private_context;
 pub(crate) mod rules;
 pub(crate) mod script_config;

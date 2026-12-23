@@ -42,7 +42,6 @@ async fn ss_v2ray_mux_https_h1_early_final_retires_uncertain_upload() {
     exercise(Reply::EarlyPost, "").await;
 }
 
-#[cfg(target_vendor = "apple")]
 #[tokio::test]
 async fn ss_v2ray_mux_https_h1_native_then_js_reuses_one_authenticated_carrier() {
     exercise(Reply::Persistent, carrier::SCRIPTS).await;

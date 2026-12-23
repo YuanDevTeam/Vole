@@ -16,7 +16,6 @@ pub(super) async fn run_with_factory(factory: Arc<MemoryObfsFactory>, mode: Post
     run_with_factory_options(factory, mode, "", false).await;
 }
 
-#[cfg(target_vendor = "apple")]
 pub(super) async fn run_scripted_with_factory(factory: Arc<MemoryObfsFactory>, extra: &str) {
     run_with_factory_options(factory, PostReply::Complete, extra, true).await;
 }

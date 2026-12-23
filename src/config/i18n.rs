@@ -13,10 +13,7 @@ const MAX_I18N_LOCALES: usize = 32;
 const MAX_I18N_NAME_BYTES: usize = 256;
 const MAX_I18N_DESCRIPTION_BYTES: usize = 2048;
 
-pub(crate) type LocalizedMap = BTreeMap<String, LocalizedEntry>;
-pub(crate) type LocalizedParamMap = BTreeMap<String, LocalizedParamEntry>;
-
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct LocalizedEntry {
     #[serde(
         default,
@@ -32,28 +29,15 @@ pub(crate) struct LocalizedEntry {
     description: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
-pub(crate) struct LocalizedParamEntry {
-    #[serde(
-        default,
-        deserialize_with = "display_name",
-        skip_serializing_if = "Option::is_none"
-    )]
-    label: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "description",
-        skip_serializing_if = "Option::is_none"
-    )]
-    description: Option<String>,
+pub(crate) fn valid_title(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= MAX_I18N_NAME_BYTES
+        && !value.chars().any(char::is_control)
 }
 
 fn display_name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     let value = String::deserialize(d)?;
-    if value.trim().is_empty()
-        || value.len() > MAX_I18N_NAME_BYTES
-        || value.chars().any(char::is_control)
-    {
+    if !valid_title(&value) {
         return Err(D::Error::custom("invalid i18n name or label"));
     }
     Ok(Some(value))

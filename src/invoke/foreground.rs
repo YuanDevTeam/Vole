@@ -5,7 +5,7 @@ use super::{
 mod input;
 mod overrides;
 mod reload;
-use super::http::{HttpInputs, ParameterOverrides};
+use super::http::HttpInputs;
 use crate::{dns::source::DnsNetworkUpdate, http_processing::config::HttpSettings};
 pub(super) use overrides::ControllerOverrides;
 
@@ -48,12 +48,10 @@ Usage: vole compose < payload.json  (write composed YAML to stdout)\n\
   -secret <token>   Override Controller authentication when nonempty\n\
   -dns-network <file>  Initial Linux physical DNS snapshot (private JSON file)\n\
   -http-config <file>  HTTP rewrite plugin YAML (repeatable)\n\
-  -http-param <index:key=JSON>  Local parameter for a one-based plugin index (repeatable)\n\
   -http-plugins-file <file>  Private managed HTTP plugin and settings JSON\n\
   -http-mitm       Enable interception for eligible HTTPS targets\n\
-  -http-mitm-exclude <host>  Exclude an exact host or *.suffix from MITM (repeatable)\n\
-  -http-rewrite=false  Disable built-in HTTP rewrite actions\n\
-  -http-intercept-only  Allow plugins declaring intercept-only HTTPS targets\n\
+  -http-mitm-exclude <host>  Exclude a Clash explicit domain pattern from MITM (repeatable)\n\
+  -http-rewrite=false  Disable HTTP rewrites and scripts\n\
   -http-ca <file>   Private CA JSON file for selected HTTPS processing\n\
   -t               Validate configuration and exit\n\
   -v               Print software version and build identity\n\
@@ -148,8 +146,6 @@ pub(super) struct ForegroundPayload {
     #[serde(default)]
     http_config_paths: Vec<InvokePath>,
     #[serde(default)]
-    http_parameter_overrides: super::http::ParameterOverrides,
-    #[serde(default)]
     http_plugins_path: Option<InvokePath>,
     #[serde(default)]
     http_context: Option<HttpSettings>,
@@ -199,16 +195,12 @@ pub(super) fn execute(payload: ForegroundPayload) -> Result<Value, InvokeFailure
     }
     if payload.http_config_paths.is_empty()
         && payload.http_plugins_path.is_none()
-        && (payload.http_ca_path.is_some()
-            || payload.http_context.is_some()
-            || !payload.http_parameter_overrides.is_empty())
+        && (payload.http_ca_path.is_some() || payload.http_context.is_some())
     {
         return Err(failure("local HTTP settings and CA require HTTP plugins"));
     }
     if payload.http_plugins_path.is_some()
-        && (!payload.http_config_paths.is_empty()
-            || !payload.http_parameter_overrides.is_empty()
-            || payload.http_context.is_some())
+        && (!payload.http_config_paths.is_empty() || payload.http_context.is_some())
     {
         return Err(failure(
             "managed HTTP plugins conflict with raw plugin inputs or settings",
@@ -298,12 +290,7 @@ pub(super) fn execute(payload: ForegroundPayload) -> Result<Value, InvokeFailure
         );
         http_paths.push(path);
     }
-    let http = HttpInputs::new(
-        None,
-        (!documents.is_empty()).then_some(documents),
-        managed,
-        payload.http_parameter_overrides,
-    )?;
+    let http = HttpInputs::new(None, (!documents.is_empty()).then_some(documents), managed)?;
     // Stdin belongs to the foreground request. Default OS Ctrl+C handling is
     // preserved while it is still supplying its bounded configuration input.
     let input = input::MainInput::read(source.config, source.key, &paths, || {
@@ -392,17 +379,16 @@ pub(super) fn execute(payload: ForegroundPayload) -> Result<Value, InvokeFailure
             registry().dns_sources()?.replace(update).await.map_err(InvokeFailure::from)?;
         }
         let context = http.as_ref().map(|_| super::http::HttpContextInput::from_settings(settings, ca));
-        let (http_config_yamls, http_parameter_overrides, http_plugins) = match http {
-            Some(HttpInputs::Raw(documents, overrides)) => (Some(documents), overrides, None),
-            Some(HttpInputs::Managed(plugins)) => (None, ParameterOverrides::new(), Some(plugins)),
-            None => (None, ParameterOverrides::new(), None),
+        let (http_config_yamls, http_plugins) = match http {
+            Some(HttpInputs::Raw(documents)) => (Some(documents), None),
+            Some(HttpInputs::Managed(plugins)) => (None, Some(plugins)),
+            None => (None, None),
         };
         let startup = StartupConfig::Input(Box::new(super::http::StartPayload {
             config_yaml: std::mem::take(&mut *yaml),
             http_config_yaml: None,
             http_config_yamls,
             http_plugins,
-            http_parameter_overrides,
             http_context: context,
             runtime_overrides: None,
             cancellation: Some(cancellation.clone()),
@@ -510,7 +496,7 @@ fn read_http_ca(
         return Ok(None);
     };
     let requires_ca = http
-        .map(HttpInputs::candidate)
+        .map(|inputs| inputs.candidate(false))
         .transpose()?
         .flatten()
         .map(|candidate| candidate.requires_ca(settings))
@@ -542,7 +528,7 @@ fn validate_yaml(
     let context = http
         .as_ref()
         .map(|_| super::http::HttpContextInput::from_settings(settings, None));
-    let policy = super::http::static_policy(http, context)?;
+    let policy = super::http::static_policy(http, context, false)?;
     config
         .set_http_policy(policy)
         .map_err(InvokeFailure::from)?;
@@ -1024,20 +1010,23 @@ mod tests {
         let data = directory.path().join("unused-data");
         let inaccessible_ca = directory.path().join("nonexistent-ca.json");
         fs::write(&root, "rules: ['MATCH,DIRECT']").unwrap();
-        let plugin = r#"
-parameters:
-  label: {type: string, default: default}
-targets:
-  - origins: ['https://example.com']
-    rules:
-      - request: {headers: [{set: {x-vole: active}}]}
-"#;
+        let script_url = "https://scripts.example.test/tag.js";
+        let plugin = format!(
+            r#"
+mitm:
+  - example.com
+scripts:
+  - name: tag
+    match: '^https://example\.com/'
+    type: request
+    script-url: '{script_url}'
+"#
+        );
         let mut bundle = json!({"httpPlugins":[{
             "id":"managed-fixture",
             "yaml":plugin,
-            "digest":Sha256::digest(plugin).iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
-            "parameters":{"label":"router-private"},
-            "permissions":{"httpsOrigins":["https://example.com:443"]}
+            "digest":Sha256::digest(plugin.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+            "scripts":{ (script_url): "$done({headers: Object.assign({}, $request.headers, {'x-vole': 'active'})});" }
         }],"httpContext":{"mitmEnabled":true}});
         let write = |bundle: &Value| {
             fs::write(&plugins, serde_json::to_vec(bundle).unwrap()).unwrap();
@@ -1174,7 +1163,6 @@ targets:
             data_dir: Some(data.clone().into()),
             config_path: Some(config.into()),
             http_config_paths: Vec::new(),
-            http_parameter_overrides: Default::default(),
             http_plugins_path: None,
             http_context: None,
             http_ca_path: None,
@@ -1287,7 +1275,6 @@ targets:
             data_dir: Some(data.clone().into()),
             config_path: Some(config.into()),
             http_config_paths: Vec::new(),
-            http_parameter_overrides: Default::default(),
             http_plugins_path: None,
             http_context: None,
             http_ca_path: None,
@@ -1317,7 +1304,6 @@ targets:
             data_dir: Some(data.clone().into()),
             config_path: Some(config.into()),
             http_config_paths: Vec::new(),
-            http_parameter_overrides: Default::default(),
             http_plugins_path: None,
             http_context: None,
             http_ca_path: None,
@@ -1346,9 +1332,9 @@ targets:
             ..Default::default()
         };
         let documents = vec![
-            "targets: [{origins: ['https://api.example.com'], rules: [{response: {headers: [{set: {x-test: test}}]}}]}]".into(),
+            "mitm: ['api.example.com']\nrewrites: [{match: '^https://api\\.example\\.com/ad', action: reject}]".into(),
         ];
-        let http = HttpInputs::Raw(documents, ParameterOverrides::new());
+        let http = HttpInputs::Raw(documents);
         assert!(
             read_http_ca(invalid_path(), Some(&http), &excluded, Path::new("/"))
                 .unwrap()
@@ -1366,7 +1352,6 @@ targets:
             data_dir: invalid_path(),
             config_path: invalid_path(),
             http_config_paths: Vec::new(),
-            http_parameter_overrides: Default::default(),
             http_plugins_path: None,
             http_context: None,
             http_ca_path: invalid_path(),
@@ -1393,7 +1378,6 @@ targets:
             data_dir: Some(InvokePath::Text("\0".to_owned())),
             config_path: Some(InvokePath::Text("-".to_owned())),
             http_config_paths: Vec::new(),
-            http_parameter_overrides: Default::default(),
             http_plugins_path: None,
             http_context: None,
             http_ca_path: None,
@@ -1416,7 +1400,6 @@ targets:
             data_dir: None,
             config_path: Some(InvokePath::Text("-".to_owned())),
             http_config_paths: Vec::new(),
-            http_parameter_overrides: Default::default(),
             http_plugins_path: None,
             http_context: None,
             http_ca_path: None,
@@ -1440,7 +1423,6 @@ targets:
             data_dir: Some(InvokePath::Text("\0".to_owned())),
             config_path: Some(InvokePath::Text("\0".to_owned())),
             http_config_paths: Vec::new(),
-            http_parameter_overrides: Default::default(),
             http_plugins_path: None,
             http_context: None,
             http_ca_path: None,
@@ -1651,7 +1633,7 @@ targets:
         fs::write(&main, "rules: ['MATCH,DIRECT']").unwrap();
         fs::write(
             &http,
-            "targets: [{origins: ['http://example.com'], rules: [{request: {url: {reject: true}}}]}]",
+            "rewrites: [{match: '^http://example\\.com/', action: reject}]",
         )
         .unwrap();
         let result = execute(ForegroundPayload {
@@ -1666,7 +1648,6 @@ targets:
             data_dir: Some(data.clone().into()),
             config_path: Some(main.clone().into()),
             http_config_paths: vec![http.clone().into()],
-            http_parameter_overrides: Default::default(),
             http_plugins_path: None,
             http_context: None,
             http_ca_path: Some(root.path().join("missing-private-ca.json").into()),
@@ -1688,7 +1669,6 @@ targets:
             data_dir: Some(data.clone().into()),
             config_path: Some(main.clone().into()),
             http_config_paths: Vec::new(),
-            http_parameter_overrides: Default::default(),
             http_plugins_path: None,
             http_context: None,
             http_ca_path: None,

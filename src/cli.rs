@@ -1,7 +1,6 @@
 //! CLI adapter: arguments -> Invoke request -> output and exit status.
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     ffi::{OsStr, OsString},
     io::{self, Read, Write},
     path::PathBuf,
@@ -30,7 +29,6 @@ struct Options {
     external_controller_routing_mark: Option<i64>,
     secret: Option<Zeroizing<String>>,
     http_config_files: Vec<PathBuf>,
-    http_parameter_overrides: BTreeMap<usize, BTreeMap<String, Value>>,
     http_plugins_file: Option<PathBuf>,
     http_settings: HttpOptions,
     http_ca_file: Option<PathBuf>,
@@ -42,7 +40,6 @@ struct HttpOptions {
     mitm_enabled: Option<bool>,
     exclude_domains: Vec<String>,
     rewrite_enabled: Option<bool>,
-    allow_intercept_only: Option<bool>,
 }
 impl HttpOptions {
     fn into_context(self) -> Option<Value> {
@@ -50,7 +47,6 @@ impl HttpOptions {
         for (key, value) in [
             ("mitmEnabled", self.mitm_enabled),
             ("rewriteEnabled", self.rewrite_enabled),
-            ("allowInterceptOnly", self.allow_intercept_only),
         ] {
             if let Some(value) = value {
                 context.insert(key.into(), Value::Bool(value));
@@ -89,7 +85,6 @@ impl Options {
         let mut external_controller_routing_mark = None;
         let mut secret = None;
         let mut http_config_files = Vec::new();
-        let mut http_parameter_overrides = BTreeMap::new();
         let mut http_plugins_file = None;
         let mut http_settings = HttpOptions::default();
         let mut http_ca_file = None;
@@ -115,7 +110,6 @@ impl Options {
                         external_controller_routing_mark,
                         secret,
                         http_config_files,
-                        http_parameter_overrides,
                         http_plugins_file,
                         http_settings,
                         http_ca_file,
@@ -166,12 +160,11 @@ impl Options {
                     }
                     drop(Zeroizing::new(argument.into_encoded_bytes()));
                 }
-                b"http-mitm" | b"http-rewrite" | b"http-intercept-only" => {
+                b"http-mitm" | b"http-rewrite" => {
                     let value = Some(inline.map_or(Ok(true), parse_bool)?);
                     match flag {
                         b"http-mitm" => http_settings.mitm_enabled = value,
-                        b"http-rewrite" => http_settings.rewrite_enabled = value,
-                        _ => http_settings.allow_intercept_only = value,
+                        _ => http_settings.rewrite_enabled = value,
                     }
                 }
                 b"http-mitm-exclude" => {
@@ -184,21 +177,6 @@ impl Options {
                             .into_string()
                             .map_err(|_| CliError::argument("-http-mitm-exclude requires UTF-8"))?,
                     );
-                }
-                b"http-param" => {
-                    let value = inline
-                        .map(OsStr::to_owned)
-                        .or_else(|| arguments.next())
-                        .ok_or(CliError::argument("missing value for -http-param"))?;
-                    let (index, key, value) = parse_http_parameter(&value)?;
-                    if http_parameter_overrides
-                        .entry(index)
-                        .or_insert_with(BTreeMap::new)
-                        .insert(key, value)
-                        .is_some()
-                    {
-                        return Err(CliError::argument("duplicate -http-param for a plugin"));
-                    }
                 }
                 b"http-config" | b"http-ca" => {
                     let value = inline
@@ -250,9 +228,7 @@ impl Options {
             }
         }
         if http_plugins_file.is_some()
-            && (!http_config_files.is_empty()
-                || !http_parameter_overrides.is_empty()
-                || http_settings != HttpOptions::default())
+            && (!http_config_files.is_empty() || http_settings != HttpOptions::default())
         {
             return Err(CliError::argument(
                 "-http-plugins-file conflicts with raw plugin and HTTP settings options",
@@ -276,33 +252,12 @@ impl Options {
             external_controller_routing_mark,
             secret,
             http_config_files,
-            http_parameter_overrides,
             http_plugins_file,
             http_settings,
             http_ca_file,
             dns_network_file,
         })
     }
-}
-
-fn parse_http_parameter(value: &OsStr) -> Result<(usize, String, Value), CliError> {
-    let invalid = || CliError::argument("-http-param requires index:key=JSON-scalar");
-    let text = value.to_str().ok_or_else(invalid)?;
-    let (index, assignment) = text.split_once(':').ok_or_else(invalid)?;
-    let index = index
-        .parse::<usize>()
-        .ok()
-        .and_then(|index| index.checked_sub(1))
-        .ok_or_else(invalid)?;
-    let (key, text) = assignment.split_once('=').ok_or_else(invalid)?;
-    if key.is_empty() || text.len() > 6 * 2048 + 2 {
-        return Err(invalid());
-    }
-    let value: Value = serde_json::from_str(text).map_err(|_| invalid())?;
-    if !value.is_boolean() && !value.is_string() && !value.is_i64() {
-        return Err(invalid());
-    }
-    Ok((index, key.to_owned(), value))
 }
 
 type ParsedFlag<'a> = (&'a [u8], Option<&'a OsStr>);
@@ -466,9 +421,6 @@ fn request(options: Options) -> Value {
     }
     if let Some(context) = options.http_settings.into_context() {
         payload["httpContext"] = context;
-    }
-    if !options.http_parameter_overrides.is_empty() {
-        payload["httpParameterOverrides"] = json!(options.http_parameter_overrides);
     }
     if let Some(path) = options.http_plugins_file {
         payload["httpPluginsPath"] =
@@ -858,7 +810,7 @@ mod tests {
         let request = request(options);
         assert_eq!(request["payload"]["httpPluginsPath"], "private.json");
         assert_eq!(request["payload"]["httpCaPath"], "ca.json");
-        for extra in ["-http-config=raw.yaml", "-http-param=1:tag=1", "-http-mitm"] {
+        for extra in ["-http-config=raw.yaml", "-http-rewrite=false", "-http-mitm"] {
             assert!(parse(&["-http-plugins-file=private.json", extra]).is_err());
         }
         assert!(parse(&["-http-plugins-file=one", "-http-plugins-file=two"]).is_err());
@@ -1078,7 +1030,6 @@ mod tests {
                 "-http-mitm-exclude",
                 "*.private.example",
                 "-http-rewrite=false",
-                "-http-intercept-only",
                 "-http-ca",
                 "private.json",
                 "-t",
@@ -1094,10 +1045,12 @@ mod tests {
             value["payload"]["httpContext"],
             json!({
                 "mitmEnabled": true, "excludeDomains": ["*.private.example"],
-                "rewriteEnabled": false, "allowInterceptOnly": true
+                "rewriteEnabled": false
             })
         );
         assert!(parse(&["-http-js=false", "-t"]).is_err());
+        assert!(parse(&["-http-intercept-only", "-t"]).is_err());
+        assert!(parse(&["-http-param=1:tag=1", "-t"]).is_err());
         assert_eq!(
             request(parse(&["-http-config", "extra.yaml", "-v"]).unwrap()),
             json!({"method":"version","payload":{}})
@@ -1197,27 +1150,25 @@ mod tests {
     fn validate_config_and_test_http_and_generate_ca_cli_subcommands() {
         let plugin = r#"
 name: Example API
-parameters:
-  tag: {type: string, default: stable}
-targets:
-  - origins: ['https://api.example.com:8443']
-    rules:
-      - id: add-header
-        match: {method: GET, path-prefix: /v1/}
-        request:
-          headers:
-            - set: {x-tag: {param: tag}}
-          js:
-            body: none
-            source: |
-              function rewrite(input) {
-                return {type: "modify", headers: [{op: "set", name: "x-js", values: ["ok"]}]};
-              }
+mitm:
+  - api.example.com:8443
+scripts:
+  - name: add-header
+    match: '^https://api\.example\.com:8443/v1/'
+    type: request
+    argument: 'tag=stable'
+    source: |
+      const params = new URLSearchParams($argument);
+      const headers = Object.assign({}, $request.headers, {
+        "x-tag": params.get("tag") || "",
+        "x-js": "ok"
+      });
+      $done({ headers });
 "#;
         let validate_payload = serde_json::to_vec(&json!({
             "configYaml": "rules:\n  - 'MATCH,DIRECT'\n",
             "httpConfigYaml": plugin,
-            "httpContext": {"mitmEnabled": true, "rewriteEnabled": true, "allowInterceptOnly": true}
+            "httpContext": {"mitmEnabled": true, "rewriteEnabled": true}
         }))
         .unwrap();
         let mut out = Vec::new();
@@ -1228,9 +1179,10 @@ targets:
         assert_eq!(validated["httpResourcesValidated"], Value::Bool(true));
         assert_eq!(validated["httpPlugins"][0]["name"], "Example API");
         assert_eq!(
-            validated["httpTargets"][0]["origins"][0]["origin"],
-            "https://api.example.com:8443"
+            validated["httpPlugins"][0]["mitmHosts"],
+            json!(["api.example.com:8443"])
         );
+        assert_eq!(validated["httpPlugins"][0]["scriptCount"], 1);
 
         out.clear();
         err.clear();

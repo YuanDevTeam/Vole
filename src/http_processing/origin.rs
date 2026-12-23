@@ -1,94 +1,115 @@
-//! Canonical network scopes shared by rule matching and TLS admission.
-use super::{config::invalid, rules::checked_url};
-use std::io;
-use url::{Host, Url};
+//! Canonical MITM domain+port scopes using Clash explicit domain syntax.
+use super::{config::invalid, mitm::compile_pattern};
+use crate::dns::policy::DomainIndex;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
+use url::Url;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Origin {
-    https: bool,
-    host: Box<str>,
+pub(crate) struct MitmHost {
+    pattern: Box<str>,
     port: u16,
-    wildcard: bool,
 }
 
-impl Origin {
-    pub(super) fn parse(input: &str) -> io::Result<Self> {
-        let (scheme, authority) = input.split_once("://").ok_or_else(invalid)?;
-        let (wildcard, authority) = authority
-            .strip_prefix("*.")
-            .map_or((false, authority), |suffix| (true, suffix));
-        if authority.is_empty()
-            || authority.contains(['/', '?', '#', '@', '*', '%'])
-            || authority.ends_with(':')
-        {
+impl MitmHost {
+    /// Parses `<clash-domain>[:<port>]` (default port `443`).
+    pub(crate) fn parse(raw: &str) -> io::Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
             return Err(invalid());
         }
-        let url = if wildcard {
-            checked_url(&format!("{scheme}://{authority}"))?
+        let (domain_part, port) = if let Some((left, right)) = trimmed.rsplit_once(':') {
+            if right.is_empty() || !right.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            let port: u16 = right.parse().map_err(|_| invalid())?;
+            if port == 0 {
+                return Err(invalid());
+            }
+            (left, port)
         } else {
-            checked_url(input)?
+            (trimmed, 443)
         };
-        let https = url.scheme() == "https";
-        let host = match url.host().ok_or_else(invalid)? {
-            Host::Domain(host) => dns_name(host)?,
-            Host::Ipv4(ip) if !https && !wildcard => ip.to_string(),
-            Host::Ipv6(ip) if !https && !wildcard => format!("[{ip}]"),
-            _ => return Err(invalid()),
-        };
-        if wildcard && psl::domain_str(&host).is_none() {
-            return Err(invalid());
-        }
+        let pattern = compile_pattern(domain_part)?;
         Ok(Self {
-            https,
-            host: host.into(),
-            port: url.port_or_known_default().ok_or_else(invalid)?,
-            wildcard,
+            pattern: pattern.into(),
+            port,
         })
     }
 
-    pub(super) fn matches_url(&self, url: &Url) -> bool {
-        url.scheme() == self.scheme()
-            && url.port_or_known_default() == Some(self.port)
-            && url
-                .host_str()
-                .is_some_and(|host| self.matches_host(host.strip_suffix('.').unwrap_or(host)))
+    pub(crate) fn pattern(&self) -> &str {
+        &self.pattern
     }
 
-    pub(super) fn matches_host(&self, host: &str) -> bool {
-        if self.wildcard {
-            is_subdomain(host, &self.host)
+    #[cfg(test)]
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub(crate) fn canonical(&self) -> String {
+        if self.port == 443 {
+            self.pattern.to_string()
         } else {
-            host == self.host.as_ref()
+            format!("{}:{}", self.pattern, self.port)
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PortDomainIndex {
+    by_port: BTreeMap<u16, DomainIndex>,
+    hosts: Vec<MitmHost>,
+}
+
+impl PortDomainIndex {
+    pub(crate) fn compile(hosts: impl IntoIterator<Item = MitmHost>) -> Self {
+        let mut unique = BTreeSet::new();
+        let mut by_port: BTreeMap<u16, DomainIndex> = BTreeMap::new();
+        let mut ordered = Vec::new();
+        for host in hosts {
+            if unique.insert(host.clone()) {
+                by_port
+                    .entry(host.port)
+                    .or_insert_with(DomainIndex::new)
+                    .insert(&host.pattern, 0);
+                ordered.push(host);
+            }
+        }
+        Self {
+            by_port,
+            hosts: ordered,
         }
     }
 
-    pub(super) fn is_wildcard(&self) -> bool {
-        self.wildcard
+    pub(crate) fn is_empty(&self) -> bool {
+        self.hosts.is_empty()
     }
 
-    pub(super) fn scheme(&self) -> &'static str {
-        if self.https { "https" } else { "http" }
+    pub(crate) fn candidate_port(&self, port: u16) -> bool {
+        self.by_port.contains_key(&port)
     }
 
-    pub(super) fn is_https(&self) -> bool {
-        self.https
+    pub(crate) fn matches(&self, host: &str, port: u16) -> bool {
+        let host = host.strip_suffix('.').unwrap_or(host);
+        !host.is_empty()
+            && self
+                .by_port
+                .get(&port)
+                .is_some_and(|index| index.find(0, host).is_some())
     }
 
-    pub(super) fn host(&self) -> &str {
-        &self.host
-    }
-
-    pub(super) fn port(&self) -> u16 {
-        self.port
+    pub(crate) fn matches_url(&self, url: &Url) -> bool {
+        url.scheme() == "https"
+            && url
+                .port_or_known_default()
+                .zip(url.host_str())
+                .is_some_and(|(port, host)| self.matches(host, port))
     }
 }
 
-pub(super) fn is_subdomain(host: &str, suffix: &str) -> bool {
-    host.strip_suffix(suffix)
-        .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
-}
-
-pub(super) fn dns_name(host: &str) -> io::Result<String> {
+pub(crate) fn dns_name(host: &str) -> io::Result<String> {
     let name = crate::routing::normalize_domain_name(host).map_err(|_| invalid())?;
     if !matches!(
         rustls::pki_types::ServerName::try_from(name.as_str()),
@@ -104,30 +125,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn subdomains_are_dns_suffix_scopes_with_an_exact_scheme_and_port() {
-        let scope = Origin::parse("https://*.MEDIA.example.COM.:8443").unwrap();
-        assert_eq!(scope.host(), "media.example.com");
-        assert!(scope.is_wildcard());
-        for (url, matches) in [
-            ("https://a.media.example.com:8443/v1", true),
-            ("https://a.b.media.example.com.:8443/v1", true),
-            ("https://media.example.com:8443/v1", false),
-            ("https://badmedia.example.com:8443/v1", false),
-            ("https://a.media.example.com/v1", false),
-            ("http://a.media.example.com:8443/v1", false),
+    fn mitm_host_supports_clash_patterns_and_optional_port() {
+        let host = MitmHost::parse("+.MEDIA.example.COM.:8443").unwrap();
+        assert_eq!(host.pattern(), "+.media.example.com");
+        assert_eq!(host.port(), 8443);
+        assert_eq!(host.canonical(), "+.media.example.com:8443");
+
+        let index = PortDomainIndex::compile([host, MitmHost::parse("api.example.com").unwrap()]);
+        assert!(index.matches("media.example.com", 8443));
+        assert!(index.matches("a.b.media.example.com", 8443));
+        assert!(!index.matches("media.example.com", 443));
+        assert!(index.matches("api.example.com", 443));
+        assert!(!index.matches("sub.api.example.com", 443));
+
+        for invalid_entry in [
+            "",
+            "example.com:0",
+            "example.com:99999",
+            "example.com:",
+            "https://example.com",
+            "*.com",
         ] {
-            assert_eq!(scope.matches_url(&Url::parse(url).unwrap()), matches);
-        }
-        for input in [
-            "https://*",
-            "https://*.com",
-            "https://*.co.uk",
-            "https://*.github.io",
-            "https://*.127.0.0.1",
-            "http://*.[::1]",
-            "https://api.*.example.com",
-        ] {
-            assert!(Origin::parse(input).is_err(), "{input}");
+            assert!(MitmHost::parse(invalid_entry).is_err(), "{invalid_entry}");
         }
     }
 }

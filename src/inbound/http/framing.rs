@@ -50,24 +50,6 @@ impl RequestPlan {
             .extend_from_slice(b"Connection: keep-alive\r\n\r\n");
         Ok(())
     }
-    pub(crate) fn edit_headers(
-        &mut self,
-        edit: impl FnOnce(&mut Vec<(String, String)>),
-    ) -> io::Result<()> {
-        let bytes = self
-            .head
-            .strip_suffix(b"\r\n\r\n")
-            .ok_or_else(|| invalid("incomplete generated HTTP header"))?;
-        let mut request = super::parser::parse_request_head(bytes, Vec::new())?;
-        edit(&mut request.headers);
-        let keep_alive = self.keep_alive;
-        let blocklist = self.trailer_blocklist.clone();
-        let origin = request.target.clone();
-        *self = Self::for_target(&request, self.destination.clone(), origin, false)?;
-        self.keep_alive = keep_alive;
-        self.trailer_blocklist.extend(blocklist);
-        Ok(())
-    }
     pub fn new(request: &RequestHead) -> io::Result<Self> {
         let (destination, origin) = request.forward_target()?;
         Self::for_target(request, destination, origin, false)

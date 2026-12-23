@@ -1,8 +1,5 @@
 //! URL actions reuse the existing streaming HTTP/1 framing and body relay.
-use super::{
-    HttpContext, Intercept, Scheme, config::checked_url, io::Replay, request::Decision,
-    rules::HeaderView,
-};
+use super::{HttpContext, Intercept, Scheme, config::checked_url, io::Replay, request::Decision};
 use crate::{
     inbound::http::{
         HttpServerConfig, RequestHead,
@@ -149,34 +146,25 @@ impl HttpContext {
         let base_session = session.clone();
         let asterisk = request.method == "OPTIONS" && request.target == "*";
         let method = request.method.parse().map_err(|_| invalid())?;
-        let request_conditions = self
-            .policy()
-            .request_conditions(HeaderView::Fields(&request.headers));
         let upgrade = request.headers.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case("connection")
                 && value
                     .split(',')
                     .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
         });
-        let decision = match self.plan_selected(
-            original,
-            method,
-            session,
-            scheme,
-            (!asterisk, !upgrade),
-            request_conditions,
-        ) {
-            Ok(decision) => decision,
-            Err(_) => {
-                framing::write_timed(
+        let decision =
+            match self.plan_selected(original, method, session, scheme, (!asterisk, !upgrade)) {
+                Ok(decision) => decision,
+                Err(_) => {
+                    framing::write_timed(
                     writer,
                     b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
                     config.header_timeout,
                 )
                 .await?;
-                return Ok(false);
-            }
-        };
+                    return Ok(false);
+                }
+            };
         let mut target = match decision {
             Decision::Reject => {
                 framing::write_timed(
@@ -247,21 +235,16 @@ impl HttpContext {
         if target.strip_origin_credentials {
             super::headers::strip_origin_credentials(&mut outgoing.headers);
         }
-        super::headers::apply(
-            self.policy().rules(),
-            target.selection(),
-            super::rules::Phase::Request,
-            &mut outgoing.headers,
-        );
         let mut plan =
             RequestPlan::for_target(&outgoing, target.logical_destination.clone(), origin, false)?;
+        let exclusions = self.policy().exclusions();
+        let mitm_enabled = self.policy().settings().mitm_enabled;
         let active_scripts = plan.upgrade.is_empty()
             && self
                 .policy()
                 .scripts()
                 .iter()
-                // A response predicate is not known until the final head.
-                .any(|s| s.matches(target.response_selection(u64::MAX)));
+                .any(|s| s.matches(&original_url, exclusions, mitm_enabled));
         if active_scripts {
             use super::{
                 body::{Transaction, WireBodyMeta},
@@ -271,7 +254,7 @@ impl HttpContext {
             let wants_body = self.policy().scripts().iter().any(|s| {
                 s.phase == super::rules::Phase::Request
                     && s.body != BodyMode::None
-                    && s.matches(target.selection())
+                    && s.matches(&original_url, exclusions, mitm_enabled)
             });
             let length = match plan.body {
                 framing::Body::Empty => Some(0),
@@ -288,9 +271,6 @@ impl HttpContext {
             );
             let transaction = Transaction::begin_shared(
                 self.policy().body_budget(),
-                self.policy().rules(),
-                target.selection(),
-                super::rules::Phase::Request,
                 &wire,
                 wants_body && !asterisk,
             )
@@ -326,7 +306,6 @@ impl HttpContext {
                 &plan.trailer_blocklist,
                 config.body_idle_timeout,
                 transaction,
-                &mut outgoing.headers,
             )
             .await?;
             let original = OriginalSnapshot {
@@ -345,8 +324,7 @@ impl HttpContext {
                 entity,
                 &request.headers,
                 target.strip_origin_credentials,
-            )
-            .with_conditions(request_conditions, 0);
+            );
             let outcome =
                 match script_message::run(self.policy(), &original_url, &mut message, cancellation)
                     .await
@@ -393,7 +371,6 @@ impl HttpContext {
                 message.request.url.clone(),
                 base_session,
                 scheme,
-                request_conditions,
             )?;
             let mut final_origin = if asterisk {
                 "*".to_owned()
@@ -427,7 +404,6 @@ impl HttpContext {
             policy: self.policy(),
             original: &original_url,
             request,
-            request_conditions,
             h3_fallback,
             meta: original_meta,
             continued: std::sync::atomic::AtomicBool::new(continued),

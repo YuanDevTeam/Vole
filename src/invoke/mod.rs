@@ -407,6 +407,8 @@ struct ConfigYamlPayload {
     http_plugins: Option<Vec<crate::http_processing::config::PluginInput>>,
     #[serde(default)]
     http_context: Option<http::HttpContextInput>,
+    #[serde(default)]
+    allow_missing_scripts: bool,
 }
 impl std::fmt::Debug for ConfigYamlPayload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1053,6 +1055,7 @@ fn decode_update_input(payload: &str) -> Result<ConfigYamlPayload, InvokeFailure
             .transpose()
             .map_err(|_| InvokeFailure::invalid_request("invalid httpConfigYamls array"))?,
         http_plugins: None,
+        allow_missing_scripts: false,
         http_context: raw
             .context
             .map(|raw| serde_json::from_str(raw.get()))
@@ -1245,21 +1248,14 @@ fn dispatch_request(request: DecodedRequest) -> Result<InvokeResponse, InvokeFai
                 payload.http_config_yaml,
                 payload.http_config_yamls,
                 payload.http_plugins,
-                Default::default(),
             )?;
             let mut config = parse_config_yaml(&payload.config_yaml)?;
-            let policy = http::static_policy(inputs, payload.http_context)?;
-            let (targets, plugins) = policy.as_ref().map_or_else(
-                || (Vec::new(), Vec::new()),
-                |policy| {
-                    (
-                        policy.document().target_summary(),
-                        policy.document().plugin_summary(),
-                    )
-                },
-            );
+            let policy =
+                http::static_policy(inputs, payload.http_context, payload.allow_missing_scripts)?;
+            let plugins = policy
+                .as_ref()
+                .map_or_else(Vec::new, |policy| policy.document().plugin_summary());
             let summary_error = |_| InvokeFailure::new("HTTP plugin summary encoding failed");
-            let targets = serde_json::to_value(targets).map_err(summary_error)?;
             let plugins = serde_json::to_value(plugins).map_err(summary_error)?;
             let summary = json!({
                 "ipv6": config.ipv6,
@@ -1274,7 +1270,6 @@ fn dispatch_request(request: DecodedRequest) -> Result<InvokeResponse, InvokeFai
             json!({
                 "httpResourcesValidated": true,
                 "httpsReady": false,
-                "httpTargets": targets,
                 "httpPlugins": plugins,
                 "summary": summary
             })
@@ -1339,32 +1334,6 @@ fn dispatch_request(request: DecodedRequest) -> Result<InvokeResponse, InvokeFai
                 controller.destroy()?;
                 Ok(json!({}))
             })?
-        }
-        #[cfg(all(
-            feature = "http-diagnostics",
-            feature = "inbound-http",
-            target_vendor = "apple"
-        ))]
-        "runHttpScriptPlanValidation" => {
-            require_instance_omitted(&envelope)?;
-            let _: EmptyPayload = decode_payload(envelope.payload)?;
-            {
-                let mut inner = lock(&registry().inner);
-                if inner.instance.is_some() || inner.script_plan_validation_process {
-                    return Err(InvokeFailure::invalid_state(
-                        "JS plan validation requires a fresh, idle, dedicated process",
-                    ));
-                }
-                if lock(&registry().runtime_data).is_some() {
-                    return Err(InvokeFailure::invalid_state(
-                        "JS plan validation must precede Core initialization",
-                    ));
-                }
-                // Irreversible even on panic/failure: subsequent createInstance
-                // (also foreground) fails under this same registry lock.
-                inner.script_plan_validation_process = true;
-            }
-            crate::http_processing::scripts::plan_validation::run()?
         }
         #[cfg(feature = "http-diagnostics")]
         "getHttpDiagnostics" => {
@@ -1520,12 +1489,14 @@ impl CoreController {
                     .and_then(|input| input.cancellation.clone());
                 let prepared_http = match http_input {
                     Some(input) => Some((
-                        http::parse_inputs(http::HttpInputs::new(
-                            input.http_config_yaml,
-                            input.http_config_yamls,
-                            input.http_plugins,
-                            input.http_parameter_overrides,
-                        )?)?,
+                        http::parse_inputs(
+                            http::HttpInputs::new(
+                                input.http_config_yaml,
+                                input.http_config_yamls,
+                                input.http_plugins,
+                            )?,
+                            false,
+                        )?,
                         input.http_context,
                         input.cancellation,
                     )),
@@ -1648,7 +1619,6 @@ impl CoreController {
             input.http_config_yaml,
             input.http_config_yamls,
             input.http_plugins,
-            input.http_parameter_overrides,
         )?;
         if inputs.is_none() && input.http_context.is_none() {
             config
@@ -1657,7 +1627,7 @@ impl CoreController {
         } else {
             http::attach(
                 &mut config,
-                http::parse_inputs(inputs)?,
+                http::parse_inputs(inputs, false)?,
                 input.http_context,
                 input.cancellation.as_ref(),
             )?;
@@ -3297,10 +3267,10 @@ rules: ['MATCH,selected']
                 "sourceYaml": "rules: ['MATCH,DIRECT']",
                 "profileName": "Home",
                 "globalOverrides": {"subscriptions": [
-                    {"id":"network","yaml":"merge: {tun: {enable: true, mtu: 1300}}"}
+                    {"id":"network","script":"function main(c){c.tun={enable:true,mtu:1300};return c;}"}
                 ]},
                 "profileOverrides": {"local": [
-                    {"id":"edit","yaml":"js:\n  source: |\n    function main(c){c.tun.mtu=1;c.ipv6=false;return c;}"}
+                    {"id":"edit","script":"function main(c){c.tun.mtu=1;c.ipv6=false;return c;}"}
                 ]}
             }),
         );
@@ -3322,7 +3292,7 @@ rules: ['MATCH,selected']
             Some(&id),
             json!({
                 "configYaml": final_input["configYaml"],
-                "globalOverrides": {"local": [{"id": "extra", "yaml": "merge: {}"}]}
+                "globalOverrides": {"local": [{"id": "extra", "script": "function main(c){return c;}"}]}
             }),
         );
         assert_failure(&wrong);
@@ -3336,7 +3306,7 @@ rules: ['MATCH,selected']
             json!({
                 "sourceYaml": serde_yaml_ng::to_string(&candidate).unwrap(),
                 "profileName":"Home", "profileOverrides":{"local":[
-                    {"id":"routes","yaml":"merge: {rules: ['DOMAIN,work.example,DIRECT']}"}
+                    {"id":"routes","script":"function main(c){c.rules.unshift('DOMAIN,work.example,DIRECT');return c;}"}
                 ]}
             }),
         );
@@ -4185,7 +4155,7 @@ rules:
         let _directory = initialize_test_data_directory();
         let id = create_instance();
         let routing = "rules: ['MATCH,DIRECT']";
-        let plugin = "targets: [{origins: ['http://example.com'], rules: [{request: {url: {reject: true}}}]}]";
+        let plugin = "rewrites: [{match: '^http://example\\.com/', action: reject}]";
         let context = json!({"excludeDomains": ["internal.example"]});
         let configured =
             json!({"configYaml":routing,"httpConfigYaml":plugin,"httpContext":context});
@@ -4210,7 +4180,9 @@ rules:
         };
         let assert_frozen_http = || {
             let current = active().expect("the original HTTP plugin remains active");
-            assert_eq!(current.document().raw_documents(), [plugin]);
+            let summary = current.document().plugin_summary();
+            assert_eq!(summary.len(), 1);
+            assert_eq!(summary[0].rewrite_count, 1);
             assert_eq!(current.settings().exclude_domains, ["internal.example"]);
         };
         assert_frozen_http();
@@ -4219,7 +4191,7 @@ rules:
             true
         );
 
-        let invalid = json!({"configYaml":routing,"httpConfigYamls":["targets: []"]});
+        let invalid = json!({"configYaml":routing,"httpConfigYamls":["rewrites: []"]});
         assert_failure(&request("reconnect", Some(&id), invalid));
         assert_frozen_http();
         let omitted = json!({"configYaml":routing});
@@ -4234,64 +4206,83 @@ rules:
     }
 
     #[test]
-    fn validation_reports_targets_from_ordered_raw_plugins() {
+    fn validation_reports_plugins_from_ordered_raw_documents() {
         let result = request(
             "validateConfig",
             None,
             json!({
                 "configYaml": "rules: ['MATCH,DIRECT']",
                 "httpConfigYamls": [
-                    "name: 测试插件😀\ntargets: [{origins: ['https://example.com:8443'], intercept-only: true}]",
-                    "targets: [{origins: ['http://other.example'], rules: [{request: {url: {reject: true}}}]}]"
+                    "name: 测试插件😀\nmitm: ['example.com:8443']\nrewrites: [{match: '^https://example\\.com:8443/ad', action: reject-dict}]",
+                    "rewrites: [{match: '^http://other\\.example/', action: reject}]"
                 ],
-                "httpContext": {"mitmEnabled":true,"allowInterceptOnly":true}
+                "httpContext": {"mitmEnabled":true}
             }),
         );
         assert_eq!(result["success"], true, "{result}");
         assert_eq!(result["data"]["httpsReady"], false);
-        assert_eq!(result["data"]["httpPlugins"][0]["name"], "测试插件😀");
-        let targets = result["data"]["httpTargets"].as_array().unwrap();
-        assert_eq!(targets.len(), 2);
-        assert_eq!(targets[0]["source"], 0);
-        assert_eq!(
-            targets[0]["origins"][0],
-            json!({"scheme":"https","host":"example.com","port":8443,
-                "wildcard":false,"origin":"https://example.com:8443"})
-        );
-        assert_eq!(targets[0]["interceptOnly"], true);
-        assert_eq!(targets[1]["source"], 1);
-        assert_eq!(targets[1]["rewrite"], true);
+        let plugins = result["data"]["httpPlugins"].as_array().unwrap();
+        assert_eq!(plugins.len(), 2);
+        assert_eq!(plugins[0]["name"], "测试插件😀");
+        assert_eq!(plugins[0]["mitmHosts"], json!(["example.com:8443"]));
+        assert_eq!(plugins[0]["rewriteCount"], 1);
+        assert_eq!(plugins[0]["hasScripts"], false);
+        assert_eq!(plugins[1]["mitmHosts"], json!([]));
+        assert_eq!(plugins[1]["rewriteCount"], 1);
     }
 
     #[test]
-    fn managed_plugin_validation_shares_the_raw_document_and_checks_its_digest() {
+    fn managed_plugin_validation_checks_digest_scripts_and_allow_missing_scripts() {
         use sha2::{Digest, Sha256};
-        let yaml = "# preserve this original document\nname: Test plugin\nparameters: {flag: {type: boolean, default: true}}\ntargets: [{origins: ['https://*.cdn.example.com:8443'], rules: [{id: sample, request: {respond: {status: 204}}}]}]\n";
-        let mut payload = json!({
+        let script_url = "https://scripts.example.test/sample.js";
+        let yaml = format!(
+            "# preserve this original document\nname: Test plugin\nmitm: ['.cdn.example.com:8443']\nscripts: [{{name: sample, match: '^https://.+\\.cdn\\.example\\.com:8443/', type: request, script-url: '{script_url}'}}]\n"
+        );
+        let digest: String = Sha256::digest(yaml.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+
+        // Missing cached script fails by default, succeeds with allowMissingScripts: true.
+        let missing_payload = json!({
             "configYaml": "rules: ['MATCH,DIRECT']",
-            "httpPlugins":[{"id":"managed-example","yaml":yaml,
-                "digest":Sha256::digest(yaml.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
-                "parameters":{"flag":false}, "permissions": {}}]
+            "httpPlugins":[{"id":"managed-example","yaml":yaml,"digest":digest}]
         });
+        assert_failure(&request("validateConfig", None, missing_payload.clone()));
+
+        let mut preview_payload = missing_payload.clone();
+        preview_payload["allowMissingScripts"] = true.into();
+        let preview = request("validateConfig", None, preview_payload);
+        assert_eq!(preview["success"], true, "{preview}");
+        assert_eq!(
+            preview["data"]["httpPlugins"][0]["mitmHosts"],
+            json!([".cdn.example.com:8443"])
+        );
+        assert_eq!(
+            preview["data"]["httpPlugins"][0]["scriptUrls"],
+            json!([script_url])
+        );
+        assert_eq!(
+            preview["data"]["httpPlugins"][0]["missingScriptUrls"],
+            json!([script_url])
+        );
+        assert_eq!(preview["data"]["httpPlugins"][0]["hasScripts"], true);
+
+        // Cached script succeeds without allowMissingScripts.
+        let mut payload = missing_payload;
+        payload["httpPlugins"][0]["scripts"] = json!({ (script_url): "$done({});" });
         let result = request("validateConfig", None, payload.clone());
         assert_eq!(result["success"], true, "{result}");
         assert_eq!(
-            result["data"]["httpPlugins"][0]["parameters"]["flag"]["default"],
-            true
+            result["data"]["httpPlugins"][0]["missingScriptUrls"],
+            json!([])
         );
-        assert_eq!(
-            result["data"]["httpTargets"][0]["origins"][0]["origin"],
-            "https://*.cdn.example.com:8443"
-        );
-        assert_eq!(
-            result["data"]["httpTargets"][0]["rules"][0]["request"]["respond"],
-            true
-        );
+
         let mut obsolete = payload.clone();
         obsolete["httpContext"] = json!({"jsEnabled":false});
         assert_failure(&request("validateConfig", None, obsolete));
         let mut obsolete = payload.clone();
-        obsolete["httpPlugins"][0]["permissions"]["js"] = true.into();
+        obsolete["httpPlugins"][0]["permissions"] = json!({});
         assert_failure(&request("validateConfig", None, obsolete));
         let mut obsolete = payload.clone();
         obsolete["httpPlugins"][0]["enabled"] = false.into();

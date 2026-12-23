@@ -81,7 +81,6 @@ async fn vmess_http_cover_https_h1_early_final_retires_uncertain_upload() {
     }
 }
 
-#[cfg(target_vendor = "apple")]
 #[tokio::test]
 async fn vmess_http_cover_https_h1_native_then_js_reuses_one_authenticated_carrier() {
     for cipher in CIPHERS {

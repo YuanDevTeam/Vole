@@ -420,7 +420,7 @@ Stopped { version, packet_counters, transport_counters }
 - [`CoIncrementMTAUsage`](https://learn.microsoft.com/windows/win32/api/combaseapi/nf-combaseapi-coincrementmtausage)
 
 
-`startVpn` 使用 `httpConfigYaml`、有序 `httpConfigYamls` 或托管 `httpPlugins`（三者互斥）接收[独立 HTTP 插件](http-processing.md)原文与实例权限，通过 `httpContext` 接收本机设置及私密 CA，并可传入 `runtimeOverrides`（在 Session Host 启动和在线 `PUT /configs` 重放宿主绑定）。canonical Session Snapshot 固定主设置、`runtimeOverrides`、插件输入、本机非私密设置和公开 CA 指纹，参与 token。私钥仅在当前用户 DPAPI sidecar 中，entropy 绑定 package family 与 token，先发布 sidecar 再发布普通快照。随机密文不参与 token。
+`startVpn` 使用 `httpConfigYaml`、有序 `httpConfigYamls` 或托管 `httpPlugins`（三者互斥）接收[独立 HTTP 插件](http-processing.md)原文及宿主预取脚本缓存，通过 `httpContext` 接收本机设置及私密 CA，并可传入 `runtimeOverrides`（在 Session Host 启动和在线 `PUT /configs` 重放宿主绑定）。canonical Session Snapshot 固定主设置、`runtimeOverrides`、插件输入、本机非私密设置和公开 CA 指纹，参与 token。私钥仅在当前用户 DPAPI sidecar 中，entropy 绑定 package family 与 token，先发布 sidecar 再发布普通快照。随机密文不参与 token。
 
 Session Host 完成 token 握手后初始化 `LocalState/vole` 数据目录与 Provider 路径上下文，读取并解密 sidecar，复验 token、CA 身份和证私匹配，根据快照中的原文或托管插件编译规则。私密 sidecar 随当前／上一份快照保留并同步清理。
 

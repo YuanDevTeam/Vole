@@ -1,7 +1,7 @@
 //! One native frame at a time, with credit returned after bounded forwarding.
 use super::{
     body::{Bypass, Entity, Transaction},
-    h2_headers, headers,
+    h2_headers,
 };
 use bytes::Bytes;
 use http::HeaderMap;
@@ -189,11 +189,6 @@ impl Body for Source {
     }
 }
 
-pub(super) struct Prepared {
-    pub(super) source: Source,
-    pub(super) expected: Option<u64>,
-}
-
 pub(super) struct SharedPrepared {
     pub(super) source: Source,
     pub(super) expected: Option<u64>,
@@ -202,10 +197,9 @@ pub(super) struct SharedPrepared {
 
 pub(super) async fn prepare_shared(
     mut source: Source,
-    mut transaction: Transaction<'_>,
+    mut transaction: Transaction,
     expected: Option<u64>,
     strip_credentials: bool,
-    fields: &mut headers::Fields,
 ) -> io::Result<SharedPrepared> {
     let mut length = Length::new(expected);
     let mut trailers = None;
@@ -247,7 +241,7 @@ pub(super) async fn prepare_shared(
         }
     }
     length.finish()?;
-    let entity = transaction.finish_shared(trailers.is_some(), fields);
+    let entity = transaction.finish_shared(trailers.is_some());
     let expected = if entity.changed() {
         Some(entity.wire().len() as u64)
     } else {
@@ -258,71 +252,6 @@ pub(super) async fn prepare_shared(
         source,
         expected,
         entity: Some(entity),
-    })
-}
-
-pub(super) async fn prepare(
-    mut source: Source,
-    mut transaction: Transaction<'_>,
-    expected: Option<u64>,
-    strip_credentials: bool,
-    headers: &mut HeaderMap,
-) -> io::Result<Prepared> {
-    let mut length = Length::new(expected);
-    let mut trailers = None;
-    while let Some(frame) = timeout(
-        IDLE,
-        futures_util::future::poll_fn(|cx| Pin::new(&mut source).poll_frame(cx)),
-    )
-    .await
-    .map_err(|_| io::ErrorKind::TimedOut)?
-    {
-        let frame = frame?;
-        match frame.into_data() {
-            Ok(mut data) => {
-                length.consume(data.len())?;
-                let count = transaction.remaining().min(data.len());
-                let prefix = data.split_to(count);
-                let result = transaction.push(&prefix);
-                if result.is_err() || !data.is_empty() {
-                    if result.is_ok() {
-                        super::diagnostics::body_bypass(
-                            super::diagnostics::BodyPoint::Collection,
-                            Bypass::Size,
-                        );
-                    }
-                    source.rewind(transaction.into_raw().into_bytes(), data)?;
-                    return Ok(Prepared { source, expected });
-                }
-            }
-            Err(frame) => {
-                if let Ok(headers) = frame.into_trailers() {
-                    trailers = Some(h2_headers::trailers(headers, strip_credentials)?);
-                    break;
-                }
-            }
-        }
-    }
-    length.finish()?;
-    let mut result = transaction.finish(trailers.is_some());
-    if result.changed {
-        if let Some(mut fields) = headers::from_map(headers) {
-            result.finalize_headers(&mut fields);
-            if result.changed {
-                *headers = headers::to_map(fields).ok_or_else(failed)?;
-            }
-        } else {
-            result.rollback(Bypass::Budget);
-        }
-    }
-    let expected = if result.changed {
-        Some(result.body.as_ref().len() as u64)
-    } else {
-        expected
-    };
-    Ok(Prepared {
-        source: Source::buffered(result.body.into_bytes(), trailers),
-        expected,
     })
 }
 fn failed() -> io::Error {
@@ -491,7 +420,7 @@ pub(super) fn start_request(
     Ok((response, uploaded, RequestUpload(pending)))
 }
 
-#[cfg(any(test, all(target_vendor = "apple", feature = "http-diagnostics")))]
+#[cfg(test)]
 #[path = "h2_request_upload_validation.rs"]
 pub(super) mod request_upload_validation;
 
@@ -506,16 +435,9 @@ mod tests {
     }
     use crate::http_processing::{
         body::{Budget, MAX_BODY, OriginalRequestMeta, WireBodyMeta},
-        rules::{Phase, RawRule, Rule},
+        rules::Phase,
     };
-    use url::Url;
 
-    fn rules() -> Vec<Rule> {
-        let rule: RawRule =
-            serde_yaml_ng::from_str("{url: '.', action: response-body-set, value: changed}")
-                .unwrap();
-        vec![Rule::compile(rule, &mut 0).unwrap()]
-    }
     async fn drain(mut source: Source) -> (Vec<u8>, Option<HeaderMap>) {
         let mut output = Vec::new();
         let mut trailers = None;
@@ -530,24 +452,21 @@ mod tests {
         (output, trailers)
     }
     #[tokio::test]
-    async fn probe_replays_unknown_oversize_body_and_late_trailers() {
-        let rules = rules();
-        let url = Url::parse("https://a.example/").unwrap();
+    async fn shared_collector_replays_unknown_oversize_body_and_late_trailers() {
         let meta = OriginalRequestMeta::new("GET", &vec![]);
         let wire = WireBodyMeta::new(&vec![], &meta, Phase::Response, Some(200), None, false);
         let budget = Budget::default();
         let payload = Bytes::from(vec![b'a'; MAX_BODY + 500]);
-        let transaction =
-            Transaction::begin(&budget, &rules, &url, Phase::Response, &wire).unwrap();
-        let prepared = prepare(
+        let transaction = Transaction::begin_shared(&budget, &wire, true).unwrap();
+        let prepared = prepare_shared(
             Source::buffered(payload.clone(), None),
             transaction,
             None,
             false,
-            &mut HeaderMap::new(),
         )
         .await
         .unwrap();
+        assert!(prepared.entity.is_none());
         assert!(budget.used() > MAX_BODY);
         let (replayed, trailers) = drain(prepared.source).await;
         assert_eq!(replayed, payload);
@@ -556,38 +475,39 @@ mod tests {
 
         let mut trailers = HeaderMap::new();
         trailers.insert("x-final", "kept".parse().unwrap());
-        let transaction =
-            Transaction::begin(&budget, &rules, &url, Phase::Response, &wire).unwrap();
-        let prepared = prepare(
+        let transaction = Transaction::begin_shared(&budget, &wire, true).unwrap();
+        let prepared = prepare_shared(
             Source::buffered(Bytes::from_static(b"original"), Some(trailers)),
             transaction,
             None,
             false,
-            &mut HeaderMap::new(),
         )
         .await
         .unwrap();
+        assert!(
+            prepared
+                .entity
+                .as_ref()
+                .is_some_and(|entity| entity.logical_bytes().is_none())
+        );
+        drop(prepared.entity);
         let (body, trailers) = drain(prepared.source).await;
         assert_eq!(body, b"original");
         assert_eq!(trailers.unwrap()["x-final"], "kept");
         assert_eq!(budget.used(), 0);
     }
     #[tokio::test]
-    async fn probe_never_masks_truncated_body_as_rewrite_success() {
-        let rules = rules();
-        let url = Url::parse("https://a.example/").unwrap();
+    async fn shared_collector_never_masks_truncated_body_as_rewrite_success() {
         let meta = OriginalRequestMeta::new("GET", &vec![]);
         let wire = WireBodyMeta::new(&vec![], &meta, Phase::Response, Some(200), Some(8), false);
         let budget = Budget::default();
-        let transaction =
-            Transaction::begin(&budget, &rules, &url, Phase::Response, &wire).unwrap();
+        let transaction = Transaction::begin_shared(&budget, &wire, true).unwrap();
         assert!(
-            prepare(
+            prepare_shared(
                 Source::buffered(Bytes::from_static(b"half"), None),
                 transaction,
                 Some(8),
                 false,
-                &mut HeaderMap::new()
             )
             .await
             .is_err()

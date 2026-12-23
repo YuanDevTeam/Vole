@@ -4,12 +4,15 @@ use crate::{
     config::Config,
     http_processing::{
         Policy,
-        config::{Document, HttpSettings, ParameterValue, PluginInput, PolicyCandidate},
+        config::{
+            Document, HttpSettings, MAX_ADDENDUM, MAX_DOCUMENTS, MAX_PLUGIN_SCRIPTS_BYTES,
+            MAX_TOTAL_SCRIPTS_BYTES, PluginInput, PolicyCandidate,
+        },
         private_context::CaMaterial,
     },
 };
 use serde::{Deserialize, Deserializer, de};
-use std::{collections::BTreeMap, io, sync::Arc};
+use std::{io, sync::Arc};
 use tokio_util::sync::CancellationToken;
 mod evaluation;
 pub(super) use evaluation::{TestPayload, TestResources, evaluate};
@@ -83,6 +86,7 @@ pub(super) fn check_envelope(
         http_plugins: Option<&'a RawValue>,
         #[serde(borrow)]
         http_context: Option<&'a RawValue>,
+        allow_missing_scripts: Option<bool>,
         #[serde(borrow)]
         request: Option<&'a RawValue>,
         #[serde(borrow)]
@@ -122,6 +126,11 @@ pub(super) fn check_envelope(
     if input.execute_scripts.is_some() && method != "testHttp" {
         return Err(InvokeFailure::invalid_request(
             "executeScripts requires testHttp",
+        ));
+    }
+    if input.allow_missing_scripts.is_some() && method != "validateConfig" {
+        return Err(InvokeFailure::invalid_request(
+            "allowMissingScripts requires validateConfig",
         ));
     }
     if input.runtime_overrides.is_some() && !matches!(method.as_str(), "start" | "reconnect") {
@@ -219,13 +228,10 @@ pub(crate) fn plugin_conflict() -> InvokeFailure {
     InvokeFailure::invalid_request("httpPlugins is mutually exclusive with raw HTTP YAML fields")
 }
 
-pub(crate) const MAX_MANAGED_INPUT_BYTES: usize = 6
-    * (crate::http_processing::MAX_ADDENDUM
-        + crate::http_processing::config::MAX_PARAMETER_OVERRIDES)
-    + 256 * 1024;
+pub(crate) const MAX_MANAGED_INPUT_BYTES: usize =
+    6 * (MAX_ADDENDUM + MAX_TOTAL_SCRIPTS_BYTES) + 256 * 1024;
 
 pub(crate) fn check_managed_values(raw: &serde_json::value::RawValue) -> Result<(), InvokeFailure> {
-    use crate::http_processing::config::{MAX_ADDENDUM, MAX_DOCUMENTS, MAX_PARAMETER_OVERRIDES};
     use serde_json::value::RawValue;
 
     #[derive(Deserialize)]
@@ -238,9 +244,7 @@ pub(crate) fn check_managed_values(raw: &serde_json::value::RawValue) -> Result<
         #[serde(borrow)]
         digest: &'a RawValue,
         #[serde(borrow)]
-        parameters: Option<&'a RawValue>,
-        #[serde(borrow)]
-        permissions: Option<&'a RawValue>,
+        scripts: Option<&'a RawValue>,
     }
 
     struct Plugins;
@@ -252,9 +256,8 @@ pub(crate) fn check_managed_values(raw: &serde_json::value::RawValue) -> Result<
         }
 
         fn visit_seq<S: de::SeqAccess<'de>>(self, mut sequence: S) -> Result<(), S::Error> {
-            let mut remaining = MAX_ADDENDUM;
-            let mut overrides = MAX_PARAMETER_OVERRIDES * 6;
-            let mut grants = 128_usize * 1024;
+            let mut remaining_yaml = MAX_ADDENDUM;
+            let mut remaining_scripts = MAX_TOTAL_SCRIPTS_BYTES * 6;
             let mut count = 0;
             while let Some(raw) = sequence.next_element::<&'de RawValue>()? {
                 count += 1;
@@ -263,17 +266,20 @@ pub(crate) fn check_managed_values(raw: &serde_json::value::RawValue) -> Result<
                 }
                 let input: Input<'_> =
                     serde_json::from_str(raw.get()).map_err(de::Error::custom)?;
-                remaining -= super::bounded_json_string_len(input.yaml.get(), remaining)
+                remaining_yaml -= super::bounded_json_string_len(input.yaml.get(), remaining_yaml)
                     .map_err(|error| de::Error::custom(error.message))?;
                 super::check_json_string_limit(input.id.get(), 64)
                     .and_then(|()| super::check_json_string_limit(input.digest.get(), 64))
                     .map_err(|error| de::Error::custom(error.message))?;
-                overrides = overrides
-                    .checked_sub(input.parameters.map_or(0, |raw| raw.get().len()))
-                    .ok_or_else(|| de::Error::custom("HTTP parameter input limit exceeded"))?;
-                grants = grants
-                    .checked_sub(input.permissions.map_or(0, |raw| raw.get().len()))
-                    .ok_or_else(|| de::Error::custom("HTTP permission input limit exceeded"))?;
+                if let Some(scripts_raw) = input.scripts {
+                    let len = scripts_raw.get().len();
+                    if len > MAX_PLUGIN_SCRIPTS_BYTES * 6 + 64 * 1024 {
+                        return Err(de::Error::custom("HTTP plugin scripts exceed limit"));
+                    }
+                    remaining_scripts = remaining_scripts
+                        .checked_sub(len)
+                        .ok_or_else(|| de::Error::custom("HTTP scripts input limit exceeded"))?;
+                }
             }
             Ok(())
         }
@@ -302,7 +308,6 @@ pub(crate) fn check_document_values(
     single: Option<&serde_json::value::RawValue>,
     multiple: Option<&serde_json::value::RawValue>,
 ) -> Result<(), InvokeFailure> {
-    use crate::http_processing::MAX_ADDENDUM;
     const MAX_ARRAY_BYTES: usize = MAX_ADDENDUM * 6 + 64 * 1024;
     match (single, multiple) {
         (Some(_), Some(_)) => Err(InvokeFailure::invalid_request(
@@ -323,7 +328,7 @@ pub(crate) fn check_document_values(
                         sequence.next_element::<&serde_json::value::RawValue>()?
                     {
                         count += 1;
-                        if count > crate::http_processing::config::MAX_DOCUMENTS {
+                        if count > MAX_DOCUMENTS {
                             return Err(de::Error::custom("too many HTTP plugin documents"));
                         }
                         remaining -= super::bounded_json_string_len(document.get(), remaining)
@@ -352,7 +357,6 @@ pub(crate) struct HttpContextInput {
     mitm_enabled: bool,
     exclude_domains: Vec<String>,
     rewrite_enabled: bool,
-    allow_intercept_only: bool,
     pub(crate) ca: Option<CaMaterial>,
 }
 impl Default for HttpContextInput {
@@ -366,7 +370,6 @@ impl HttpContextInput {
             mitm_enabled: settings.mitm_enabled,
             exclude_domains: settings.exclude_domains,
             rewrite_enabled: settings.rewrite_enabled,
-            allow_intercept_only: settings.allow_intercept_only,
             ca,
         }
     }
@@ -377,7 +380,6 @@ impl HttpContextInput {
                 mitm_enabled: self.mitm_enabled,
                 exclude_domains: self.exclude_domains,
                 rewrite_enabled: self.rewrite_enabled,
-                allow_intercept_only: self.allow_intercept_only,
             },
             self.ca,
         )
@@ -408,14 +410,10 @@ pub(super) struct StartPayload {
     pub(super) foreground_overrides: super::foreground::ControllerOverrides,
     #[serde(skip)]
     pub(super) provider_paths: Option<Arc<crate::resource::paths::ProviderPaths>>,
-    #[serde(skip)]
-    pub(super) http_parameter_overrides: ParameterOverrides,
 }
 
-pub(super) type ParameterOverrides = BTreeMap<usize, BTreeMap<String, ParameterValue>>;
-
 pub(super) enum HttpInputs {
-    Raw(Vec<String>, ParameterOverrides),
+    Raw(Vec<String>),
     Managed(Vec<PluginInput>),
 }
 
@@ -424,25 +422,29 @@ impl HttpInputs {
         single: Option<String>,
         multiple: Option<Vec<String>>,
         managed: Option<Vec<PluginInput>>,
-        overrides: ParameterOverrides,
     ) -> Result<Option<Self>, InvokeFailure> {
         let raw = document_inputs(single, multiple)?;
         match (raw, managed) {
             (Some(_), Some(_)) => Err(plugin_conflict()),
             (_, Some(plugins)) => Ok(Some(Self::Managed(plugins))),
-            (Some(raw), None) => Ok(Some(Self::Raw(raw, overrides))),
-            (None, None) if overrides.is_empty() => Ok(None),
-            _ => Err(InvokeFailure::invalid_request(
-                "HTTP parameters require plugins",
-            )),
+            (Some(raw), None) => Ok(Some(Self::Raw(raw))),
+            (None, None) => Ok(None),
         }
     }
 
-    pub(super) fn candidate(&self) -> Result<Option<Arc<PolicyCandidate>>, InvokeFailure> {
+    pub(super) fn candidate(
+        &self,
+        allow_missing_scripts: bool,
+    ) -> Result<Option<Arc<PolicyCandidate>>, InvokeFailure> {
         let document = match self {
-            Self::Raw(documents, overrides) => return candidate_raw(documents, overrides),
+            Self::Raw(documents) if documents.is_empty() => return Ok(None),
+            Self::Raw(documents) => {
+                Document::parse_documents_with_options(documents, allow_missing_scripts)
+            }
             Self::Managed(plugins) if plugins.is_empty() => return Ok(None),
-            Self::Managed(plugins) => Document::parse_managed(plugins),
+            Self::Managed(plugins) => {
+                Document::parse_managed_with_options(plugins, allow_missing_scripts)
+            }
         };
         candidate_from_document(document)
     }
@@ -465,7 +467,10 @@ pub(crate) fn document_inputs(
 pub(crate) fn candidate(
     documents: &[String],
 ) -> Result<Option<Arc<PolicyCandidate>>, InvokeFailure> {
-    candidate_raw(documents, &ParameterOverrides::new())
+    if documents.is_empty() {
+        return Ok(None);
+    }
+    candidate_from_document(Document::parse_documents(documents))
 }
 
 #[cfg(all(windows, feature = "windows-uwp"))]
@@ -478,18 +483,8 @@ pub(crate) fn candidate_managed(
     candidate_from_document(Document::parse_managed(plugins))
 }
 
-pub(super) fn candidate_raw(
-    documents: &[String],
-    overrides: &ParameterOverrides,
-) -> Result<Option<Arc<PolicyCandidate>>, InvokeFailure> {
-    if documents.is_empty() && overrides.is_empty() {
-        return Ok(None);
-    }
-    candidate_from_document(Document::parse_overrides(documents, overrides))
-}
-
 fn candidate_from_document(
-    document: io::Result<Arc<Document>>,
+    document: io::Result<Document>,
 ) -> Result<Option<Arc<PolicyCandidate>>, InvokeFailure> {
     document
         .map(|document| Some(document.candidate()))
@@ -528,10 +523,11 @@ pub(crate) fn bind(
 
 pub(super) fn parse_inputs(
     inputs: Option<HttpInputs>,
+    allow_missing_scripts: bool,
 ) -> Result<Option<Arc<PolicyCandidate>>, InvokeFailure> {
     inputs
         .as_ref()
-        .map(HttpInputs::candidate)
+        .map(|i| i.candidate(allow_missing_scripts))
         .transpose()
         .map(Option::flatten)
 }
@@ -553,8 +549,9 @@ pub(super) fn attach(
 pub(super) fn static_policy(
     inputs: Option<HttpInputs>,
     context: Option<HttpContextInput>,
+    allow_missing_scripts: bool,
 ) -> Result<Option<Arc<Policy>>, InvokeFailure> {
-    let Some(candidate) = parse_inputs(inputs)? else {
+    let Some(candidate) = parse_inputs(inputs, allow_missing_scripts)? else {
         return if context.is_some() {
             Err(InvokeFailure::invalid_request(
                 "httpContext requires at least one HTTP plugin",

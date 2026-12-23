@@ -52,12 +52,10 @@ async fn known_h1_shared_collection_cancels_after_64k_and_joins_before_refund() 
             read: child_read.clone(),
             changed: child_changed,
         });
-        let url = Url::parse("https://shared-cancel.invalid/body").unwrap();
-        let mut fields = vec![
+        let fields = vec![
             ("Content-Length".into(), LENGTH.to_string()),
             ("X-Independent".into(), "kept".into()),
         ];
-        let before = fields.clone();
         let meta = OriginalRequestMeta::new("GET", &fields);
         let wire = WireBodyMeta::new(
             &fields,
@@ -67,9 +65,7 @@ async fn known_h1_shared_collection_cancels_after_64k_and_joins_before_refund() 
             Some(LENGTH as u64),
             false,
         );
-        let transaction =
-            Transaction::begin_shared(&child_budget, &[], &url, Phase::Response, &wire, true)
-                .unwrap();
+        let transaction = Transaction::begin_shared(&child_budget, &wire, true).unwrap();
         let blocklist = HashSet::new();
         // Pending collection owns the actual complete known-capacity backing.
         // The original collector deadline is unchanged by the observer.
@@ -77,13 +73,12 @@ async fn known_h1_shared_collection_cancels_after_64k_and_joins_before_refund() 
             () = child_stop.cancelled() => Err(io::Error::from(io::ErrorKind::Interrupted)),
             result = prepare_shared(
                 &mut reader, Body::Length(LENGTH as u64), &blocklist,
-                Duration::from_secs(1), Some(transaction), &mut fields,
+                Duration::from_secs(1), Some(transaction),
             ) => result.map(|_| ()),
         };
         // The selected future has dropped its real Transaction before these facts.
         let facts = (
             outcome.map_err(|error| error.kind()),
-            fields == before,
             child_read.load(Ordering::Acquire),
             reader.buffer().len(),
         );
@@ -117,11 +112,10 @@ async fn known_h1_shared_collection_cancels_after_64k_and_joins_before_refund() 
     let (pending, charged) = observed
         .expect("fixed memory harness deadline")
         .expect("real source prefix delivery");
-    let (result, unchanged, source_reads, buffered) = joined.expect("collector actually joined");
+    let (result, source_reads, buffered) = joined.expect("collector actually joined");
     assert!(pending, "an incomplete known body must still be collecting");
     assert_eq!(charged, cost);
     assert_eq!(result, Err(io::ErrorKind::Interrupted));
-    assert!(unchanged, "incomplete collection must not commit headers");
     assert_eq!(source_reads, PREFIX);
     assert_eq!(
         buffered, 0,
@@ -133,31 +127,40 @@ async fn known_h1_shared_collection_cancels_after_64k_and_joins_before_refund() 
     );
 }
 
-#[cfg(target_vendor = "apple")]
 #[tokio::test(flavor = "current_thread")]
-async fn shared_native_64k_then_real_metadata_script_keeps_body_owner_through_send() {
+async fn shared_collected_64k_then_metadata_script_keeps_body_owner_through_send() {
     const LENGTH: usize = 64 * 1024;
-    let policy = Policy::compile(r#"targets:
-  - origins: [https://shared-meta.invalid]
-    rules:
-      - match: {path-exact: /body}
-        request:
-          body:
-            - {replace: {search: a, replacement: b}}
-      - name: real-metadata-after-native
-        match: {path-exact: /body}
-        request:
-          js:
-            body: none
-            source: 'function rewrite(input){if(!input.body || input.body.kind !== "not-requested"){return {type:"abort"};}return {type:"modify",headers:[{op:"set",name:"x-meta",values:["after-native"]}]};}'
-"#).unwrap();
-    let budget = policy.body_budget();
+    let policy = Policy::for_evaluation(
+        crate::http_processing::config::Document::parse(
+            r#"mitm:
+  - shared-meta.invalid
+scripts:
+  - name: real-metadata-only
+    match: '^https://shared-meta\.invalid/body$'
+    type: request
+    require-body: false
+    source: |
+      if ($request.body !== undefined) { $done({ abort: true }); }
+      else {
+        const headers = Object.assign({}, $request.headers, { "x-meta": "after-collect" });
+        $done({ headers });
+      }
+"#,
+        )
+        .unwrap()
+        .candidate(),
+        &crate::http_processing::config::HttpSettings {
+            mitm_enabled: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let budget = crate::http_processing::body_budget::Budget::default();
     let url = Url::parse("https://shared-meta.invalid/body").unwrap();
     let original_fields = vec![
         ("Content-Type".into(), "text/plain".into()),
         ("Content-Length".into(), LENGTH.to_string()),
     ];
-    let mut fields = original_fields.clone();
     let meta = OriginalRequestMeta::new("POST", &original_fields);
     let wire = WireBodyMeta::new(
         &original_fields,
@@ -167,17 +170,14 @@ async fn shared_native_64k_then_real_metadata_script_keeps_body_owner_through_se
         Some(LENGTH as u64),
         false,
     );
-    // This is the real false+native admission used with body:none scripts.
     assert!(
         policy
             .scripts()
             .iter()
             .all(|script| script.body == BodyMode::None)
     );
-    let transaction =
-        Transaction::begin_shared(budget, policy.rules(), &url, Phase::Request, &wire, false)
-            .unwrap();
-    let mut input = vec![b'a'; LENGTH];
+    let transaction = Transaction::begin_shared(&budget, &wire, true).unwrap();
+    let mut input = vec![b'b'; LENGTH];
     input.extend_from_slice(b"NEXT");
     let mut reader = input.as_slice();
     let (mut prepared, entity) = prepare_shared(
@@ -186,16 +186,15 @@ async fn shared_native_64k_then_real_metadata_script_keeps_body_owner_through_se
         &HashSet::new(),
         Duration::from_secs(1),
         Some(transaction),
-        &mut fields,
     )
     .await
     .unwrap();
-    let entity = entity.expect("actual native shared collection completed");
-    assert!(entity.changed() && entity.bypass.is_none());
-    assert_eq!(entity.logical().unwrap(), vec![b'b'; LENGTH]);
+    let entity = entity.expect("actual shared collection completed");
+    assert!(entity.bypass.is_none());
+    assert_eq!(entity.logical_bytes().unwrap().as_ref(), vec![b'b'; LENGTH]);
     assert_eq!(reader, b"NEXT");
-    let native_owner = entity.wire().clone();
-    let native_pointer = native_owner.as_ptr();
+    let collected_owner = entity.wire().clone();
+    let collected_pointer = collected_owner.as_ptr();
     let cost = BudgetedBytes::allocation_cost(LENGTH).unwrap();
     assert_eq!(budget.used(), cost);
     let mut message = script_message::Message::request(
@@ -208,7 +207,7 @@ async fn shared_native_64k_then_real_metadata_script_keeps_body_owner_through_se
         RequestSnapshot {
             url: url.clone(),
             method: "POST".into(),
-            headers: fields,
+            headers: original_fields.clone(),
         },
         Some(entity),
         &original_fields,
@@ -220,16 +219,19 @@ async fn shared_native_64k_then_real_metadata_script_keeps_body_owner_through_se
     assert!(matches!(outcome, Outcome::Forward));
     assert!(
         message.request.headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("x-meta") && value == "after-native"
+            name.eq_ignore_ascii_case("x-meta") && value == "after-collect"
         }),
-        "the real body:none backend must have changed the ordinary header"
+        "the real require-body:false backend must have changed the ordinary header"
     );
     let final_entity = message
         .body
         .take()
-        .expect("metadata script preserved native body");
-    assert_eq!(final_entity.wire().as_ptr(), native_pointer);
-    assert_eq!(final_entity.logical().unwrap(), vec![b'b'; LENGTH]);
+        .expect("metadata script preserved collected body");
+    assert_eq!(final_entity.wire().as_ptr(), collected_pointer);
+    assert_eq!(
+        final_entity.logical_bytes().unwrap().as_ref(),
+        vec![b'b'; LENGTH]
+    );
     assert_eq!(
         budget.used(),
         cost,
@@ -251,9 +253,9 @@ async fn shared_native_64k_then_real_metadata_script_keeps_body_owner_through_se
         .unwrap();
     assert_eq!(sent, vec![b'b'; LENGTH]);
     assert_eq!(reader, b"NEXT");
-    assert_eq!(native_owner.as_ref(), sent);
+    assert_eq!(collected_owner.as_ref(), sent);
     assert_eq!(budget.used(), cost);
-    drop(native_owner);
+    drop(collected_owner);
     assert_eq!(last.as_ref(), b"b");
     assert_eq!(
         budget.used(),

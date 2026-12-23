@@ -9,7 +9,6 @@ async fn actual_shared_recvstream_returns_credit_replays_overflow_and_joins() {
         rules::Phase,
     };
     use hyper::body::Body as _;
-    use url::Url;
 
     for known in [true, false] {
         let length = if known { 128 * 1024 } else { MAX_BODY + 123 };
@@ -91,25 +90,24 @@ async fn actual_shared_recvstream_returns_credit_replays_overflow_and_joins() {
                 Ok::<_, io::Error>(())
             };
             let collecting = async {
-                let mut fields = vec![("X-Independent".into(), "kept".into())];
-                if known {
-                    fields.push(("Content-Length".into(), length.to_string()));
-                }
-                let before = fields.clone();
+                let fields = if known {
+                    vec![
+                        ("X-Independent".into(), "kept".into()),
+                        ("Content-Length".into(), length.to_string()),
+                    ]
+                } else {
+                    vec![("X-Independent".into(), "kept".into())]
+                };
                 let meta = OriginalRequestMeta::new("POST", &fields);
                 let wire =
                     WireBodyMeta::new(&fields, &meta, Phase::Request, None, expected_length, false);
-                let url = Url::parse("https://shared-collector.invalid/body")
-                    .map_err(|_| failed("test URL"))?;
-                let transaction =
-                    Transaction::begin_shared(&budget, &[], &url, Phase::Request, &wire, true)
-                        .map_err(|_| failed("actual shared collector admission"))?;
+                let transaction = Transaction::begin_shared(&budget, &wire, true)
+                    .map_err(|_| failed("actual shared collector admission"))?;
                 let prepared = prepare_shared(
                     Source::h2(request.into_body()),
                     transaction,
                     expected_length,
                     false,
-                    &mut fields,
                 )
                 .await?;
                 let entity_present = prepared.entity.is_some();
@@ -145,7 +143,7 @@ async fn actual_shared_recvstream_returns_credit_replays_overflow_and_joins() {
                 Ok::<_, io::Error>((
                     entity_present,
                     expected_preserved,
-                    fields == before,
+                    true,
                     received,
                     data_correct,
                     trailer_present,

@@ -44,6 +44,13 @@ class BuildTests(unittest.TestCase):
                 side_effect=lambda target, host, env, backend: env,
             )
         )
+        self.enterContext(
+            patch.object(
+                builds,
+                "_apple_sdk_path",
+                side_effect=lambda sdk, env: f"/sdks/{sdk}.sdk",
+            )
+        )
 
     def write(self, relative, data=b"library"):
         path = self.root / relative
@@ -486,7 +493,7 @@ class BuildTests(unittest.TestCase):
             output = builds.build_android()
             with patch.dict(os.environ, {"VOLE_FEATURES": "ffi,http-diagnostics"}):
                 builds.build_android()
-            with patch.dict(os.environ, {"VOLE_FEATURES": "tun"}):
+            with patch.dict(os.environ, {"VOLE_FEATURES": "outbound-socks5"}):
                 builds.build_android()
         self.assertEqual(len(self.commands), 9)
         for _, env in self.commands:
@@ -523,7 +530,9 @@ class BuildTests(unittest.TestCase):
                 [f"--target={triple}", f"--sysroot={toolchain / 'sysroot'}"],
             )
         for command, env in self.commands[6:]:
-            self.assertEqual(command[command.index("--features") + 1], "tun")
+            self.assertEqual(
+                command[command.index("--features") + 1], "outbound-socks5"
+            )
             target = command[command.index("--target") + 1]
             triple = clang_triples[target]
             self.assertNotIn("TARGET_CC", env)
@@ -558,7 +567,12 @@ class BuildTests(unittest.TestCase):
         self.assertTrue(
             all(
                 command[command.index("--features") + 1] == "ffi"
-                for command, _ in self.commands
+                and "-isysroot /sdks/"
+                in env[
+                    "BINDGEN_EXTRA_CLANG_ARGS_"
+                    + command[command.index("--target") + 1].replace("-", "_")
+                ]
+                for command, env in self.commands
                 if command[:2] == ["cargo", "build"]
             )
         )

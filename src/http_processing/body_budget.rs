@@ -11,70 +11,6 @@ use std::{
 pub(crate) const MAX_BODY: usize = 256 * 1024;
 pub(crate) const WORKSPACE: usize = 4 * 1024 * 1024;
 
-// A public JSC string view can own an N-byte 8-bit copy plus a 2N-byte
-// UTF-16 expansion. This is bridge admission, not a VM heap bound.
-#[cfg(feature = "inbound-http")]
-pub(crate) const API_TEXT_VIEW: usize = 3 * MAX_BODY;
-
-#[cfg(all(feature = "inbound-http", target_vendor = "apple", test))]
-pub(crate) fn bridge_workspace_cost(input: usize, text: bool) -> Option<usize> {
-    BridgePlan::new(input, text, MAX_BODY)?.cost()
-}
-
-// A paid API terminator scratch byte is never a larger logical body bound.
-#[cfg(feature = "inbound-http")]
-pub(crate) fn output_capacity(bound: usize) -> Option<usize> {
-    if bound > MAX_BODY {
-        return None;
-    }
-    Some(if bound > 0 && bound < MAX_BODY {
-        bound + 1
-    } else {
-        bound
-    })
-}
-
-/// Independent retained-input and scratch payloads. This is a conservative
-/// copy ledger, not storage, a VM heap limit, or a second execution lane.
-#[cfg(feature = "inbound-http")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BridgePlan {
-    pub(crate) retained_input: usize,
-    pub(crate) view_capacity: usize,
-    pub(crate) input_vec_bookkeeping: usize,
-}
-#[cfg(feature = "inbound-http")]
-impl BridgePlan {
-    pub(crate) fn new(input: usize, text: bool, output: usize) -> Option<Self> {
-        if input > MAX_BODY || output > MAX_BODY {
-            return None;
-        }
-        let vector = std::mem::size_of::<Vec<u16>>();
-        let literal_peak = input
-            .checked_mul(7)?
-            .checked_add(vector)?
-            .min(API_TEXT_VIEW);
-        let view_capacity = output.checked_mul(3)?.max(literal_peak);
-        Some(Self {
-            retained_input: if text { input.checked_mul(2)? } else { 0 },
-            view_capacity,
-            input_vec_bookkeeping: if text { vector } else { 0 },
-        })
-    }
-    pub(crate) fn cost(self) -> Option<usize> {
-        self.retained_input
-            .checked_add(self.view_capacity)?
-            .checked_add(self.input_vec_bookkeeping)
-    }
-    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
-    pub(crate) fn allows_utf8_input(self, input: usize) -> bool {
-        input
-            .checked_mul(3)
-            .and_then(|n| n.checked_add(1))
-            .is_some_and(|peak| peak <= self.view_capacity)
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct Budget(Arc<Inner>);
 struct Inner {
@@ -134,6 +70,7 @@ impl Drop for Reservation {
     }
 }
 
+#[cfg(test)]
 impl Reservation {
     /// Join reservations from one ledger without changing its admitted total.
     /// Failure preserves the additional owner; no amount is silently refunded.
@@ -219,32 +156,6 @@ impl Backing {
             Self::Mapped(mapped) => mapped.bytes.len(),
         }
     }
-
-    fn initialized(&mut self, length: usize) -> &mut [u8] {
-        match self {
-            Self::Vector(bytes) => {
-                bytes.resize(length, 0);
-                bytes
-            }
-            #[cfg(all(unix, feature = "inbound-http"))]
-            Self::Mapped(mapped) => {
-                mapped.length = length;
-                let bytes = &mut mapped.bytes[..length];
-                // Match Vec::resize even when an earlier failed callback left
-                // scratch contents in this still-owned, fully paid mapping.
-                bytes.fill(0);
-                bytes
-            }
-        }
-    }
-
-    fn truncate(&mut self, length: usize) {
-        match self {
-            Self::Vector(bytes) => bytes.truncate(length),
-            #[cfg(all(unix, feature = "inbound-http"))]
-            Self::Mapped(mapped) => mapped.length = mapped.length.min(length),
-        }
-    }
 }
 
 impl AsRef<[u8]> for Backing {
@@ -263,14 +174,7 @@ impl BudgetedBytes {
         &self._reservation.budget
     }
 
-    #[cfg(feature = "inbound-http")]
-    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
-    pub(crate) fn reserve_temporary(&self, bytes: usize) -> Option<Reservation> {
-        self._reservation.budget.reserve(bytes)
-    }
-
-    /// No allocation and no body-workspace admission for a metadata-only call.
-    /// A backend exporting a nonempty result must call `prepare_output` first.
+    #[cfg(test)]
     pub(crate) fn empty(budget: &Budget) -> Self {
         Self {
             bytes: Backing::Vector(Vec::new()),
@@ -327,22 +231,12 @@ impl BudgetedBytes {
         Some(buffer)
     }
 
-    /// Independently admit a proven fixed-bound byte output before its fill.
-    /// Closed Plans and native ASCII byte maps use this allocation policy.
+    #[cfg(test)]
     pub(crate) fn new_fixed_output(budget: &Budget, capacity: usize) -> Option<Self> {
         if capacity > MAX_BODY {
             return None;
         }
         let reservation = budget.reserve(Self::allocation_cost(capacity)?)?;
-        Self::from_reserved_fixed_output(reservation, capacity)
-    }
-
-    /// Reuse a complete reservation for a proven fixed-bound byte output.
-    /// Native String/JSC outputs and the separate native-only entry keep Vec.
-    pub(crate) fn from_reserved_fixed_output(
-        reservation: Reservation,
-        capacity: usize,
-    ) -> Option<Self> {
         Self::from_reserved_fixed_capacity(reservation, capacity)
     }
 
@@ -409,35 +303,7 @@ impl BudgetedBytes {
         matches!(self.bytes, Backing::Mapped(_))
     }
 
-    /// Admit a known result before copying it out of an engine. Body-less calls
-    /// use an empty buffer until the backend knows that a result has a body.
-    #[cfg(all(
-        feature = "inbound-http",
-        any(test, target_vendor = "apple", feature = "http-js-quickjs")
-    ))]
-    pub(crate) fn prepare_output(&mut self, length: usize) -> io::Result<()> {
-        if length > MAX_BODY {
-            return Err(io::Error::new(
-                io::ErrorKind::FileTooLarge,
-                "HTTP script body exceeded",
-            ));
-        }
-        if self.bytes.capacity() >= length {
-            return Ok(());
-        }
-        let replacement = Self::new(&self._reservation.budget, length).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::OutOfMemory, "HTTP body workspace exceeded")
-        })?;
-        if !self.bytes.as_ref().is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "HTTP script output is not empty",
-            ));
-        }
-        *self = replacement;
-        Ok(())
-    }
-
+    #[cfg(test)]
     pub(crate) fn copy(budget: &Budget, value: &[u8]) -> Option<Self> {
         let mut result = Self::new(budget, value.len())?;
         result.extend(value).ok()?;
@@ -463,76 +329,12 @@ impl BudgetedBytes {
         Ok(())
     }
 
-    /// Fill initialized bytes inside an existing, independently admitted allocation.
-    /// The callback returns the retained length; scratch bytes remain charged
-    /// through this owner's unchanged capacity and are never exposed as body.
-    pub(crate) fn write_initialized_output(
-        &mut self,
-        length: usize,
-        operation: impl FnOnce(&mut [u8]) -> io::Result<usize>,
-    ) -> io::Result<()> {
-        if !self.bytes.as_ref().is_empty() || length > MAX_BODY || length > self.remaining() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "HTTP script output scratch is not available",
-            ));
-        }
-        // The capacity check above prevents resize from allocating. Every byte
-        // passed to the callback is initialized, including terminator scratch.
-        let result = operation(self.bytes.initialized(length));
-        match result {
-            Ok(retained) if retained <= length => {
-                self.bytes.truncate(retained);
-                Ok(())
-            }
-            Ok(_) => {
-                self.bytes.truncate(0);
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "HTTP script output scratch length is invalid",
-                ))
-            }
-            Err(error) => {
-                self.bytes.truncate(0);
-                Err(error)
-            }
-        }
-    }
-
     pub(crate) fn remaining(&self) -> usize {
         self.bytes.capacity() - self.bytes.as_ref().len()
     }
 
     pub(crate) fn into_bytes(self) -> Bytes {
         Bytes::from_owner(self)
-    }
-
-    pub(crate) fn write_text(
-        &mut self,
-        operation: impl FnOnce(&mut String) -> io::Result<()>,
-    ) -> io::Result<()> {
-        // Mapped backing is private to bounded byte writers/collectors. Do not
-        // silently allocate an unpaid String copy if that internal boundary is
-        // accidentally crossed; all existing String-capable constructors use Vec.
-        #[cfg_attr(
-            not(all(unix, feature = "inbound-http")),
-            allow(clippy::infallible_destructuring_match)
-        )]
-        let bytes = match &mut self.bytes {
-            Backing::Vector(bytes) => bytes,
-            #[cfg(all(unix, feature = "inbound-http"))]
-            Backing::Mapped(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "HTTP direct output does not use String storage",
-                ));
-            }
-        };
-        let mut text = String::from_utf8(std::mem::take(bytes))
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "HTTP body text is invalid"))?;
-        let result = operation(&mut text);
-        *bytes = text.into_bytes();
-        result
     }
 }
 
@@ -553,34 +355,8 @@ impl io::Write for BudgetedBytes {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "inbound-http")]
-    #[test]
-    fn bounded_bridge_plan_preserves_maximum_boundary_and_constructor_peaks() {
-        let vector = std::mem::size_of::<Vec<u16>>();
-        for input in [0, 1, 4096, 65536, MAX_BODY - 1, MAX_BODY] {
-            let old = 2 * input + API_TEXT_VIEW + vector;
-            let unknown = BridgePlan::new(input, true, MAX_BODY).unwrap();
-            assert_eq!(unknown.cost(), Some(old));
-            for output in [0, input, MAX_BODY] {
-                let plan = BridgePlan::new(input, true, output).unwrap();
-                assert!(plan.view_capacity >= 2 * input);
-                assert!(plan.view_capacity >= 3 * output);
-                assert!(plan.cost().unwrap() <= old);
-                if plan.allows_utf8_input(input) {
-                    assert!(plan.view_capacity > 3 * input);
-                }
-            }
-        }
-        assert!(
-            !BridgePlan::new(MAX_BODY, true, MAX_BODY)
-                .unwrap()
-                .allows_utf8_input(MAX_BODY)
-        );
-        assert_eq!(BridgePlan::new(MAX_BODY + 1, true, 0), None);
-        assert_eq!(BridgePlan::new(0, true, MAX_BODY + 1), None);
-    }
-
     use super::*;
+
     #[test]
     fn ledger_identity_tracks_the_owner_not_equal_limits_or_charges() {
         let left = Budget::default();
@@ -606,77 +382,24 @@ mod tests {
 
     #[cfg(feature = "inbound-http")]
     #[test]
-    fn initialized_output_scratch_never_allocates_and_keeps_capacity_charged() {
+    fn reservation_split_and_covers_preserve_exact_ledger_accounting() {
         let budget = Budget::default();
-        let mut output = BudgetedBytes::new(&budget, 4).unwrap();
-        let cost = budget.used();
-        output
-            .write_initialized_output(4, |bytes| {
-                assert_eq!(bytes, &[0, 0, 0, 0]);
-                bytes.copy_from_slice(b"a\0b\0");
-                Ok(3)
-            })
-            .unwrap();
-        assert_eq!(output.as_ref(), b"a\0b");
-        assert_eq!(output.remaining(), 1);
-        assert_eq!(budget.used(), cost);
-        let retained = output.into_bytes();
-        let owner = retained.slice(1..);
-        drop(retained);
-        assert_eq!(&owner[..], b"\0b");
-        assert_eq!(budget.used(), cost);
-        drop(owner);
-        assert_eq!(budget.used(), 0);
-    }
-
-    #[cfg(feature = "inbound-http")]
-    #[test]
-    fn initialized_output_scratch_rejects_growth_and_clears_failed_copy() {
-        let budget = Budget::default();
-        let mut output = BudgetedBytes::new(&budget, 4).unwrap();
-        let cost = budget.used();
-        assert_eq!(
-            output
-                .write_initialized_output(5, |_| panic!("unadmitted scratch"))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert!(output.as_ref().is_empty());
-        assert_eq!(budget.used(), cost);
-        assert_eq!(
-            output
-                .write_initialized_output(4, |_| Err(io::ErrorKind::InvalidData.into()))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-        assert!(output.as_ref().is_empty());
-        assert!(output.write_initialized_output(4, |_| Ok(5)).is_err());
-        assert!(output.as_ref().is_empty());
-        assert_eq!(budget.used(), cost);
-        output.extend(b"kept").unwrap();
-        assert!(output.write_initialized_output(0, |_| Ok(0)).is_err());
-        assert_eq!(output.as_ref(), b"kept");
-        drop(output);
-        assert_eq!(budget.used(), 0);
-    }
-
-    #[cfg(feature = "inbound-http")]
-    #[test]
-    fn bridge_api_temporary_reservations_are_separate_from_output_allocations() {
-        let budget = Budget::default();
-        let output = BudgetedBytes::new(&budget, MAX_BODY).unwrap();
+        let output = BudgetedBytes::new(&budget, 64).unwrap();
         let output_cost = budget.used();
-        let view = output.reserve_temporary(API_TEXT_VIEW).unwrap();
-        assert_eq!(budget.used(), output_cost + API_TEXT_VIEW);
-        assert!(view.covers(&output, API_TEXT_VIEW));
-        assert!(!view.covers(&output, API_TEXT_VIEW + 1));
+        let mut extra = budget.reserve(256).unwrap();
+        assert_eq!(budget.used(), output_cost + 256);
+        assert!(extra.covers(&output, 256));
+        assert!(!extra.covers(&output, 257));
         let other = BudgetedBytes::empty(&Budget::default());
-        assert!(!view.covers(&other, API_TEXT_VIEW));
+        assert!(!extra.covers(&other, 1));
+        assert!(extra.split(257).is_none());
+        let part = extra.split(100).unwrap();
+        assert_eq!(budget.used(), output_cost + 256);
+        drop(part);
+        assert_eq!(budget.used(), output_cost + 156);
         drop(output);
-        assert_eq!(budget.used(), API_TEXT_VIEW);
-        drop(view);
+        assert_eq!(budget.used(), 156);
+        drop(extra);
         assert_eq!(budget.used(), 0);
     }
 
@@ -710,6 +433,7 @@ mod tests {
         drop(retained);
         assert_eq!(budget.used(), 0);
     }
+
     #[test]
     fn full_workspace_never_waits_and_drop_restores_admission() {
         let budget = Budget::default();

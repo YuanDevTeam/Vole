@@ -249,27 +249,27 @@ async fn response(client: &mut BufReader<DuplexStream>) -> std::io::Result<Strin
     Ok(String::from_utf8(head).unwrap())
 }
 
-const REWRITE: &str = r#"targets:
-  - origins: [http://first.invalid]
-    rules:
-      - request:
-          url: {replace: http://first.invalid/rewritten}
-        response:
-          headers:
-            - {set: {X-Rewrite: active}}
+const REWRITE: &str = r#"scripts:
+  - name: rewrite-url
+    match: '^http://first\.invalid/'
+    type: request
+    source: '$done({url: "http://first.invalid/rewritten"});'
+  - name: mark-response
+    match: '^http://first\.invalid/'
+    type: response
+    source: '$done({headers: Object.assign({}, $response.headers, {"X-Rewrite": "active"})});'
 "#;
 
 #[tokio::test]
 async fn ordinary_http_on_mitm_only_port_stays_plain_forwarding() {
     let material = super::super::private_context::test_material();
-    let yaml = format!("{REWRITE}  - origins: [https://first.invalid]\n    intercept-only: true\n");
+    let yaml = format!("mitm:\n  - first.invalid\n{REWRITE}");
     let policy = super::super::config::Document::parse(&yaml)
         .unwrap()
         .candidate()
         .bind_settings(
             &crate::http_processing::config::HttpSettings {
                 mitm_enabled: true,
-                allow_intercept_only: true,
                 ..Default::default()
             },
             Some(&material),

@@ -9,31 +9,22 @@ fn shared_h2_wire(length: Option<u64>) -> WireBodyMeta {
 
 #[tokio::test]
 async fn shared_h2_64k_length_completion_and_errors_preserve_atomicity() {
-    let url = Url::parse("https://shared-h2.invalid/body").unwrap();
     for actual in [65535, 65536, 65537] {
         let budget = Budget::default();
         let wire = shared_h2_wire(Some(65536));
-        let transaction =
-            Transaction::begin_shared(&budget, &[], &url, Phase::Response, &wire, true).unwrap();
-        let mut fields = vec![
-            ("Content-Length".into(), "65536".into()),
-            ("X-Independent".into(), "kept".into()),
-        ];
-        let before = fields.clone();
+        let transaction = Transaction::begin_shared(&budget, &wire, true).unwrap();
         let result = prepare_shared(
             Source::buffered(Bytes::from(vec![b'a'; actual]), None),
             transaction,
             Some(65536),
             false,
-            &mut fields,
         )
         .await;
-        assert_eq!(fields, before);
         if actual == 65536 {
             let prepared = result.expect("exact complete shared frame body");
             assert_eq!(prepared.expected, Some(65536));
             let entity = prepared.entity.expect("actual collected entity");
-            assert_eq!(entity.logical().unwrap(), vec![b'a'; 65536]);
+            assert_eq!(entity.logical_bytes().unwrap().as_ref(), vec![b'a'; 65536]);
             let last = entity.wire().slice(65535..);
             drop(entity);
             let (body, trailers) = drain(prepared.source).await;
@@ -58,27 +49,21 @@ async fn shared_h2_64k_length_completion_and_errors_preserve_atomicity() {
 #[tokio::test]
 async fn shared_h2_unknown_overflow_replays_prefix_remaining_frame_and_trailers() {
     let budget = Budget::default();
-    let url = Url::parse("https://shared-h2.invalid/body").unwrap();
     let wire = shared_h2_wire(None);
-    let transaction =
-        Transaction::begin_shared(&budget, &[], &url, Phase::Response, &wire, true).unwrap();
+    let transaction = Transaction::begin_shared(&budget, &wire, true).unwrap();
     let payload = Bytes::from(vec![b'a'; MAX_BODY + 123]);
     let mut trailers = HeaderMap::new();
     trailers.insert("x-final", "kept".parse().unwrap());
-    let mut fields = vec![("X-Independent".into(), "kept".into())];
-    let before = fields.clone();
     let prepared = prepare_shared(
         Source::buffered(payload.clone(), Some(trailers)),
         transaction,
         None,
         false,
-        &mut fields,
     )
     .await
     .unwrap();
     assert!(prepared.entity.is_none());
     assert_eq!(prepared.expected, None);
-    assert_eq!(fields, before);
     let prefix = prepared
         .source
         .prefix

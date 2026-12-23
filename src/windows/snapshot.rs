@@ -682,8 +682,8 @@ mod tests {
     #[test]
     fn snapshot_preserves_plugin_yaml_verbatim() {
         let documents = vec![
-            "# comment\ntargets: [{origins: ['http://example.com'], rules: [{request: {url: {reject: true}}}]}]\n".into(),
-            "targets: [{origins: ['http://a.example.com'], rules: [{request: {url: {reject: true}}}]}]".into(),
+            "# comment\nrewrites: [{match: '^http://example\\.com/', action: reject}]\n".into(),
+            "rewrites: [{match: '^http://a\\.example\\.com/', action: reject}]".into(),
         ];
         let settings = HttpSettings {
             rewrite_enabled: false,
@@ -858,7 +858,7 @@ mod tests {
         let main = "tun: {enable: true}".to_owned();
         let initial =
             publish_snapshot(local.path(), install.path(), main.clone(), None, None).unwrap();
-        let http = vec!["targets: [{origins: ['http://example.com'], rules: [{request: {url: {reject: true}}}]}]".into()];
+        let http = vec!["rewrites: [{match: '^http://example\\.com/', action: reject}]".into()];
         let updated = publish_snapshot(
             local.path(),
             install.path(),
@@ -886,11 +886,11 @@ mod tests {
         let local = tempfile::tempdir().unwrap();
         let install = install_root();
         let ca = crate::http_processing::private_context::test_material();
-        let documents: Vec<String> =
-            vec!["targets: [{origins: ['https://example.com'], intercept-only: true}]".into()];
+        let documents: Vec<String> = vec![
+            "mitm: ['example.com']\nrewrites: [{match: '^https://example\\.com/ad', action: reject-dict}]".into(),
+        ];
         let settings = HttpSettings {
             mitm_enabled: true,
-            allow_intercept_only: true,
             ..Default::default()
         };
         let publish = |main: &str| {
@@ -943,14 +943,13 @@ mod tests {
 
         let local = tempfile::tempdir().unwrap();
         let install = install_root();
-        let yaml = "targets: [{origins: ['http://example.com'], rules: [{request: {url: {reject: true}}}]}]";
+        let yaml = "rewrites: [{match: '^http://example\\.com/', action: reject}]";
         let digest = snapshot_digest(yaml.as_bytes());
         let plugin = PluginInput {
             id: "plugin-a".into(),
             yaml: yaml.into(),
             digest,
-            parameters: Default::default(),
-            permissions: Default::default(),
+            scripts: Default::default(),
         };
         let overrides = RuntimeOverrides {
             mode: Some("rule".into()),

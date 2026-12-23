@@ -198,7 +198,7 @@ fn context(
         stats.clone(),
     );
     let policy = Policy::compile(&format!(
-        "targets:\n  - origins: [http://origin.invalid, http://other.invalid]\n    rules:\n      - response:\n          headers:\n            - {{set: {{X-Test: value}}}}\n{extra}"
+        "scripts:\n  - name: mark\n    match: '^http://(?:origin|other)\\.invalid/'\n    type: response\n    source: '$done({{ headers: Object.assign({{}}, $response.headers, {{ \"X-Test\": \"value\" }}) }});'\n{extra}"
     )).unwrap();
     (
         HttpContext::new(policy, dispatcher, SecurityContext::new()),
@@ -382,7 +382,7 @@ async fn upstream_reuse_native_request_body_set_reuses_after_complete_upload() {
     let (context, _) = context(
         origin.clone(),
         Arc::new(EmptyGeoMatcher),
-        "      - request:\n          body:\n            - {set: x}\n",
+        "  - name: set-req-body\n    match: '^http://origin\\.invalid/'\n    type: request\n    require-body: true\n    source: '$done({ body: \"x\" });'\n",
     );
     let (mut client, task) = start(context, CancellationToken::new());
     for path in ["one", "two"] {
@@ -434,12 +434,11 @@ async fn upstream_reuse_route_named_direct_is_insufficient_without_physical_proo
     let opaque = Arc::new(OpaqueDirect(origin.clone()));
     let context = HttpContext::new(
         Policy::compile(
-            r#"targets:
-  - origins: [http://origin.invalid, http://other.invalid, http://203.0.113.1]
-    rules:
-      - response:
-          headers:
-            - {set: {X-Test: value}}
+            r#"scripts:
+  - name: mark
+    match: '^http://(?:origin\.invalid|other\.invalid|203\.0\.113\.1)/'
+    type: response
+    source: '$done({ headers: Object.assign({}, $response.headers, { "X-Test": "value" }) });'
 "#,
         )
         .unwrap(),
@@ -471,7 +470,7 @@ async fn upstream_reuse_collected_rewritten_body_proves_original_wire_completion
     let (context, _) = context(
         origin.clone(),
         Arc::new(EmptyGeoMatcher),
-        "      - response:\n          body:\n            - {set: changed}\n",
+        "  - name: set-resp-body\n    match: '^http://origin\\.invalid/'\n    type: response\n    require-body: true\n    source: '$done({ body: \"changed\" });'\n",
     );
     let (mut client, task) = start(context, CancellationToken::new());
     for path in ["one", "two"] {
@@ -508,12 +507,11 @@ async fn upstream_reuse_mixed_connect_releases_the_old_slot_before_tunnel() {
     let router = router(origin.clone(), Arc::new(EmptyGeoMatcher));
     let context = HttpContext::new(
         Policy::compile(
-            r#"targets:
-  - origins: [http://origin.invalid, http://other.invalid, http://203.0.113.1]
-    rules:
-      - response:
-          headers:
-            - {set: {X-Test: value}}
+            r#"scripts:
+  - name: mark
+    match: '^http://(?:origin\.invalid|other\.invalid|203\.0\.113\.1)/'
+    type: response
+    source: '$done({ headers: Object.assign({}, $response.headers, { "X-Test": "value" }) });'
 "#,
         )
         .unwrap(),

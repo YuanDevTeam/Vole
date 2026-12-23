@@ -1,22 +1,18 @@
-//! Stateless composition of complete global and profile override documents.
+//! Stateless composition of pure JavaScript global and profile override scripts.
 mod defaults;
 mod merge;
-#[cfg(not(target_vendor = "apple"))]
 mod quickjs;
 #[cfg(test)]
 mod tests;
 
 use super::{InvokeFailure, InvokeResponse, RawRequestEnvelope};
-use crate::{
-    config::{MAX_CONFIG_BYTES, i18n, yaml},
-    http_processing::scripts,
-};
+use crate::config::MAX_CONFIG_BYTES;
 use serde::{
     Deserialize,
     de::{self, SeqAccess, Visitor},
 };
 use serde_json::{json, value::RawValue};
-use serde_yaml_ng::{Mapping, Value};
+use serde_yaml_ng::Value;
 use std::{
     collections::HashSet,
     fmt,
@@ -25,14 +21,11 @@ use std::{
 };
 
 const MAX_STEPS: usize = 64;
-const MAX_SCRIPT: usize = 64 * 1024;
-const MAX_DOCUMENT: usize = 2 * 1024 * 1024;
+const MAX_SCRIPT: usize = 256 * 1024;
 const MAX_INPUT: usize = 2 * MAX_CONFIG_BYTES;
 pub(super) const MAX_PAYLOAD: usize = 6 * MAX_INPUT + 64 * 1024;
 const STEP_TIME: Duration = Duration::from_millis(500);
 const CHAIN_TIME: Duration = Duration::from_secs(5);
-#[cfg(not(target_vendor = "apple"))]
-const PRELUDE: &str = include_str!("../../http_processing/scripts/runtime.js");
 const CONFIG_PRELUDE: &str = include_str!("runtime.js");
 
 #[derive(Deserialize)]
@@ -61,11 +54,11 @@ struct InlineDocument<'a> {
     #[serde(borrow)]
     id: &'a RawValue,
     #[serde(borrow)]
-    yaml: &'a RawValue,
+    script: &'a RawValue,
 }
 struct Document {
     id: String,
-    yaml: String,
+    script: String,
 }
 struct Request {
     source_yaml: String,
@@ -86,7 +79,7 @@ fn documents<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<InlineDocumen
     impl<'de> Visitor<'de> for Documents {
         type Value = Vec<InlineDocument<'de>>;
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("an array of override documents")
+            f.write_str("an array of override scripts")
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             let mut result = Vec::new();
@@ -100,7 +93,7 @@ fn documents<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<InlineDocumen
                 result.push(serde_json::from_str(raw.get()).map_err(de::Error::custom)?);
             }
             if seq.next_element::<de::IgnoredAny>()?.is_some() {
-                return Err(de::Error::custom("too many override documents"));
+                return Err(de::Error::custom("too many override scripts"));
             }
             Ok(result)
         }
@@ -128,7 +121,7 @@ impl Input<'_> {
         ];
         let count: usize = lists.iter().map(Vec::len).sum();
         if count > MAX_STEPS {
-            return Err(fail("input", "too many override documents"));
+            return Err(fail("input", "too many override scripts"));
         }
         let mut documents = Vec::with_capacity(count);
         for list in lists {
@@ -143,9 +136,15 @@ impl Input<'_> {
                 {
                     return Err(fail("input", "invalid or duplicate document id"));
                 }
-                let yaml = string(raw.yaml, remaining.min(MAX_DOCUMENT), &id)?;
-                remaining -= yaml.len();
-                documents.push(Document { id, yaml });
+                let script = string(raw.script, remaining.min(MAX_SCRIPT), &id)?;
+                if script.trim().is_empty() || script.as_bytes().contains(&0) {
+                    return Err(fail(
+                        &id,
+                        "override script must be a nonblank UTF-8 JavaScript string",
+                    ));
+                }
+                remaining -= script.len();
+                documents.push(Document { id, script });
             }
         }
         Ok(Request {
@@ -187,65 +186,6 @@ pub(super) fn dispatch(
 
 fn fail(stage: &str, message: &str) -> InvokeFailure {
     InvokeFailure::new(format!("composeConfig [{stage}]: {message}"))
-}
-
-struct Override {
-    merge: Option<Mapping>,
-    script: Option<String>,
-}
-
-impl Document {
-    fn parse(&self, budget: &mut usize) -> Result<Override, InvokeFailure> {
-        let Value::Mapping(mut fields) = yaml::parse_with_budget(self.yaml.as_bytes(), budget)
-            .map_err(|_| fail(&self.id, "invalid or oversized override YAML"))?
-        else {
-            return Err(fail(&self.id, "override document must be a mapping"));
-        };
-        if let Some(name) = fields.shift_remove("name")
-            && !name.as_str().is_some_and(|name| !name.trim().is_empty())
-        {
-            return Err(fail(&self.id, "name must be a nonblank string"));
-        }
-        if let Some(description) = fields.shift_remove("description")
-            && !description.as_str().is_some_and(i18n::valid_description)
-        {
-            return Err(fail(&self.id, "description must be a valid string"));
-        }
-        if let Some(localized) = fields.shift_remove("i18n") {
-            i18n::localized_map::<_, i18n::LocalizedEntry>(localized)
-                .map_err(|_| fail(&self.id, "i18n must be a valid locale mapping"))?;
-        }
-        let merge = match fields.shift_remove("merge") {
-            Some(Value::Mapping(map)) => Some(map),
-            Some(_) => return Err(fail(&self.id, "merge must be a mapping")),
-            None => None,
-        };
-        let script = match fields.shift_remove("js") {
-            Some(Value::Mapping(mut js)) => match js.shift_remove("source") {
-                Some(Value::String(source))
-                    if !source.trim().is_empty() && source.len() <= MAX_SCRIPT =>
-                {
-                    Some(source)
-                }
-                _ => {
-                    return Err(fail(
-                        &self.id,
-                        "js.source must be a nonblank string of at most 64 KiB",
-                    ));
-                }
-            },
-            Some(_) => return Err(fail(&self.id, "js must be a mapping with inline source")),
-            None => None,
-        };
-        // Unknown fields at the override root and inside `js` are ignored by design.
-        if merge.is_none() && script.is_none() {
-            return Err(fail(
-                &self.id,
-                "override document requires merge or js.source",
-            ));
-        }
-        Ok(Override { merge, script })
-    }
 }
 
 fn js_input(v: &Value, field: &str) -> Result<(), &'static str> {
@@ -300,8 +240,6 @@ fn javascript(
     stage: &str,
     until: Instant,
 ) -> Result<Value, InvokeFailure> {
-    let program = scripts::compile_config(source)
-        .map_err(|_| fail(stage, "invalid or unsupported main function"))?;
     js_input(root, "").map_err(|message| fail(stage, message))?;
     if Instant::now() >= until {
         return Err(fail(stage, "composition timed out"));
@@ -312,10 +250,7 @@ fn javascript(
         return Err(fail(stage, "expanded JSON exceeds its input limit"));
     }
     let deadline = until.min(Instant::now() + STEP_TIME);
-    #[cfg(target_vendor = "apple")]
-    let result = scripts::evaluate_config(&program, &input, CONFIG_PRELUDE, deadline);
-    #[cfg(not(target_vendor = "apple"))]
-    let result = quickjs::run(&program, &input, deadline);
+    let result = quickjs::run(source, &input, deadline);
     if Instant::now() >= deadline {
         return Err(fail(stage, "JavaScript execution timed out"));
     }
@@ -344,13 +279,8 @@ fn compose(input: Request) -> Result<String, InvokeFailure> {
     let until = Instant::now() + CHAIN_TIME;
     let mut budget = MAX_CONFIG_BYTES * 4;
     let (source, normalized) = defaults::parse_source(&input.source_yaml, &mut budget, until)?;
-    let override_names = if input.documents.is_empty() {
-        HashSet::new()
-    } else {
-        defaults::scan_override_target_names(input.documents.iter().map(|doc| doc.yaml.as_str()))
-    };
     let mut root = source.clone();
-    let completed = defaults::apply_node_only_defaults(&mut root, &override_names);
+    let completed = defaults::apply_node_only_defaults(&mut root, &HashSet::new());
     let synthesized = normalized || completed;
     if !synthesized && input.documents.is_empty() {
         return Ok(input.source_yaml);
@@ -361,20 +291,17 @@ fn compose(input: Request) -> Result<String, InvokeFailure> {
         if Instant::now() >= until {
             return Err(fail(&document.id, "composition timed out"));
         }
-        let parts = document.parse(&mut budget)?;
-        let count = usize::from(parts.merge.is_some()) + usize::from(parts.script.is_some());
         remaining_steps = remaining_steps
-            .checked_sub(count)
+            .checked_sub(1)
             .ok_or_else(|| fail(&document.id, "override chain exceeds 64 steps"))?;
-        if let Some(fields) = parts.merge {
-            let stage = format!("{}.merge", document.id);
-            merge::layer(&mut root, fields, &stage, &mut origins)?;
-        }
-        if let Some(script) = parts.script {
-            let stage = format!("{}.js.source", document.id);
-            let next = javascript(&root, &input.profile_name, &script, &stage, until)?;
-            merge::script(&mut root, next, &stage, &mut origins)?;
-        }
+        let next = javascript(
+            &root,
+            &input.profile_name,
+            &document.script,
+            &document.id,
+            until,
+        )?;
+        merge::script(&mut root, next, &document.id, &mut origins)?;
     }
     if Instant::now() >= until {
         return Err(fail("output", "composition timed out"));

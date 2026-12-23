@@ -70,12 +70,11 @@ async fn upstream_reuse_connect_http_port_intercepts_two_gets_on_one_origin_and_
     );
     let context = HttpContext::new(
         Policy::compile(
-            r#"targets:
-  - origins: [http://203.0.113.1]
-    rules:
-      - response:
-          headers:
-            - {set: {X-Connect-Proof: intercepted}}
+            r#"scripts:
+  - name: connect-proof
+    match: '^http://203\.0\.113\.1/'
+    type: response
+    source: '$done({ headers: Object.assign({}, $response.headers, { "X-Connect-Proof": "intercepted" }) });'
 "#,
         )
         .unwrap(),
@@ -208,11 +207,11 @@ async fn upstream_reuse_final_https_target_never_prepares_a_reuse_plan_without_t
     let probe = Arc::new(FinalHttpsNoReuseProbe::default());
     let context = HttpContext::new(
         Policy::compile(
-            r#"targets:
-  - origins: [http://203.0.113.1]
-    rules:
-      - request:
-          url: {replace: https://203.0.113.1/final}
+            r#"scripts:
+  - name: to-https
+    match: '^http://203\.0\.113\.1/'
+    type: request
+    source: '$done({ url: "https://203.0.113.1/final" });'
 "#,
         )
         .unwrap(),

@@ -375,13 +375,13 @@ fn fixture(alpn: Option<&'static [u8]>, reply: Reply, rewrite_body: bool, extra:
     let certificate = pem("CERTIFICATE", cert.der());
     let private_key = pem("PRIVATE KEY", &key.serialize_der());
     let authority = Authority::load(&certificate, &private_key).unwrap();
-    let body = if rewrite_body {
-        "          body:\n            - {set: changed}\n"
+    let resp_source = if rewrite_body {
+        r#"const headers = Object.assign({}, $response.headers, { "X-Native-Proof": "memory-tls" }); $done({ headers, body: "changed" });"#
     } else {
-        ""
+        r#"const headers = Object.assign({}, $response.headers, { "X-Native-Proof": "memory-tls" }); $done({ headers });"#
     };
     let source = format!(
-        "targets:\n  - origins: [https://a.test, https://b.test]\n    rules:\n      - response:\n          headers:\n            - {{set: {{X-Native-Proof: memory-tls}}}}\n{body}{extra}"
+        "mitm:\n  - a.test\n  - b.test\nscripts:\n  - name: base-resp\n    match: '^https://(?:a|b)\\.test/'\n    type: response\n    require-body: {rewrite_body}\n    source: '{resp_source}'\n{extra}"
     );
     let candidate = Document::parse(&source).unwrap().candidate();
     let policy = candidate
@@ -588,7 +588,7 @@ async fn fixed_post(
 async fn completed_post_h1_reuses_only_after_full_fixed_upload_and_response() {
     for native in [false, true] {
         let extra = if native {
-            "      - request:\n          body:\n            - {set: transformed}\n"
+            "  - name: transform-post\n    match: '^https://a\\.test/'\n    type: request\n    require-body: true\n    source: '$done({ body: \"transformed\" });'\n"
         } else {
             ""
         };
@@ -798,7 +798,7 @@ async fn https_h1_host_port_and_scheme_rewrites_keep_one_shot_and_final_sni() {
         ("http://a.test/final", "a.test", 80, 0),
     ] {
         let extra = format!(
-            "      - match: {{url-regex: '^https://a\\.test/rewrite'}}\n        request:\n          url: {{replace: '{replacement}'}}\n"
+            "  - name: rewrite-url\n    match: '^https://a\\.test/rewrite'\n    type: request\n    source: '$done({{ url: \"{replacement}\" }});'\n"
         );
         let fixture = fixture(Some(b"http/1.1"), Reply::Persistent, false, &extra);
         let mut running = start(&fixture);
@@ -874,21 +874,21 @@ async fn https_h1_idle_and_partial_response_cancel_join_actual_tls_owners() {
     }
 }
 
-#[cfg(target_vendor = "apple")]
 #[tokio::test]
 async fn https_h1_native_then_real_js_a_b_a_does_not_recover_reuse_eligibility() {
-    let extra = r#"      - match: {url-regex: '^https://a\.test/'}
-        request:
-          url: {replace: https://b.test/middle}
-      - name: return-to-original
-        match: {url-regex: '^https://a\.test/'}
-        request:
-          js:
-            source: |
-              function rewrite(input) {
-                if (input.request.url !== "https://b.test/middle") return {type:"abort"};
-                return {type:"modify",url:"https://a.test/final",headers:[{op:"set",name:"X-Round-Trip",values:["real-jsc"]}]};
-              }
+    let extra = r#"  - name: to-b
+    match: '^https://a\.test/'
+    type: request
+    source: '$done({ url: "https://b.test/middle" });'
+  - name: return-to-original
+    match: '^https://a\.test/'
+    type: request
+    source: |
+      if ($request.url !== "https://b.test/middle") { $done({ abort: true }); }
+      else {
+        const headers = Object.assign({}, $request.headers, { "X-Round-Trip": "real-jsc" });
+        $done({ url: "https://a.test/final", headers });
+      }
 "#;
     let fixture = fixture(Some(b"http/1.1"), Reply::Persistent, false, extra);
     let mut running = start(&fixture);

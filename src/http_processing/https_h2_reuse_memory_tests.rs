@@ -468,20 +468,22 @@ fn fixture_with_probe(
     let key_pem = pem("PRIVATE KEY", &key.serialize_der());
     let authority = Authority::load(&cert_pem, &key_pem).unwrap();
     let document = Document::parse(&format!(
-        r#"targets:
-  - origins: [https://a.test]
-    rules:
-      - request:
-          headers:
-            - {{set: {{x-request: native}}}}
-        response:
-          headers:
-            - {{set: {{x-proof: native}}}}
-          body:
-            - {{replace: {{search: '-', replacement: '_'}}}}
-{extra}  - origins: [https://b.test]
-    intercept-only: true
-"#
+        r#"mitm:
+  - a.test
+  - b.test
+scripts:
+  - name: req-header
+    match: '^https://a\.test/'
+    type: request
+    source: '$done({{ headers: Object.assign({{}}, $request.headers, {{ "x-request": "native" }}) }});'
+  - name: resp-body
+    match: '^https://a\.test/'
+    type: response
+    require-body: true
+    source: |
+      const headers = Object.assign({{}}, $response.headers, {{ "x-proof": "native" }});
+      $done({{ headers, body: $response.body.replace(/-/g, "_") }});
+{extra}"#
     ))
     .unwrap();
     let candidate = document.candidate();
@@ -493,7 +495,6 @@ fn fixture_with_probe(
         .bind_settings(
             &crate::http_processing::config::HttpSettings {
                 mitm_enabled: true,
-                allow_intercept_only: true,
                 ..Default::default()
             },
             Some(&material),
@@ -838,7 +839,7 @@ async fn wait_post_released(origin: &Origin) -> Result<(), String> {
 
 async fn exercise_post(mode: PostReply, native: bool, change_key: bool) {
     let extra = if native {
-        "      - request:\n          body:\n            - {set: transformed}\n"
+        "  - name: transform-post\n    match: '^https://a\\.test/'\n    type: request\n    require-body: true\n    source: '$done({ body: \"transformed\" });'\n"
     } else {
         ""
     };

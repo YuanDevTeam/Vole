@@ -2,10 +2,7 @@
 use super::*;
 
 fn mapped(budget: &Budget, capacity: usize) -> BudgetedBytes {
-    let reservation = budget
-        .reserve(BudgetedBytes::allocation_cost(capacity).unwrap())
-        .unwrap();
-    let output = BudgetedBytes::from_reserved_fixed_output(reservation, capacity).unwrap();
+    let output = BudgetedBytes::new_fixed_output(budget, capacity).unwrap();
     assert!(output.is_mapped_for_test());
     output
 }
@@ -34,15 +31,7 @@ fn mapped_output_keeps_requested_capacity_and_unmaps_before_final_refund() {
     assert_eq!(output.remaining(), capacity);
     assert!(output.as_ref().is_empty());
     let observed = observe_after_unmap(&mut output);
-    output
-        .write_initialized_output(capacity, |bytes| {
-            assert_eq!(bytes.len(), capacity);
-            assert!(bytes.iter().all(|byte| *byte == 0));
-            bytes[..4].copy_from_slice(b"body");
-            bytes[capacity - 1] = b'z';
-            Ok(4)
-        })
-        .unwrap();
+    output.extend(b"body").unwrap();
     assert_eq!(output.as_ref(), b"body");
     assert_eq!(output.remaining(), capacity - 4);
     let bytes = output.into_bytes();
@@ -61,39 +50,17 @@ fn mapped_output_keeps_requested_capacity_and_unmaps_before_final_refund() {
 }
 
 #[test]
-fn mapped_output_error_and_invalid_retained_length_expose_no_scratch() {
+fn mapped_output_rejects_overflow_and_keeps_prefix_charged() {
     let budget = Budget::default();
     let mut output = mapped(&budget, MAPPED_FIXED_OUTPUT_MINIMUM);
     let cost = budget.used();
-    assert_eq!(
-        output
-            .write_initialized_output(5, |bytes| {
-                bytes.copy_from_slice(b"stale");
-                Err(io::ErrorKind::Interrupted.into())
-            })
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::Interrupted
-    );
-    assert!(output.as_ref().is_empty());
-    assert_eq!(output.remaining(), MAPPED_FIXED_OUTPUT_MINIMUM);
-    assert_eq!(budget.used(), cost);
-    assert!(
-        output
-            .write_initialized_output(5, |bytes| {
-                assert_eq!(bytes, &[0; 5]);
-                bytes.copy_from_slice(b"again");
-                Ok(6)
-            })
-            .is_err()
-    );
-    assert!(output.as_ref().is_empty());
-    assert_eq!(budget.used(), cost);
     output.extend(b"kept").unwrap();
-    assert!(
-        output
-            .write_initialized_output(0, |_| panic!("nonempty output entered fill"))
-            .is_err()
+    assert_eq!(output.as_ref(), b"kept");
+    assert_eq!(output.remaining(), MAPPED_FIXED_OUTPUT_MINIMUM - 4);
+    let too_large = vec![b'x'; MAPPED_FIXED_OUTPUT_MINIMUM];
+    assert_eq!(
+        output.extend(&too_large).unwrap_err().kind(),
+        io::ErrorKind::FileTooLarge
     );
     assert_eq!(output.as_ref(), b"kept");
     assert_eq!(budget.used(), cost);
@@ -126,13 +93,9 @@ fn mapped_output_map_failure_reuses_the_same_full_ledger_for_vec() {
     .unwrap();
     assert!(!output.is_mapped_for_test());
     assert_eq!(output.remaining(), capacity);
-    output
-        .write_initialized_output(capacity, |bytes| {
-            bytes.fill(b'z');
-            bytes[..8].copy_from_slice(b"fallback");
-            Ok(capacity)
-        })
-        .unwrap();
+    let mut payload = vec![b'z'; capacity];
+    payload[..8].copy_from_slice(b"fallback");
+    output.extend(&payload).unwrap();
     assert_eq!(&output.as_ref()[..8], b"fallback");
     assert!(output.as_ref()[8..].iter().all(|byte| *byte == b'z'));
     assert_eq!(budget.used(), WORKSPACE);
@@ -179,24 +142,6 @@ fn mapped_output_double_allocation_failure_and_bad_reservation_refund_once() {
         )
         .is_none()
     );
-    assert_eq!(budget.used(), 0);
-}
-
-#[test]
-fn mapped_output_never_allocates_an_unpaid_string_copy() {
-    let budget = Budget::default();
-    let mut output = mapped(&budget, MAPPED_FIXED_OUTPUT_MINIMUM);
-    let cost = budget.used();
-    assert_eq!(
-        output
-            .write_text(|_| panic!("direct output entered String operation"))
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::InvalidInput
-    );
-    assert!(output.as_ref().is_empty());
-    assert_eq!(budget.used(), cost);
-    drop(output);
     assert_eq!(budget.used(), 0);
 }
 

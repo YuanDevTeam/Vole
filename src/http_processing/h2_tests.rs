@@ -77,13 +77,13 @@ async fn script_memory_response(
 #[tokio::test]
 async fn scoped_h3_fallback_filters_only_https_advertisements() {
     let yaml = r#"
-targets:
-  - origins: [http://a.test, https://a.test]
-    rules:
-      - request:
-          respond:
-            status: 204
-            headers: [{name: alt-svc, value: 'h3=":443", h2=":8443"'}]
+mitm:
+  - a.test
+scripts:
+  - name: respond-alt-svc
+    match: '^https?://a\.test/'
+    type: request
+    source: '$done({ response: { status: 204, headers: { "alt-svc": "h3=\":443\", h2=\":8443\"" } } });'
 "#;
     let (context, origin) = prepared_origin_rules(false, false, false, OriginMode::None, yaml);
     let h2 = script_memory_response(
@@ -123,28 +123,31 @@ targets:
     assert!(origin.sessions.lock().unwrap().is_empty());
 }
 
-#[cfg(target_vendor = "apple")]
 #[tokio::test]
 async fn h2_scripts_only_local_response_skips_upstream_and_response_hooks() {
     let scripts = r#"
-targets:
-  - origins: [https://a.test]
-    rules:
-      - name: local
-        match: {path-exact: /local}
-        request:
-          js:
-            source: 'function rewrite(input) { return {type:"respond",status:201,headers:[{name:"Set-Cookie",value:"a=1"},{name:"Set-Cookie",value:"b=2"}],body:{kind:"bytes",data:Uint8Array.from([1,2,3])}}; }'
-      - name: unreachable-request
-        match: {path-exact: /local}
-        request:
-          js:
-            source: 'function rewrite(input) { return {type:"abort"}; }'
-      - name: unreachable-response
-        match: {path-exact: /local}
-        response:
-          js:
-            source: 'function rewrite(input) { return {type:"abort"}; }'
+mitm:
+  - a.test
+scripts:
+  - name: local
+    match: '^https://a\.test/local$'
+    type: request
+    source: |
+      $done({
+        response: {
+          status: 201,
+          headers: { "Set-Cookie": ["a=1", "b=2"] },
+          body: Uint8Array.from([1, 2, 3])
+        }
+      });
+  - name: unreachable-request
+    match: '^https://a\.test/local$'
+    type: request
+    source: '$done({ abort: true });'
+  - name: unreachable-response
+    match: '^https://a\.test/local$'
+    type: response
+    source: '$done({ abort: true });'
 "#;
     let (context, origin) = prepared_origin_rules(true, false, false, OriginMode::None, scripts);
     let response = script_memory_response(
@@ -163,19 +166,22 @@ targets:
     origin.join().await;
 }
 
-#[cfg(target_vendor = "apple")]
 #[tokio::test]
 async fn h2_script_local_response_preserves_unfinished_upload_and_sibling_stream() {
-    h2_local_response_preserves_streams(r#"
-targets:
-  - origins: [https://a.test]
-    rules:
-      - name: local
-        match: {path-exact: /local}
-        request:
-          js:
-            source: 'function rewrite(input) { return {type:"respond",status:201,body:{kind:"text",data:"local"}}; }'
-"#, http::HeaderValue::from_static(""))
+    h2_local_response_preserves_streams(
+        r#"
+mitm:
+  - a.test
+scripts:
+  - name: local
+    match: '^https://a\.test/local$'
+    type: request
+    source: '$done({ response: { status: 201, body: "local" } });'
+"#,
+        http::HeaderValue::from_static(""),
+        StatusCode::CREATED,
+        b"local",
+    )
     .await;
 }
 
@@ -183,26 +189,27 @@ targets:
 async fn h2_native_local_response_preserves_unfinished_upload_and_sibling_stream() {
     h2_local_response_preserves_streams(
         r#"
-targets:
-  - origins: [https://a.test]
-    rules:
-      - match:
-          path-exact: /local
-          request-headers:
-            - {name: X-Present, exists: true}
-        request:
-          respond:
-            status: 201
-            body: {text: local}
-      - request:
-          url: {reject: true}
+mitm:
+  - a.test
+rewrites:
+  - match: '^https://a\.test/local$'
+    action: reject-dict
+  - match: '^https://a\.test/'
+    action: reject
 "#,
         http::HeaderValue::from_bytes(&[0xff]).unwrap(),
+        StatusCode::OK,
+        b"{}",
     )
     .await;
 }
 
-async fn h2_local_response_preserves_streams(settings: &str, present: http::HeaderValue) {
+async fn h2_local_response_preserves_streams(
+    settings: &str,
+    present: http::HeaderValue,
+    expected_status: StatusCode,
+    expected_body: &[u8],
+) {
     let (context, origin) = prepared_origin_rules(true, false, false, OriginMode::None, settings);
     let cancel = CancellationToken::new();
     let stop = cancel.clone();
@@ -251,7 +258,7 @@ async fn h2_local_response_preserves_streams(settings: &str, present: http::Head
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.status(), expected_status);
         let mut body = response.into_body();
         let mut bytes = Vec::new();
         while let Some(frame) = timeout(Duration::from_secs(2), body.data()).await.unwrap() {
@@ -259,7 +266,7 @@ async fn h2_local_response_preserves_streams(settings: &str, present: http::Head
             body.flow_control().release_capacity(frame.len()).unwrap();
             bytes.extend_from_slice(&frame);
         }
-        assert_eq!(bytes, b"local");
+        assert_eq!(bytes, expected_body);
     }
     assert!(origin.sessions.lock().unwrap().is_empty());
     drop(unfinished);
@@ -274,58 +281,73 @@ async fn h2_local_response_preserves_streams(settings: &str, present: http::Head
     origin.join().await;
 }
 
-#[cfg(target_vendor = "apple")]
 #[tokio::test]
-async fn h2_scripts_mix_native_results_u0_selection_and_per_call_rollback() {
+async fn h2_scripts_chain_u0_selection_and_per_call_rollback() {
     let settings = r#"
-targets:
-  - origins: [https://a.test]
-    rules:
-      - match: {path-exact: /upload}
-        request:
-          url: {replace: {value: https://b.test/rewritten, mode: match}}
-          headers:
-            - {set: {X-Request: rewritten}}
-            - {set: {Authorization: 'Bearer explicit'}}
-            - {set: {Cookie: 'new=explicit'}}
-          body:
-            - {replace: {search: old, replacement: new}}
-        response:
-          headers:
-            - {remove: Server}
-          body:
-            - {json-patch: [{op: replace, path: /token, value: native}]}
-      - name: request-view
-        match: {path-exact: /upload}
-        request:
-          js:
-            body: text
-            source: 'function rewrite(input) { if (input.request.url !== "https://b.test/rewritten" || input.body.data !== "new request") { return {type:"abort"}; } return {type:"modify",headers:[{op:"set",name:"x-js",values:["accepted"]}]}; }'
-      - name: invalid-request
-        match: {path-exact: /upload}
-        request:
-          js:
-            source: 'function rewrite(input) { return {type:"modify",url:"https://invalid host/",headers:[{op:"remove",name:"authorization"}]}; }'
-  - origins: [https://b.test]
-    rules:
-      - name: effective-url-is-not-selector
-        match: {path-exact: /rewritten}
-        request:
-          js:
-            source: 'function rewrite(input) { return {type:"abort"}; }'
-  - origins: [https://a.test]
-    rules:
-      - name: response-body
-        match: {path-exact: /upload}
-        response:
-          js:
-            body: text
-            source: 'function rewrite(input) { if (input.request.url !== "https://b.test/rewritten" || input.original.url !== "https://a.test/upload") { return {type:"abort"}; } let value=JSON.parse(input.body.data); if (value.token !== "native") { return {type:"abort"}; } value.token="script"; return {type:"modify",status:201,headers:[{op:"add",name:"set-cookie",values:["a=1","b=2"]}],body:{kind:"text",data:JSON.stringify(value)}}; }'
-      - name: invalid-response
-        match: {path-exact: /upload}
-        response:
-          js:
-            source: 'function rewrite(input) { return {type:"modify",status:204,headers:[{op:"remove",name:"set-cookie"}]}; }'
+mitm:
+  - a.test
+  - b.test
+scripts:
+  - name: first-request
+    match: '^https://a\.test/upload$'
+    type: request
+    require-body: true
+    source: |
+      $done({
+        url: "https://b.test/rewritten",
+        body: $request.body.replace("old", "new")
+      });
+  - name: request-view
+    match: '^https://a\.test/upload$'
+    type: request
+    require-body: true
+    source: |
+      const hasOldCred = Object.keys($request.headers).some(
+        (k) => k.toLowerCase() === "authorization" || k.toLowerCase() === "cookie"
+      );
+      if ($request.url !== "https://b.test/rewritten" || $request.body !== "new request" || hasOldCred) {
+        $done({ abort: true });
+      } else {
+        const headers = Object.assign({}, $request.headers, {
+          "x-request": "rewritten",
+          "authorization": "Bearer explicit",
+          "cookie": "new=explicit",
+          "x-js": "accepted"
+        });
+        $done({ headers });
+      }
+  - name: invalid-request
+    match: '^https://a\.test/upload$'
+    type: request
+    source: |
+      const headers = Object.assign({}, $request.headers);
+      delete headers["authorization"];
+      $done({ url: "https://invalid host/", headers });
+  - name: effective-url-is-not-selector
+    match: '^https://b\.test/rewritten$'
+    type: request
+    source: '$done({ abort: true });'
+  - name: response-body
+    match: '^https://a\.test/upload$'
+    type: response
+    require-body: true
+    source: |
+      if ($request.url !== "https://b.test/rewritten") {
+        $done({ abort: true });
+      } else {
+        const value = JSON.parse($response.body);
+        value.token = "script";
+        const headers = {};
+        for (const k of Object.keys($response.headers)) {
+          if (k.toLowerCase() !== "server") headers[k] = $response.headers[k];
+        }
+        headers["set-cookie"] = ["a=1", "b=2"];
+        $done({ status: 201, headers, body: JSON.stringify(value) });
+      }
+  - name: invalid-response
+    match: '^https://a\.test/upload$'
+    type: response
+    source: '$done({ status: 204, body: "forbidden-on-204" });'
 "#;
     for upstream_h2 in [true, false] {
         let (context, origin) =
@@ -359,23 +381,20 @@ targets:
     }
 }
 
-#[cfg(target_vendor = "apple")]
 #[tokio::test]
 async fn h2_scripts_do_not_erase_obs_text_to_make_an_input_snapshot() {
     let settings = r#"
-targets:
-  - origins: [https://a.test]
-    rules:
-      - name: should-skip
-        match: {path-exact: /upload}
-        request:
-          js:
-            source: 'function rewrite(input) { return {type:"respond",status:201}; }'
-      - name: response-must-also-have-representable-request
-        match: {path-exact: /upload}
-        response:
-          js:
-            source: 'function rewrite(input) { return {type:"abort"}; }'
+mitm:
+  - a.test
+scripts:
+  - name: should-skip
+    match: '^https://a\.test/upload$'
+    type: request
+    source: '$done({ response: { status: 201 } });'
+  - name: response-must-also-have-representable-request
+    match: '^https://a\.test/upload$'
+    type: response
+    source: '$done({ abort: true });'
 "#;
     let (context, origin) = prepared_origin_rules(true, false, false, OriginMode::None, settings);
     let mut request = Request::builder()
@@ -394,19 +413,23 @@ targets:
     origin.join().await;
 }
 
-#[cfg(target_vendor = "apple")]
 #[tokio::test]
 async fn h2_script_body_collection_preserves_early_response_while_upload_is_unfinished() {
     let settings = r#"
-targets:
-  - origins: [https://a.test]
-    rules:
-      - name: complete-response-only
-        match: {path-exact: /upload}
-        response:
-          js:
-            body: bytes
-            source: 'function rewrite(input) { if (input.body.data.length !== 98304) { return {type:"abort"}; } return {type:"modify",headers:[{op:"set",name:"x-js-complete",values:["yes"]}]}; }'
+mitm:
+  - a.test
+scripts:
+  - name: complete-response-only
+    match: '^https://a\.test/upload$'
+    type: response
+    require-body: true
+    binary-mode: true
+    source: |
+      if ($response.body.length !== 98304) { $done({ abort: true }); }
+      else {
+        const headers = Object.assign({}, $response.headers, { "x-js-complete": "yes" });
+        $done({ headers });
+      }
 "#;
     for upstream_h2 in [true, false] {
         let (context, origin) =
@@ -464,31 +487,41 @@ targets:
 #[tokio::test]
 async fn h2_rewrite_stages_use_original_url_for_h2_and_h1_origins() {
     let rules = r#"
-targets:
-  - origins: [https://a.test]
-    rules:
-      - match: {url-regex: '^https://a\.test/upload$'}
-        request:
-          url: {replace: {value: https://b.test/rewritten, mode: match}}
-          headers:
-            - {set: {X-Request: rewritten}}
-            - {set: {Authorization: 'Bearer explicit'}}
-            - {set: {Cookie: 'new=explicit'}}
-          body:
-            - {replace: {search: old, replacement: new}}
-        response:
-          headers:
-            - {remove: Server}
-      - match:
-          request-headers:
-            - {name: Authorization, equals: Bearer original}
-        response:
-          when:
-            status: 200
-            headers:
-              - {name: Server, exists: true}
-          body:
-            - {json-patch: [{op: replace, path: /ads, value: []}, {op: replace, path: /token, value: new}]}
+mitm:
+  - a.test
+scripts:
+  - name: rewrite-request
+    match: '^https://a\.test/upload$'
+    type: request
+    require-body: true
+    source: |
+      $done({
+        url: "https://b.test/rewritten",
+        body: $request.body.replace("old", "new")
+      });
+  - name: rewrite-request-headers
+    match: '^https://a\.test/upload$'
+    type: request
+    source: |
+      const headers = Object.assign({}, $request.headers, {
+        "x-request": "rewritten",
+        "authorization": "Bearer explicit",
+        "cookie": "new=explicit"
+      });
+      $done({ headers });
+  - name: rewrite-response
+    match: '^https://a\.test/upload$'
+    type: response
+    require-body: true
+    source: |
+      const headers = {};
+      for (const k of Object.keys($response.headers)) {
+        if (k.toLowerCase() !== "server") headers[k] = $response.headers[k];
+      }
+      const data = JSON.parse($response.body);
+      data.ads = [];
+      data.token = "new";
+      $done({ headers, body: JSON.stringify(data) });
 "#;
     for upstream_h2 in [true, false] {
         let (context, origin) =
@@ -562,11 +595,11 @@ enum OriginMode {
         truncated: bool,
     },
     Rewrite,
-    #[cfg(all(feature = "invoke", target_vendor = "apple"))]
+    #[cfg(feature = "invoke")]
     BodyScript(BodyScriptCase),
 }
 
-#[cfg(all(feature = "invoke", target_vendor = "apple"))]
+#[cfg(feature = "invoke")]
 #[derive(Clone, Copy)]
 struct BodyScriptCase {
     path: &'static str,
@@ -576,25 +609,59 @@ struct BodyScriptCase {
     witness: &'static str,
 }
 
-#[cfg(all(feature = "invoke", target_vendor = "apple"))]
+#[cfg(feature = "invoke")]
 #[tokio::test]
 async fn body_and_scripts_match_offline_h1_and_h2() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use serde_json::{Value, json};
 
-    let yaml = include_str!("body_script_parity.yaml");
+    let yaml = r#"
+mitm:
+  - a.test
+scripts:
+  - name: query-header
+    match: '^https://a\.test/(?:filter|protobuf)'
+    type: request
+    source: |
+      const u = new URL($request.url);
+      const headers = Object.assign({}, $request.headers, {
+        "x-probe-query": u.searchParams.get("probe") || ""
+      });
+      $done({ headers });
+  - name: json-filter
+    match: '^https://a\.test/filter'
+    type: response
+    require-body: true
+    source: |
+      const obj = JSON.parse($response.body);
+      const drop = new Set(["home", "mall"]);
+      obj.data.bottomBarControl.tabs = obj.data.bottomBarControl.tabs.filter(
+        (t) => !drop.has(t.tabType)
+      );
+      const headers = Object.assign({}, $response.headers, { "x-body-rewrite": "json" });
+      $done({ headers, body: JSON.stringify(obj) });
+  - name: binary-slice
+    match: '^https://a\.test/protobuf'
+    type: response
+    require-body: true
+    binary-mode: true
+    source: |
+      const out = $response.body.slice(4);
+      const headers = Object.assign({}, $response.headers, { "x-body-rewrite": "protobuf" });
+      $done({ headers, body: out });
+"#;
     for case in [
         BodyScriptCase {
             path: "/filter",
             media: "application/json",
-            original: br#"{"data":{"bottomBarControl":{"tabs":[{"tabType":"home"},{"tabType":"keep","weight":1.2000},{"tabType":"mall"},{"future":17}]}}}"#,
-            changed: br#"{"data":{"bottomBarControl":{"tabs":[{"tabType":"keep","weight":1.2000},{"future":17}]}}}"#,
+            original: br#"{"data":{"bottomBarControl":{"tabs":[{"tabType":"home"},{"tabType":"keep","weight":1.2},{"tabType":"mall"},{"future":17}]}}}"#,
+            changed: br#"{"data":{"bottomBarControl":{"tabs":[{"tabType":"keep","weight":1.2},{"future":17}]}}}"#,
             witness: "json",
         },
         BodyScriptCase {
             path: "/protobuf",
             media: "application/protobuf",
-            original: &[0x3a, 2, 0xff, 0, 0x4a, 8, 0x90, 1, 1, 8, 0x96, 1, 8, 2],
+            original: &[0x3a, 2, 0xff, 0, 0x4a, 5, 8, 0x96, 1, 8, 2],
             changed: &[0x4a, 5, 8, 0x96, 1, 8, 2],
             witness: "protobuf",
         },
@@ -615,8 +682,7 @@ async fn body_and_scripts_match_offline_h1_and_h2() {
         let offline = &offline["data"];
         assert!(offline["terminal"].is_null(), "{offline}");
         let stage = &offline["stages"][1];
-        assert_eq!(stage["scripts"][0]["outcome"], "accepted", "{stage}");
-        assert_eq!(stage["bodyOutcome"], "changed", "{stage}");
+        assert_eq!(stage["scripts"][0]["outcome"], "modify", "{stage}");
         let offline_body = STANDARD.decode(stage["bodyBase64"].as_str().unwrap()).unwrap();
         assert_eq!(offline_body, case.changed);
         assert!(stage["headers"].as_array().unwrap().contains(&json!(["x-body-rewrite",case.witness])));
@@ -723,7 +789,7 @@ impl Dispatcher for Origin {
                 let mut connection = builder.handshake::<_, Bytes>(tls).await.unwrap();
                 let (request, mut response) = connection.accept().await.unwrap().unwrap();
                 let exchange = async move {
-                    #[cfg(all(feature = "invoke", target_vendor = "apple"))]
+                    #[cfg(feature = "invoke")]
                     if let OriginMode::BodyScript(case) = mode {
                         assert_eq!(request.uri().path(), case.path);
                         assert_eq!(request.headers()["x-probe-query"], "rewrite ok");
@@ -848,7 +914,7 @@ impl Dispatcher for Origin {
                     head.push(tls.read_u8().await.unwrap());
                 }
                 let head = String::from_utf8(head).unwrap();
-                #[cfg(all(feature = "invoke", target_vendor = "apple"))]
+                #[cfg(feature = "invoke")]
                 if let OriginMode::BodyScript(case) = mode {
                     assert!(
                         head.starts_with(&format!(
@@ -1068,7 +1134,7 @@ fn prepared_origin_rules(
     let key_pem = pem("PRIVATE KEY", &key.serialize_der());
     let authority = authority::Authority::load(&cert_pem, &key_pem).unwrap();
     let document = super::config::Document::parse(if rules.is_empty() {
-        "targets:\n  - origins: [https://a.test, https://b.test]\n    intercept-only: true\n"
+        "mitm:\n  - a.test\n  - b.test\nrewrites:\n  - match: '^https://(?:a|b)\\.test/__unused$'\n    action: reject\n"
     } else {
         rules
     })
@@ -1082,7 +1148,6 @@ fn prepared_origin_rules(
         .bind_settings(
             &super::config::HttpSettings {
                 mitm_enabled: true,
-                allow_intercept_only: true,
                 ..Default::default()
             },
             Some(&material),
