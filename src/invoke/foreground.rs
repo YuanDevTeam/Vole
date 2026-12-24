@@ -30,7 +30,8 @@ use tracing::{
 use zeroize::Zeroizing;
 
 const HELP: &str = "Vole standalone proxy core\n\
-Usage: vole compose < payload.json  (write composed YAML to stdout)\n\
+Usage: vole version  (print version, build identity, and default user-agent JSON)\n\
+       vole compose < payload.json  (write composed YAML to stdout)\n\
        vole explain-route < payload.json  (explain offline route selection)\n\
        vole measure-delay -d <data-dir> < payload.json  (measure proxy latency)\n\
        vole validate-config < payload.json  (validate config and HTTP plugins)\n\

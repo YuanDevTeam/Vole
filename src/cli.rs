@@ -474,6 +474,31 @@ fn render(
     }
     Ok(0)
 }
+fn version_cli(output: &mut impl Write, diagnostics: &mut impl Write) -> io::Result<u8> {
+    let response = match call(json!({"method":"version","payload":{}})) {
+        Ok(response) => response,
+        Err(error) => {
+            writeln!(diagnostics, "vole: {}", error.0)?;
+            return Ok(1);
+        }
+    };
+    if response["success"] == true {
+        if !response["data"].is_object() {
+            writeln!(diagnostics, "vole: invalid version response")?;
+            return Ok(1);
+        }
+        serde_json::to_writer(output, &response["data"]).map_err(io::Error::other)?;
+        Ok(0)
+    } else {
+        writeln!(
+            diagnostics,
+            "vole: {}",
+            response["error"].as_str().unwrap_or("version failed")
+        )?;
+        Ok(1)
+    }
+}
+
 fn compose_cli(
     input: impl Read,
     output: &mut impl Write,
@@ -707,6 +732,14 @@ pub(crate) fn entry() -> ExitCode {
     let mut output = io::stdout();
     let mut diagnostics = io::stderr();
     let mut args = std::env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "version") {
+        args.next();
+        if args.next().is_some() {
+            let _ = writeln!(diagnostics, "Usage: vole version");
+            return ExitCode::from(2);
+        }
+        return ExitCode::from(version_cli(&mut output, &mut diagnostics).unwrap_or(1));
+    }
     if args.peek().is_some_and(|arg| arg == "compose") {
         args.next();
         if args.next().is_some() {
@@ -1230,5 +1263,43 @@ scripts:
             1
         );
         assert!(String::from_utf8_lossy(&err).contains("validityDays"));
+    }
+
+    #[test]
+    fn version_cli_outputs_version_and_default_user_agent_json() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = version_cli(&mut out, &mut err).unwrap();
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(err.is_empty());
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(parsed["version"], version);
+        assert_eq!(
+            parsed["buildIdentity"],
+            format!("Vole;engine=rust;coreVersion={version}")
+        );
+        assert_eq!(parsed["engine"], "rust");
+        assert_eq!(
+            parsed["defaultUserAgent"],
+            format!("clash.meta/{version} mihomo/{version} vole/{version}")
+        );
+
+        let mut flag_out = Vec::new();
+        let mut flag_err = Vec::new();
+        assert_eq!(
+            render(
+                &json!({"success": true, "data": parsed}),
+                &mut flag_out,
+                &mut flag_err
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            String::from_utf8(flag_out).unwrap(),
+            format!("Vole {version}\nVole;engine=rust;coreVersion={version}\n")
+        );
+        assert!(flag_err.is_empty());
     }
 }

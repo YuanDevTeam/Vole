@@ -110,8 +110,9 @@ Unix 的 SIGHUP 通过同一候选工作器重载主配置：文件源重读该�
 
 ## JSON 子命令
 
-除前台运行与 `-t` 校验外，CLI 还提供一组无状态 JSON 子命令（除 `measure-delay` 需访问网络与 `-d <dir>` 外均离线执行），通过标准输入接收对应的 Invoke payload，成功时向标准输出返回结果并退出 0，失败时向标准错误写入诊断并退出非零：
+除前台运行与 `-t` 校验外，CLI 还提供一组无状态 JSON 子命令（除 `measure-delay` 需访问网络与 `-d <dir>` 外均离线执行；除 `version` 无需参数且不读取标准输入外，其余通过标准输入接收对应的 Invoke payload），成功时向标准输出返回结果并退出 0，失败时向标准错误写入诊断并退出非零：
 
+- `vole version`：调用 `version`，不读取标准输入，输出包含 `version`、`buildIdentity`、`engine` 与 `defaultUserAgent` 的 JSON 对象。
 - `vole compose < payload.json > candidate.yaml`：调用 `composeConfig`，按顺序执行全局与当前配置的纯 JavaScript 覆写脚本，输出完整 YAML。宿主写入 TUN、Controller 等本机设置后可用 `vole -t -f final.yaml` 校验最终启动配置。 [请求示例与执行顺序](invoke-api.md#composeconfig)
 - `vole explain-route < payload.json`：调用 `explainRoute`，离线试算指定目标在配置中的命中规则与转发链。
 - `vole measure-delay -d <dir> < payload.json`：调用 `measureDelay`，连接候选节点并发送 HTTP HEAD 测量延迟。使用 `warm: true` 时要求同一连接上的第二次请求成功。

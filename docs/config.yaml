@@ -62,13 +62,13 @@ profile:
   store-selected: true
   store-fake-ip: false # true：dataDir/fake-ip.redb 持久化双向映射与分配位置
 
-# 资源下载使用 global-ua（缺省 Vole/ 加 Core 版本）；etag-support 缺省 true。
+# 资源下载使用 global-ua（缺省 clash.meta/<Core 版本> mihomo/<Core 版本> vole/<Core 版本>）；etag-support 缺省 true。
 # geodata-mode 默认 false，使用国家 MMDB；true 使用 GeoIP DAT。此示例显式选择 DAT。
 # URL 缺省 MetaCubeX meta-rules-dat latest DAT / 国家 MMDB / ASN MMDB。
 # URL 以域名为主机、无 fragment，生产构建使用 HTTPS；userinfo 用于 HTTP Basic。
 # HTTP 资源自动流式解压 gzip，状态只保存来源摘要与脱敏 origin。
 # 自动更新默认 false。启动与在线应用后都获取缺失的必需资产。周期单位小时，默认 24，0 关闭周期检查。
-global-ua: "Vole/0.1.0"
+global-ua: "clash.meta/0.1.0 mihomo/0.1.0 vole/0.1.0"
 etag-support: true
 geodata-mode: true
 geox-url:

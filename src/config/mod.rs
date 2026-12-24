@@ -1486,8 +1486,16 @@ impl std::fmt::Debug for RawGeoDataUrls {
         f.debug_struct("RawGeoDataUrls").finish_non_exhaustive()
     }
 }
-fn default_global_ua() -> String {
-    concat!("Vole/", env!("CARGO_PKG_VERSION")).into()
+pub(crate) fn default_global_ua() -> String {
+    concat!(
+        "clash.meta/",
+        env!("CARGO_PKG_VERSION"),
+        " mihomo/",
+        env!("CARGO_PKG_VERSION"),
+        " vole/",
+        env!("CARGO_PKG_VERSION"),
+    )
+    .into()
 }
 fn default_geoip_url() -> String {
     "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat".into()
@@ -5017,6 +5025,64 @@ geo-update-interval: 24"#,
                 .unwrap()
                 .interval_hours,
             0
+        );
+    }
+
+    #[test]
+    fn global_ua_defaults_to_mihomo_compat_and_supports_overrides() {
+        let expected_default = concat!(
+            "clash.meta/",
+            env!("CARGO_PKG_VERSION"),
+            " mihomo/",
+            env!("CARGO_PKG_VERSION"),
+            " vole/",
+            env!("CARGO_PKG_VERSION"),
+        );
+        assert_eq!(default_global_ua(), expected_default);
+
+        let default_yaml = "\
+proxy-providers:
+  sub:
+    type: http
+    url: https://sub.example.test/nodes.yaml
+proxy-groups:
+  - name: select-sub
+    type: select
+    use: [sub]
+rules:
+  - MATCH,select-sub
+";
+        let default_config = Config::parse_yaml(default_yaml.as_bytes()).unwrap();
+        assert_eq!(default_config.global_ua, expected_default);
+        let default_providers = default_config.providers.as_ref().unwrap();
+        assert_eq!(default_providers.request_user_agent(), expected_default);
+
+        let override_yaml = "\
+global-ua: custom-global-ua/2.0
+proxy-providers:
+  sub:
+    type: http
+    url: https://sub.example.test/nodes.yaml
+    header:
+      User-Agent:
+        - custom-provider-ua/3.0
+proxy-groups:
+  - name: select-sub
+    type: select
+    use: [sub]
+rules:
+  - MATCH,select-sub
+";
+        let override_config = Config::parse_yaml(override_yaml.as_bytes()).unwrap();
+        assert_eq!(override_config.global_ua, "custom-global-ua/2.0");
+        let override_providers = override_config.providers.as_ref().unwrap();
+        assert_eq!(
+            override_providers.request_user_agent(),
+            "custom-global-ua/2.0"
+        );
+        assert_eq!(
+            override_providers.proxies[0].1.headers(),
+            vec![("User-Agent".into(), "custom-provider-ua/3.0".into())]
         );
     }
 

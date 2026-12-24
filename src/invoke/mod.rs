@@ -1353,6 +1353,7 @@ fn dispatch_request(request: DecodedRequest) -> Result<InvokeResponse, InvokeFai
             let _: EmptyPayload = decode_payload(envelope.payload)?;
             json!({
                 "buildIdentity": BUILD_IDENTITY,
+                "defaultUserAgent": crate::config::default_global_ua(),
                 "engine": ENGINE,
                 "version": env!("CARGO_PKG_VERSION"),
             })
@@ -2602,6 +2603,7 @@ rules:
             "success": true,
             "data": {
                 "buildIdentity": format!("Vole;engine=rust;coreVersion={version}"),
+                "defaultUserAgent": crate::config::default_global_ua(),
                 "engine": "rust",
                 "version": version,
             },

@@ -174,7 +174,7 @@ geo-update-interval: 24
   `geo-auto-update` 只控制可用资产的周期检查。修改下载地址、格式或更新策略仍需重新启动会话。
 - 下载按当前 mode 与业务规则选路，未命中使用 DIRECT；可选目标包含内置动作、节点和代理组。选中代理组时，每次新建下载物理 transport 时沿嵌套组解析到当时选中的叶节点；失败不自动换成员，也不隐式回退 DIRECT 或系统代理。
 - 缺失资产立即检查；失败后按 1 分钟、5 分钟、15 分钟、1 小时退避，之后保持 1 小时上限。成功后恢复配置的更新周期。
-- `global-ua` 控制资源请求的 User-Agent，默认 `Vole/` 加 Core 版本；`etag-support` 默认 true，false 时不发送条件请求。ETag、SHA-256、精确来源 URL 的摘要、脱敏 origin 和下次检查时间保存在 Vole 管理的状态中。
+- `global-ua` 控制资源请求的 User-Agent，默认 `clash.meta/<Core版本> mihomo/<Core版本> vole/<Core版本>`；`etag-support` 默认 true，false 时不发送条件请求。ETag、SHA-256、精确来源 URL 的摘要、脱敏 origin 和下次检查时间保存在 Vole 管理的状态中。
   身份摘要包含认证和 query，改变来源不会复用另一份凭据的 ETag。旧无凭据来源可导出摘要；旧带凭据元数据不授权 304。
   合法 304 在匹配器
   已可用时只推进调度；有必需种类不可用时，先按相同重载流程从本地资产恢复匹配器。

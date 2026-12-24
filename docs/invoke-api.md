@@ -110,12 +110,13 @@ stopped -> preparing -> prepared -> starting -> running
 ```json
 {
   "buildIdentity": "Vole;engine=rust;coreVersion=0.1.0",
+  "defaultUserAgent": "clash.meta/0.1.0 mihomo/0.1.0 vole/0.1.0",
   "engine": "rust",
   "version": "0.1.0"
 }
 ```
 
-`version` 和 `buildIdentity` 中的 `coreVersion` 取自 Cargo package version。源码 commit、lockfile 和产物 hash 由发布系统记录。
+`version`、`buildIdentity` 中的 `coreVersion` 和 `defaultUserAgent`（`clash.meta/<version> mihomo/<version> vole/<version>`，即未配置 `global-ua` 时的默认资源下载 `User-Agent`）均取自 Cargo package version。源码 commit、lockfile 和产物 hash 由发布系统记录。
 
 ### `getHttpDiagnostics`（仅 `http-diagnostics` 构建）
 

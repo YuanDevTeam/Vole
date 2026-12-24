@@ -124,7 +124,7 @@ impl std::fmt::Debug for HttpOptions {
 impl Default for HttpOptions {
     fn default() -> Self {
         Self {
-            user_agent: concat!("Vole/", env!("CARGO_PKG_VERSION")).into(),
+            user_agent: crate::config::default_global_ua(),
             headers: Vec::new(),
             size_limit: None,
             allow_http: false,
@@ -2064,5 +2064,70 @@ mod tests {
         assert_ne!(first, source_identity(url));
         assert!(!first.contains("Bearer"));
         assert!(!first.contains("first"));
+    }
+
+    #[tokio::test]
+    async fn default_user_agent_matches_global_ua_and_allows_header_override() {
+        let expected_default = concat!(
+            "clash.meta/",
+            env!("CARGO_PKG_VERSION"),
+            " mihomo/",
+            env!("CARGO_PKG_VERSION"),
+            " vole/",
+            env!("CARGO_PKG_VERSION"),
+        );
+        assert_eq!(crate::config::default_global_ua(), expected_default);
+        assert_eq!(HttpOptions::default().user_agent, expected_default);
+
+        let root = tempdir().unwrap();
+
+        let default_dispatcher = Arc::new(ScriptedDispatcher::new([
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+        ]));
+        let default_path = root.path().join("default-ua.new");
+        let default_outcome = download_with_connector(
+            request(
+                default_dispatcher.clone(),
+                "https://rules.example.test/geosite.dat",
+                default_path,
+            ),
+            &PlainHttpsConnector,
+        )
+        .await
+        .expect("default UA download succeeds");
+        assert!(matches!(
+            default_outcome,
+            DownloadOutcome::Downloaded { .. }
+        ));
+        let default_requests = default_dispatcher.requests();
+        let default_req = std::str::from_utf8(&default_requests[0]).unwrap();
+        assert!(default_req.contains(&format!("\r\nUser-Agent: {expected_default}\r\n")));
+
+        let override_dispatcher = Arc::new(ScriptedDispatcher::new([
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+        ]));
+        let override_path = root.path().join("override-ua.new");
+        let mut override_input = request(
+            override_dispatcher.clone(),
+            "https://sub.example.test/provider.yaml",
+            override_path,
+        );
+        override_input.options = HttpOptions {
+            user_agent: "custom-global-ua/2.0".into(),
+            headers: vec![("User-Agent".into(), "provider-explicit-ua/3.0".into())],
+            ..HttpOptions::default()
+        };
+        let override_outcome = download_with_connector(override_input, &PlainHttpsConnector)
+            .await
+            .expect("override UA download succeeds");
+        assert!(matches!(
+            override_outcome,
+            DownloadOutcome::Downloaded { .. }
+        ));
+        let override_requests = override_dispatcher.requests();
+        let override_req = std::str::from_utf8(&override_requests[0]).unwrap();
+        assert!(override_req.contains("\r\nUser-Agent: provider-explicit-ua/3.0\r\n"));
+        assert!(!override_req.contains("custom-global-ua/2.0"));
+        assert!(!override_req.contains(&expected_default));
     }
 }
