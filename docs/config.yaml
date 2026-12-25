@@ -68,7 +68,7 @@ profile:
 # URL 以域名为主机、无 fragment，生产构建使用 HTTPS；userinfo 用于 HTTP Basic。
 # HTTP 资源自动流式解压 gzip，状态只保存来源摘要与脱敏 origin。
 # 自动更新默认 false。启动与在线应用后都获取缺失的必需资产。周期单位小时，默认 24，0 关闭周期检查。
-global-ua: "clash.meta/0.1.0 mihomo/0.1.0 vole/0.1.0"
+global-ua: "clash.meta/1.19.36 mihomo/1.19.36 vole/1.19.36"
 etag-support: true
 geodata-mode: true
 geox-url:

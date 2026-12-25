@@ -330,8 +330,8 @@ def prepare_native_dependencies(
         if platform.system() != "Darwin":
             raise RuntimeError("Apple dependencies require macOS")
         for variable, override, default in (
-            ("IPHONEOS", "VOLE_IOS_DEPLOYMENT_TARGET", "13.0"),
-            ("MACOSX", "VOLE_MACOS_DEPLOYMENT_TARGET", "10.15"),
+            ("IPHONEOS", "VOLE_IOS_DEPLOYMENT_TARGET", "15.0"),
+            ("MACOSX", "VOLE_MACOS_DEPLOYMENT_TARGET", "12.0"),
             ("TVOS", "VOLE_TVOS_DEPLOYMENT_TARGET", "17.0"),
         ):
             env.setdefault(variable + "_DEPLOYMENT_TARGET", _env(override, default))
@@ -391,7 +391,7 @@ def build_cli(target: str | None = None, profile: str = "release") -> Path:
         else os.environ.copy()
     )
     if system == "Darwin":
-        minimum = "11.0" if architecture == "arm64" else "10.15"
+        minimum = _env("VOLE_MACOS_DEPLOYMENT_TARGET", "12.0")
         environment.setdefault("MACOSX_DEPLOYMENT_TARGET", minimum)
     built = _cargo_build(
         target,
@@ -512,7 +512,7 @@ def build_android() -> Path:
     if platform.system() not in {"Darwin", "Linux"}:
         raise RuntimeError("Android artifacts must be built on macOS or Linux")
     ndk_home = _android_ndk_home()
-    android_api = _env("VOLE_ANDROID_API", "24")
+    android_api = _env("VOLE_ANDROID_API", "26")
     profile_name, profile_flags = _profile()
     features = _production_features(_env("VOLE_FEATURES", QUICKJS_FFI_FEATURES))
     quickjs = any(
@@ -612,8 +612,8 @@ def build_apple_target(target: str) -> Path:
     profile_name, profile_flags = _profile()
     features = _production_features(_env("VOLE_FEATURES", DEFAULT_FEATURES))
     env = os.environ.copy()
-    env["IPHONEOS_DEPLOYMENT_TARGET"] = _env("VOLE_IOS_DEPLOYMENT_TARGET", "13.0")
-    env["MACOSX_DEPLOYMENT_TARGET"] = _env("VOLE_MACOS_DEPLOYMENT_TARGET", "10.15")
+    env["IPHONEOS_DEPLOYMENT_TARGET"] = _env("VOLE_IOS_DEPLOYMENT_TARGET", "15.0")
+    env["MACOSX_DEPLOYMENT_TARGET"] = _env("VOLE_MACOS_DEPLOYMENT_TARGET", "12.0")
     env["TVOS_DEPLOYMENT_TARGET"] = tvos_deployment_target()
     if profile_name == "release":
         env["CARGO_PROFILE_RELEASE_PANIC"] = "unwind"

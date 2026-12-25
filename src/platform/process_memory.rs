@@ -316,7 +316,7 @@ pub(crate) fn relieve_allocator_pressure() {
     use std::sync::OnceLock;
     // Android Bionic `<malloc.h>` defines `M_PURGE = -101` (API 28+ Scudo/jemalloc)
     // and added `mallopt` in API 26. Resolve dynamically via `dlsym` so builds
-    // targeting API 24+ link cleanly while still purging pages on API 28+ devices.
+    // targeting API 26+ link cleanly while still purging pages on API 28+ devices.
     type MalloptFn = unsafe extern "C" fn(libc::c_int, libc::c_int) -> libc::c_int;
     static MALLOPT: OnceLock<Option<MalloptFn>> = OnceLock::new();
     const M_PURGE: libc::c_int = -101;

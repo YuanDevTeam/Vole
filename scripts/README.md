@@ -29,11 +29,11 @@ Windows 需先安装本架构的 Python 并加入 `PATH`；为上述 `uv run` �
 | Linux FFI | 原生 GNU 工具链；`dist/linux/<architecture>` 的静态库、动态库和头文件 |
 | Windows FFI | 原生 Visual Studio C++；`dist/windows/<architecture>/<backend>` 的 DLL/import library 和头文件；UWP 另含两个 host 程序 |
 
-Apple 构建的部署目标为 iOS 13、macOS 10.15、tvOS 17。ARM64 iOS 模拟器和 macOS 的部署目标
-分别为 14 和 11。旧系统运行支持需用相应系统版本验证。原生消费者需链接 libc++，module map
+Apple 构建的部署目标统一为 iOS 15.0、macOS 12.0、tvOS 17.0（含真机与模拟器）。
+旧系统运行支持需用相应系统版本验证。原生消费者需链接 libc++，module map
 已声明。Windows ARM64 还需要 LLVM 与 Ninja。
 Android 优先使用 `ANDROID_NDK_HOME`，否则在 `ANDROID_HOME/ndk` 中选择 NDK 30 的最新已安装正式版。
-`VOLE_ANDROID_NDK_VERSION` 可指定版本，`VOLE_ANDROID_API` 默认 24。
+`VOLE_ANDROID_NDK_VERSION` 可指定版本，`VOLE_ANDROID_API` 默认 26（Android 8.0）。
 `CARGO_TARGET_DIR` 按 Cargo 约定覆盖中间产物目录；其余本地覆盖见 `builds.py`。
 
 Apple FFI 与 CLI、Android FFI、Linux CLI 和 FFI、Windows CLI、Wintun FFI 和 UWP FFI

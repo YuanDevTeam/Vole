@@ -109,10 +109,10 @@ stopped -> preparing -> prepared -> starting -> running
 
 ```json
 {
-  "buildIdentity": "Vole;engine=rust;coreVersion=0.1.0",
-  "defaultUserAgent": "clash.meta/0.1.0 mihomo/0.1.0 vole/0.1.0",
+  "buildIdentity": "Vole;engine=rust;coreVersion=1.19.36",
+  "defaultUserAgent": "clash.meta/1.19.36 mihomo/1.19.36 vole/1.19.36",
   "engine": "rust",
-  "version": "0.1.0"
+  "version": "1.19.36"
 }
 ```
 

@@ -73,10 +73,10 @@ class Blake3DependencyTests(unittest.TestCase):
 
     def test_all_apple_targets_select_their_sdk_and_minimum(self):
         expected = (
-            ("aarch64-apple-ios", "iOS", "iphoneos", "13.0"),
-            ("aarch64-apple-ios-sim", "iOS", "iphonesimulator", "14.0"),
-            ("aarch64-apple-darwin", "Darwin", "macosx", "11.0"),
-            ("x86_64-apple-darwin", "Darwin", "macosx", "10.15"),
+            ("aarch64-apple-ios", "iOS", "iphoneos", "15.0"),
+            ("aarch64-apple-ios-sim", "iOS", "iphonesimulator", "15.0"),
+            ("aarch64-apple-darwin", "Darwin", "macosx", "12.0"),
+            ("x86_64-apple-darwin", "Darwin", "macosx", "12.0"),
             ("aarch64-apple-tvos", "tvOS", "appletvos", "17.0"),
             ("aarch64-apple-tvos-sim", "tvOS", "appletvsimulator", "17.0"),
         )

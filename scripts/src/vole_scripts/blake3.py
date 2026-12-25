@@ -15,10 +15,10 @@ CONFIG_DIR = Path(__file__).resolve().parents[2] / "native/blake3"
 DEPENDENCY_NAMES = ("VOLE_BLAKE3_INCLUDE_DIR", "VOLE_BLAKE3_LIB_DIR")
 ARCHITECTURES = {"aarch64": "arm64", "x86_64": "x64", "armv7": "arm"}
 APPLE = {
-    "aarch64-apple-ios": ("iOS", "iphoneos", "IPHONEOS", "13.0"),
-    "aarch64-apple-ios-sim": ("iOS", "iphonesimulator", "IPHONEOS", "14.0"),
-    "aarch64-apple-darwin": ("Darwin", "macosx", "MACOSX", "11.0"),
-    "x86_64-apple-darwin": ("Darwin", "macosx", "MACOSX", "10.15"),
+    "aarch64-apple-ios": ("iOS", "iphoneos", "IPHONEOS", "15.0"),
+    "aarch64-apple-ios-sim": ("iOS", "iphonesimulator", "IPHONEOS", "15.0"),
+    "aarch64-apple-darwin": ("Darwin", "macosx", "MACOSX", "12.0"),
+    "x86_64-apple-darwin": ("Darwin", "macosx", "MACOSX", "12.0"),
     "aarch64-apple-tvos": ("tvOS", "appletvos", "TVOS", "17.0"),
     "aarch64-apple-tvos-sim": ("tvOS", "appletvsimulator", "TVOS", "17.0"),
 }
@@ -90,7 +90,7 @@ def _triplet(target: str, env: dict[str, str], backend: str) -> tuple[str, list[
             lines.append(f"set(VCPKG_CHAINLOAD_TOOLCHAIN_FILE {_quote(tracked[-1])})")
     elif target in ANDROID_ABIS:
         ndk = Path(env["ANDROID_NDK_HOME"]).resolve()
-        api = env.get("VOLE_CMAKE_ANDROID_API", env.get("VOLE_ANDROID_API", "24"))
+        api = env.get("VOLE_CMAKE_ANDROID_API", env.get("VOLE_ANDROID_API", "26"))
         if not api.isdigit() or int(api) < 21:
             raise ValueError("Android BLAKE3 API must be 21 or newer")
         lines += [
