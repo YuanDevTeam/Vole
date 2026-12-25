@@ -192,7 +192,7 @@ fn transport(
     budget: &mut usize,
 ) -> Result<()> {
     let mut network = link.get("type").to_ascii_lowercase();
-    if network.is_empty() {
+    if network.is_empty() || network == "raw" {
         network = "tcp".into();
     }
     if network == "tcp" && link.get("headerType").eq_ignore_ascii_case("http") {
@@ -843,6 +843,7 @@ struct Parser<'a> {
     names: HashSet<String>,
     next_name: BTreeMap<String, usize>,
     budget: usize,
+    budget_exhausted: bool,
 }
 impl Parser<'_> {
     fn line(&mut self, line: &str, scheme: &str) -> Result<()> {
@@ -850,7 +851,10 @@ impl Parser<'_> {
         // including one Mieru expanded node at a time. push() charges retained
         // nodes before the next expansion or YAML conversion can begin.
         let scratch = scratch_allowance(line.len())?;
-        self.budget = self.budget.checked_sub(scratch).ok_or_else(invalid)?;
+        self.budget = self.budget.checked_sub(scratch).ok_or_else(|| {
+            self.budget_exhausted = true;
+            invalid()
+        })?;
         let result = convert(line, scheme, self);
         self.budget += scratch;
         result
@@ -877,7 +881,10 @@ impl Parser<'_> {
         self.next_name.insert(base, index + 1);
         node.insert("name".into(), json!(name));
         let value = Value::Object(node);
-        charge(&value, &mut self.budget, 0)?;
+        if let Err(error) = charge(&value, &mut self.budget, 0) {
+            self.budget_exhausted = true;
+            return Err(error);
+        }
         self.names.insert(name);
         self.nodes
             .push(serde_yaml_ng::to_value(value).map_err(|_| invalid())?);
@@ -910,6 +917,7 @@ pub(crate) fn parse(
         names: HashSet::new(),
         next_name: BTreeMap::new(),
         budget: CONVERSION_BUDGET - decoded.as_ref().map_or(0, Vec::len),
+        budget_exhausted: false,
     };
     for line in input.lines() {
         control.check()?;
@@ -943,7 +951,12 @@ pub(crate) fn parse(
         ) {
             continue;
         }
-        parser.line(line, &scheme)?;
+        if let Err(error) = parser.line(line, &scheme) {
+            control.check()?;
+            if parser.budget_exhausted {
+                return Err(error);
+            }
+        }
     }
     control.check()?;
     if parser.nodes.is_empty() {
@@ -1157,6 +1170,7 @@ mod tests {
             names: HashSet::new(),
             next_name: BTreeMap::new(),
             budget: remaining,
+            budget_exhausted: false,
         };
         assert!(parser.line(line, "socks5").is_err());
         assert_eq!(parser.budget, remaining);
@@ -1175,5 +1189,19 @@ mod tests {
         }
         assert!(multiport.len() < MAX_URI_LINE_BYTES);
         assert!(parse(multiport.as_bytes(), &control).is_err());
+    }
+
+    #[test]
+    fn uri_subscription_skips_invalid_lines_and_normalizes_raw_network() {
+        let uuid = "00000000-0000-4000-8000-000000000001";
+        let input = format!(
+            "ss://legacy:secret@proxy.invalid:443#legacy\n\
+             socks5://broken-no-port\n\
+             vless://{uuid}@proxy.invalid:443?security=tls&type=raw&sni=proxy.invalid#raw-ok\n"
+        );
+        let nodes = parse(input.as_bytes(), &control()).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["name"].as_str(), Some("raw-ok"));
+        assert_eq!(nodes[0]["network"].as_str(), Some("tcp"));
     }
 }

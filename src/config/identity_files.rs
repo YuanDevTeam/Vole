@@ -197,6 +197,19 @@ impl<'a> IdentityFiles<'a> {
         Ok(())
     }
 
+    pub(super) fn discard_last(&mut self) {
+        self.origins.pop();
+    }
+
+    pub(super) fn retain_indices(&mut self, keep: impl Fn(usize) -> bool) {
+        let mut index = 0;
+        self.origins.retain(|_| {
+            let retained = keep(index);
+            index += 1;
+            retained
+        });
+    }
+
     fn inline_pair(&mut self, map: &mut Mapping) -> Result<Option<Arc<IdentityFileOrigin>>> {
         let (Some(certificate), Some(private_key)) = (
             map.get("certificate").and_then(Value::as_str),

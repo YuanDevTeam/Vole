@@ -283,10 +283,7 @@ impl RawTrojan {
             .unwrap_or_else(|| self.server.clone());
         validate_host(&server_name, "Trojan sni")?;
         let transport = match (
-            self.network
-                .as_deref()
-                .filter(|network| !network.is_empty())
-                .unwrap_or("tcp"),
+            super::vmess::normalize_stream_network(self.network.as_deref()),
             self.ws,
             self.grpc,
         ) {

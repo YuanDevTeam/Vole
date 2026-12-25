@@ -459,11 +459,7 @@ impl RawVmess {
         {
             return invalid("VMess TLS options require tls=true");
         }
-        let network = self
-            .network
-            .as_deref()
-            .filter(|value| !value.is_empty())
-            .unwrap_or("tcp");
+        let network = normalize_stream_network(self.network.as_deref());
         let (transport, fallback_name) = normalize_transport(
             &self.server,
             self.port,
@@ -586,6 +582,14 @@ impl RawVmess {
                 transport,
             }),
         ))
+    }
+}
+
+pub(super) fn normalize_stream_network(raw: Option<&str>) -> &str {
+    match raw.filter(|value| !value.is_empty()) {
+        None => "tcp",
+        Some(value) if value.eq_ignore_ascii_case("raw") => "tcp",
+        Some(value) => value,
     }
 }
 

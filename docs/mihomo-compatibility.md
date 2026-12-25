@@ -15,8 +15,10 @@ TUIC v5 的 native／quic 服务端互通目标为官方 [Itsusinn/tuic](https:/
 
 配置名称以 [Mihomo v1.19.32](https://github.com/MetaCubeX/mihomo/tree/88dcbf7f1614a67c3b36b848ee3592dfa92ada36) 为参考。
 Vole 消费的字段与限制以 [config.yaml](config.yaml) 为准。
-校验和启动忽略主 YAML 中的未知或已移除字段，跳过不支持的代理协议，再删除不存在的代理组成员。
-保留对有效配置结构、已支持字段取值和剩余依赖图的校验。旧版 `dns.fallback-filter.geosite` 会被忽略，
+校验和启动忽略主 YAML 中的未知或已移除字段，跳过不支持的代理协议以及多节点配置中单个校验失败的节点，
+再删除不存在的代理组成员并级联剔除依赖该节点的 `dialer-proxy`；若已声明的支持协议节点全部校验失败，
+仍返回首个节点错误。保留对有效配置结构、已支持字段取值、文件身份边界和剩余依赖图的校验。
+VLESS/VMess/Trojan 接受 `network: raw` 作为 `tcp` 别名；URI 订阅逐行跳过非法或不支持的单条节点（预算/取消与全量失败仍拒绝）。旧版 `dns.fallback-filter.geosite` 会被忽略，
 `nameserver-policy` 支持 geosite 选择器。
 
 | 范围 | 当前支持 |

@@ -477,26 +477,34 @@ impl ProviderTemplate {
         budget.check()?;
         let mut value = self.base.clone();
         let base = value.as_mapping_mut().expect("validated mapping");
-        let mut proxies: Vec<Value> = base
-            .get("proxies")
-            .map(|v| serde_yaml_ng::from_value(v.clone()))
+        let raw_static_proxies: Vec<Value> = base
+            .remove("proxies")
+            .map(serde_yaml_ng::from_value)
             .transpose()
             .map_err(|error| VoleError::InvalidConfig(error.to_string()))?
             .unwrap_or_default();
+        let mut identities =
+            super::identity_files::IdentityFiles::new(self.identity_directory.as_deref());
         let mut omitted_nodes = OmittedNodeNames::new();
         // As with expanded YAML, bound output that can grow far beyond the input.
         let mut omitted_name_budget = MAX_CONFIG_BYTES * 4;
         let mut static_omissions = Vec::new();
-        proxies.retain(|node| {
-            if !unsupported_node(node) {
-                return true;
-            }
-            let omitted = OmittedMember::from_node(node, &omitted_nodes);
-            omitted.record_name(&mut omitted_nodes);
-            static_omissions.push(omitted);
-            false
-        });
-        let static_count = proxies.len();
+        let mut validated_proxies = Vec::with_capacity(raw_static_proxies.len());
+        let mut first_node_error: Option<VoleError> = None;
+        let mut omitted_invalid_count = 0usize;
+        for node in raw_static_proxies {
+            budget.check()?;
+            admit_node(
+                node,
+                &mut identities,
+                &mut omitted_nodes,
+                &mut static_omissions,
+                &mut validated_proxies,
+                &mut first_node_error,
+                &mut omitted_invalid_count,
+            )?;
+        }
+        let static_count = validated_proxies.len();
         let mut provider_ranges = Vec::with_capacity(self.proxies.len());
         for (name, spec) in &self.proxies {
             let fallback = self.bundled(spec)?;
@@ -548,8 +556,9 @@ impl ProviderTemplate {
                 candidates.push(node.clone());
             }
             let nodes = filter.select(candidates, &mut budget)?;
-            let start = proxies.len();
+            let start = validated_proxies.len();
             for mut node in nodes {
+                budget.check()?;
                 if !spec.dialer_proxy.is_empty() {
                     node.as_mapping_mut()
                         .ok_or_else(|| {
@@ -562,15 +571,17 @@ impl ProviderTemplate {
                 for expression in spec.compiled_override_exprs.iter() {
                     expression.apply(&mut node, &mut expression_budget)?;
                 }
-                if unsupported_node(&node) {
-                    let omitted = OmittedMember::from_node(&node, &omitted_nodes);
-                    omitted.record_name(&mut omitted_nodes);
-                    omissions.push(omitted);
-                } else {
-                    proxies.push(node);
-                }
+                admit_node(
+                    node,
+                    &mut identities,
+                    &mut omitted_nodes,
+                    &mut omissions,
+                    &mut validated_proxies,
+                    &mut first_node_error,
+                    &mut omitted_invalid_count,
+                )?;
             }
-            provider_ranges.push((name, start..proxies.len(), omissions));
+            provider_ranges.push((name, start..validated_proxies.len(), omissions));
         }
         let mut group_types: HashMap<String, String> = base
             .get("proxy-groups")
@@ -591,49 +602,63 @@ impl ProviderTemplate {
             .entry("GLOBAL".to_owned())
             .or_insert_with(|| "select".to_owned());
         let group_names: HashSet<String> = group_types.keys().cloned().collect();
-        let omitted_indexes =
-            omit_dialer_dependents(&proxies, &group_names, &mut omitted_nodes, &budget)?;
+        let omitted_indexes = omit_dialer_dependents(
+            &validated_proxies,
+            &group_names,
+            &mut omitted_nodes,
+            &budget,
+        )?;
         let names = |range: std::ops::Range<usize>, omissions: &mut Vec<OmittedMember>| {
             let mut names = Vec::new();
             for index in range {
-                let node = &proxies[index];
+                let node = &validated_proxies[index];
                 if omitted_indexes.contains(&index) {
-                    omissions.push(OmittedMember::from_node(node, &omitted_nodes));
+                    omissions.push(OmittedMember::from_validated(node, &omitted_nodes));
                 } else {
-                    names.push(node_name(node)?);
+                    names.push(node.pending.tag.clone());
                 }
             }
-            Ok::<_, VoleError>(names)
+            names
         };
-        let static_names = names(0..static_count, &mut static_omissions)?;
+        let static_names = names(0..static_count, &mut static_omissions);
         let mut providers = HashMap::with_capacity(provider_ranges.len());
         let mut provider_omissions = HashMap::new();
         for (name, range, mut omissions) in provider_ranges {
-            providers.insert(name.clone(), names(range, &mut omissions)?);
+            providers.insert(name.clone(), names(range, &mut omissions));
             if !omissions.is_empty() {
                 provider_omissions.insert(name.as_str(), omissions);
             }
         }
         if !omitted_indexes.is_empty() {
             let mut index = 0;
-            proxies.retain(|_| {
+            validated_proxies.retain(|_| {
                 let keep = !omitted_indexes.contains(&index);
                 index += 1;
                 keep
             });
+            identities.retain_indices(|index| !omitted_indexes.contains(&index));
         }
-        let types = proxies
+        if validated_proxies.is_empty()
+            && let Some(error) = first_node_error
+        {
+            return Err(if has_expressions {
+                VoleError::InvalidConfig("invalid provider override candidate schema".into())
+            } else {
+                error
+            });
+        }
+        if omitted_invalid_count > MAX_OMITTED_NODE_WARNINGS {
+            tracing::warn!(
+                target: "vole::config",
+                omitted = omitted_invalid_count,
+                remaining = validated_proxies.len(),
+                "omitted invalid proxy nodes during configuration materialization"
+            );
+        }
+        let types = validated_proxies
             .iter()
-            .map(|node| {
-                Ok((
-                    node_name(node)?,
-                    node.get("type")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                ))
-            })
-            .collect::<Result<HashMap<_, _>>>()?;
+            .map(|node| (node.pending.tag.clone(), node.kind.clone()))
+            .collect::<HashMap<_, _>>();
         let mut use_only_groups = HashMap::new();
         let group_values = base
             .get_mut("proxy-groups")
@@ -831,13 +856,6 @@ impl ProviderTemplate {
                 );
             }
         }
-        let mut identities =
-            super::identity_files::IdentityFiles::new(self.identity_directory.as_deref());
-        for node in &mut proxies {
-            budget.check()?;
-            identities.inline_node(node)?;
-        }
-        base.insert("proxies".into(), Value::Sequence(proxies));
         let raw: RawVoleConfig = serde_yaml_ng::from_value(value).map_err(|error| {
             if has_expressions {
                 VoleError::InvalidConfig("invalid provider override candidate schema".into())
@@ -854,13 +872,19 @@ impl ProviderTemplate {
             provider_proxy_names: &provider_proxy_names,
             use_only_groups: &use_only_groups,
         };
-        let mut config = raw.normalize(&normalize_context).map_err(|error| {
-            if has_expressions {
-                VoleError::InvalidConfig("invalid provider override candidate graph".into())
-            } else {
-                error
-            }
-        })?;
+        let pending_proxies = validated_proxies
+            .into_iter()
+            .map(|node| node.pending)
+            .collect();
+        let mut config = raw
+            .normalize_with_proxies(&normalize_context, pending_proxies)
+            .map_err(|error| {
+                if has_expressions {
+                    VoleError::InvalidConfig("invalid provider override candidate graph".into())
+                } else {
+                    error
+                }
+            })?;
         identities.attach(&mut config.proxies);
         let mut sets = HashMap::new();
         for (name, spec) in &self.rules {
@@ -1015,6 +1039,62 @@ fn shared_omitted_name(omitted_nodes: &OmittedNodeNames, name: &str) -> Arc<str>
         .unwrap_or_else(|| Arc::from(name))
 }
 
+const MAX_OMITTED_NODE_WARNINGS: usize = 5;
+
+struct ValidatedNode {
+    pending: super::PendingProxyConfig,
+    kind: String,
+}
+
+fn admit_node(
+    mut node: Value,
+    identities: &mut super::identity_files::IdentityFiles<'_>,
+    omitted_nodes: &mut OmittedNodeNames,
+    omissions: &mut Vec<OmittedMember>,
+    validated_proxies: &mut Vec<ValidatedNode>,
+    first_node_error: &mut Option<VoleError>,
+    omitted_invalid_count: &mut usize,
+) -> Result<()> {
+    if !node.is_mapping() {
+        return Err(VoleError::InvalidConfig("proxy requires a mapping".into()));
+    }
+    if unsupported_node(&node) {
+        let omitted = OmittedMember::from_node(&node, omitted_nodes);
+        omitted.record_name(omitted_nodes);
+        omissions.push(omitted);
+        return Ok(());
+    }
+    identities.inline_node(&mut node)?;
+    let kind = node_kind(&node).to_owned();
+    let validated = serde_yaml_ng::from_value::<super::RawOutbound>(node.clone())
+        .map_err(|error| VoleError::InvalidConfig(error.to_string()))
+        .and_then(super::RawOutbound::normalize);
+    match validated {
+        Ok(pending) => {
+            validated_proxies.push(ValidatedNode { pending, kind });
+        }
+        Err(error) => {
+            identities.discard_last();
+            *omitted_invalid_count += 1;
+            if *omitted_invalid_count <= MAX_OMITTED_NODE_WARNINGS {
+                tracing::warn!(
+                    target: "vole::config",
+                    proxy_type = kind.as_str(),
+                    reason = %error,
+                    "omitting invalid proxy node"
+                );
+            }
+            if first_node_error.is_none() {
+                *first_node_error = Some(error);
+            }
+            let omitted = OmittedMember::from_node(&node, omitted_nodes);
+            omitted.record_name(omitted_nodes);
+            omissions.push(omitted);
+        }
+    }
+    Ok(())
+}
+
 struct OmittedMember {
     name: Option<Arc<str>>,
     kind: String,
@@ -1028,6 +1108,14 @@ impl OmittedMember {
         }
     }
 
+    fn from_validated(node: &ValidatedNode, omitted_nodes: &OmittedNodeNames) -> Self {
+        Self {
+            name: (!node.pending.tag.is_empty())
+                .then(|| shared_omitted_name(omitted_nodes, &node.pending.tag)),
+            kind: node.kind.clone(),
+        }
+    }
+
     fn record_name(&self, omitted_nodes: &mut OmittedNodeNames) {
         if let Some(name) = &self.name {
             omitted_nodes.insert(Arc::clone(name));
@@ -1036,7 +1124,7 @@ impl OmittedMember {
 }
 
 fn omit_dialer_dependents(
-    proxies: &[Value],
+    proxies: &[ValidatedNode],
     group_names: &HashSet<String>,
     omitted: &mut OmittedNodeNames,
     budget: &Budget<'_>,
@@ -1049,12 +1137,12 @@ fn omit_dialer_dependents(
     let mut dependents = HashMap::<&str, Vec<usize>>::new();
     for (index, node) in proxies.iter().enumerate() {
         budget.check()?;
-        if let Some(name) = node_name_if_present(node) {
+        let name = node.pending.tag.as_str();
+        if !name.is_empty() {
             *remaining_names.entry(name).or_default() += 1;
         }
-        let kind = node.get("type").and_then(Value::as_str);
-        if kind.is_some_and(|kind| !matches!(kind, "direct" | "dns" | "reject" | "rematch"))
-            && let Some(dialer) = node.get("dialer-proxy").and_then(Value::as_str)
+        if !matches!(node.kind.as_str(), "direct" | "dns" | "reject" | "rematch")
+            && let Some(dialer) = node.pending.dialer_proxy.as_deref()
             && !dialer.is_empty()
         {
             dependents.entry(dialer).or_default().push(index);
@@ -1071,7 +1159,8 @@ fn omit_dialer_dependents(
             .flatten()
         {
             omitted_indexes.insert(index);
-            if let Some(name) = node_name_if_present(&proxies[index]) {
+            let name = proxies[index].pending.tag.as_str();
+            if !name.is_empty() {
                 let remaining = remaining_names.get_mut(name).expect("counted proxy name");
                 *remaining -= 1;
                 if *remaining == 0 && can_be_omitted(name) {
@@ -2269,5 +2358,98 @@ rules: ['MATCH,filtered-group']
                 .parse_content(&template.proxies[1].1, pq_bytes)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn invalid_single_nodes_are_omitted_without_rejecting_valid_peers() {
+        let yaml = br#"
+mixed-port: 1080
+proxies:
+  - {name: valid-direct, type: direct}
+  - {name: legacy-ss, type: ss, server: 192.0.2.1, port: 8388, cipher: aes-256-gcm, password: secret}
+  - {name: bad-hy2, type: hysteria2, server: 192.0.2.2, port: 443, password: secret, sni: 'https://invalid.example/bad'}
+  - {name: chained-on-bad, type: socks5, server: 192.0.2.3, port: 1080, dialer-proxy: bad-hy2}
+proxy-providers:
+  sub:
+    type: inline
+    payload:
+      - {name: sub-ok, type: direct}
+      - {name: sub-bad-ss, type: ss, server: 192.0.2.4, port: 8388, cipher: chacha20-ietf-poly1305, password: secret}
+proxy-groups:
+  - {name: main, type: select, proxies: [legacy-ss, bad-hy2, chained-on-bad, valid-direct], use: [sub]}
+  - {name: only-bad, type: select, proxies: [bad-hy2]}
+dns:
+  nameserver: ['1.1.1.1#bad-hy2']
+rules:
+  - 'DOMAIN,bad.example,bad-hy2'
+  - 'DOMAIN,chained.example,chained-on-bad'
+  - 'MATCH,main'
+"#;
+        let config = Config::parse_yaml(yaml).unwrap();
+        let tags: Vec<&str> = config.proxies.iter().map(|p| p.tag.as_str()).collect();
+        assert_eq!(tags, ["valid-direct", "sub-ok"]);
+        let main_members: Vec<&str> = config.proxy_groups[0]
+            .members
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect();
+        assert_eq!(main_members, ["valid-direct", "sub-ok"]);
+        assert_eq!(config.proxy_groups[1].members[0].name, "REJECT");
+        assert_eq!(config.rules[0].action, super::super::RuleAction::Reject);
+        assert_eq!(config.rules[1].action, super::super::RuleAction::Reject);
+        assert_eq!(
+            config.dns.nameservers[0].route,
+            super::super::DnsRoute::Reject
+        );
+    }
+
+    #[test]
+    fn all_invalid_supported_nodes_still_fail_with_node_diagnostic() {
+        let yaml = br#"
+proxies:
+  - {name: bad-hy2, type: hysteria2, server: 192.0.2.2, port: 443, password: secret, sni: 'https://invalid.example/bad'}
+  - {name: legacy-ss, type: ss, server: 192.0.2.1, port: 8388, cipher: aes-256-gcm, password: secret}
+"#;
+        let err = Config::parse_yaml(yaml).unwrap_err();
+        assert!(
+            err.to_string().contains("Hysteria2 sni"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(all(
+        feature = "outbound-vless",
+        feature = "outbound-vmess",
+        feature = "outbound-trojan"
+    ))]
+    #[test]
+    fn network_raw_normalizes_to_tcp_across_vless_vmess_and_trojan() {
+        let yaml = br#"
+proxies:
+  - name: vless-raw-vision
+    type: vless
+    server: edge.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    network: raw
+    flow: xtls-rprx-vision
+  - name: vmess-raw
+    type: vmess
+    server: edge.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    network: RAW
+  - name: trojan-raw
+    type: trojan
+    server: edge.example.com
+    port: 443
+    password: secret
+    network: raw
+rules:
+  - MATCH,vless-raw-vision
+"#;
+        let config = Config::parse_yaml(yaml).unwrap();
+        assert_eq!(config.proxies.len(), 3);
     }
 }

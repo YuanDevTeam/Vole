@@ -1392,8 +1392,6 @@ struct RawVoleConfig {
     tun: Option<RawTunConfig>,
     #[serde(default, deserialize_with = "deserialize_present_option")]
     sniffer: Option<RawSnifferConfig>,
-    #[serde(default, deserialize_with = "deserialize_non_null_vec")]
-    proxies: Vec<RawOutbound>,
     #[serde(
         rename = "proxy-groups",
         default,
@@ -2420,16 +2418,16 @@ struct RawRealitySettings {
 }
 
 #[derive(Debug)]
-struct PendingProxyConfig {
-    tfo: bool,
-    mptcp: bool,
-    egress: EgressOptions,
-    ip_version: IpVersion,
-    smux: Option<SingMuxConfig>,
-    tag: String,
-    dialer_proxy: Option<String>,
-    udp: bool,
-    protocol: ProxyProtocol,
+pub(super) struct PendingProxyConfig {
+    pub(super) tfo: bool,
+    pub(super) mptcp: bool,
+    pub(super) egress: EgressOptions,
+    pub(super) ip_version: IpVersion,
+    pub(super) smux: Option<SingMuxConfig>,
+    pub(super) tag: String,
+    pub(super) dialer_proxy: Option<String>,
+    pub(super) udp: bool,
+    pub(super) protocol: ProxyProtocol,
 }
 
 fn default_mtu() -> u16 {
@@ -2627,7 +2625,11 @@ pub(super) struct ProviderNormalizeContext<'a> {
 }
 
 impl RawVoleConfig {
-    fn normalize(self, context: &ProviderNormalizeContext<'_>) -> Result<Config> {
+    pub(super) fn normalize_with_proxies(
+        self,
+        context: &ProviderNormalizeContext<'_>,
+        validated_proxies: Vec<PendingProxyConfig>,
+    ) -> Result<Config> {
         if self.global_ua.len() > 1024
             || !self
                 .global_ua
@@ -2705,7 +2707,7 @@ impl RawVoleConfig {
         let (mut raw_proxy_groups, proxy_group_ids) =
             normalize_proxy_group_declarations(raw_groups)?;
         let (proxies, proxy_ids) =
-            normalize_proxy_graph_with_groups(self.proxies, &proxy_group_ids)?;
+            normalize_pending_proxy_graph_with_groups(validated_proxies, &proxy_group_ids)?;
         // The generated GLOBAL selector lists visible declared groups, then static proxies,
         // falling back to DIRECT only when both are empty.
         if generated_global {
@@ -3102,19 +3104,19 @@ fn normalize_proxy_authentication(
 fn normalize_proxy_graph(
     raw_proxies: Vec<RawOutbound>,
 ) -> Result<(Vec<ProxyConfig>, ProxyIdsByTag)> {
-    let (proxies, ids) = normalize_proxy_graph_with_groups(raw_proxies, &HashMap::new())?;
-    proxy_graph_order(&proxies, &[])?;
-    Ok((proxies, ids))
-}
-
-fn normalize_proxy_graph_with_groups(
-    raw_proxies: Vec<RawOutbound>,
-    proxy_group_ids: &HashMap<String, ProxyGroupId>,
-) -> Result<(Vec<ProxyConfig>, ProxyIdsByTag)> {
     let pending = raw_proxies
         .into_iter()
         .map(RawOutbound::normalize)
         .collect::<Result<Vec<_>>>()?;
+    let (proxies, ids) = normalize_pending_proxy_graph_with_groups(pending, &HashMap::new())?;
+    proxy_graph_order(&proxies, &[])?;
+    Ok((proxies, ids))
+}
+
+fn normalize_pending_proxy_graph_with_groups(
+    pending: Vec<PendingProxyConfig>,
+    proxy_group_ids: &HashMap<String, ProxyGroupId>,
+) -> Result<(Vec<ProxyConfig>, ProxyIdsByTag)> {
     let mut proxy_ids = ProxyIdsByTag::with_capacity(pending.len());
     for (index, proxy) in pending.iter().enumerate() {
         if proxy_group_ids.contains_key(&proxy.tag) {
@@ -3364,7 +3366,7 @@ pub(crate) fn proxy_graph_order(
 }
 
 impl RawOutbound {
-    fn normalize(self) -> Result<PendingProxyConfig> {
+    pub(super) fn normalize(self) -> Result<PendingProxyConfig> {
         let (tag, dialer_proxy, udp, protocol) = match self.protocol {
             RawProtocol::Direct(raw) => raw.normalize(ProxyProtocol::Direct)?,
             RawProtocol::Dns(raw) => raw.normalize(ProxyProtocol::Dns)?,
@@ -6845,64 +6847,38 @@ authentication:
     #[test]
     fn rejects_invalid_socks5_settings() {
         let oversized = "a".repeat(256);
+        let single_socks = |extra: &str| {
+            format!(
+                "mixed-port: 1080\nauthentication:\n  - measure:secret\nrules:\n  - MATCH,socks-hop\nproxies:\n  - name: socks-hop\n    type: socks5\n    server: socks.example.com\n    port: 1080\n    udp: true\n{extra}"
+            )
+        };
         for yaml in [
-            two_proxy_yaml(
-                "mixed-port: 1080
-authentication:
-  - measure:secret",
-            )
-            .replace("    password: password\n", ""),
-            two_proxy_yaml(
-                "mixed-port: 1080
-authentication:
-  - measure:secret",
-            )
-            .replace("    username: user\n", ""),
-            two_proxy_yaml(
-                "mixed-port: 1080
-authentication:
-  - measure:secret",
-            )
-            .replace("username: user", "username: ''"),
-            two_proxy_yaml(
-                "mixed-port: 1080
-authentication:
-  - measure:secret",
-            )
-            .replace("password: password", "password: ''"),
-            two_proxy_yaml(
-                "mixed-port: 1080
-authentication:
-  - measure:secret",
-            )
-            .replace("username: user", "username: null"),
-            two_proxy_yaml(
-                "mixed-port: 1080
-authentication:
-  - measure:secret",
-            )
-            .replace("password: password", "password: null"),
-            two_proxy_yaml(
-                "mixed-port: 1080
-authentication:
-  - measure:secret",
-            )
-            .replace("username: user", &format!("username: '{oversized}'")),
-            two_proxy_yaml(
-                "mixed-port: 1080
-authentication:
-  - measure:secret",
-            )
-            .replace("    port: 1080", "    port: 0"),
-            two_proxy_yaml(
-                "mixed-port: 1080
-authentication:
-  - measure:secret",
-            )
-            .replace("server: socks.example.com", "server: 'bad host'"),
+            single_socks("    username: user\n"),
+            single_socks("    password: password\n"),
+            single_socks("    username: ''\n    password: password\n"),
+            single_socks("    username: user\n    password: ''\n"),
+            single_socks("    username: null\n    password: password\n"),
+            single_socks("    username: user\n    password: null\n"),
+            single_socks(&format!(
+                "    username: '{oversized}'\n    password: password\n"
+            )),
+            single_socks("    username: user\n    password: password\n")
+                .replace("    port: 1080", "    port: 0"),
+            single_socks("    username: user\n    password: password\n")
+                .replace("server: socks.example.com", "server: 'bad host'"),
         ] {
             assert!(Config::parse_yaml(yaml.as_bytes()).is_err(), "{yaml}");
         }
+        // In a multi-node config, an invalid socks5 node is omitted without failing valid peers.
+        let mixed = two_proxy_yaml(
+            "mixed-port: 1080
+authentication:
+  - measure:secret",
+        )
+        .replace("    password: password\n", "");
+        let parsed = Config::parse_yaml(mixed.as_bytes()).unwrap();
+        assert_eq!(parsed.proxies.len(), 1);
+        assert_eq!(parsed.proxies[0].tag, "proxy");
     }
 
     #[test]

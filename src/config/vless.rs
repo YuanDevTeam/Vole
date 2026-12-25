@@ -167,11 +167,7 @@ impl RawVless {
             })?;
             VlessEncryption::MlKem768X25519Plus(raw_encryption)
         };
-        let network = self
-            .network
-            .as_deref()
-            .filter(|network| !network.is_empty())
-            .unwrap_or("tcp");
+        let network = vmess::normalize_stream_network(self.network.as_deref());
         if network == "h2" {
             return invalid("VLESS network h2 is unsupported");
         }
