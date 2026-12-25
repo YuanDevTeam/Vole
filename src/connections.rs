@@ -282,7 +282,7 @@ impl Registry {
         Snapshot {
             connections,
             failures,
-            memory: crate::memory::resident_bytes(),
+            memory: crate::memory::current_bytes(),
             upload: self.totals.upload.load(Ordering::Relaxed),
             download: self.totals.download.load(Ordering::Relaxed),
         }

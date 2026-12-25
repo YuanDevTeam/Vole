@@ -181,9 +181,9 @@ HTTP 响应完成时即返回延迟，即使状态不符合 `expected`；该 URL
 排除业务连接和流量统计，不触碰 lazy 活动时间。主动与自动探测共用每代际 10 个并发槽，停止取消所有等待。
 每个节点只保留一份最近手动结果；任意 URL 不增加无界历史。同 URL 的配置探测状态同步更新，供自动组选路使用。
 
-`GET /memory` 返回一次 `{"inuse":123456,"oslimit":null}` 快照：Linux/Android 读取自身 `/proc/self/status` 的 VmRSS，
-Apple 使用自身 Mach task resident size，Windows 使用当前进程 working set。单位均为字节；读取失败为 null。
-未获取进程内存上限，oslimit 为 null。普通 GET 不启动后台采样；不同平台口径不能直接横比。
+`GET /memory` 返回一次 `{"inuse":123456,"oslimit":null}` 快照：Linux/Android 优先读取自身 `/proc/self/smaps_rollup` 的 `Pss`（缺失时 Android 回退 `/proc/self/status` 的 `RssAnon + RssShmem` 再回退 `VmRSS`，Linux 回退 `VmRSS`），
+Apple 使用 `TASK_VM_INFO` 的 `phys_footprint`，Windows 使用 `PROCESS_MEMORY_COUNTERS_EX` 的 `PrivateUsage`。单位均为字节；读取失败为 null。
+未获取进程内存上限，oslimit 为 null。普通 GET 不启动后台采样。
 
 ## WebSocket 订阅
 
@@ -291,7 +291,7 @@ Expire 为 Unix 秒。未知时省略该对象，缺失子项为 0；不以本�
   扩展字段 `dnsPath` 是当前建链任务实际经过的有界 DNS 阶段标签，例如缓存、policy、
   fallback、fake-IP 与解析角色；不包含上游地址、URL 或认证头。
 - 扩展字段 `errors` 最多保留最近 32 次建链/数据报失败的连接信息与固定错误码，
-  不返回底层错误原文。`memory` 是本次请求采集的当前进程 resident bytes，不可用时为 null。
+  不返回底层错误原文。`memory` 是本次请求采集的当前进程内存占用字节数（口径同 `GET /memory` 的 `inuse`），不可用时为 null。
 
 连接元数据保存原生地址、端口和时间，重复的节点、组及规则文本共享存储。
 查询只在短锁内取得连接引用，再固定计数和 DNS 路径并直接序列化；快照不保活

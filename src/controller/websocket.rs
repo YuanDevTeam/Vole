@@ -238,7 +238,7 @@ pub(super) async fn handle<S: ControllerIo>(
                                 last = tokio::time::Instant::now();
                                 send_json(&mut websocket,&value,&cancel).await?;
                             }
-                            Topic::Memory => send_json(&mut websocket,&serde_json::json!({"inuse":crate::memory::resident_bytes(),"oslimit":null}),&cancel).await?,
+                            Topic::Memory => send_json(&mut websocket,&serde_json::json!({"inuse":crate::memory::current_bytes(),"oslimit":null}),&cancel).await?,
                             Topic::Connections => {
                                 let snapshot = registry.as_ref().unwrap().snapshot_bounded(MAX_SNAPSHOT_CONNECTIONS).ok_or_else(|| io::Error::other("Controller snapshot exceeds its subscription budget"))?;
                                 send_json(&mut websocket,&snapshot,&cancel).await?;

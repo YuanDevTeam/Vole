@@ -420,7 +420,7 @@ async fn handle_request<S: ControllerIo>(
         if request.method != "GET" {
             return write_error(&mut stream, 405, "Method not allowed", &[("Allow", "GET")]).await;
         }
-        let value = serde_json::json!({"inuse":crate::memory::resident_bytes(),"oslimit":null});
+        let value = serde_json::json!({"inuse":crate::memory::current_bytes(),"oslimit":null});
         return write_json(&mut stream, 200, &value, &[]).await;
     }
     let route_path = request
