@@ -30,13 +30,16 @@ use tracing::{
 use zeroize::Zeroizing;
 
 const HELP: &str = "Vole standalone proxy core\n\
-Usage: vole version  (print version, build identity, and default user-agent JSON)\n\
-       vole compose < payload.json  (write composed YAML to stdout)\n\
-       vole explain-route < payload.json  (explain offline route selection)\n\
-       vole measure-delay -d <data-dir> < payload.json  (measure proxy latency)\n\
-       vole validate-config < payload.json  (validate config and HTTP plugins)\n\
-       vole test-http < payload.json  (evaluate HTTP plugins offline)\n\
-       vole generate-ca < payload.json  (generate local root CA JSON to stdout)\n\
+Usage: vole version [-h]  (print version, build identity, and default user-agent JSON)\n\
+       vole compose [flags | < payload.json]  (compose YAML with JS overrides; see `vole compose -h`)\n\
+       vole explain-route [flags | < payload.json]  (explain offline route selection; see `vole explain-route -h`)\n\
+       vole measure-delay -d <data-dir> < payload.json  (measure proxy latency; see `vole measure-delay -h`)\n\
+       vole validate-config [flags | < payload.json]  (validate config and HTTP plugins; see `vole validate-config -h`)\n\
+       vole test-http [flags | < payload.json]  (evaluate HTTP plugins offline; see `vole test-http -h`)\n\
+       vole generate-ca [flags | < payload.json]  (generate local root CA JSON; see `vole generate-ca -h`)\n\
+       vole generate-age [-h]  (generate an AGE X25519 identity JSON)\n\
+       vole derive-age [--key-file <file> | < payload.json]  (derive an AGE recipient; see `vole derive-age -h`)\n\
+       vole decrypt-age [flags | < payload.json]  (decrypt an AGE payload; see `vole decrypt-age -h`)\n\
        vole [-d <data-dir>] [-f <config-file>] [-config <base64>] [-age-secret-key <key>] [-ext-ctl <address>] [-ext-ctl-tls <address>] [-ext-ctl-unix <path>] [-ext-ctl-routing-mark <mark>] [-secret <token>] [-dns-network <file>] [-http-config <file>] [-http-ca <file>] [-t] [-v] [-h]\n\
   -d <data-dir>     Data directory (default: home/.config/vole)\n\
   -f <config-file>  Configuration file; - reads stdin (default: <data-dir>/config.yaml)\n\

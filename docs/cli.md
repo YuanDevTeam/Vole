@@ -108,17 +108,126 @@ Unix 的 SIGHUP 通过同一候选工作器重载主配置：文件源重读该�
 退出或引擎停止会取消并等待已开始的重载工作；宿主原 TUN fd 不被替换或关闭。
 具体请求格式见 [Invoke API](invoke-api.md)。
 
-## JSON 子命令
+## 子命令
 
-除前台运行与 `-t` 校验外，CLI 还提供一组无状态 JSON 子命令（除 `measure-delay` 需访问网络与 `-d <dir>` 外均离线执行；除 `version` 无需参数且不读取标准输入外，其余通过标准输入接收对应的 Invoke payload），成功时向标准输出返回结果并退出 0，失败时向标准错误写入诊断并退出非零：
+除前台运行与 `-t` 校验外，CLI 还提供一组子命令（除 `measure-delay` 需访问网络与 `-d <dir>` 外均离线执行）。所有子命令均支持 `-h` / `--help` 向标准输出打印用法并退出 0；参数错误向标准错误输出诊断并退出 2，执行失败返回 1。
 
-- `vole version`：调用 `version`，不读取标准输入，输出包含 `version`、`buildIdentity`、`engine` 与 `defaultUserAgent` 的 JSON 对象。
-- `vole compose < payload.json > candidate.yaml`：调用 `composeConfig`，按顺序执行全局与当前配置的纯 JavaScript 覆写脚本，输出完整 YAML。宿主写入 TUN、Controller 等本机设置后可用 `vole -t -f final.yaml` 校验最终启动配置。 [请求示例与执行顺序](invoke-api.md#composeconfig)
-- `vole explain-route < payload.json`：调用 `explainRoute`，离线试算指定目标在配置中的命中规则与转发链。
-- `vole measure-delay -d <dir> < payload.json`：调用 `measureDelay`，连接候选节点并发送 HTTP HEAD 测量延迟。使用 `warm: true` 时要求同一连接上的第二次请求成功。
-- `vole validate-config < payload.json`：调用 `validateConfig`，校验主配置及可选独立 HTTP 插件 YAML，返回结构化 `httpPlugins` 与配置摘要。
-- `vole test-http < payload.json`：调用 `testHttp`，使用显式请求／响应样本离线演算已启用的 HTTP 插件（可选执行内联脚本）。
-- `vole generate-ca < payload.json`：调用 `generateCertificateAuthority`，生成本地自签名根 CA（PEM、DER Base64 与明文私钥 `privateKeyPem`）。标准输出包含私钥，重定向落盘前应设置 `umask 077` 或通过受保护的管道/IPC 直接接收，并保存在受保护目录。
+无参数调用时，`compose`、`explain-route`、`validate-config`、`test-http`、`generate-ca`、`derive-age` 与 `decrypt-age` 继续保持兼容，从标准输入读取对应的 Invoke JSON payload；传入选项参数时则直接从本地文件或标准输入（`-`，单次命令最多使用一次）构造请求。`version` 与 `generate-age` 无需参数且不读取标准输入。
+
+### `vole version`
+
+```sh
+vole version
+```
+
+调用 `version`，不读取标准输入，输出包含 `version`、`buildIdentity`、`engine` 与 `defaultUserAgent` 的 JSON 对象。
+
+### `vole validate-config`
+
+```sh
+vole validate-config < payload.json
+vole validate-config -f ./config.yaml
+vole validate-config --http-config ./plugin.yaml --allow-missing-scripts
+vole validate-config --plugin ./plugin.yaml --script https://scripts.example/hook.js=./hook.js --http-mitm
+```
+
+调用 `validateConfig`，校验主配置及可选独立 HTTP 插件 YAML，返回结构化 `httpPlugins` 与配置摘要。
+
+- `-f <file>` / `--config <file>`：主配置 YAML 文件（`-` 读取标准输入）。仅提供 `--http-config` / `--plugin` 而省略 `-f` 时，自动注入最小合法主配置以便独立校验 HTTP 插件。
+- `--http-config <file>` / `--plugin <file>`：HTTP 重写插件 YAML 文件，可重复传入（`-` 读取标准输入）。
+- `--script <url>=<file.js>`：插件 `script-url` 对应的本地预取 JS 文件，可重复传入（按首个 `=` 切分）；传入时自动打包为带 SHA-256 摘要的 `httpPlugins`。
+- `--allow-missing-scripts`：允许离线校验声明了远端 `script-url` 但尚未预取的插件。
+- `--http-mitm`、`--http-mitm-exclude <pattern>`（可重复）、`--http-rewrite`：设置 HTTP 评估上下文。
+
+### `vole compose`
+
+```sh
+vole compose < payload.json > candidate.yaml
+vole compose -f ./sub.yaml --global-override ./global.js --override ./local.js > candidate.yaml
+vole compose --override ./local.js --check
+```
+
+调用 `composeConfig`，按顺序执行全局与当前配置的纯 JavaScript 覆写脚本，默认向标准输出写入完整 YAML。宿主写入 TUN、Controller 等本机设置后可用 `vole -t -f final.yaml` 校验最终启动配置。 [请求示例与执行顺序](invoke-api.md#composeconfig)
+
+- `-f <file>` / `--config <file>`：源 YAML、代理 URI 列表或 Base64 订阅文件（`-` 读取标准输入）。仅提供覆写脚本而省略 `-f` 时，自动注入最小示例配置以便独立验证和演练 `.js` 覆写脚本。
+- `--profile-name <name>`：传给覆写脚本的 `profileName`，默认取 `-f` 的 UTF-8 文件主干名，否则为 `"default"`。
+- `--global-override <file.js>`：全局 JS 覆写脚本，可重复传入（`-` 读取标准输入），按命令行从左到右的顺序执行。
+- `--override <file.js>`：当前配置 JS 覆写脚本，可重复传入（`-` 读取标准输入），在全局覆写之后按命令行从左到右的顺序执行。
+- `--check`：不输出完整 YAML，成功时输出紧凑 JSON `{"ok":true,"bytes":<字节数>}` 并退出 0。
+
+### `vole explain-route`
+
+```sh
+vole explain-route < payload.json
+vole explain-route -f ./config.yaml --host api.example.com --mode rule
+```
+
+调用 `explainRoute`，离线试算指定目标在配置中的命中规则与转发链。
+
+- `-f <file>` / `--config <file>`：主配置 YAML 文件（必填，`-` 读取标准输入）。
+- `--host <domain|ip|url>`：待解析的目标域名、IP 或 HTTP(S) URL（必填）。
+- `--mode <rule|global|direct>`：可选路由模式覆写。
+
+### `vole test-http`
+
+```sh
+vole test-http < payload.json
+vole test-http --plugin ./plugin.yaml --url https://api.example.com/v1/items --http-mitm --execute-scripts
+vole test-http --plugin ./plugin.yaml --script https://scripts.example/hook.js=./hook.js \
+  --url https://api.example.com/v1/items --method POST --header 'Content-Type: application/json' \
+  --request-body ./req.json --response-status 200 --response-header 'Content-Type: application/json' \
+  --response-body ./resp.json --http-mitm --execute-scripts
+```
+
+调用 `testHttp`，使用显式请求／响应样本离线演算已启用的 HTTP 插件（可选执行内联或预取脚本）。
+
+- `--http-config <file>` / `--plugin <file>`：HTTP 插件 YAML 文件（必填，可重复，`-` 读取标准输入）。
+- `--script <url>=<file.js>`：插件 `script-url` 的本地预取 JS 文件（可重复）。
+- `--url <http(s)://...>`：待评估的 HTTP(S) 目标 URL（必填）。
+- `--method <METHOD>`：请求方法（默认 `GET`）。
+- `--header <Name: Value>`：请求头（可重复，按首个 `:` 切分并去除首尾空白）。
+- `--request-body <file>`：请求体原始字节文件（最多 256 KiB）。
+- `--response-status <code>`：响应状态码（`100`–`599`）。
+- `--response-header <Name: Value>`：响应头（可重复，需配合 `--response-status`）。
+- `--response-body <file>`：响应体原始字节文件（最多 256 KiB，需配合 `--response-status`）。
+- `--execute-scripts`：执行匹配的脚本；未提供任何请求样本参数时自动补齐空请求 `GET` 以便执行请求阶段脚本。
+- `--http-mitm`、`--http-mitm-exclude <pattern>`（可重复）、`--http-rewrite`：设置 HTTP 评估上下文。
+
+### `vole generate-ca`
+
+```sh
+vole generate-ca < payload.json
+vole generate-ca --common-name "Local Test CA" --validity-days 365
+```
+
+调用 `generateCertificateAuthority`，生成本地自签名根 CA（PEM、DER Base64 与明文私钥 `privateKeyPem`）。传入参数时不读取标准输入。标准输出包含私钥，重定向落盘前应设置 `umask 077` 或通过受保护的管道/IPC 直接接收，并保存在受保护目录。
+
+- `--common-name <name>`：可选 CA Common Name。
+- `--validity-days <days>`：可选有效天数（`1`–`3650`）。
+
+### `vole generate-age`、`vole derive-age` 与 `vole decrypt-age`
+
+与原生 Invoke 的无状态 [AGE](invoke-api.md#age) 方法一一对应，私钥不通过命令行参数直接传入，临时缓冲按阶段清零：
+
+```sh
+vole generate-age
+vole derive-age < payload.json
+vole derive-age --key-file ./identity.key
+vole decrypt-age < payload.json
+vole decrypt-age --key-file ./identity.key -f ./config.age > config.yaml
+```
+
+- `vole generate-age`：不读取标准输入，调用 `generateAgeIdentity` 输出 `{"privateKey":"...","recipient":"..."}` JSON。
+- `vole derive-age`：无参数时从标准输入读取 JSON payload；参数模式通过 `--key-file <file>`（`-` 读取标准输入中的私钥原文）调用 `deriveAgeRecipient`，输出 `{"recipient":"..."}` JSON。
+- `vole decrypt-age`：无参数时从标准输入读取 JSON payload 并输出 `{"plaintextBase64":"..."}` JSON；参数模式接受 `--key-file <file>`（必填）、`-f <file>` / `--input <file>`（必填密文文件，`-` 从标准输入读取原始密文字节，最多 16 MiB；不可与 `--key-file -` 同时使用 `-`）与可选 `--max-bytes <n>`（默认 `8388608`，范围 `1`–`8388608`），解密后直接向标准输出写入原始明文字节。
+
+### `vole measure-delay`
+
+```sh
+vole measure-delay -d /path/to/data < payload.json
+```
+
+调用 `measureDelay`，连接候选节点并发送 HTTP HEAD 测量延迟。使用 `warm: true` 时要求同一连接上的第二次请求成功。支持 `-h` / `--help` 查看用法。
 
 ## TUN 与发布
 
