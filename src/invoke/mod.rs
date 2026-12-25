@@ -295,13 +295,28 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(any(test, target_os = "android"))]
+const ANDROID_MAX_WORKER_THREADS: usize = 4;
+
+#[cfg(any(test, target_os = "android"))]
+fn android_worker_threads(parallelism: usize) -> usize {
+    parallelism.clamp(1, ANDROID_MAX_WORKER_THREADS)
+}
+
 pub(crate) fn engine_runtime_builder() -> tokio::runtime::Builder {
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     #[cfg(any(target_vendor = "apple", target_os = "android"))]
     builder.event_interval(16);
     #[cfg(target_os = "android")]
-    builder.global_queue_interval(8);
+    {
+        let parallelism = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        builder
+            .worker_threads(android_worker_threads(parallelism))
+            .global_queue_interval(8);
+    }
     builder
         .on_thread_start(move || {
             RUNTIME_WORKER_SCOPE.with(|scope| {
@@ -2793,6 +2808,16 @@ rules:
     }
 
     #[test]
+    fn android_worker_threads_caps_high_core_devices_at_four() {
+        assert_eq!(android_worker_threads(0), 1);
+        assert_eq!(android_worker_threads(1), 1);
+        assert_eq!(android_worker_threads(2), 2);
+        assert_eq!(android_worker_threads(4), 4);
+        assert_eq!(android_worker_threads(8), 4);
+        assert_eq!(android_worker_threads(16), 4);
+    }
+
+    #[test]
     fn engine_workers_preserve_invoke_admission_and_shutdown() {
         use crate::resources::observation::{self, ResourceKind, ResourceProbe};
 
@@ -2813,7 +2838,12 @@ rules:
                     runtime.handle().runtime_flavor(),
                     tokio::runtime::RuntimeFlavor::MultiThread,
                 );
-                assert_eq!(runtime.metrics().num_workers(), default_workers);
+                let expected_workers = if cfg!(target_os = "android") {
+                    android_worker_threads(default_workers)
+                } else {
+                    default_workers
+                };
+                assert_eq!(runtime.metrics().num_workers(), expected_workers);
                 let rejected = || {
                     let response: Value = serde_json::from_slice(&invoke_bytes(
                         br#"{"method":"version","payload":{}}"#,
