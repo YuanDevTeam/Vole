@@ -7,12 +7,12 @@ mod tests;
 
 use super::{InvokeFailure, InvokeResponse, RawRequestEnvelope};
 use crate::config::MAX_CONFIG_BYTES;
+use crate::config::yaml::Value;
 use serde::{
     Deserialize,
     de::{self, SeqAccess, Visitor},
 };
 use serde_json::{json, value::RawValue};
-use serde_yaml_ng::Value;
 use std::{
     collections::HashSet,
     fmt,
@@ -311,7 +311,7 @@ fn compose(input: Request) -> Result<String, InvokeFailure> {
     }
     merge::check_references(&root, &origins)?;
     let mut output = Output(Vec::new());
-    serde_yaml_ng::to_writer(&mut output, &root)
+    crate::config::yaml::to_writer(&mut output, &root)
         .map_err(|_| fail("output", "cannot encode YAML within limit"))?;
     if Instant::now() >= until {
         return Err(fail("output", "composition timed out"));

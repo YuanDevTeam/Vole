@@ -361,7 +361,7 @@ rules: ['MATCH,DIRECT']
         contents.insert(
             "proxies/nodes".into(),
             ProviderContent::Proxies(vec![
-                serde_yaml_ng::from_str("{name: next, type: direct}").unwrap(),
+                crate::config::yaml::from_str("{name: next, type: direct}").unwrap(),
             ]),
         );
         let updated = template.materialize(&contents).unwrap();

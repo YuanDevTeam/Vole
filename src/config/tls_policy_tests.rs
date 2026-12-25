@@ -30,7 +30,7 @@ fn node(protocol: &str) -> serde_json::Value {
 
 fn parse(node: serde_json::Value) -> Result<Config> {
     Config::parse_yaml(
-        serde_yaml_ng::to_string(&serde_json::json!({"mixed-port": 1080, "proxies": [node]}))
+        crate::config::yaml::to_string(&serde_json::json!({"mixed-port": 1080, "proxies": [node]}))
             .unwrap()
             .as_bytes(),
     )
@@ -101,7 +101,7 @@ fn common_tls_identity_files_use_the_configuration_directory_and_inline_validati
         let mut node = node(protocol);
         node["certificate"] = "./client.crt".into();
         node["private-key"] = "./client.key".into();
-        let yaml = serde_yaml_ng::to_string(&serde_json::json!({
+        let yaml = crate::config::yaml::to_string(&serde_json::json!({
             "mixed-port": 1080, "proxies": [node],
         }))
         .unwrap();
@@ -161,7 +161,7 @@ fn provider_and_xhttp_download_identity_files_share_the_data_directory() {
     let mut proxy = node("http");
     proxy["certificate"] = "client.crt".into();
     proxy["private-key"] = "client.key".into();
-    let yaml = serde_yaml_ng::to_string(&serde_json::json!({
+    let yaml = crate::config::yaml::to_string(&serde_json::json!({
         "mixed-port": 1080,
         "proxy-providers": {"local": {"type": "inline", "payload": [proxy]}},
         "proxy-groups": [{"name": "selected", "type": "select", "use": ["local"]}],

@@ -1033,11 +1033,12 @@ rules: ['MATCH,choice']
         .unwrap();
         Arc::make_mut(config.providers.as_mut().unwrap()).proxies[0]
             .1
-            .age_identities =
-            crate::resource::age_provider::Identities::from_value(serde_yaml_ng::Value::String(
+            .age_identities = crate::resource::age_provider::Identities::from_value(
+            crate::config::yaml::Value::String(
                 include_str!("../../tests/fixtures/provider-age/x25519.key").into(),
-            ))
-            .unwrap();
+            ),
+        )
+        .unwrap();
         let manager =
             GeoDataManager::open(&root.path().join("geodata"), Duration::from_secs(86400)).unwrap();
         let prepared = PreparedCore::prepare_config(config, manager, ResourceLimits::default())

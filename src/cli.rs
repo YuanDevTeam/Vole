@@ -3183,7 +3183,7 @@ scripts:
         );
         assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
         let composed_bytes = out.len();
-        let parsed: serde_yaml_ng::Value = serde_yaml_ng::from_slice(&out).unwrap();
+        let parsed: vole::config::yaml::Value = vole::config::yaml::from_slice(&out).unwrap();
         let rules: Vec<&str> = parsed["rules"]
             .as_sequence()
             .unwrap()

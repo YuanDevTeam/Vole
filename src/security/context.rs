@@ -106,8 +106,9 @@ mod tests {
             "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
             STANDARD.encode(certificate.der())
         );
-        let trust = serde_yaml_ng::from_value::<crate::config::TlsTrustConfig>(
-            serde_yaml_ng::to_value(serde_json::json!({"custom-certifactes": [pem]})).unwrap(),
+        let trust = crate::config::yaml::from_value::<crate::config::TlsTrustConfig>(
+            crate::config::yaml::to_value(serde_json::json!({"custom-certifactes": [pem]}))
+                .unwrap(),
         )
         .unwrap();
         let context = SecurityContext::with_certificates(&trust, vec![certificate.der().clone()]);

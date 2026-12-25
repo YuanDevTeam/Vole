@@ -2,8 +2,11 @@
 use super::*;
 use std::sync::Arc;
 
-pub(super) fn retain_supported_fields(mapping: &mut serde_yaml_ng::Mapping) {
-    let options: &[&str] = match mapping.get("type").and_then(serde_yaml_ng::Value::as_str) {
+pub(super) fn retain_supported_fields(mapping: &mut crate::config::yaml::Mapping) {
+    let options: &[&str] = match mapping
+        .get("type")
+        .and_then(crate::config::yaml::Value::as_str)
+    {
         Some("direct") => &[
             "interface-name",
             "routing-mark",

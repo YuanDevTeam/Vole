@@ -1,7 +1,7 @@
 //! One transport plugin below the official Shadowsocks 2022 codec.
 use super::*;
+use crate::config::yaml::Value;
 use serde::de::DeserializeOwned;
-use serde_yaml_ng::Value;
 use std::collections::BTreeMap;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -55,7 +55,7 @@ where
         .map_err(|_| serde::de::Error::custom("invalid Shadowsocks plugin options"))
 }
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T> {
-    serde_yaml_ng::from_value(value)
+    crate::config::yaml::from_value(value)
         .map_err(|_| VoleError::InvalidConfig("invalid Shadowsocks plugin options".into()))
 }
 #[derive(Deserialize)]

@@ -2,11 +2,11 @@
 //! URI/Base64 proxy subscriptions inside `composeConfig`.
 
 use super::{InvokeFailure, fail};
+use crate::config::yaml::{Mapping, Value};
 use crate::{
     config::{outbound_type_supported, yaml},
     resource::{age_provider::DecodeControl, provider_input},
 };
-use serde_yaml_ng::{Mapping, Value};
 use std::{collections::HashSet, time::Instant};
 
 const RESERVED_NAMES: &[&str] = &[

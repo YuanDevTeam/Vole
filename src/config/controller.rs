@@ -120,9 +120,9 @@ mod tests {
         assert!(tls_only.tls_listen.is_some());
         assert!(tls_only.cors.allow_private_network);
         let explicit: super::ControllerCors =
-            serde_yaml_ng::from_str("allow-private-network: false").unwrap();
+            crate::config::yaml::from_str("allow-private-network: false").unwrap();
         assert!(!explicit.allow_private_network);
-        let omitted: super::ControllerCors = serde_yaml_ng::from_str("{}").unwrap();
+        let omitted: super::ControllerCors = crate::config::yaml::from_str("{}").unwrap();
         assert!(omitted.allow_private_network);
     }
 }

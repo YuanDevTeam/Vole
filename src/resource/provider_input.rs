@@ -834,12 +834,12 @@ fn parse_json(bytes: &[u8], budget: &mut usize) -> Result<Value> {
     serde::de::IgnoredAny::deserialize(&mut syntax).map_err(|_| invalid())?;
     syntax.end().map_err(|_| invalid())?;
     let bounded = crate::config::yaml::parse_with_budget(bytes, budget).map_err(|_| invalid())?;
-    serde_yaml_ng::from_value(bounded).map_err(|_| invalid())
+    crate::config::yaml::from_value(bounded).map_err(|_| invalid())
 }
 
 struct Parser<'a> {
     control: &'a DecodeControl<'a>,
-    nodes: Vec<serde_yaml_ng::Value>,
+    nodes: Vec<crate::config::yaml::Value>,
     names: HashSet<String>,
     next_name: BTreeMap<String, usize>,
     budget: usize,
@@ -887,7 +887,7 @@ impl Parser<'_> {
         }
         self.names.insert(name);
         self.nodes
-            .push(serde_yaml_ng::to_value(value).map_err(|_| invalid())?);
+            .push(crate::config::yaml::to_value(value).map_err(|_| invalid())?);
         Ok(())
     }
 }
@@ -895,7 +895,7 @@ impl Parser<'_> {
 pub(crate) fn parse(
     bytes: &[u8],
     control: &DecodeControl<'_>,
-) -> Result<Vec<serde_yaml_ng::Value>> {
+) -> Result<Vec<crate::config::yaml::Value>> {
     control.check()?;
     if bytes.len() > MAX_CONFIG_BYTES {
         return Err(invalid());
@@ -974,7 +974,7 @@ mod tests {
         DecodeControl::new(None, Instant::now() + Duration::from_secs(10))
     }
 
-    fn one(input: &str) -> serde_yaml_ng::Value {
+    fn one(input: &str) -> crate::config::yaml::Value {
         let mut nodes = parse(input.as_bytes(), &control()).unwrap();
         assert_eq!(nodes.len(), 1);
         nodes.remove(0)
@@ -994,7 +994,8 @@ mod tests {
             assert_eq!(nodes[1]["name"].as_str(), Some("edge-01"));
             assert_eq!(nodes[0]["username"].as_str(), Some("alice"));
             assert_eq!(nodes[0]["password"].as_str(), Some("pass"));
-            let yaml = serde_yaml_ng::to_string(&serde_json::json!({"proxies":nodes})).unwrap();
+            let yaml =
+                crate::config::yaml::to_string(&serde_json::json!({"proxies":nodes})).unwrap();
             if cfg!(feature = "outbound-socks5") {
                 crate::config::Config::parse_yaml(yaml.as_bytes()).unwrap();
             }
@@ -1024,7 +1025,8 @@ mod tests {
                     Some("MULTIPLEXING_MIDDLE")
                 );
             }
-            let yaml = serde_yaml_ng::to_string(&serde_json::json!({"proxies":nodes})).unwrap();
+            let yaml =
+                crate::config::yaml::to_string(&serde_json::json!({"proxies":nodes})).unwrap();
             if enabled {
                 crate::config::Config::parse_yaml(yaml.as_bytes()).unwrap();
             }
@@ -1046,7 +1048,7 @@ mod tests {
         assert_eq!(node["ws-opts"]["max-early-data"].as_u64(), Some(32));
         if cfg!(feature = "outbound-vmess") {
             crate::config::Config::parse_yaml(
-                serde_yaml_ng::to_string(&json!({"proxies":[node]}))
+                crate::config::yaml::to_string(&json!({"proxies":[node]}))
                     .unwrap()
                     .as_bytes(),
             )
@@ -1061,7 +1063,7 @@ mod tests {
         );
         if cfg!(feature = "outbound-vless") {
             crate::config::Config::parse_yaml(
-                serde_yaml_ng::to_string(&json!({"proxies":[node]}))
+                crate::config::yaml::to_string(&json!({"proxies":[node]}))
                     .unwrap()
                     .as_bytes(),
             )

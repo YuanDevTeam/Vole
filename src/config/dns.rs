@@ -20,7 +20,7 @@ pub(super) fn default_ipv6_timeout() -> u64 {
 impl Default for DnsConfig {
     fn default() -> Self {
         // Empty targets are sufficient for the built-in DIRECT upstreams.
-        let raw: RawDnsConfig = serde_yaml_ng::from_str("{}").expect("DNS defaults");
+        let raw: RawDnsConfig = crate::config::yaml::from_str("{}").expect("DNS defaults");
         raw.normalize(
             RouteTargetLookup {
                 active: &RouteTargetsByName::new(),
@@ -661,7 +661,7 @@ mod upstream_options_tests {
             &targets,
             DnsRoute::Direct,
         );
-        let raw: RawDnsConfig = serde_yaml_ng::from_str("prefer-h3: true").unwrap();
+        let raw: RawDnsConfig = crate::config::yaml::from_str("prefer-h3: true").unwrap();
         let preferred = raw.normalize(
             RouteTargetLookup {
                 active: &targets,

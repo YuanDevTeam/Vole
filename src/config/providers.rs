@@ -1,8 +1,8 @@
 //! Provider declarations and deterministic materialization of one resource generation.
 use super::name_regex::{Budget, NameRegex};
 use super::*;
+use crate::config::yaml::{Mapping, Value};
 use serde::Deserialize;
-use serde_yaml_ng::{Mapping, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
@@ -291,7 +291,7 @@ impl ProviderTemplate {
         self.base
             .get("external-controller-cors")
             .map_or_else(Default::default, |value| {
-                serde_yaml_ng::from_value(value.clone()).expect("validated Controller CORS")
+                crate::config::yaml::from_value(value.clone()).expect("validated Controller CORS")
             })
     }
     pub(crate) fn request_user_agent(&self) -> String {
@@ -350,7 +350,7 @@ impl ProviderTemplate {
                             fields.remove(field);
                         }
                     }
-                    let mut spec: ProviderSpec = serde_yaml_ng::from_value(spec)
+                    let mut spec: ProviderSpec = crate::config::yaml::from_value(spec)
                         .map_err(|error| VoleError::InvalidConfig(error.to_string()))?;
                     spec.age_identities = identities;
                     spec.validate(is_rule, &mut name_patterns)?;
@@ -432,7 +432,7 @@ impl ProviderTemplate {
         )?;
         let proxies = yaml::parse(decoded.as_ref())
             .and_then(|raw| {
-                serde_yaml_ng::from_value::<Payload>(raw)
+                crate::config::yaml::from_value::<Payload>(raw)
                     .map(|payload| payload.proxies)
                     .map_err(|_| VoleError::InvalidConfig("invalid proxy provider YAML".into()))
             })
@@ -479,7 +479,7 @@ impl ProviderTemplate {
         let base = value.as_mapping_mut().expect("validated mapping");
         let raw_static_proxies: Vec<Value> = base
             .remove("proxies")
-            .map(serde_yaml_ng::from_value)
+            .map(crate::config::yaml::from_value)
             .transpose()
             .map_err(|error| VoleError::InvalidConfig(error.to_string()))?
             .unwrap_or_default();
@@ -852,11 +852,11 @@ impl ProviderTemplate {
                 }
                 map.insert(
                     "proxies".into(),
-                    serde_yaml_ng::to_value(names).expect("string sequence"),
+                    crate::config::yaml::to_value(names).expect("string sequence"),
                 );
             }
         }
-        let raw: RawVoleConfig = serde_yaml_ng::from_value(value).map_err(|error| {
+        let raw: RawVoleConfig = crate::config::yaml::from_value(value).map_err(|error| {
             if has_expressions {
                 VoleError::InvalidConfig("invalid provider override candidate schema".into())
             } else {
@@ -997,7 +997,7 @@ fn bind_rules(rules: &mut [RuleSpec], sets: &HashMap<String, Arc<RuleCollection>
 fn take_or<T: serde::de::DeserializeOwned>(map: &mut Mapping, key: &str, default: T) -> Result<T> {
     map.remove(key)
         .map(|v| {
-            serde_yaml_ng::from_value(v)
+            crate::config::yaml::from_value(v)
                 .map_err(|error| VoleError::InvalidConfig(error.to_string()))
         })
         .unwrap_or(Ok(default))
@@ -1066,7 +1066,7 @@ fn admit_node(
     }
     identities.inline_node(&mut node)?;
     let kind = node_kind(&node).to_owned();
-    let validated = serde_yaml_ng::from_value::<super::RawOutbound>(node.clone())
+    let validated = crate::config::yaml::from_value::<super::RawOutbound>(node.clone())
         .map_err(|error| VoleError::InvalidConfig(error.to_string()))
         .and_then(super::RawOutbound::normalize);
     match validated {
@@ -1472,7 +1472,8 @@ mod tests {
         let key = include_str!("../../tests/fixtures/provider-age/x25519.key").trim_end();
         let yaml =
             format!("proxy-providers:\n  nodes: {{type: inline, age-secret-key: '{key}'}}\n");
-        let template = ProviderTemplate::extract(serde_yaml_ng::from_str(&yaml).unwrap()).unwrap();
+        let template =
+            ProviderTemplate::extract(crate::config::yaml::from_str(&yaml).unwrap()).unwrap();
         let spec = &template.proxies[0].1;
         assert!(spec.age_identities.is_some());
         for bytes in [
@@ -1488,14 +1489,14 @@ mod tests {
         for value in ["null", "''"] {
             let yaml =
                 format!("proxy-providers:\n  nodes: {{type: inline, age-secret-key: {value}}}\n");
-            ProviderTemplate::extract(serde_yaml_ng::from_str(&yaml).unwrap()).unwrap();
+            ProviderTemplate::extract(crate::config::yaml::from_str(&yaml).unwrap()).unwrap();
         }
         for yaml in [
             "proxy-providers:\n  nodes: {type: inline, age-secret-key: invalid-private-fixture}\n",
             "rule-providers:\n  nodes: {type: inline, behavior: domain, age-secret-key: null}\n",
         ] {
-            let error =
-                ProviderTemplate::extract(serde_yaml_ng::from_str(yaml).unwrap()).unwrap_err();
+            let error = ProviderTemplate::extract(crate::config::yaml::from_str(yaml).unwrap())
+                .unwrap_err();
             assert!(!error.to_string().contains("invalid-private-fixture"));
         }
     }
@@ -1668,7 +1669,8 @@ proxy-groups:
             .materialize(&ProviderContents::from([(
                 ProviderTemplate::key(false, "nodes"),
                 ProviderContent::Proxies(vec![
-                    serde_yaml_ng::from_str("{name: incompatible, type: future-protocol}").unwrap(),
+                    crate::config::yaml::from_str("{name: incompatible, type: future-protocol}")
+                        .unwrap(),
                 ]),
             )]))
             .unwrap();
@@ -1740,7 +1742,7 @@ proxy-groups:
             template
                 .materialize(&ProviderContents::from([(
                     ProviderTemplate::key(false, "live"),
-                    ProviderContent::Proxies(serde_yaml_ng::from_str(source).unwrap()),
+                    ProviderContent::Proxies(crate::config::yaml::from_str(source).unwrap()),
                 )]))
                 .unwrap()
         };
@@ -1824,7 +1826,9 @@ proxy-groups:
             "proxy-providers:\n  nodes:\n    type: file\n    path: fixture.yaml\n";
         const LINK: &str = "vless://00000000-0000-4000-8000-000000000001@proxy.invalid:443?";
         let template = |yaml: &str| {
-            Arc::new(ProviderTemplate::extract(serde_yaml_ng::from_str(yaml).unwrap()).unwrap())
+            Arc::new(
+                ProviderTemplate::extract(crate::config::yaml::from_str(yaml).unwrap()).unwrap(),
+            )
         };
         let materialize = |template: &Arc<ProviderTemplate>, uri: &str| {
             let content = template
@@ -1901,7 +1905,7 @@ proxy-groups: [{name: choice, type: select, use: [live]}]
         let refresh = |source: &str| {
             template.materialize(&ProviderContents::from([(
                 ProviderTemplate::key(false, "live"),
-                ProviderContent::Proxies(serde_yaml_ng::from_str(source).unwrap()),
+                ProviderContent::Proxies(crate::config::yaml::from_str(source).unwrap()),
             )]))
         };
         let first = refresh("[{name: live-a-1, type: direct}]").unwrap();
@@ -2321,7 +2325,7 @@ rules: ['MATCH,filtered-group']
             "proxy-providers:\n  inherited: {{type: inline}}\n  combined: {{type: inline, age-secret-key: '{pq_key}'}}\nrule-providers:\n  bundled: {{type: file, behavior: ipcidr, format: mrs, path-in-bundle: rules/cn.mrs}}\n"
         );
         let mut template =
-            ProviderTemplate::extract(serde_yaml_ng::from_str(&yaml).unwrap()).unwrap();
+            ProviderTemplate::extract(crate::config::yaml::from_str(&yaml).unwrap()).unwrap();
         assert_eq!(template.rules[0].1.path, "");
         assert_eq!(template.rules[0].1.path_in_bundle, "rules/cn.mrs");
         // Without global key, inherited fails while combined only decrypts pq_bytes.

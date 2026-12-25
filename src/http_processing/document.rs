@@ -3,6 +3,7 @@ use super::{
     MAX_ADDENDUM, MAX_DOCUMENTS, MAX_PLUGIN_SCRIPT_URLS, MAX_PLUGIN_SCRIPTS_BYTES,
     MAX_SCRIPT_SOURCE_BYTES, PluginInput, PolicyCandidate, invalid,
 };
+use crate::config::yaml::{Mapping, Value};
 use crate::{
     config::{i18n, yaml},
     http_processing::{
@@ -19,7 +20,6 @@ use crate::{
     },
 };
 use serde::Serialize;
-use serde_yaml_ng::{Mapping, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},

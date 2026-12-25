@@ -403,7 +403,7 @@ fn age_then_base64_uri_provider_uses_the_existing_candidate_parser() {
     writer.finish().unwrap().finish().unwrap();
     let mut template = template();
     Arc::make_mut(&mut template).proxies[0].1.age_identities =
-        super::super::age_provider::Identities::from_value(serde_yaml_ng::Value::String(
+        super::super::age_provider::Identities::from_value(crate::config::yaml::Value::String(
             secret.into(),
         ))
         .unwrap();
@@ -771,7 +771,7 @@ async fn age_provider_cache_and_file_refresh_preserve_candidate_contract() {
     let root = tempfile::tempdir().unwrap();
     let mut template = template();
     Arc::make_mut(&mut template).proxies[0].1.age_identities =
-        super::super::age_provider::Identities::from_value(serde_yaml_ng::Value::String(
+        super::super::age_provider::Identities::from_value(crate::config::yaml::Value::String(
             include_str!("../../tests/fixtures/provider-age/x25519.key").into(),
         ))
         .unwrap();

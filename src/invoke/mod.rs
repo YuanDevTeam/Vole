@@ -3276,15 +3276,17 @@ rules: ['MATCH,selected']
                 ]}
             }),
         );
-        let mut candidate: serde_yaml_ng::Value = serde_yaml_ng::from_str(
+        let mut candidate: crate::config::yaml::Value = crate::config::yaml::from_str(
             composed["data"]["configYaml"]
                 .as_str()
                 .expect("composed YAML"),
         )
         .unwrap();
         assert_eq!(candidate["tun"]["mtu"], 1);
-        candidate["tun"] = serde_yaml_ng::to_value(json!({"enable": false, "mtu": 1500})).unwrap();
-        let final_input = json!({"configYaml": serde_yaml_ng::to_string(&candidate).unwrap()});
+        candidate["tun"] =
+            crate::config::yaml::to_value(json!({"enable": false, "mtu": 1500})).unwrap();
+        let final_input =
+            json!({"configYaml": crate::config::yaml::to_string(&candidate).unwrap()});
         let validated = request("validateConfig", None, final_input.clone());
         assert_eq!(validated["success"], true, "{validated}");
         let _directory = initialize_test_data_directory();
@@ -3306,7 +3308,7 @@ rules: ['MATCH,selected']
             "composeConfig",
             None,
             json!({
-                "sourceYaml": serde_yaml_ng::to_string(&candidate).unwrap(),
+                "sourceYaml": crate::config::yaml::to_string(&candidate).unwrap(),
                 "profileName":"Home", "profileOverrides":{"local":[
                     {"id":"routes","script":"function main(c){c.rules.unshift('DOMAIN,work.example,DIRECT');return c;}"}
                 ]}

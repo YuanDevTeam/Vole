@@ -1,8 +1,8 @@
 //! Startup resources are owned by the host; a live candidate only replaces graphs.
 use super::providers::ProviderTemplate;
+use crate::config::yaml::{Mapping, Value};
 use crate::{Result, VoleError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_yaml_ng::{Mapping, Value};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use zeroize::{Zeroize, Zeroizing};

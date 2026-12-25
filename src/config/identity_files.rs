@@ -6,7 +6,7 @@ use std::{
     time::SystemTime,
 };
 
-use serde_yaml_ng::{Mapping, Value};
+use crate::config::yaml::{Mapping, Value};
 
 use super::MAX_CONFIG_BYTES;
 use crate::{Result, VoleError};
@@ -454,7 +454,7 @@ mod realm_tests {
                 .identity
                 .is_some()
         );
-        let mut source: Value = serde_yaml_ng::from_slice(&bytes).unwrap();
+        let mut source: Value = crate::config::yaml::from_slice(&bytes).unwrap();
         let mut files = IdentityFiles::new(Some(directory.path()));
         files.remaining = 1;
         assert!(files.inline_node(&mut source["proxies"][0]).is_err());
@@ -683,7 +683,7 @@ mod http_reuse_security_memory_tests {
     #[cfg(feature = "ech")]
     fn dynamic_ech() -> StaticEchConfig {
         let raw: super::super::ech::RawEch =
-            serde_yaml_ng::from_str("enable: true\nquery-server-name: ech.memory.invalid\n")
+            crate::config::yaml::from_str("enable: true\nquery-server-name: ech.memory.invalid\n")
                 .unwrap();
         let ech = raw.normalize(false).unwrap().unwrap();
         assert!(ech.is_dynamic());

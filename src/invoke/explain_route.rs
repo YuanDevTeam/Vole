@@ -11,8 +11,8 @@ use std::{
     net::{IpAddr, Ipv6Addr},
 };
 
+use crate::config::yaml::Value as YamlValue;
 use serde::{Deserialize, Serialize};
-use serde_yaml_ng::Value as YamlValue;
 use url::{Host, Url};
 
 use crate::{
@@ -956,7 +956,7 @@ fn is_builtin_group_member(name: &str) -> bool {
     )
 }
 
-fn collect_declared_group_names(root: &serde_yaml_ng::Mapping) -> HashSet<String> {
+fn collect_declared_group_names(root: &crate::config::yaml::Mapping) -> HashSet<String> {
     let mut names = HashSet::new();
     if let Some(YamlValue::Sequence(items)) = root.get("proxy-groups") {
         for item in items {
@@ -968,7 +968,7 @@ fn collect_declared_group_names(root: &serde_yaml_ng::Mapping) -> HashSet<String
     names
 }
 
-fn has_proxy_providers(root: &serde_yaml_ng::Mapping) -> bool {
+fn has_proxy_providers(root: &crate::config::yaml::Mapping) -> bool {
     root.get("proxy-providers")
         .and_then(YamlValue::as_mapping)
         .is_some_and(|map| !map.is_empty())
@@ -982,7 +982,7 @@ struct ExtractedProxies {
 }
 
 fn extract_proxies(
-    root: &serde_yaml_ng::Mapping,
+    root: &crate::config::yaml::Mapping,
     group_names: &HashSet<String>,
 ) -> ExtractedProxies {
     let mut kept: Vec<&YamlValue> = Vec::new();
@@ -1084,7 +1084,7 @@ fn extract_proxies(
 }
 
 fn extract_static_groups(
-    root: &serde_yaml_ng::Mapping,
+    root: &crate::config::yaml::Mapping,
     nodes: &[String],
     declared_groups: &HashSet<String>,
     had_omissions: bool,

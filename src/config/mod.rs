@@ -69,7 +69,7 @@ pub use ip_suffix::IpSuffix;
 mod scalar;
 pub use rule_provider::RuleCollection;
 pub(crate) mod i18n;
-pub(crate) mod yaml;
+pub mod yaml;
 pub use rules::RuleInboundType;
 use rules::parse_rule;
 
@@ -1800,7 +1800,7 @@ struct RawSniffConfig {
 }
 impl<'de> Deserialize<'de> for RawSniffConfig {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        let entries = serde_yaml_ng::Mapping::deserialize(deserializer)?;
+        let entries = crate::config::yaml::Mapping::deserialize(deserializer)?;
         let mut result = Self::default();
         for (name, value) in entries {
             let name = name.as_str().ok_or_else(|| {
@@ -1812,7 +1812,8 @@ impl<'de> Deserialize<'de> for RawSniffConfig {
                 "QUIC" => &mut result.quic,
                 _ => continue,
             };
-            *field = Some(serde_yaml_ng::from_value(value).map_err(serde::de::Error::custom)?);
+            *field =
+                Some(crate::config::yaml::from_value(value).map_err(serde::de::Error::custom)?);
         }
         Ok(result)
     }
@@ -2009,20 +2010,20 @@ impl<'de> Deserialize<'de> for RawOutbound {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
-        let mut value = serde_yaml_ng::Value::deserialize(deserializer)?;
+        let mut value = crate::config::yaml::Value::deserialize(deserializer)?;
         let mapping = value
             .as_mapping_mut()
             .ok_or_else(|| serde::de::Error::custom("proxy requires a mapping"))?;
         functional::retain_supported_fields(mapping);
         let interface = mapping
             .remove("interface-name")
-            .map(serde_yaml_ng::from_value::<String>)
+            .map(crate::config::yaml::from_value::<String>)
             .transpose()
             .map_err(serde::de::Error::custom)?
             .unwrap_or_default();
         let mark = mapping
             .remove("routing-mark")
-            .map(serde_yaml_ng::from_value::<i64>)
+            .map(crate::config::yaml::from_value::<i64>)
             .transpose()
             .map_err(serde::de::Error::custom)?
             .unwrap_or_default();
@@ -2031,7 +2032,7 @@ impl<'de> Deserialize<'de> for RawOutbound {
             .as_mapping_mut()
             .expect("mapping checked")
             .remove("tfo")
-            .map(serde_yaml_ng::from_value::<bool>)
+            .map(crate::config::yaml::from_value::<bool>)
             .transpose()
             .map_err(serde::de::Error::custom)?
             .unwrap_or_default();
@@ -2039,7 +2040,7 @@ impl<'de> Deserialize<'de> for RawOutbound {
             .as_mapping_mut()
             .expect("mapping checked")
             .remove("mptcp")
-            .map(serde_yaml_ng::from_value::<bool>)
+            .map(crate::config::yaml::from_value::<bool>)
             .transpose()
             .map_err(serde::de::Error::custom)?
             .unwrap_or_default();
@@ -2047,7 +2048,7 @@ impl<'de> Deserialize<'de> for RawOutbound {
             .as_mapping_mut()
             .ok_or_else(|| serde::de::Error::custom("proxy requires a mapping"))?
             .remove("ip-version")
-            .map(serde_yaml_ng::from_value)
+            .map(crate::config::yaml::from_value)
             .transpose()
             .map_err(serde::de::Error::custom)?
             .unwrap_or_default();
@@ -2059,11 +2060,11 @@ impl<'de> Deserialize<'de> for RawOutbound {
                 if !value.is_mapping() {
                     return Err("smux requires a mapping".to_owned());
                 }
-                serde_yaml_ng::from_value(value).map_err(|error| error.to_string())
+                crate::config::yaml::from_value(value).map_err(|error| error.to_string())
             })
             .transpose()
             .map_err(serde::de::Error::custom)?;
-        let protocol = serde_yaml_ng::from_value(value).map_err(serde::de::Error::custom)?;
+        let protocol = crate::config::yaml::from_value(value).map_err(serde::de::Error::custom)?;
         Ok(Self {
             tfo,
             mptcp,
@@ -2123,7 +2124,7 @@ enum RawProtocol {
             default,
             deserialize_with = "shadowsocks_plugin::deserialize"
         )]
-        plugin_opts: Option<serde_yaml_ng::Value>,
+        plugin_opts: Option<crate::config::yaml::Value>,
         #[serde(rename = "client-fingerprint", default)]
         client_fingerprint: Option<String>,
         #[serde(rename = "udp-over-tcp", default)]
@@ -4270,7 +4271,7 @@ pub(crate) enum ComposedRuleFailure<'a> {
 /// Check target/provider references with the runtime rule grammar, without loading resources.
 #[cfg(feature = "invoke")]
 pub(crate) fn check_composed_rules<E>(
-    root: &serde_yaml_ng::Value,
+    root: &crate::config::yaml::Value,
     names: &HashSet<&str>,
     provider_can_supply: impl Fn(&str) -> bool,
     check_main: impl Fn(&str) -> bool,
@@ -4278,7 +4279,7 @@ pub(crate) fn check_composed_rules<E>(
     check_call_graph: bool,
     invalid: impl Fn(ComposedRuleFailure<'_>) -> E,
 ) -> std::result::Result<(), E> {
-    fn providers_exist(rule: &RuleSpec, map: &serde_yaml_ng::Value) -> bool {
+    fn providers_exist(rule: &RuleSpec, map: &crate::config::yaml::Value) -> bool {
         match &rule.kind {
             RuleKind::RuleSet { name, .. } => map.get(name.as_str()).is_some(),
             RuleKind::And(items) | RuleKind::Or(items) => {
@@ -4315,9 +4316,9 @@ pub(crate) fn check_composed_rules<E>(
             parse_rule_action(name, lookup)
         }
     };
-    let sub_rule_entries: Vec<(&str, &serde_yaml_ng::Value)> = match root.get("sub-rules") {
-        None | Some(serde_yaml_ng::Value::Null) => Vec::new(),
-        Some(serde_yaml_ng::Value::Mapping(map)) => {
+    let sub_rule_entries: Vec<(&str, &crate::config::yaml::Value)> = match root.get("sub-rules") {
+        None | Some(crate::config::yaml::Value::Null) => Vec::new(),
+        Some(crate::config::yaml::Value::Mapping(map)) => {
             let mut entries = Vec::with_capacity(map.len());
             for (key, value) in map {
                 let Some(name) = key.as_str().filter(|name| !name.is_empty()) else {
@@ -5254,7 +5255,7 @@ rules:
             assert!(!debug.contains(secret));
         }
         assert!(debug.contains("https://geo.example.test"));
-        let raw: RawGeoDataUrls=serde_yaml_ng::from_str("geoip: 'https://subscriber:password@geo.example.test/private-path?token=private-query'").unwrap();
+        let raw: RawGeoDataUrls=crate::config::yaml::from_str("geoip: 'https://subscriber:password@geo.example.test/private-path?token=private-query'").unwrap();
         let debug = format!("{raw:?}");
         assert!(!debug.contains("password"));
         assert!(!debug.contains("private-query"));

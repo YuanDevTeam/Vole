@@ -18,10 +18,10 @@ fn call(source: &str, mut in_evaluation_order: Value) -> Value {
     scoped(source, json!({}), json!({"local": in_evaluation_order}))
 }
 
-fn candidate(source: &str, scripts: Value) -> serde_yaml_ng::Value {
+fn candidate(source: &str, scripts: Value) -> crate::config::yaml::Value {
     let response = call(source, scripts);
     assert_eq!(response["success"], true, "{response}");
-    serde_yaml_ng::from_str(response["data"]["configYaml"].as_str().unwrap()).unwrap()
+    crate::config::yaml::from_str(response["data"]["configYaml"].as_str().unwrap()).unwrap()
 }
 
 fn js(id: &str, script: &str) -> Value {
@@ -64,8 +64,8 @@ function main(c, profile) {
     });
     let result = scoped(SOURCE, global, profile);
     assert_eq!(result["success"], true, "{result}");
-    let out: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(result["data"]["configYaml"].as_str().unwrap()).unwrap();
+    let out: crate::config::yaml::Value =
+        crate::config::yaml::from_str(result["data"]["configYaml"].as_str().unwrap()).unwrap();
     assert_eq!(
         serde_json::to_value(&out["order"]).unwrap(),
         json!([
@@ -150,7 +150,7 @@ function main(config, profileName) {
     );
     assert_eq!(out["log-level"], "info");
     assert!(
-        crate::config::Config::parse_yaml(serde_yaml_ng::to_string(&out).unwrap().as_bytes())
+        crate::config::Config::parse_yaml(crate::config::yaml::to_string(&out).unwrap().as_bytes())
             .is_ok()
     );
 }
@@ -314,7 +314,7 @@ fn ordered_forward_references_and_runtime_validation() {
     );
     assert_eq!(res["success"], true, "{res}");
     let out = res["data"]["configYaml"].as_str().unwrap();
-    let data: serde_yaml_ng::Value = serde_yaml_ng::from_str(out).unwrap();
+    let data: crate::config::yaml::Value = crate::config::yaml::from_str(out).unwrap();
     assert_eq!(data["rules"][0], "DOMAIN,first.example,DIRECT");
     assert_eq!(data["rules"][1], "DOMAIN,home.example,Residential");
     assert_eq!(data["rules"][2], "MATCH,Preferred");
@@ -644,7 +644,7 @@ rules: ['MATCH,DIRECT']
             "MATCH,DIRECT"
         ])
     );
-    let final_yaml = serde_yaml_ng::to_string(&result).unwrap();
+    let final_yaml = crate::config::yaml::to_string(&result).unwrap();
     assert!(crate::config::Config::parse_yaml(final_yaml.as_bytes()).is_ok());
 
     let replaced = candidate(
@@ -751,9 +751,9 @@ fn host_writes_tun_after_all_overrides_before_runtime_validation() {
             )
         ]),
     );
-    let validate = |document: &serde_yaml_ng::Value| {
+    let validate = |document: &crate::config::yaml::Value| {
         invoke(
-            json!({"method": "validateConfig", "payload": {"configYaml": serde_yaml_ng::to_string(document).unwrap()}}),
+            json!({"method": "validateConfig", "payload": {"configYaml": crate::config::yaml::to_string(document).unwrap()}}),
         )
     };
     assert_eq!(result["tun"]["mtu"], 1);
@@ -987,7 +987,7 @@ fn node_only_yaml_synthesizes_groups_match_redir_host_dns_and_sniffer() {
     }}));
     assert_eq!(res["success"], true, "{res}");
     let yaml_out = res["data"]["configYaml"].as_str().unwrap();
-    let parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml_out).unwrap();
+    let parsed: crate::config::yaml::Value = crate::config::yaml::from_str(yaml_out).unwrap();
     assert_eq!(parsed["mode"], "rule");
     assert_eq!(parsed["proxy-groups"][0]["name"], "PROXY");
     assert_eq!(parsed["proxy-groups"][0]["type"], "select");
@@ -1037,7 +1037,8 @@ fn node_only_yaml_synthesizes_groups_match_redir_host_dns_and_sniffer() {
     }}));
     assert_eq!(res_single["success"], true, "{res_single}");
     let out_single = res_single["data"]["configYaml"].as_str().unwrap();
-    let parsed_single: serde_yaml_ng::Value = serde_yaml_ng::from_str(out_single).unwrap();
+    let parsed_single: crate::config::yaml::Value =
+        crate::config::yaml::from_str(out_single).unwrap();
     assert_eq!(
         parsed_single["proxy-groups"].as_sequence().unwrap().len(),
         1
@@ -1079,7 +1080,7 @@ function main(config) {
         let res = scoped(raw, json!({"subscriptions": [smart_override]}), json!({}));
         assert_eq!(res["success"], true, "{res}");
         let out = res["data"]["configYaml"].as_str().unwrap();
-        let parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(out).unwrap();
+        let parsed: crate::config::yaml::Value = crate::config::yaml::from_str(out).unwrap();
         assert_eq!(parsed["proxies"].as_sequence().unwrap().len(), 2);
         assert_eq!(parsed["proxies"][0]["name"], "HK: 01");
         assert_eq!(
@@ -1125,7 +1126,7 @@ fn node_only_defaults_preserve_explicit_dns_sniffer_handle_providers_and_avoid_n
     );
     assert_eq!(res["success"], true, "{res}");
     let out = res["data"]["configYaml"].as_str().unwrap();
-    let parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(out).unwrap();
+    let parsed: crate::config::yaml::Value = crate::config::yaml::from_str(out).unwrap();
     assert_eq!(parsed["dns"]["enable"], false);
     assert_eq!(parsed["sniffer"]["enable"], false);
     assert_eq!(parsed["proxy-groups"][0]["name"], "Vole-PROXY");
@@ -1153,7 +1154,7 @@ fn node_only_defaults_preserve_explicit_dns_sniffer_handle_providers_and_avoid_n
     );
     assert_eq!(prov_res["success"], true, "{prov_res}");
     let prov_out = prov_res["data"]["configYaml"].as_str().unwrap();
-    let prov_parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(prov_out).unwrap();
+    let prov_parsed: crate::config::yaml::Value = crate::config::yaml::from_str(prov_out).unwrap();
     assert_eq!(
         prov_parsed["proxy-groups"][0]["include-all-providers"],
         true

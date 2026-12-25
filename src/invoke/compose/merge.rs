@@ -1,5 +1,5 @@
 use super::{InvokeFailure, fail};
-use serde_yaml_ng::{Mapping, Value};
+use crate::config::yaml::{Mapping, Value};
 use std::collections::{HashMap, HashSet};
 
 const BUILTINS: &[&str] = &[
@@ -347,8 +347,10 @@ pub(super) fn check_references(root: &Value, origins: &Origins) -> Result<(), In
                     return Err(fail(origin(n), "reserved name or unsupported proxy type"));
                 }
                 if k == "proxy-groups" {
-                    if serde_yaml_ng::from_value::<crate::config::GroupKind>(item["type"].clone())
-                        .is_err()
+                    if crate::config::yaml::from_value::<crate::config::GroupKind>(
+                        item["type"].clone(),
+                    )
+                    .is_err()
                     {
                         return Err(fail(origin(n), "unsupported proxy group type"));
                     }

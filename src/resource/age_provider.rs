@@ -1,9 +1,9 @@
 //! Native subscription decryption; standard AGE authentication/STREAM belongs to age.
+use crate::config::yaml::Value;
 use crate::{Result, VoleError};
 use age_core::format::{FileKey, Stanza};
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use hpke::{Deserializable, aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::XWing};
-use serde_yaml_ng::Value;
 use sha2::{Digest, Sha256};
 use std::{
     cell::Cell,

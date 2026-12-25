@@ -1,7 +1,7 @@
 //! Native, bounded provider transformations; no external interpreter is invoked.
 //! Independently designed against the public finite-yq behavior contract.
+use super::yaml::{self, Mapping, Number, Value};
 use super::{Result, VoleError};
-use serde_yaml_ng::{Mapping, Number, Value};
 use std::{
     cmp::Ordering,
     collections::BTreeMap,
@@ -87,7 +87,6 @@ impl<'a> Budget<'a> {
                         .saturating_add(self.measure(value, depth + 1)?);
                 }
             }
-            Value::Tagged(_) => return Err(error("provider override does not support YAML tags")),
             _ => {}
         }
         if bytes > BYTE_LIMIT {
@@ -1769,8 +1768,8 @@ fn yaml_scalar(value: &Value, budget: &mut Budget<'_>) -> Result<String> {
             return Ok(output);
         }
     }
-    let rendered = serde_yaml_ng::to_string(value)
-        .map_err(|_| error("provider override value cannot be rendered"))?;
+    let rendered =
+        yaml::to_string(value).map_err(|_| error("provider override value cannot be rendered"))?;
     budget.reserve(rendered.len())?;
     Ok(rendered.trim_end_matches('\n').into())
 }
@@ -2347,9 +2346,10 @@ fn call(
             let Some(values) = input.as_sequence() else {
                 return Err(error("provider override sort requires an array"));
             };
-            if values.iter().any(|value| {
-                value.is_sequence() || value.is_mapping() || matches!(value, Value::Tagged(_))
-            }) {
+            if values
+                .iter()
+                .any(|value| value.is_sequence() || value.is_mapping())
+            {
                 return Err(error("provider override sort requires scalar values"));
             }
             budget.tick(
@@ -2538,9 +2538,6 @@ fn call(
                 Value::String(_) => "!!str",
                 Value::Sequence(_) => "!!seq",
                 Value::Mapping(_) => "!!map",
-                Value::Tagged(_) => {
-                    return Err(error("provider override does not support YAML tags"));
-                }
             }
             .into(),
         ),
@@ -2661,7 +2658,7 @@ fn expand_replacement(
 mod tests {
     use super::*;
     fn run(input: &str, expression: &str) -> Value {
-        let mut value: Value = serde_yaml_ng::from_str(input).unwrap();
+        let mut value: Value = crate::config::yaml::from_str(input).unwrap();
         Expr::parse(expression)
             .unwrap()
             .apply(&mut value, &mut Budget::new(None))
@@ -2720,7 +2717,7 @@ mod tests {
         assert_eq!(result["maximum"].as_i64(), Some(i64::MAX));
         assert_eq!(
             result["hex"],
-            serde_yaml_ng::from_str::<Value>("[-16, -16]").unwrap()
+            crate::config::yaml::from_str::<Value>("[-16, -16]").unwrap()
         );
         assert_eq!(
             result["large"],
@@ -2748,7 +2745,7 @@ mod tests {
         assert_eq!(result["name"], Value::String("Q".into()));
         assert_eq!(
             result["pairs"],
-            serde_yaml_ng::from_str::<Value>("[one, two, 7, 9]").unwrap()
+            crate::config::yaml::from_str::<Value>("[one, two, 7, 9]").unwrap()
         );
         assert_eq!(result["items"][0]["port"], Value::Number(9.into()));
         assert_eq!(result["label"], Value::String("Q:9".into()));
@@ -2761,16 +2758,16 @@ mod tests {
         );
         assert_eq!(
             result["values"],
-            serde_yaml_ng::from_str::<Value>("[8,12]").unwrap()
+            crate::config::yaml::from_str::<Value>("[8,12]").unwrap()
         );
         assert_eq!(result["options"]["A"], Value::Number(1.into()));
         assert_eq!(
             result["grid"],
-            serde_yaml_ng::from_str::<Value>("[1,2,[3]]").unwrap()
+            crate::config::yaml::from_str::<Value>("[1,2,[3]]").unwrap()
         );
         assert_eq!(
             result["numbers"],
-            serde_yaml_ng::from_str::<Value>("[5,7]").unwrap()
+            crate::config::yaml::from_str::<Value>("[5,7]").unwrap()
         );
         assert_eq!(result["has"], Value::Bool(true));
     }
@@ -2793,14 +2790,14 @@ mod tests {
         assert_eq!(result["unique"], Value::Number(2.into()));
         assert_eq!(
             result["mapped"],
-            serde_yaml_ng::from_str::<Value>("[a,b,A,B]").unwrap()
+            crate::config::yaml::from_str::<Value>("[a,b,A,B]").unwrap()
         );
         for source in [
             r#".x = ([{"Key": "name", "value": 1}] | from_entries)"#,
             r#".x = ([{"key": "name"}] | from_entries)"#,
             ".x = null > []",
         ] {
-            let mut value: Value = serde_yaml_ng::from_str("name: fixture").unwrap();
+            let mut value: Value = crate::config::yaml::from_str("name: fixture").unwrap();
             let original = value.clone();
             assert!(
                 Expr::parse(source)
@@ -2814,7 +2811,7 @@ mod tests {
 
     #[test]
     fn budgets_are_checked_before_growth_and_candidates_are_atomic() {
-        let mut value: Value = serde_yaml_ng::from_str("name: keeper").unwrap();
+        let mut value: Value = crate::config::yaml::from_str("name: keeper").unwrap();
         let original = value.clone();
         let expression =
             Expr::parse(r#".name = "changed" | .slots[9223372036854775807] = true"#).unwrap();
@@ -2854,7 +2851,7 @@ mod tests {
         assert_eq!(result["stream"]["last"], Value::Bool(true));
         assert!(Expr::parse(".enabled = true and false").is_err());
         assert!(Expr::parse(r#".name |= test("[")"#).is_err());
-        let mut value: Value = serde_yaml_ng::from_str("values: [1, 2]").unwrap();
+        let mut value: Value = crate::config::yaml::from_str("values: [1, 2]").unwrap();
         assert!(
             Expr::parse(".result = (.values[])")
                 .unwrap()
@@ -2879,7 +2876,7 @@ mod tests {
         assert_eq!(result["quoted"], Value::Bool(true));
         assert_eq!(
             result["tags"],
-            serde_yaml_ng::from_str::<Value>("['!!int', '!!float', '.inf', '.nan']").unwrap()
+            crate::config::yaml::from_str::<Value>("['!!int', '!!float', '.inf', '.nan']").unwrap()
         );
         assert_eq!(result["collected"].as_sequence().unwrap().len(), 4);
     }

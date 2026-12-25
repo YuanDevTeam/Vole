@@ -39,14 +39,14 @@ impl MeasureConfig {
         let mut yaml = super::yaml::parse(input)?;
         if let Some(nodes) = yaml
             .get_mut("proxies")
-            .and_then(serde_yaml_ng::Value::as_sequence_mut)
+            .and_then(crate::config::yaml::Value::as_sequence_mut)
         {
             let mut identities = super::identity_files::IdentityFiles::new(directory);
             for node in nodes {
                 identities.inline_node(node)?;
             }
         }
-        let raw: RawMeasureConfig = serde_yaml_ng::from_value(yaml)
+        let raw: RawMeasureConfig = crate::config::yaml::from_value(yaml)
             .map_err(|error| VoleError::InvalidConfig(error.to_string()))?;
         raw.normalize()
     }
