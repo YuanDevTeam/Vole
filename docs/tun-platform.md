@@ -148,7 +148,8 @@ Android 的四类 UID 选择器合计最多 4096 项，每个范围计一项，�
   全局/节点 `interface-name` 的显式非空值优先于自动识别，DNS `#接口` 优先于全局接口；
   system/DHCP 来源保留自己的物理接口约束。显式接口不存在或绑定失败不会回退自动识别。
 - `auto-route` 独占创建配置命名的 raw-IP TUN，已有同名接口失败。IPv4 使用
-  `dns.fake-ip-range` 的原始 IPv4 地址（默认 `198.18.0.1`），前缀固定 /30；IPv6 地址从 `inet6-address` 读取。
+  `dns.fake-ip-range` 所属网段首个 /30 的首个可用主机地址（即网络地址 + 1，默认 `198.18.0.1/30`；
+  相邻的 +2 为 DNS 端点，默认 `198.18.0.2`），前缀固定 /30；IPv6 地址从 `inet6-address` 读取。
   路由表 `iproute2-table-index`（缺省/0 为 2022）、规则优先级
   `iproute2-rule-index` 到 `+8`（缺省/0 从 9000 开始）必须空闲；保留主表的非默认路由，
   缺省仅本机未标记流量经 TUN，显式输入接口作用域见下节。物理 socket 保留全局/节点
@@ -184,8 +185,8 @@ CLI 的进程启动、后台管理及用户授权仍由调用方负责。
 `inet4-route-address`、`inet6-route-address`、`inet4-route-exclude-address` 与
 `inet6-route-exclude-address`（校验地址族并合并入同一项数预算）。
 每个可用地址族没有指定捕获网段时使用默认网段；排除网段优先，先做精确 CIDR 相减，
-再安装本会话独占表中的路由。保留 main 表的非默认路由；53 端口先尝试捕获表，
-排除网段仍可绕过。捕获作用域内的未标记流量进入规则，Core 的非零公开或私有出口 mark 不进入捕获。
+再安装本会话独占表中的路由。保留 main 表的非默认路由；仅当 `tun.dns-hijack` 匹配 53 端口时，
+53 端口才先尝试捕获表，排除网段仍可绕过。捕获作用域内的未标记流量进入规则，Core 的非零公开或私有出口 mark 不进入捕获。
 
 `include-interface/exclude-interface` 是 Linux RPDB 的输入接口名称筛选，不是物理出口。
 本机 output 使用 `lo`。非空 include 仅捕获所列输入，优先于 exclude（此时不使用 exclude）；

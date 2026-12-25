@@ -46,7 +46,8 @@ SRC-IP-ASN,<asn>,<target>
 - 前置 `!` 对整个正向匹配结果取反：`!cn@ads` 是 NOT(匹配 `cn@ads`)，不是“没有 ads 的记录”。
   `cn@!ads` 查找字面 key `!ads`；`geolocation-!cn` 是字面分类名。
 - GeoIP 支持前置 `!`，不支持属性或单条多个 code。`lan` 是内置分类：私有、未指定、
-  回环、多播与链路本地单播地址；来源与目标均可使用，不读取 GeoIP 资产。
+  回环、多播与链路本地单播地址；来源与目标均可使用，不读取 GeoIP 资产。`private` 仍按
+  GeoIP 资产正常注册与匹配，在 GeoIP 资产尚未就绪时回落到内置私网/CGNAT/回环/链路本地判定。
 - `IP-ASN` 的 payload 逐字匹配 ASN 十进制值，不转换 `AS` 前缀或补零；
   `src` 和 `SRC-IP-ASN` 使用实际来源 IP，不触发 DNS。不可用的 ASN 不触发惰性 DNS。
 - rule 模式按顺序首条命中，未命中 DIRECT；可选的 `MATCH` 使用 `DIRECT`、`REJECT`、实际代理节点或代理组。

@@ -292,19 +292,14 @@ pub(crate) fn open(
         return Err(io::Error::last_os_error());
     }
     let owner = unsafe { OwnedFd::from_raw_fd(owner) };
-    let address = dns
+    let (address, dns_address) = dns
         .fake_ip
         .range
-        .map(|range| range.interface_address)
-        .unwrap_or("198.18.0.1".parse().unwrap());
-    let std::net::IpAddr::V4(address) = address else {
-        unreachable!("validated IPv4 range")
-    };
-    let dns_address = std::net::Ipv4Addr::from(
-        u32::from(address)
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("TUN DNS address is outside IPv4"))?,
-    );
+        .and_then(|range| range.tun_ipv4_pair())
+        .unwrap_or((
+            std::net::Ipv4Addr::new(198, 18, 0, 1),
+            std::net::Ipv4Addr::new(198, 18, 0, 2),
+        ));
     let mut lease = Lease::new(LinuxBackend {
         name,
         _tun_owner: owner,

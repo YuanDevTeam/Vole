@@ -329,6 +329,11 @@ pub(crate) fn lan_selector(code: &str) -> bool {
         .unwrap_or(code)
         .eq_ignore_ascii_case("lan")
 }
+pub(crate) fn private_selector(code: &str) -> bool {
+    code.strip_prefix('!')
+        .unwrap_or(code)
+        .eq_ignore_ascii_case("private")
+}
 pub(crate) fn matches_lan(code: &str, ip: IpAddr) -> Option<bool> {
     if !lan_selector(code) {
         return None;
@@ -349,6 +354,31 @@ pub(crate) fn matches_lan(code: &str, ip: IpAddr) -> Option<bool> {
             IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
         };
     Some(local != code.starts_with('!'))
+}
+pub(crate) fn matches_private_fallback(code: &str, ip: IpAddr) -> Option<bool> {
+    if !private_selector(code) {
+        return None;
+    }
+    let canonical = match ip {
+        IpAddr::V6(ip) => ip
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(ip)),
+        IpAddr::V4(_) => ip,
+    };
+    let private = ip.is_unspecified()
+        || canonical.is_loopback()
+        || canonical.is_multicast()
+        || match canonical {
+            IpAddr::V4(ip) => {
+                let octets = ip.octets();
+                ip.is_private()
+                    || ip.is_link_local()
+                    || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+            }
+            IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+        };
+    Some(private != code.starts_with('!'))
 }
 
 impl GeoMatcher for GeoData {

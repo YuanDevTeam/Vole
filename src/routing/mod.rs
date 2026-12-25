@@ -986,10 +986,18 @@ pub(crate) fn matches_rule(
 }
 
 fn geoip_available(geo: &dyn GeoMatcher, code: &str) -> bool {
-    crate::geodata::lan_selector(code) || geo.geoip_available(code)
+    crate::geodata::lan_selector(code)
+        || geo.geoip_available(code)
+        || crate::geodata::private_selector(code)
 }
 fn matches_geoip(geo: &dyn GeoMatcher, code: &str, ip: IpAddr) -> bool {
-    crate::geodata::matches_lan(code, ip).unwrap_or_else(|| geo.matches_geoip(code, ip))
+    if let Some(matched) = crate::geodata::matches_lan(code, ip) {
+        return matched;
+    }
+    if geo.geoip_available(code) {
+        return geo.matches_geoip(code, ip);
+    }
+    crate::geodata::matches_private_fallback(code, ip).unwrap_or(false)
 }
 
 pub(crate) fn wildcard_matches(pattern: &str, value: &str) -> bool {
@@ -1648,6 +1656,50 @@ mod tests {
         assert_eq!(
             RoutingContext::new(Network::Tcp, &destination),
             Err(DomainNameError::InvalidIdna)
+        );
+    }
+
+    #[test]
+    fn private_geoip_falls_back_to_builtin_ranges_before_asset_loads() {
+        let proxy = crate::config::ProxyId::new(0).unwrap();
+        let rules = RuleSet::compile(vec![
+            spec(RuleKind::GeoIp("private".to_owned()), RuleAction::Direct),
+            spec(
+                RuleKind::Match,
+                RuleAction::Route(crate::config::RouteTargetId::Proxy(proxy)),
+            ),
+        ])
+        .unwrap();
+
+        for private_addr in [
+            "192.168.1.1:53",
+            "10.0.0.1:53",
+            "172.16.0.1:443",
+            "100.64.0.1:443",
+            "127.0.0.1:53",
+            "[fc00::1]:443",
+            "[fe80::1]:53",
+        ] {
+            let dest = Destination::Ip(private_addr.parse().unwrap());
+            let ctx = RoutingContext::new(Network::Udp, &dest).unwrap();
+            assert_eq!(
+                rules.evaluate_with_geo(&ctx, &EmptyGeoMatcher),
+                RuleEvaluation::Matched(RuleMatch {
+                    action: RuleAction::Direct,
+                    rule_index: 0,
+                }),
+                "{private_addr}"
+            );
+        }
+
+        let public_dest = Destination::Ip("1.1.1.1:53".parse().unwrap());
+        let public_ctx = RoutingContext::new(Network::Udp, &public_dest).unwrap();
+        assert_eq!(
+            rules.evaluate_with_geo(&public_ctx, &EmptyGeoMatcher),
+            RuleEvaluation::Matched(RuleMatch {
+                action: RuleAction::Route(crate::config::RouteTargetId::Proxy(proxy)),
+                rule_index: 1,
+            })
         );
     }
 

@@ -339,6 +339,13 @@ impl TunConfig {
             *target == destination || (target.ip().is_unspecified() && destination.port() == 53)
         })
     }
+
+    #[must_use]
+    pub fn hijacks_dns_port_53(&self) -> bool {
+        self.dns_hijack
+            .iter()
+            .any(|target| target.ip().is_unspecified() || target.port() == 53)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

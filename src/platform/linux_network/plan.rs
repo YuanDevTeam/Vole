@@ -56,12 +56,18 @@ impl Plan {
         let mut rules = Vec::new();
         let base = options.rule_index;
         base.checked_add(RULE_SPAN).ok_or_else(invalid)?;
+        let hijack_dns_53 = config.hijacks_dns_port_53();
         for family in [false, true] {
             let available = !family || ipv6;
             if !available && !options.strict_route {
                 continue;
             }
-            let capture_priority = base + if available { 4 } else { 6 };
+            let capture_priority = base
+                + if available {
+                    if hijack_dns_53 { 4 } else { 5 }
+                } else {
+                    6
+                };
             let mut push = |offset, selector, action| {
                 rules.push(Rule {
                     ipv6: family,
@@ -117,13 +123,16 @@ impl Plan {
                 push(3, Selector::Any, Action::Goto(base + RULE_SPAN));
             }
             if available {
-                // LAN routes stay usable; DNS is first offered to the capture
-                // table. The preceding Iif gate scopes every later lookup.
-                push(
-                    4,
-                    Selector::DestinationPort(PortRange { start: 53, end: 53 }),
-                    Action::Table(options.table_index),
-                );
+                // LAN routes stay usable; offer port 53 to the capture table ahead
+                // of main non-default routes only when TUN DNS hijacking actually
+                // intercepts port 53. Otherwise keep direct local/WAN DNS on main.
+                if hijack_dns_53 {
+                    push(
+                        4,
+                        Selector::DestinationPort(PortRange { start: 53, end: 53 }),
+                        Action::Table(options.table_index),
+                    );
+                }
                 push(5, Selector::Any, Action::MainNonDefault);
                 push(6, Selector::Any, Action::Table(options.table_index));
             } else {
@@ -301,5 +310,39 @@ mod tests {
             assert!(!captured(&plan, family, "veth-b", 0, 1000, 42000));
             assert!(captured(&plan, family, "veth-a", 0, 1000, 42000));
         }
+    }
+
+    #[test]
+    fn port_53_preempt_rule_is_emitted_only_when_dns_hijack_targets_port_53() {
+        let has_port_53_rule = |plan: &Plan| {
+            plan.rules.iter().any(|rule| {
+                rule.selector == Selector::DestinationPort(PortRange { start: 53, end: 53 })
+                    && matches!(rule.action, Action::Table(_))
+            })
+        };
+
+        // Default any:53 emits the port-53 capture rule at base + 4.
+        let default_plan = Plan::new(&TunConfig::default(), true).unwrap();
+        assert!(has_port_53_rule(&default_plan));
+
+        // Empty dns-hijack (e.g. system DNS mode) omits port-53 preemption so
+        // direct WAN/LAN DNS servers stay on the main table.
+        let mut system_dns = TunConfig::default();
+        system_dns.dns_hijack.clear();
+        let system_plan = Plan::new(&system_dns, true).unwrap();
+        assert!(!has_port_53_rule(&system_plan));
+        assert!(
+            system_plan
+                .rules
+                .iter()
+                .any(|rule| rule.action == Action::Goto(system_dns.network.rule_index + 5))
+        );
+
+        // Non-53 explicit target (e.g. OpenWrt managed DNS on 198.18.0.2:1053)
+        // also avoids hijacking port 53 ahead of main non-default routes.
+        let mut managed_dns = TunConfig::default();
+        managed_dns.dns_hijack = vec!["198.18.0.2:1053".parse().unwrap()];
+        let managed_plan = Plan::new(&managed_dns, true).unwrap();
+        assert!(!has_port_53_rule(&managed_plan));
     }
 }

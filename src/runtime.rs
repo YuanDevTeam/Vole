@@ -1129,21 +1129,18 @@ fn tun_dns_excluded_addresses(config: &Config) -> Vec<std::net::IpAddr> {
     if !config.tun.enable {
         return Vec::new();
     }
-    let ipv4 = config
+    let (ipv4, ipv4_peer) = config
         .dns
         .fake_ip
         .range
-        .map(|range| range.interface_address)
-        .unwrap_or_else(|| "198.18.0.1".parse().unwrap());
-    let ipv4_peer = match ipv4 {
-        std::net::IpAddr::V4(ip) => {
-            std::net::IpAddr::V4(std::net::Ipv4Addr::from(u32::from(ip).saturating_add(1)))
-        }
-        ip => ip,
-    };
+        .and_then(|range| range.tun_ipv4_pair())
+        .unwrap_or((
+            std::net::Ipv4Addr::new(198, 18, 0, 1),
+            std::net::Ipv4Addr::new(198, 18, 0, 2),
+        ));
     let mut addresses = Vec::with_capacity(2 + config.tun.network.inet6_address.len() * 2);
-    addresses.push(ipv4);
-    addresses.push(ipv4_peer);
+    addresses.push(std::net::IpAddr::V4(ipv4));
+    addresses.push(std::net::IpAddr::V4(ipv4_peer));
     for address6 in &config.tun.network.inet6_address {
         let ip = address6.address;
         addresses.push(std::net::IpAddr::V6(ip));
