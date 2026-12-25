@@ -1102,7 +1102,10 @@ fn extract_static_groups(
             ) else {
                 continue;
             };
-            declarations.push(name.to_owned());
+            let hidden = item.get("hidden").and_then(YamlValue::as_bool) == Some(true);
+            if !hidden {
+                declarations.push(name.to_owned());
+            }
             let mut raw_members: Vec<String> = item
                 .get("proxies")
                 .and_then(YamlValue::as_sequence)
@@ -1176,7 +1179,6 @@ fn extract_static_groups(
                     .and_then(YamlValue::as_str)
                     .map(str::to_owned)
             });
-            let hidden = item.get("hidden").and_then(YamlValue::as_bool) == Some(true);
             groups.insert(
                 name.to_owned(),
                 RuntimeGroup {
@@ -1190,11 +1192,12 @@ fn extract_static_groups(
         }
     }
     if !groups.contains_key("GLOBAL") {
-        let mut members = Vec::with_capacity(2 + nodes.len() + declarations.len());
-        members.push("DIRECT".to_owned());
-        members.push("REJECT".to_owned());
-        members.extend(nodes.iter().cloned());
+        let mut members = Vec::with_capacity(declarations.len() + nodes.len());
         members.extend(declarations);
+        members.extend(nodes.iter().cloned());
+        if members.is_empty() {
+            members.push("DIRECT".to_owned());
+        }
         groups.insert(
             "GLOBAL".to_owned(),
             RuntimeGroup {
@@ -1643,5 +1646,53 @@ rules:
         );
         assert_eq!(include_all_static.path, ["pick", "local"]);
         assert_eq!(include_all_static.reason, None);
+
+        // Generated GLOBAL orders visible declared groups before static proxies and omits DIRECT/REJECT.
+        let global_default = explain_route(ExplainRoutePayload {
+            host: "example.com".into(),
+            config_yaml: "mode: global\nproxies:\n  - {name: node-a, type: ss}\nproxy-groups:\n  - {name: hidden-g, type: select, proxies: [DIRECT], hidden: true}\n  - {name: PROXY, type: select, proxies: [node-a]}\n".into(),
+            mode: Some("global".into()),
+            active_config_yaml: None,
+            disabled: Vec::new(),
+            runtime_targets: None,
+            groups: None,
+            choices: HashMap::new(),
+            delays: HashMap::new(),
+        })
+        .unwrap();
+        assert_eq!(global_default.path, ["GLOBAL", "PROXY", "node-a"]);
+        assert_eq!(global_default.reason, None);
+
+        // Empty config falls back to DIRECT for generated GLOBAL.
+        let global_empty = explain_route(ExplainRoutePayload {
+            host: "example.com".into(),
+            config_yaml: "mode: global\n".into(),
+            mode: Some("global".into()),
+            active_config_yaml: None,
+            disabled: Vec::new(),
+            runtime_targets: None,
+            groups: None,
+            choices: HashMap::new(),
+            delays: HashMap::new(),
+        })
+        .unwrap();
+        assert_eq!(global_empty.path, ["GLOBAL", "DIRECT"]);
+        assert_eq!(global_empty.reason, None);
+
+        // Explicit YAML GLOBAL is preserved verbatim.
+        let global_explicit = explain_route(ExplainRoutePayload {
+            host: "example.com".into(),
+            config_yaml: "mode: global\nproxies:\n  - {name: node-a, type: ss}\nproxy-groups:\n  - {name: GLOBAL, type: select, proxies: [REJECT, node-a]}\n".into(),
+            mode: Some("global".into()),
+            active_config_yaml: None,
+            disabled: Vec::new(),
+            runtime_targets: None,
+            groups: None,
+            choices: HashMap::new(),
+            delays: HashMap::new(),
+        })
+        .unwrap();
+        assert_eq!(global_explicit.path, ["GLOBAL", "REJECT"]);
+        assert_eq!(global_explicit.reason, None);
     }
 }

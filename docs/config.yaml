@@ -759,8 +759,8 @@ proxies:
 # disable-udp 缺省 false；true 禁用该组的业务 UDP。规则模式跳过不支持 UDP 的目标，
 # 继续匹配后续规则；global 模式及显式 DNS 出口仍会拒绝。hidden/icon 为 Controller 元数据。
 # 节点与组的完整混合图必须无环。资源更新后保留仍存在的当前选择；显式选择或 default-selected 在对应成员出现或恢复后生效，否则使用默认/首成员。
-# 未显式定义 GLOBAL 时，自动追加一个 select 组；成员依次为 DIRECT、REJECT、
-# 所有节点和声明的组，默认 DIRECT。可显式声明 GLOBAL 覆盖其成员及初始选择。
+# 未显式定义 GLOBAL 时，自动追加一个 select 组；成员依次为全部可见声明组和静态节点，
+# 两者均为空时回退为 DIRECT；默认选中首项。可显式声明 GLOBAL 覆盖其成员及初始选择。
 #
 # select 的 default-selected 省略、null、空串或未命中时选中第一项；有效缓存选择优先。名称精确匹配。
 # url-test 按 URL 探测延迟选择，tolerance（毫秒，默认 0）抑制小幅切换；fallback

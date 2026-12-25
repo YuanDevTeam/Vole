@@ -2698,7 +2698,7 @@ impl RawVoleConfig {
                 expected_status: String::new(),
                 tolerance: 0,
                 max_failed_times: 0,
-                proxies: vec!["DIRECT".into(), "REJECT".into()],
+                proxies: vec!["DIRECT".into()],
                 default_selected: None,
             });
         }
@@ -2706,21 +2706,26 @@ impl RawVoleConfig {
             normalize_proxy_group_declarations(raw_groups)?;
         let (proxies, proxy_ids) =
             normalize_proxy_graph_with_groups(self.proxies, &proxy_group_ids)?;
-        // The generated GLOBAL selector lists built-ins, static proxies, then declared groups.
+        // The generated GLOBAL selector lists visible declared groups, then static proxies,
+        // falling back to DIRECT only when both are empty.
         if generated_global {
             let last = raw_proxy_groups.len() - 1;
-            let mut members = vec!["DIRECT".into(), "REJECT".into()];
+            let mut members = Vec::new();
+            members.extend(
+                raw_proxy_groups[..last]
+                    .iter()
+                    .filter(|group| !group.hidden)
+                    .map(|group| group.name.clone()),
+            );
             members.extend(
                 proxies
                     .iter()
                     .filter(|proxy| !context.provider_proxy_names.contains(&proxy.tag))
                     .map(|proxy| proxy.tag.clone()),
             );
-            members.extend(
-                raw_proxy_groups[..last]
-                    .iter()
-                    .map(|group| group.name.clone()),
-            );
+            if members.is_empty() {
+                members.push("DIRECT".into());
+            }
             raw_proxy_groups[last].proxies = members;
         }
         let route_targets = collect_route_targets(&proxy_ids, &proxy_group_ids);
@@ -4632,7 +4637,14 @@ mod tests {
             .unwrap();
             assert_eq!(config.log_level, LogLevel::Warning);
             assert_eq!(config.proxy_groups[0].name, "GLOBAL");
-            assert_eq!(config.proxy_groups[0].members[0].name, "DIRECT");
+            assert_eq!(
+                config.proxy_groups[0]
+                    .members
+                    .iter()
+                    .map(|m| m.name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["DIRECT"]
+            );
             let expected = if config.mode == Mode::Global {
                 RuleAction::Route(RouteTargetId::Group(ProxyGroupId::from_index(0)))
             } else {
@@ -4646,9 +4658,62 @@ mod tests {
             };
             assert_eq!(result.action, expected);
         }
+        let config = Config::parse_yaml(
+            br#"
+mixed-port: 1080
+proxies:
+  - {name: node-a, type: socks5, server: 192.0.2.1, port: 1080}
+  - {name: node-b, type: socks5, server: 192.0.2.2, port: 1080}
+proxy-groups:
+  - {name: internal, type: select, proxies: [node-a], hidden: true}
+  - {name: PROXY, type: select, proxies: [node-a, node-b]}
+  - {name: AUTO, type: url-test, proxies: [node-a, node-b]}
+"#,
+        )
+        .unwrap();
+        let generated_global = config
+            .proxy_groups
+            .iter()
+            .find(|g| g.name == "GLOBAL")
+            .unwrap();
+        assert_eq!(
+            generated_global
+                .members
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["PROXY", "AUTO", "node-a", "node-b"]
+        );
+        assert_eq!(generated_global.initial_member, 0);
+
+        let hidden_only = Config::parse_yaml(
+            b"mixed-port: 1080\nproxy-groups: [{name: internal, type: select, proxies: [DIRECT], hidden: true}]\n",
+        )
+        .unwrap();
+        let hidden_global = hidden_only
+            .proxy_groups
+            .iter()
+            .find(|g| g.name == "GLOBAL")
+            .unwrap();
+        assert_eq!(
+            hidden_global
+                .members
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["DIRECT"]
+        );
+
         let config = Config::parse_yaml(b"mixed-port: 1080\nproxy-groups: [{name: GLOBAL, type: select, proxies: [REJECT, DIRECT]}]\n").unwrap();
         assert_eq!(config.proxy_groups.len(), 1);
-        assert_eq!(config.proxy_groups[0].members[0].name, "REJECT");
+        assert_eq!(
+            config.proxy_groups[0]
+                .members
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["REJECT", "DIRECT"]
+        );
     }
 
     #[test]
@@ -8256,10 +8321,10 @@ rules:
         assert!(!global.health.enable);
         assert!(global.health.url.is_empty());
         let global_names: Vec<&str> = global.members.iter().map(|m| m.name.as_str()).collect();
-        assert!(global_names.contains(&"static-node"));
-        assert!(!global_names.contains(&"prov-node"));
-        assert!(!global_names.contains(&"quiet-node"));
-        assert!(global_names.contains(&"auto-sub"));
+        assert_eq!(
+            global_names,
+            vec!["filtered", "auto-sub", "auto-quiet", "static-node"]
+        );
 
         // 4. WS/HTTP default Host without :port, WS omitted early-data-header-name -> "",
         //    ShadowTLS/JLS/REALITY/fingerprinted TLS default ALPN ["h2", "http/1.1"], HTTP TLS ALPN [].
