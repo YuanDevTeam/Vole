@@ -600,6 +600,11 @@ fn hex_sha256(bytes: &[u8]) -> String {
 }
 
 #[cfg(all(windows, feature = "windows-uwp"))]
-pub(crate) fn nonnull(text: &str) -> bool {
-    !text.as_bytes().contains(&0)
+pub(crate) fn nonnull<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    <Option<T> as serde::Deserialize>::deserialize(deserializer)?
+        .ok_or_else(|| serde::de::Error::custom("null is not an omitted HTTP setting"))
 }
