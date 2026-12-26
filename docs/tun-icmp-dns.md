@@ -87,6 +87,7 @@ HTTP/TLS 用于 TUN 与 mixed TCP；QUIC v1/v2 多包识别由 TUN 和已授权�
 HTTP rewrite 的 H3 回退使用同一有界 Initial 解析。它按获准的 HTTPS 目标启用，独立于路由嗅探设置，单独开启回退不会为路由提供新的域名提示。见 [选择性 HTTPS](http-processing.md#选择性-https)。
 `parse-pure-ip` 控制无域名目标，`force-dns-mapping` 控制 redir-host 提示，均默认 true。
 fake-IP 恢复后的域名与显式域名只在 `force-domain` 匹配时强制嗅探。
+映射已失效的合成 fake-IP 地址在启用嗅探且未被地址排除时也会进入嗅探，以尝试通过 TLS/HTTP/QUIC 恢复域名，不受 `parse-pure-ip: false` 限制。
 `skip-src-address` / `skip-dst-address` 在读取前排除地址；`skip-domain` 排除识别结果。
 域名项支持通配、GeoSite 和 domain/classical 规则集合；地址项支持 CIDR、GeoIP 与
 ipcidr/classical 集合。classical 对完整 AND/OR/NOT 求值；只提供对应域名或目标 IP，
@@ -113,7 +114,7 @@ SVCB/HTTPS 在选择 fake-IP 时返回空回答；过滤到真实地址的查询
 IPv4 池默认 `198.18.0.1/16`，IPv6 池默认关闭。每个池从网络地址 +4 开始分配，
 排除广播地址并循环复用；没有配置相应地址池时返回 NODATA。
 `fake-ip-ttl` 最小为一秒，只控制 DNS 回答 TTL。内存模式每个地址族最多保留 1,000 项，
-按使用情况淘汰。未知或已淘汰的合成地址不能作为真实目标拨号。
+按使用情况淘汰。未知或已淘汰的合成地址不能作为真实目标拨号；启用嗅探时可借助嗅探到的合法域名（经 `skip-domain` 过滤）恢复选路与建链，否则记录 stale fake-IP 警告并拒绝。
 
 `fake-ip-filter-mode` 支持 blacklist、whitelist 和 rule。前两种使用域名通配、GeoSite 或
 域名规则集合；rule 按声明顺序匹配域名规则并使用 `real-ip` / `fake-ip` 动作，未匹配时分配。
@@ -123,7 +124,7 @@ IPv4 池默认 `198.18.0.1/16`，IPv6 池默认关闭。每个池从网络地址
 热重载开启时也不会继承旧映射；非 fake-IP 模式下不生效。
 
 `profile.store-fake-ip: true` 将双向映射和分配位置写入 `dataDir/fake-ip.redb`，
-写入完成后才返回地址。磁盘存储的缓存有界，映射不受内存模式的 1,000 项限制。
+分配先在进程内事务可见并按批次（64 次）或时间间隔（30 秒）合并落盘，清空缓存与正常停止时强制同步到磁盘。磁盘存储的缓存有界，映射不受内存模式的 1,000 项限制。
 相同地址池在重启后保留系统 DNS 缓存中的旧地址；修改池范围时清除对应地址族映射。
 资源更新共享当前地址池，过滤器可独立更新。关闭持久化后重启不保证旧映射有效。
 活动 UDP 流保留首包选择和真实目标，并使用独立传输区分解析到相同真实端点的不同名称；

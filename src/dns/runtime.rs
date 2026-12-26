@@ -1570,6 +1570,9 @@ impl RuntimeDns {
                 idle
             };
             drop(idle);
+            if let Some(pools) = resolver.fake_pools.clone() {
+                let _ = tokio::task::spawn_blocking(move || pools.sync_store()).await;
+            }
             pending.extend(
                 [
                     resolver.bootstrap.as_deref(),

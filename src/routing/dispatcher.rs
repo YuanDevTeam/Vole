@@ -47,7 +47,13 @@ trait RoutingDns: Send + Sync {
 #[async_trait]
 impl RoutingDns for RuntimeDns {
     fn recover_fake_ip(&self, address: IpAddr) -> Result<Option<String>, DispatchError> {
-        RuntimeDns::recover_fake_ip(self, address).map_err(|_| DispatchError::HostUnreachable)
+        RuntimeDns::recover_fake_ip(self, address).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                DispatchError::HostUnreachable
+            } else {
+                DispatchError::Other(format!("fake-IP store: {error}"))
+            }
+        })
     }
 
     fn is_enabled(&self) -> bool {
@@ -437,18 +443,39 @@ impl RoutingDispatcher {
             .then(|| inbound_metadata.facts(source, inbound, destination));
         let original = inbound_metadata.original.as_deref().or(unsaved.as_ref());
         self.ensure_destination_allowed(destination)?;
+        let mut recovered_from_sniff = false;
         let recovered = if matches!(
             inbound,
             InboundKind::Tun | InboundKind::Http | InboundKind::Https | InboundKind::Socks5
         ) {
             match (destination, &self.dns) {
-                (Destination::Ip(address), Some(dns)) => {
-                    dns.recover_fake_ip(address.ip())?
-                        .map(|host| Destination::Domain {
-                            host,
-                            port: address.port(),
-                        })
-                }
+                (Destination::Ip(address), Some(dns)) => match dns.recover_fake_ip(address.ip()) {
+                    Ok(host) => host.map(|host| Destination::Domain {
+                        host,
+                        port: address.port(),
+                    }),
+                    Err(DispatchError::HostUnreachable) => {
+                        if let Some(host) = sniffed_domain {
+                            recovered_from_sniff = true;
+                            tracing::debug!(
+                                target: "vole::routing",
+                                ?network,
+                                host,
+                                destination_port = address.port(),
+                                reason = "stale_fake_ip_sniff_recovery",
+                                "recovered stale fake-IP via sniffed domain"
+                            );
+                            Some(Destination::Domain {
+                                host: host.to_owned(),
+                                port: address.port(),
+                            })
+                        } else {
+                            self.log_stale_fake_ip(network, *address);
+                            return Err(DispatchError::HostUnreachable);
+                        }
+                    }
+                    Err(error) => return Err(error),
+                },
                 _ => None,
             }
         } else {
@@ -620,7 +647,11 @@ impl RoutingDispatcher {
             diagnostics.hit(rule_match.rule_index);
         }
         if recovered.is_some() {
-            crate::dns::trace::record("fake-ip-recovery");
+            crate::dns::trace::record(if recovered_from_sniff {
+                "fake-ip-sniff-recovery"
+            } else {
+                "fake-ip-recovery"
+            });
         }
         let routed_destination = match destination {
             Destination::Domain { host, port } => Destination::Domain {
@@ -757,6 +788,21 @@ struct RouteDecision {
 }
 
 impl RoutingDispatcher {
+    fn log_stale_fake_ip(&self, network: Network, address: SocketAddr) {
+        tracing::warn!(
+            target: "vole::routing",
+            ?network,
+            ip_version = if address.is_ipv4() { 4_u8 } else { 6_u8 },
+            destination_port = address.port(),
+            sniffer_enabled = self
+                .sniffer
+                .as_ref()
+                .is_some_and(|policy| policy.config.enable),
+            reason = "stale_fake_ip",
+            "fake-IP mapping is unavailable and no sniffed domain could recover it"
+        );
+    }
+
     fn log_route_decision(
         &self,
         network: Network,
@@ -990,32 +1036,43 @@ impl Dispatcher for RoutingDispatcher {
             Destination::Ip(_) => None,
         };
         let destination = numeric_destination.as_ref().unwrap_or(destination);
-        let (host, mapped) = match destination {
-            Destination::Domain { host, .. } => (Some(host.clone()), false),
-            Destination::Ip(address) => {
-                let fake = self
-                    .dns
-                    .as_ref()
-                    .and_then(|dns| dns.recover_fake_ip(address.ip()).ok().flatten());
-                if fake.is_some() {
-                    (fake, false)
-                } else {
+        match destination {
+            Destination::Domain { host, .. } => Ok(Some(policy.plan(
+                source,
+                destination,
+                Some(host.as_str()),
+                false,
+            )?)),
+            Destination::Ip(address) => match self
+                .dns
+                .as_ref()
+                .map(|dns| dns.recover_fake_ip(address.ip()))
+            {
+                Some(Ok(Some(host))) => Ok(Some(policy.plan(
+                    source,
+                    destination,
+                    Some(host.as_str()),
+                    false,
+                )?)),
+                Some(Err(DispatchError::HostUnreachable)) => {
+                    Ok(Some(policy.plan_stale_fake_ip(source, destination)?))
+                }
+                Some(Ok(None)) | Some(Err(_)) | None => {
                     let hint = if let Some(dns) = &self.dns {
                         dns.domain_hint(address.ip()).await
                     } else {
                         None
                     };
                     let mapped = hint.is_some();
-                    (hint, mapped)
+                    Ok(Some(policy.plan(
+                        source,
+                        destination,
+                        hint.as_deref(),
+                        mapped,
+                    )?))
                 }
-            }
-        };
-        Ok(Some(policy.plan(
-            source,
-            destination,
-            host.as_deref(),
-            mapped,
-        )?))
+            },
+        }
     }
 
     async fn connect_tcp(&self, session: StreamSession) -> Result<BoxStream, DispatchError> {
@@ -2579,23 +2636,28 @@ impl DatagramTransport for RoutedDatagramTransport {
         self.expire_fake_flows().await;
         if matches!(self.session.inbound, InboundKind::Tun | InboundKind::Socks5)
             && let Destination::Ip(original) = datagram.remote
-            && (self.fake_flows.contains_key(&original)
-                || self
-                    .router
-                    .dns
-                    .as_ref()
-                    .map(|dns| dns.recover_fake_ip(original.ip()))
-                    .transpose()?
-                    .flatten()
-                    .is_some()
+        {
+            let is_fake_or_stale = match self
+                .router
+                .dns
+                .as_ref()
+                .map(|dns| dns.recover_fake_ip(original.ip()))
+            {
+                Some(Ok(Some(_))) | Some(Err(DispatchError::HostUnreachable)) => true,
+                Some(Err(error)) => return Err(error),
+                Some(Ok(None)) | None => false,
+            };
+            if self.fake_flows.contains_key(&original)
+                || is_fake_or_stale
                 || (datagram.sniffed_domain.is_some()
                     && self
                         .router
                         .sniffer
                         .as_ref()
-                        .is_some_and(|policy| policy.config.quic_override)))
-        {
-            return self.send_fake(original, datagram).await;
+                        .is_some_and(|policy| policy.config.quic_override))
+            {
+                return self.send_fake(original, datagram).await;
+            }
         }
         let now = Instant::now();
         if self.session.inbound == InboundKind::Tun {
@@ -6055,6 +6117,186 @@ rules: ["MATCH,edge"]"#,
                 .unwrap()
                 .is_empty()
         );
+    }
+    #[tokio::test]
+    async fn stale_fake_ip_recovers_via_sniffer_for_tcp_and_udp_even_without_parse_pure_ip() {
+        struct StaleFakeDns {
+            hint_calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl RoutingDns for StaleFakeDns {
+            fn recover_fake_ip(&self, address: IpAddr) -> Result<Option<String>, DispatchError> {
+                match address.to_string().as_str() {
+                    "198.18.0.55" => Err(DispatchError::HostUnreachable),
+                    "198.18.0.56" => Err(DispatchError::HostUnreachable),
+                    _ => Ok(None),
+                }
+            }
+            async fn resolve(&self, host: &str) -> Result<Vec<IpAddr>, DispatchError> {
+                assert_eq!(host, "recovered.example");
+                Ok(vec!["203.0.113.55".parse().unwrap()])
+            }
+            async fn exchange(&self, _: &[u8]) -> Result<DnsWireResponse, DispatchError> {
+                Err(DispatchError::HostUnreachable)
+            }
+            async fn domain_hint(&self, _: IpAddr) -> Option<String> {
+                self.hint_calls.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+
+        let sniffer_yaml = br#"
+sniffer:
+  enable: true
+  parse-pure-ip: false
+  override-destination: false
+  skip-domain: ['+.skip.example']
+  skip-dst-address: [198.18.0.56/32]
+  sniff:
+    TLS: {ports: [443]}
+    QUIC: {ports: [443]}
+"#;
+        let sniffer_cfg = crate::config::Config::parse_yaml(sniffer_yaml)
+            .unwrap()
+            .sniffer;
+        let dns = Arc::new(StaleFakeDns {
+            hint_calls: AtomicUsize::new(0),
+        });
+        let proxy = Arc::new(RecordingDispatcher {
+            shareable: true,
+            ..Default::default()
+        });
+        let direct = Arc::new(RecordingDispatcher::default());
+        let router = dispatcher(
+            proxy.clone(),
+            direct.clone(),
+            Some(dns.clone()),
+            vec![
+                rule(
+                    RuleKind::DomainSuffix("recovered.example".into()),
+                    proxy_action(0),
+                ),
+                rule(RuleKind::Match, RuleAction::Direct),
+            ],
+        )
+        .with_sniffer(&sniffer_cfg);
+
+        let source: SocketAddr = "192.0.2.2:9000".parse().unwrap();
+        let stale: SocketAddr = "198.18.0.55:443".parse().unwrap();
+        let excluded_stale: SocketAddr = "198.18.0.56:443".parse().unwrap();
+
+        // Stale fake-IP admits TCP and QUIC sniffing even with parse-pure-ip: false,
+        // without wasting a redir-host domain_hint lookup, while skip-dst-address still applies.
+        let plan = router
+            .sniff_plan(source, &Destination::Ip(stale))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(plan.tcp_enabled());
+        assert!(plan.quic_enabled());
+        assert_eq!(dns.hint_calls.load(Ordering::Relaxed), 0);
+        let excluded_plan = router
+            .sniff_plan(source, &Destination::Ip(excluded_stale))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!excluded_plan.tcp_enabled());
+        assert!(!excluded_plan.quic_enabled());
+
+        // TCP stale fake-IP with TLS SNI recovers and routes by domain even with override-destination: false.
+        let mut session = stream(stale, InboundKind::Tun);
+        let hello = crate::tcp_sniffer::tests::tls_client_hello("recovered.example");
+        let mut reader = hello.as_slice();
+        let prefix = plan.sniff(&mut reader, &mut session).await.unwrap();
+        assert_eq!(prefix, hello);
+        assert_eq!(session.destination, Destination::Ip(stale));
+        assert_eq!(session.sniffed_domain.as_deref(), Some("recovered.example"));
+        let _tcp = router.connect_tcp(session).await.unwrap();
+        assert_eq!(
+            proxy.tcp_sessions.lock().unwrap()[0].destination,
+            Destination::Domain {
+                host: "recovered.example".into(),
+                port: 443,
+            }
+        );
+
+        // TCP stale fake-IP with skip-domain or no sniffed domain fails closed and never dials 198.18.x.x.
+        let mut skipped = stream(stale, InboundKind::Tun);
+        let skipped_hello = crate::tcp_sniffer::tests::tls_client_hello("blocked.skip.example");
+        let mut skipped_reader = skipped_hello.as_slice();
+        let _ = plan.sniff(&mut skipped_reader, &mut skipped).await.unwrap();
+        assert!(skipped.sniffed_domain.is_none());
+        assert!(matches!(
+            router.connect_tcp(skipped).await,
+            Err(DispatchError::HostUnreachable)
+        ));
+        assert!(direct.tcp_sessions.lock().unwrap().is_empty());
+
+        // Untracked UDP stale fake-IP with QUIC SNI resolves the sniffed domain and restores reply source IP.
+        let mut untracked_udp = router
+            .open_datagram(DatagramSession::new(InboundKind::Tun, source))
+            .await
+            .unwrap();
+        assert!(matches!(
+            untracked_udp
+                .send(Datagram {
+                    remote: Destination::Ip(stale),
+                    payload: Bytes::from_static(b"no-sni"),
+                    sniffed_domain: None,
+                })
+                .await,
+            Err(DispatchError::HostUnreachable)
+        ));
+        untracked_udp
+            .send(Datagram {
+                remote: Destination::Ip(stale),
+                payload: Bytes::from_static(b"quic-untracked"),
+                sniffed_domain: Some("recovered.example".into()),
+            })
+            .await
+            .unwrap();
+        let reply = untracked_udp.receive().await.unwrap();
+        assert_eq!(reply.remote, Destination::Ip(stale));
+        assert_eq!(reply.payload, Bytes::from_static(b"quic-untracked"));
+        untracked_udp.close().await.unwrap();
+
+        // Tracked UDP (with diagnostics) also recovers stale fake-IP via QUIC SNI and restores reply source IP.
+        let diag_cfg = crate::config::Config::parse_yaml(
+            br#"proxies: [{name: edge, type: socks5, server: 192.0.2.1, port: 1080, udp: true}]
+rules: ["DOMAIN-SUFFIX,recovered.example,edge", "MATCH,DIRECT"]"#,
+        )
+        .unwrap();
+        let registry = Arc::new(crate::connections::Registry::default());
+        let diagnostics = Arc::new(crate::routing::diagnostics::Diagnostics::new(
+            &diag_cfg,
+            &router.rules,
+            registry.clone(),
+        ));
+        let tracked_router = router.with_diagnostics(diagnostics);
+        let mut tracked_udp = tracked_router
+            .open_datagram(DatagramSession::new(InboundKind::Tun, source))
+            .await
+            .unwrap();
+        tracked_udp
+            .send(Datagram {
+                remote: Destination::Ip(stale),
+                payload: Bytes::from_static(b"quic-tracked"),
+                sniffed_domain: Some("recovered.example".into()),
+            })
+            .await
+            .unwrap();
+        let tracked_reply = tracked_udp.receive().await.unwrap();
+        assert_eq!(tracked_reply.remote, Destination::Ip(stale));
+        assert_eq!(tracked_reply.payload, Bytes::from_static(b"quic-tracked"));
+        assert!(
+            proxy
+                .datagrams
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|packet| packet.remote == Destination::Ip("203.0.113.55:443".parse().unwrap()))
+        );
+        tracked_udp.close().await.unwrap();
     }
     #[tokio::test]
     async fn quic_override_resolves_new_domain_and_restores_udp_response_target() {
