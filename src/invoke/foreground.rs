@@ -36,11 +36,12 @@ Usage: vole version [-h]  (print version, build identity, and default user-agent
        vole measure-delay -d <data-dir> < payload.json  (measure proxy latency; see `vole measure-delay -h`)\n\
        vole validate-config [flags | < payload.json]  (validate config and HTTP plugins; see `vole validate-config -h`)\n\
        vole test-http [flags | < payload.json]  (evaluate HTTP plugins offline; see `vole test-http -h`)\n\
+       vole doctor --controller <url-or-unix-path> [options]  (collect live controller diagnostics; see `vole doctor -h`)\n\
        vole generate-ca [flags | < payload.json]  (generate local root CA JSON; see `vole generate-ca -h`)\n\
        vole generate-age [-h]  (generate an AGE X25519 identity JSON)\n\
        vole derive-age [--key-file <file> | < payload.json]  (derive an AGE recipient; see `vole derive-age -h`)\n\
        vole decrypt-age [flags | < payload.json]  (decrypt an AGE payload; see `vole decrypt-age -h`)\n\
-       vole [-d <data-dir>] [-f <config-file>] [-config <base64>] [-age-secret-key <key>] [-ext-ctl <address>] [-ext-ctl-tls <address>] [-ext-ctl-unix <path>] [-ext-ctl-routing-mark <mark>] [-secret <token>] [-dns-network <file>] [-http-config <file>] [-http-ca <file>] [-t] [-v] [-h]\n\
+       vole [-d <data-dir>] [-f <config-file>] [-config <base64>] [-age-secret-key <key>] [-ext-ctl <address>] [-ext-ctl-tls <address>] [-ext-ctl-unix <path>] [-ext-ctl-routing-mark <mark>] [-secret <token>] [-dns-network <file>] [-http-config <file>] [-http-ca <file>] [-log-format <text|json>] [-t] [-v] [-h]\n\
   -d <data-dir>     Data directory (default: home/.config/vole)\n\
   -f <config-file>  Configuration file; - reads stdin (default: <data-dir>/config.yaml)\n\
   -config <base64>  Base64-encoded configuration; nonempty text takes priority\n\
@@ -57,6 +58,7 @@ Usage: vole version [-h]  (print version, build identity, and default user-agent
   -http-mitm-exclude <host>  Exclude a Clash explicit domain pattern from MITM (repeatable)\n\
   -http-rewrite=false  Disable HTTP rewrites and scripts\n\
   -http-ca <file>   Private CA JSON file for selected HTTPS processing\n\
+  -log-format <text|json>  Foreground stderr log format (default: text)\n\
   -t               Validate configuration and exit\n\
   -v               Print software version and build identity\n\
   -h               Print this help\n";
@@ -157,6 +159,15 @@ pub(super) struct ForegroundPayload {
     http_ca_path: Option<InvokePath>,
     #[serde(default)]
     dns_network_path: Option<InvokePath>,
+    #[serde(default)]
+    log_format: LogFormat,
+}
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum LogFormat {
+    #[default]
+    Text,
+    Json,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -343,7 +354,8 @@ pub(super) fn execute(payload: ForegroundPayload) -> Result<Value, InvokeFailure
     }
     provider_paths.reserve_inputs(reserved);
     let provider_paths = Arc::new(provider_paths);
-    let dispatch = tracing::Dispatch::new(StderrSubscriber::new());
+    let log_format = payload.log_format;
+    let dispatch = tracing::Dispatch::new(StderrSubscriber::with_format(log_format));
     let _logging = tracing::dispatcher::set_default(&dispatch);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -399,7 +411,15 @@ pub(super) fn execute(payload: ForegroundPayload) -> Result<Value, InvokeFailure
             foreground_overrides: overrides,
             provider_paths: Some(provider_paths.clone()),
         }));
-        let result = run_controller(controller, startup, signals, cancellation, reload).await;
+        let result = run_controller(
+            controller,
+            startup,
+            signals,
+            cancellation,
+            reload,
+            log_format,
+        )
+        .await;
         let stopped = cleanup.destroy();
         result.and(stopped)
     })?;
@@ -521,6 +541,70 @@ fn read_http_ca(
         .map_err(|_| failure("private HTTP CA input failed"))
 }
 
+fn strip_quoted_literal(input: &str, quote: char) -> Option<&str> {
+    let mut chars = input.char_indices();
+    if chars.next()?.1 != quote {
+        return None;
+    }
+    let mut escaped = false;
+    for (idx, ch) in chars {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' && quote != '`' {
+            escaped = true;
+        } else if ch == quote {
+            return Some(&input[idx + ch.len_utf8()..]);
+        }
+    }
+    None
+}
+
+fn strip_serde_literals(input: &str) -> String {
+    const PATTERNS: [(&str, char); 4] = [
+        ("string \"", '"'),
+        ("char '", '\''),
+        ("unknown variant `", '`'),
+        ("unknown field `", '`'),
+    ];
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let mut matched = false;
+        for (prefix, quote) in PATTERNS {
+            if let Some(after_prefix) = rest.strip_prefix(prefix) {
+                let quote_start = &rest[prefix.len() - quote.len_utf8()..];
+                if let Some(tail) = strip_quoted_literal(quote_start, quote) {
+                    out.push_str(prefix[..prefix.len() - quote.len_utf8()].trim_end());
+                    rest = tail;
+                    matched = true;
+                    break;
+                }
+                let _ = after_prefix;
+            }
+        }
+        if !matched {
+            let ch = rest.chars().next().expect("non-empty");
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
+}
+
+fn format_validation_error(raw: &str) -> InvokeFailure {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("invalid configuration:")
+        .map_or(trimmed, str::trim);
+    let sanitized = strip_serde_literals(stripped);
+    let compact: String = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        failure("invalid configuration")
+    } else {
+        InvokeFailure::new(format!("invalid configuration: {compact}"))
+    }
+}
+
 fn validate_yaml(
     yaml: &str,
     directory: &Path,
@@ -528,16 +612,16 @@ fn validate_yaml(
     settings: HttpSettings,
 ) -> Result<(), InvokeFailure> {
     let mut config = super::parse_config_yaml_with_directory(yaml, Some(directory))
-        .map_err(|_| failure("invalid configuration"))?;
+        .map_err(|error| format_validation_error(&error.message))?;
     let context = http
         .as_ref()
         .map(|_| super::http::HttpContextInput::from_settings(settings, None));
     let policy = super::http::static_policy(http, context, false)?;
     config
         .set_http_policy(policy)
-        .map_err(InvokeFailure::from)?;
+        .map_err(|error| format_validation_error(&error.to_string()))?;
     crate::runtime::PreparedCore::validate_config(config)
-        .map_err(|_| failure("invalid configuration"))
+        .map_err(|error| format_validation_error(&error.to_string()))
 }
 struct ForegroundInstance(Option<Arc<CoreController>>);
 impl ForegroundInstance {
@@ -562,6 +646,7 @@ async fn run_controller(
     mut signals: ShutdownSignals,
     cancellation: tokio_util::sync::CancellationToken,
     reload: Option<reload::ReloadContext>,
+    log_format: LogFormat,
 ) -> Result<(), InvokeFailure> {
     let starting = controller.clone();
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
@@ -622,7 +707,25 @@ async fn run_controller(
                     };
                     if let Err(error) = result {
                         // The summary is selected locally; never include request/file contents.
-                        let _ = writeln!(io::stderr().lock(), "vole: {}", error.message);
+                        match log_format {
+                            LogFormat::Text => {
+                                let _ = writeln!(io::stderr().lock(), "vole: {}", error.message);
+                            }
+                            LogFormat::Json => {
+                                let line = json!({
+                                    "ts": crate::logging::format_utc_millis(time::OffsetDateTime::now_utc()),
+                                    "seq": 0,
+                                    "level": "error",
+                                    "target": "vole::foreground",
+                                    "message": error.message,
+                                    "fields": {},
+                                });
+                                if let Ok(mut bytes) = serde_json::to_vec(&line) {
+                                    bytes.push(b'\n');
+                                    let _ = io::stderr().lock().write_all(&bytes);
+                                }
+                            }
+                        }
                     }
                 },
             },
@@ -908,12 +1011,21 @@ impl ShutdownSignals {
 
 struct StderrSubscriber {
     next_span: AtomicU64,
+    next_seq: AtomicU64,
+    format: LogFormat,
 }
 
 impl StderrSubscriber {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_format(LogFormat::Text)
+    }
+
+    fn with_format(format: LogFormat) -> Self {
         Self {
             next_span: AtomicU64::new(1),
+            next_seq: AtomicU64::new(1),
+            format,
         }
     }
 
@@ -929,6 +1041,16 @@ impl StderrSubscriber {
                 event.metadata().level(),
                 crate::logging::format_event(event)
             )?;
+        }
+        Ok(())
+    }
+
+    fn write_json_event(event: &Event<'_>, seq: u64, output: &mut impl Write) -> io::Result<()> {
+        if Self::accepts(event.metadata()) {
+            let value = crate::logging::format_event_json(event, seq);
+            let mut line = serde_json::to_vec(&value).map_err(io::Error::other)?;
+            line.push(b'\n');
+            output.write_all(&line)?;
         }
         Ok(())
     }
@@ -966,7 +1088,13 @@ impl Subscriber for StderrSubscriber {
     fn exit(&self, _span: &Id) {}
 
     fn event(&self, event: &Event<'_>) {
-        _ = Self::write_event(event, &mut io::stderr().lock());
+        match self.format {
+            LogFormat::Text => _ = Self::write_event(event, &mut io::stderr().lock()),
+            LogFormat::Json => {
+                let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+                _ = Self::write_json_event(event, seq, &mut io::stderr().lock());
+            }
+        }
     }
 }
 
@@ -1171,6 +1299,7 @@ scripts:
             http_context: None,
             http_ca_path: None,
             dns_network_path: None,
+            log_format: LogFormat::Text,
         };
         assert_eq!(execute(payload).unwrap()["output"], "configuration valid\n");
         assert!(!data.exists());
@@ -1283,6 +1412,7 @@ scripts:
             http_context: None,
             http_ca_path: None,
             dns_network_path: None,
+            log_format: LogFormat::Text,
         })
         .unwrap();
         assert_eq!(result["output"], "configuration valid\n");
@@ -1312,6 +1442,7 @@ scripts:
             http_context: None,
             http_ca_path: None,
             dns_network_path: None,
+            log_format: LogFormat::Text,
         })
         .unwrap_err();
         assert!(!error.message.contains(private_value));
@@ -1360,6 +1491,7 @@ scripts:
             http_context: None,
             http_ca_path: invalid_path(),
             dns_network_path: None,
+            log_format: LogFormat::Text,
         })
         .unwrap_err();
         assert_eq!(
@@ -1386,6 +1518,7 @@ scripts:
             http_context: None,
             http_ca_path: None,
             dns_network_path: None,
+            log_format: LogFormat::Text,
         })
         .unwrap_err();
         assert_eq!(error.message, "foreground is already running");
@@ -1408,6 +1541,7 @@ scripts:
             http_context: None,
             http_ca_path: None,
             dns_network_path: None,
+            log_format: LogFormat::Text,
         })
         .unwrap_err();
         assert!(error.message.contains("synchronous caller"));
@@ -1431,6 +1565,7 @@ scripts:
             http_context: None,
             http_ca_path: None,
             dns_network_path: None,
+            log_format: LogFormat::Text,
         })
         .unwrap();
         assert_eq!(result["diagnostics"], HELP);
@@ -1656,6 +1791,7 @@ scripts:
             http_context: None,
             http_ca_path: Some(root.path().join("missing-private-ca.json").into()),
             dns_network_path: None,
+            log_format: LogFormat::Text,
         })
         .unwrap();
         assert_eq!(result["output"], "configuration valid\n");
@@ -1677,9 +1813,143 @@ scripts:
             http_context: None,
             http_ca_path: None,
             dns_network_path: None,
+            log_format: LogFormat::Text,
         })
         .unwrap();
         assert_eq!(result["output"], "configuration valid\n");
         assert!(!data.exists());
+    }
+
+    #[test]
+    fn validation_failures_report_specific_diagnostics_without_echoing_private_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("absent");
+        let run_validate = |filename: &str, content: &str| {
+            let path = dir.path().join(filename);
+            fs::write(&path, content).unwrap();
+            execute(ForegroundPayload {
+                action: ForegroundAction::Validate,
+                config_string: None,
+                age_secret_key: None,
+                external_controller: None,
+                external_controller_tls: None,
+                external_controller_unix: None,
+                external_controller_routing_mark: None,
+                secret: None,
+                data_dir: Some(data.clone().into()),
+                config_path: Some(path.into()),
+                http_config_paths: Vec::new(),
+                http_plugins_path: None,
+                http_context: None,
+                http_ca_path: None,
+                dns_network_path: None,
+                log_format: LogFormat::Text,
+            })
+            .unwrap_err()
+            .message
+        };
+
+        let type_err = run_validate("bad-port.yaml", "mixed-port: secret-string-value\n");
+        assert!(
+            type_err.starts_with("invalid configuration: "),
+            "{type_err}"
+        );
+        assert!(type_err.contains("expected u16"), "{type_err}");
+        assert!(!type_err.contains("secret-string-value"), "{type_err}");
+
+        let target_err = run_validate("bad-target.yaml", "rules: ['MATCH,MissingGroup']\n");
+        assert!(
+            target_err.starts_with("invalid configuration: "),
+            "{target_err}"
+        );
+        assert!(target_err.contains("MissingGroup"), "{target_err}");
+
+        let mode_err = run_validate("bad-mode.yaml", "mode: bogus-mode\n");
+        assert!(
+            mode_err.starts_with("invalid configuration: "),
+            "{mode_err}"
+        );
+        assert!(mode_err.contains("mode must be"), "{mode_err}");
+
+        let geo_err = run_validate("bad-geo.yaml", "rules: ['GEOSITE,bad code,DIRECT']\n");
+        assert!(geo_err.starts_with("invalid configuration: "), "{geo_err}");
+        assert!(geo_err.len() > "invalid configuration: ".len(), "{geo_err}");
+        assert!(!data.exists());
+    }
+
+    fn capture_stderr_json_logs(emit: impl FnOnce()) -> String {
+        struct Capture {
+            buf: Arc<Mutex<Vec<u8>>>,
+            seq: AtomicU64,
+        }
+        impl Subscriber for Capture {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                StderrSubscriber::accepts(metadata)
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+                StderrSubscriber::write_json_event(event, seq, &mut *self.buf.lock().unwrap())
+                    .unwrap();
+            }
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(
+            Capture {
+                buf: output.clone(),
+                seq: AtomicU64::new(1),
+            },
+            emit,
+        );
+        let output = output.lock().unwrap().clone();
+        String::from_utf8(output).unwrap()
+    }
+
+    #[test]
+    fn stderr_json_format_emits_structured_jsonl_with_monotonic_seq_and_complete_fields() {
+        let error = std::io::Error::other("synthetic io detail");
+        let output = capture_stderr_json_logs(|| {
+            tracing::info!(
+                target: "vole::runtime",
+                mtu = 1500_u64,
+                enabled = true,
+                delta = -4_i64,
+                ratio = 1.5_f64,
+                host = "example.test",
+                err = &error as &(dyn std::error::Error + 'static),
+                "session ready"
+            );
+            tracing::warn!(target: "vole::dns", attempts = 3_u64, "fallback triggered");
+        });
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(lines.len(), 2, "{output}");
+
+        let first: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first["seq"], 1);
+        assert_eq!(first["level"], "info");
+        assert_eq!(first["target"], "vole::runtime");
+        assert_eq!(first["message"], "session ready");
+        let ts = first["ts"].as_str().unwrap();
+        assert_eq!(ts.len(), 24, "{ts}");
+        assert!(ts.ends_with('Z') && ts.as_bytes()[10] == b'T', "{ts}");
+        assert_eq!(first["fields"]["mtu"], 1500);
+        assert_eq!(first["fields"]["enabled"], true);
+        assert_eq!(first["fields"]["delta"], -4);
+        assert_eq!(first["fields"]["ratio"], 1.5);
+        assert_eq!(first["fields"]["host"], "example.test");
+        assert_eq!(first["fields"]["err"], "synthetic io detail");
+
+        let second: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(second["seq"], 2);
+        assert_eq!(second["level"], "warn");
+        assert_eq!(second["target"], "vole::dns");
+        assert_eq!(second["message"], "fallback triggered");
+        assert_eq!(second["fields"]["attempts"], 3);
     }
 }

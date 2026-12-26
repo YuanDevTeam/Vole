@@ -35,7 +35,8 @@ vole -t -config "$(base64 < config.yaml)"
 | `-http-mitm-exclude <domain>` | 全局 MITM 排除，采用 Clash 显式域名语法（`example.com`、`.example.com`、`+.example.com` 及 `*` 单层通配），可重复传入 |
 | `-http-rewrite=false` | 关闭 HTTP 重写与脚本，默认开启 |
 | `-http-ca <file>` | 独立私密 CA JSON 路径，交给 Invoke 读取；`-t` 不读取它 |
-| `-t` | 校验配置后退出，不初始化数据、联网或启动 TUN |
+| `-log-format <text\|json>` | 前台 stderr 日志输出格式，默认 `text`；设为 `json` 时每行输出一条结构化 JSONL |
+| `-t` | 校验配置后退出（失败时输出脱敏后的具体配置错误），不初始化数据、联网或启动 TUN |
 | `-v` | 输出内核版本及构建身份 |
 | `-h` | 输出帮助 |
 
@@ -99,7 +100,7 @@ MITM 开启且仍有可拦截的 HTTPS origin 时需要 `-http-ca`，其文件�
 
 正常运行执行 `initialize → createInstance → start(configYaml)`，等待退出后
 `stop → destroyInstance`。Unix 支持 SIGINT/SIGTERM，Windows 支持 Ctrl+C/Ctrl+Break；
-退出等待内核清理完成。日志写入 stderr，遵循配置的 `log-level`，完整保留已生成事件的 target、message 和所有字段；不按敏感字段脱敏、不截断内容，也不另设每秒条数限制。
+退出等待内核清理完成。日志写入 stderr，遵循配置的 `log-level`，完整保留已生成事件的 target、message 和所有字段；不按敏感字段脱敏、不截断内容，也不另设每秒条数限制。默认 `-log-format text` 输出纯文本；传入 `-log-format json`（或 `--log-format=json`）时，每条事件输出单行 JSONL（`{"ts":"YYYY-MM-DDTHH:MM:SS.mmmZ","seq":N,"level":"...","target":"...","message":"...","fields":{...}}`），复用运行时结构化字段提取语义。
 Unix 的 SIGHUP 通过同一候选工作器重载主配置：文件源重读该文件，Base64／标准输入源复用首次
 解密后的有效 YAML，不重读标准输入、环境默认、独立 HTTP 文件或私密 CA。文件 AGE 保留已解析身份，
 不保留原始密钥文本。Controller 覆盖继续应用于候选；规则、节点与普通 provider 候选沿原热更新流程。
@@ -110,7 +111,9 @@ Unix 的 SIGHUP 通过同一候选工作器重载主配置：文件源重读该�
 
 ## 子命令
 
-除前台运行与 `-t` 校验外，CLI 还提供一组子命令（除 `measure-delay` 需访问网络与 `-d <dir>` 外均离线执行）。所有子命令均支持 `-h` / `--help` 向标准输出打印用法并退出 0；参数错误向标准错误输出诊断并退出 2，执行失败返回 1。
+除前台运行与 `-t` 校验外，CLI 还提供一组子命令（除 `measure-delay` 需访问网络与 `-d <dir>` 以及 `doctor` 查询本地运行中的 Controller 外均离线执行）。所有子命令均支持 `-h` / `--help` 向标准输出打印用法并退出 0；参数错误向标准错误输出诊断并退出 2，执行失败返回 1。
+
+`validate-config`、`compose`、`explain-route`、`test-http` 与 `doctor` 均支持可选 `--error-format <text|json>`（默认 `text`）。默认文本模式保持 `vole: <message>` 输出到标准错误；指定 `--error-format json` 时，标准输出在失败时保持为空，标准错误输出单行结构化 JSON `{"ok":false,"code":"...","error":"..."}`（退出码仍保持 1 或 2）。
 
 无参数调用时，`compose`、`explain-route`、`validate-config`、`test-http`、`generate-ca`、`derive-age` 与 `decrypt-age` 继续保持兼容，从标准输入读取对应的 Invoke JSON payload；传入选项参数时则直接从本地文件或标准输入（`-`，单次命令最多使用一次）构造请求。`version` 与 `generate-age` 无需参数且不读取标准输入。
 
@@ -138,6 +141,7 @@ vole validate-config --plugin ./plugin.yaml --script https://scripts.example/hoo
 - `--script <url>=<file.js>`：插件 `script-url` 对应的本地预取 JS 文件，可重复传入（按首个 `=` 切分）；传入时自动打包为带 SHA-256 摘要的 `httpPlugins`。
 - `--allow-missing-scripts`：允许离线校验声明了远端 `script-url` 但尚未预取的插件。
 - `--http-mitm`、`--http-mitm-exclude <pattern>`（可重复）、`--http-rewrite`：设置 HTTP 评估上下文。
+- `--error-format <text|json>`：错误输出格式（默认 `text`）。
 
 ### `vole compose`
 
@@ -154,19 +158,24 @@ vole compose --override ./local.js --check
 - `--global-override <file.js>`：全局 JS 覆写脚本，可重复传入（`-` 读取标准输入），按命令行从左到右的顺序执行。
 - `--override <file.js>`：当前配置 JS 覆写脚本，可重复传入（`-` 读取标准输入），在全局覆写之后按命令行从左到右的顺序执行。
 - `--check`：不输出完整 YAML，成功时输出紧凑 JSON `{"ok":true,"bytes":<字节数>}` 并退出 0。
+- `--error-format <text|json>`：错误输出格式（默认 `text`）。
 
 ### `vole explain-route`
 
 ```sh
 vole explain-route < payload.json
 vole explain-route -f ./config.yaml --host api.example.com --mode rule
+vole explain-route -f ./config.yaml -d ./data --host sub.cn.example --disabled 0,2
 ```
 
-调用 `explainRoute`，离线试算指定目标在配置中的命中规则与转发链。
+调用 `explainRoute`，离线试算指定目标在配置中的命中规则与转发链（严格零网络）。
 
 - `-f <file>` / `--config <file>`：主配置 YAML 文件（必填，`-` 读取标准输入）。
+- `-d <dir>` / `--data-dir <dir>`：可选数据目录，只读加载已缓存的本地 GeoData（`geosite.dat`、`geoip.dat`、`Country.mmdb`/`geoip.db`/`geoip.metadb` 与 `ASN.mmdb`），不创建目录、锁文件或发起下载；存在缓存时可在本地直接求值 `GEOSITE`、`GEOIP`（IP 目标）与 `IP-ASN`（IP 目标），缺失时仍保守回退为 `reason: "external"`。
 - `--host <domain|ip|url>`：待解析的目标域名、IP 或 HTTP(S) URL（必填）。
 - `--mode <rule|global|direct>`：可选路由模式覆写。
+- `--disabled <idx1,idx2,...>`：要跳过的逗号分隔主规则索引（非负整数，可重复传入）。
+- `--error-format <text|json>`：错误输出格式（默认 `text`）。
 
 ### `vole test-http`
 
@@ -192,6 +201,25 @@ vole test-http --plugin ./plugin.yaml --script https://scripts.example/hook.js=.
 - `--response-body <file>`：响应体原始字节文件（最多 256 KiB，需配合 `--response-status`）。
 - `--execute-scripts`：执行匹配的脚本；未提供任何请求样本参数时自动补齐空请求 `GET` 以便执行请求阶段脚本。
 - `--http-mitm`、`--http-mitm-exclude <pattern>`（可重复）、`--http-rewrite`：设置 HTTP 评估上下文。
+- `--error-format <text|json>`：错误输出格式（默认 `text`）。
+
+### `vole doctor`
+
+```sh
+vole doctor --controller http://127.0.0.1:9090 --secret my-token
+vole doctor --controller 127.0.0.1:9090 --log-level warning --log-limit 100
+vole doctor --controller unix:///run/vole/controller.sock
+```
+
+通过 HTTP/1.1（TCP 或 Unix 域套接字，单次请求 5 秒超时）采集运行中 Vole Controller 的只读诊断快照，向标准输出写入一份 `schema: "vole-doctor-v1"` 的 JSON 文档（包含 `collectedAt`、`controller`、`version`、`configs`、`memory`、`connections`、`rules`、`proxyGroups`、`providers`、`geo` 与 `logs`）：
+
+- `--controller <target>`：Controller 地址（必填），支持 `http://host:port`、`host:port`，Unix 平台另支持 `unix:///path/to/sock` 或 `/path/to/sock`。
+- `--secret <token>`：可选 Controller Bearer 认证密钥（不会写入输出 JSON）。
+- `--log-level <debug|info|warning|error>`：查询 `/logs` 的日志级别（默认 `info`）。
+- `--log-limit <n>`：最多拉取的日志条数（`0`–`512`，默认 `256`）。
+- `--error-format <text|json>`：错误输出格式（默认 `text`）。
+
+`connections` 保留 `uploadTotal`、`downloadTotal`、`memory`、`activeCount`、`errors` 及最多 32 条活动连接抽样；`rules` 汇总 `totalCount` 与按 `hitCount` 降序排列的前 20 条 `topHits`；`proxyGroups` 汇总代理组的 `name`、`type`、`now`、`fixed` 与 `memberCount`。可选端点（如 `/providers/proxies`、`/providers/rules`、`/configs/geo`、`/logs`）返回 404 时记录为 `null` 并正常退出 0；Controller 不可达、认证失败（401）或核心 `/version`／`/configs` 失败返回 1；参数错误返回 2。
 
 ### `vole generate-ca`
 

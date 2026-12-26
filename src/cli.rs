@@ -1,4 +1,7 @@
 //! CLI adapter: arguments -> Invoke request -> output and exit status.
+#[path = "cli/doctor.rs"]
+mod doctor;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -37,6 +40,7 @@ struct Options {
     http_settings: HttpOptions,
     http_ca_file: Option<PathBuf>,
     dns_network_file: Option<PathBuf>,
+    log_format: Option<&'static str>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -93,6 +97,7 @@ impl Options {
         let mut http_settings = HttpOptions::default();
         let mut http_ca_file = None;
         let mut dns_network_file = None;
+        let mut log_format = None;
         while let Some(argument) = arguments.next() {
             let Some((flag, inline)) = flag_parts(&argument)? else {
                 // Like Go flag, a positional argument or -- ends parsing.
@@ -118,6 +123,7 @@ impl Options {
                         http_settings,
                         http_ca_file,
                         dns_network_file,
+                        log_format,
                     });
                 }
                 b"v" | b"t" => {
@@ -213,6 +219,24 @@ impl Options {
                         .ok_or(CliError::argument("missing value for -dns-network"))?;
                     dns_network_file = Some(PathBuf::from(value));
                 }
+                b"log-format" => {
+                    let value = inline
+                        .map(OsStr::to_owned)
+                        .or_else(|| arguments.next())
+                        .ok_or(CliError::argument("missing value for -log-format"))?;
+                    let text = value
+                        .into_string()
+                        .map_err(|_| CliError::argument("-log-format requires UTF-8"))?;
+                    log_format = Some(match text.to_ascii_lowercase().as_str() {
+                        "text" => "text",
+                        "json" => "json",
+                        _ => {
+                            return Err(CliError::argument(
+                                "invalid -log-format value; expected text or json",
+                            ));
+                        }
+                    });
+                }
                 b"d" | b"f" => {
                     let value = inline
                         .map(OsStr::to_owned)
@@ -260,6 +284,7 @@ impl Options {
             http_settings,
             http_ca_file,
             dns_network_file,
+            log_format,
         })
     }
 }
@@ -438,6 +463,9 @@ fn request(options: Options) -> Value {
         payload["dnsNetworkPath"] =
             serde_json::to_value(InvokePath::from(path)).expect("native path serialization");
     }
+    if let Some(format) = options.log_format {
+        payload["logFormat"] = Value::String(format.to_owned());
+    }
     let mut request = json!({"method":"foreground"});
     request["payload"] = payload;
     request
@@ -516,6 +544,7 @@ const VALIDATE_CONFIG_USAGE: &str = concat!(
     "  --http-mitm                   Enable MITM in HTTP evaluation context\n",
     "  --http-mitm-exclude <pattern> Exclude a domain pattern from MITM (repeatable)\n",
     "  --http-rewrite                Enable/disable HTTP rewrites and scripts (default: true)\n",
+    "  --error-format <text|json>    Error output format on stderr (default: text)\n",
     "  -h, --help                    Print this help\n",
 );
 
@@ -529,17 +558,21 @@ const COMPOSE_USAGE: &str = concat!(
     "  --global-override <file.js>   Global JS override script executed left-to-right (repeatable; - reads stdin)\n",
     "  --override <file.js>          Profile JS override script executed left-to-right after globals (repeatable; - reads stdin)\n",
     "  --check                       Validate and print {\"ok\":true,\"bytes\":<n>} instead of YAML\n",
+    "  --error-format <text|json>    Error output format on stderr (default: text)\n",
     "  -h, --help                    Print this help\n",
 );
 
 const EXPLAIN_ROUTE_USAGE: &str = concat!(
     "Usage: vole explain-route < payload.json\n",
-    "       vole explain-route -f <file> --host <domain|ip|url> [--mode <rule|global|direct>]\n",
+    "       vole explain-route -f <file> --host <domain|ip|url> [options]\n",
     "\n",
     "Options:\n",
     "  -f, --config <file>           Main YAML file (- reads stdin)\n",
+    "  -d, --data-dir <dir>          Optional data directory for read-only cached GeoData lookup\n",
     "  --host <domain|ip|url>        Target domain, IP, or HTTP(S) URL to explain\n",
     "  --mode <rule|global|direct>   Optional routing mode override\n",
+    "  --disabled <idx1,idx2,...>    Comma-separated rule indices to skip (repeatable)\n",
+    "  --error-format <text|json>    Error output format on stderr (default: text)\n",
     "  -h, --help                    Print this help\n",
 );
 
@@ -563,6 +596,7 @@ const TEST_HTTP_USAGE: &str = concat!(
     "  --http-mitm                   Enable MITM in HTTP evaluation context\n",
     "  --http-mitm-exclude <pattern> Exclude a domain pattern from MITM (repeatable)\n",
     "  --http-rewrite                Enable/disable HTTP rewrites and scripts (default: true)\n",
+    "  --error-format <text|json>    Error output format on stderr (default: text)\n",
     "  -h, --help                    Print this help\n",
 );
 
@@ -906,9 +940,107 @@ struct RawInvokeResponse<'a> {
     error: Option<String>,
 }
 
-fn invoke_envelope_json(
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ErrorFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+fn parse_error_format(value: &str) -> Result<ErrorFormat, &'static str> {
+    match value.to_ascii_lowercase().as_str() {
+        "text" => Ok(ErrorFormat::Text),
+        "json" => Ok(ErrorFormat::Json),
+        _ => Err("--error-format must be text or json"),
+    }
+}
+
+fn detect_error_format(args: &[OsString]) -> ErrorFormat {
+    let mut format = ErrorFormat::Text;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let Ok(Some((flag, inline))) = flag_parts(arg) else {
+            continue;
+        };
+        if flag == b"error-format" {
+            let value = inline
+                .and_then(OsStr::to_str)
+                .or_else(|| iter.next().and_then(|v| v.to_str()));
+            if let Some(value) = value
+                && let Ok(parsed) = parse_error_format(value)
+            {
+                format = parsed;
+            }
+        }
+    }
+    format
+}
+
+fn write_cli_error(
+    format: ErrorFormat,
+    diagnostics: &mut impl Write,
+    code: &str,
+    message: &str,
+) -> io::Result<()> {
+    match format {
+        ErrorFormat::Text => writeln!(diagnostics, "vole: {message}"),
+        ErrorFormat::Json => {
+            serde_json::to_writer(
+                &mut *diagnostics,
+                &json!({
+                    "ok": false,
+                    "code": code,
+                    "error": message,
+                }),
+            )
+            .map_err(io::Error::other)?;
+            writeln!(diagnostics)
+        }
+    }
+}
+
+fn write_usage_error_formatted(
+    format: ErrorFormat,
+    diagnostics: &mut impl Write,
+    message: Option<&str>,
+    usage: &str,
+) -> io::Result<u8> {
+    match format {
+        ErrorFormat::Text => write_usage_error(diagnostics, message, usage),
+        ErrorFormat::Json => {
+            write_cli_error(
+                ErrorFormat::Json,
+                diagnostics,
+                "usage_error",
+                message.unwrap_or("invalid arguments"),
+            )?;
+            Ok(2)
+        }
+    }
+}
+
+fn parse_disabled_indices(value: &str) -> Result<Vec<usize>, &'static str> {
+    if value.is_empty() {
+        return Err("--disabled must be a comma-separated list of rule indices");
+    }
+    let mut indices = Vec::new();
+    for part in value.split(',') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("--disabled indices must be non-negative integers");
+        }
+        let index = part
+            .parse::<usize>()
+            .map_err(|_| "--disabled index is out of range")?;
+        indices.push(index);
+    }
+    Ok(indices)
+}
+
+fn invoke_envelope_json_formatted(
     method: &str,
     mut envelope: Zeroizing<Vec<u8>>,
+    error_format: ErrorFormat,
+    error_code: &str,
     output: &mut impl Write,
     diagnostics: &mut impl Write,
 ) -> io::Result<u8> {
@@ -922,18 +1054,37 @@ fn invoke_envelope_json(
         output.write_all(data.get().as_bytes())?;
         Ok(0)
     } else {
-        writeln!(
+        write_cli_error(
+            error_format,
             diagnostics,
-            "vole: {}",
-            response.error.as_deref().unwrap_or("Invoke failed")
+            error_code,
+            response.error.as_deref().unwrap_or("Invoke failed"),
         )?;
         Ok(1)
     }
 }
 
-fn invoke_value_json(
+fn invoke_envelope_json(
+    method: &str,
+    envelope: Zeroizing<Vec<u8>>,
+    output: &mut impl Write,
+    diagnostics: &mut impl Write,
+) -> io::Result<u8> {
+    invoke_envelope_json_formatted(
+        method,
+        envelope,
+        ErrorFormat::Text,
+        "invoke_error",
+        output,
+        diagnostics,
+    )
+}
+
+fn invoke_value_json_formatted(
     method: &str,
     payload: Value,
+    error_format: ErrorFormat,
+    error_code: &str,
     output: &mut impl Write,
     diagnostics: &mut impl Write,
 ) -> io::Result<u8> {
@@ -943,7 +1094,30 @@ fn invoke_value_json(
         &json!({"method": method, "payload": payload}),
     )
     .map_err(io::Error::other)?;
-    invoke_envelope_json(method, envelope, output, diagnostics)
+    invoke_envelope_json_formatted(
+        method,
+        envelope,
+        error_format,
+        error_code,
+        output,
+        diagnostics,
+    )
+}
+
+fn invoke_value_json(
+    method: &str,
+    payload: Value,
+    output: &mut impl Write,
+    diagnostics: &mut impl Write,
+) -> io::Result<u8> {
+    invoke_value_json_formatted(
+        method,
+        payload,
+        ErrorFormat::Text,
+        "invoke_error",
+        output,
+        diagnostics,
+    )
 }
 
 fn write_usage_error(
@@ -1006,6 +1180,7 @@ fn run_version_subcommand(
 fn compose_envelope(
     mut envelope: Zeroizing<Vec<u8>>,
     check: bool,
+    error_format: ErrorFormat,
     output: &mut impl Write,
     diagnostics: &mut impl Write,
 ) -> io::Result<u8> {
@@ -1022,10 +1197,11 @@ fn compose_envelope(
         }
         Ok(0)
     } else {
-        writeln!(
+        write_cli_error(
+            error_format,
             diagnostics,
-            "vole: {}",
-            response["error"].as_str().unwrap_or("composeConfig failed")
+            "compose_error",
+            response["error"].as_str().unwrap_or("composeConfig failed"),
         )?;
         Ok(1)
     }
@@ -1056,7 +1232,7 @@ fn compose_cli(
     envelope.extend_from_slice(raw.get().as_bytes());
     envelope.push(b'}');
     drop(payload);
-    compose_envelope(envelope, false, output, diagnostics)
+    compose_envelope(envelope, false, ErrorFormat::Text, output, diagnostics)
 }
 
 #[derive(Default)]
@@ -1066,6 +1242,7 @@ struct ComposeFlags {
     global_overrides: Vec<PathBuf>,
     overrides: Vec<PathBuf>,
     check: bool,
+    error_format: ErrorFormat,
 }
 
 enum ParsedSubcommand<T> {
@@ -1124,6 +1301,15 @@ fn parse_compose_flags(
             b"check" => {
                 opts.check = inline.map_or(Ok(true), parse_bool).map_err(|e| e.0)?;
             }
+            b"error-format" => {
+                let value = next_utf8_flag_value(
+                    inline,
+                    &mut iter,
+                    "missing value for --error-format",
+                    "--error-format requires UTF-8",
+                )?;
+                opts.error_format = parse_error_format(&value)?;
+            }
             _ => return Err("unknown option"),
         }
     }
@@ -1149,17 +1335,30 @@ fn run_compose_subcommand(
     if args.is_empty() {
         return compose_cli(input, output, diagnostics);
     }
+    let hinted_format = detect_error_format(&args);
     let opts = match parse_compose_flags(args) {
         Ok(ParsedSubcommand::Help) => {
             output.write_all(COMPOSE_USAGE.as_bytes())?;
             return Ok(0);
         }
         Ok(ParsedSubcommand::Flags(opts)) => opts,
-        Err(message) => return write_usage_error(diagnostics, Some(message), COMPOSE_USAGE),
+        Err(message) => {
+            return write_usage_error_formatted(
+                hinted_format,
+                diagnostics,
+                Some(message),
+                COMPOSE_USAGE,
+            );
+        }
     };
     let total_overrides = opts.global_overrides.len() + opts.overrides.len();
     if total_overrides > MAX_COMPOSE_STEPS {
-        writeln!(diagnostics, "vole: too many override scripts")?;
+        write_cli_error(
+            opts.error_format,
+            diagnostics,
+            "input_error",
+            "too many override scripts",
+        )?;
         return Ok(1);
     }
     let mut reader = InputReader::new(input);
@@ -1171,7 +1370,7 @@ fn run_compose_subcommand(
         ) {
             Ok(yaml) => yaml,
             Err(error) => {
-                writeln!(diagnostics, "vole: {error}")?;
+                write_cli_error(opts.error_format, diagnostics, "input_error", &error)?;
                 return Ok(1);
             }
         },
@@ -1207,14 +1406,14 @@ fn run_compose_subcommand(
     let global_local = match read_override_list(&opts.global_overrides, "global") {
         Ok(list) => list,
         Err(error) => {
-            writeln!(diagnostics, "vole: {error}")?;
+            write_cli_error(opts.error_format, diagnostics, "input_error", &error)?;
             return Ok(1);
         }
     };
     let profile_local = match read_override_list(&opts.overrides, "override") {
         Ok(list) => list,
         Err(error) => {
-            writeln!(diagnostics, "vole: {error}")?;
+            write_cli_error(opts.error_format, diagnostics, "input_error", &error)?;
             return Ok(1);
         }
     };
@@ -1234,7 +1433,7 @@ fn run_compose_subcommand(
         &json!({"method": "composeConfig", "payload": payload}),
     )
     .map_err(io::Error::other)?;
-    compose_envelope(envelope, opts.check, output, diagnostics)
+    compose_envelope(envelope, opts.check, opts.error_format, output, diagnostics)
 }
 
 fn invoke_json_cli(
@@ -1283,8 +1482,11 @@ fn explain_route_cli(
 
 struct ExplainRouteFlags {
     config_file: PathBuf,
+    data_dir: Option<PathBuf>,
     host: String,
     mode: Option<String>,
+    disabled: Vec<usize>,
+    error_format: ErrorFormat,
 }
 
 fn parse_explain_route_flags(
@@ -1292,8 +1494,11 @@ fn parse_explain_route_flags(
 ) -> Result<ParsedSubcommand<ExplainRouteFlags>, &'static str> {
     let mut iter = args.into_iter();
     let mut config_file = None;
+    let mut data_dir = None;
     let mut host = None;
     let mut mode = None;
+    let mut disabled = Vec::new();
+    let mut error_format = ErrorFormat::Text;
     while let Some(arg) = iter.next() {
         let Some((flag, inline)) = flag_parts(&arg).map_err(|e| e.0)? else {
             return Err("unexpected positional argument");
@@ -1312,6 +1517,18 @@ fn parse_explain_route_flags(
                     "missing value for -f/--config",
                     "-f/--config path must not be empty",
                 )?);
+            }
+            b"d" | b"data-dir" => {
+                let path = next_nonempty_path(
+                    inline,
+                    &mut iter,
+                    "missing value for -d/--data-dir",
+                    "-d/--data-dir path must not be empty",
+                )?;
+                if path == Path::new("-") {
+                    return Err("-d/--data-dir must be a directory path, not stdin (-)");
+                }
+                data_dir = Some(path);
             }
             b"host" => {
                 let value = next_utf8_flag_value(
@@ -1338,6 +1555,24 @@ fn parse_explain_route_flags(
                 }
                 mode = Some(value);
             }
+            b"disabled" => {
+                let value = next_utf8_flag_value(
+                    inline,
+                    &mut iter,
+                    "missing value for --disabled",
+                    "--disabled requires UTF-8",
+                )?;
+                disabled.extend(parse_disabled_indices(&value)?);
+            }
+            b"error-format" => {
+                let value = next_utf8_flag_value(
+                    inline,
+                    &mut iter,
+                    "missing value for --error-format",
+                    "--error-format requires UTF-8",
+                )?;
+                error_format = parse_error_format(&value)?;
+            }
             _ => return Err("unknown option"),
         }
     }
@@ -1345,8 +1580,11 @@ fn parse_explain_route_flags(
     let host = host.ok_or("missing required --host")?;
     Ok(ParsedSubcommand::Flags(ExplainRouteFlags {
         config_file,
+        data_dir,
         host,
         mode,
+        disabled,
+        error_format,
     }))
 }
 
@@ -1359,13 +1597,21 @@ fn run_explain_route_subcommand(
     if args.is_empty() {
         return explain_route_cli(input, output, diagnostics);
     }
+    let hinted_format = detect_error_format(&args);
     let opts = match parse_explain_route_flags(args) {
         Ok(ParsedSubcommand::Help) => {
             output.write_all(EXPLAIN_ROUTE_USAGE.as_bytes())?;
             return Ok(0);
         }
         Ok(ParsedSubcommand::Flags(opts)) => opts,
-        Err(message) => return write_usage_error(diagnostics, Some(message), EXPLAIN_ROUTE_USAGE),
+        Err(message) => {
+            return write_usage_error_formatted(
+                hinted_format,
+                diagnostics,
+                Some(message),
+                EXPLAIN_ROUTE_USAGE,
+            );
+        }
     };
     let mut reader = InputReader::new(input);
     let config_yaml = match reader.read_utf8_no_nul(
@@ -1375,7 +1621,7 @@ fn run_explain_route_subcommand(
     ) {
         Ok(yaml) => yaml,
         Err(error) => {
-            writeln!(diagnostics, "vole: {error}")?;
+            write_cli_error(opts.error_format, diagnostics, "input_error", &error)?;
             return Ok(1);
         }
     };
@@ -1386,7 +1632,21 @@ fn run_explain_route_subcommand(
     if let Some(mode) = opts.mode {
         payload["mode"] = Value::String(mode);
     }
-    invoke_value_json("explainRoute", payload, output, diagnostics)
+    if !opts.disabled.is_empty() {
+        payload["disabled"] = json!(opts.disabled);
+    }
+    if let Some(data_dir) = opts.data_dir {
+        payload["dataDir"] =
+            serde_json::to_value(InvokePath::from(data_dir)).expect("native path serialization");
+    }
+    invoke_value_json_formatted(
+        "explainRoute",
+        payload,
+        opts.error_format,
+        "explain_error",
+        output,
+        diagnostics,
+    )
 }
 
 fn validate_config_cli(
@@ -1410,6 +1670,7 @@ struct ValidateConfigFlags {
     scripts: Vec<(String, PathBuf)>,
     allow_missing_scripts: bool,
     http_settings: HttpOptions,
+    error_format: ErrorFormat,
 }
 
 fn parse_validate_config_flags(
@@ -1470,6 +1731,15 @@ fn parse_validate_config_flags(
                         "--http-mitm-exclude requires UTF-8",
                     )?);
             }
+            b"error-format" => {
+                let value = next_utf8_flag_value(
+                    inline,
+                    &mut iter,
+                    "missing value for --error-format",
+                    "--error-format requires UTF-8",
+                )?;
+                opts.error_format = parse_error_format(&value)?;
+            }
             _ => return Err("unknown option"),
         }
     }
@@ -1498,6 +1768,7 @@ fn run_validate_config_subcommand(
     if args.is_empty() {
         return validate_config_cli(input, output, diagnostics);
     }
+    let hinted_format = detect_error_format(&args);
     let opts = match parse_validate_config_flags(args) {
         Ok(ParsedSubcommand::Help) => {
             output.write_all(VALIDATE_CONFIG_USAGE.as_bytes())?;
@@ -1505,7 +1776,12 @@ fn run_validate_config_subcommand(
         }
         Ok(ParsedSubcommand::Flags(opts)) => opts,
         Err(message) => {
-            return write_usage_error(diagnostics, Some(message), VALIDATE_CONFIG_USAGE);
+            return write_usage_error_formatted(
+                hinted_format,
+                diagnostics,
+                Some(message),
+                VALIDATE_CONFIG_USAGE,
+            );
         }
     };
     let mut reader = InputReader::new(input);
@@ -1514,7 +1790,7 @@ fn run_validate_config_subcommand(
             match reader.read_utf8_no_nul(path, vole::config::MAX_CONFIG_BYTES, "configuration") {
                 Ok(yaml) => yaml,
                 Err(error) => {
-                    writeln!(diagnostics, "vole: {error}")?;
+                    write_cli_error(opts.error_format, diagnostics, "input_error", &error)?;
                     return Ok(1);
                 }
             }
@@ -1525,7 +1801,7 @@ fn run_validate_config_subcommand(
         match read_http_plugin_inputs(&mut reader, &opts.http_config_files, &opts.scripts) {
             Ok(inputs) => inputs,
             Err(error) => {
-                writeln!(diagnostics, "vole: {error}")?;
+                write_cli_error(opts.error_format, diagnostics, "input_error", &error)?;
                 return Ok(1);
             }
         };
@@ -1545,7 +1821,14 @@ fn run_validate_config_subcommand(
     if let Some(context) = opts.http_settings.into_context() {
         payload["httpContext"] = context;
     }
-    invoke_value_json("validateConfig", payload, output, diagnostics)
+    invoke_value_json_formatted(
+        "validateConfig",
+        payload,
+        opts.error_format,
+        "validation_error",
+        output,
+        diagnostics,
+    )
 }
 
 fn test_http_cli(
@@ -1575,6 +1858,7 @@ struct TestHttpFlags {
     response_body: Option<PathBuf>,
     execute_scripts: bool,
     http_settings: HttpOptions,
+    error_format: ErrorFormat,
 }
 
 fn parse_test_http_flags(
@@ -1698,6 +1982,15 @@ fn parse_test_http_flags(
                         "--http-mitm-exclude requires UTF-8",
                     )?);
             }
+            b"error-format" => {
+                let value = next_utf8_flag_value(
+                    inline,
+                    &mut iter,
+                    "missing value for --error-format",
+                    "--error-format requires UTF-8",
+                )?;
+                opts.error_format = parse_error_format(&value)?;
+            }
             _ => return Err("unknown option"),
         }
     }
@@ -1732,20 +2025,28 @@ fn run_test_http_subcommand(
     if args.is_empty() {
         return test_http_cli(input, output, diagnostics);
     }
+    let hinted_format = detect_error_format(&args);
     let opts = match parse_test_http_flags(args) {
         Ok(ParsedSubcommand::Help) => {
             output.write_all(TEST_HTTP_USAGE.as_bytes())?;
             return Ok(0);
         }
         Ok(ParsedSubcommand::Flags(opts)) => opts,
-        Err(message) => return write_usage_error(diagnostics, Some(message), TEST_HTTP_USAGE),
+        Err(message) => {
+            return write_usage_error_formatted(
+                hinted_format,
+                diagnostics,
+                Some(message),
+                TEST_HTTP_USAGE,
+            );
+        }
     };
     let mut reader = InputReader::new(input);
     let http_inputs =
         match read_http_plugin_inputs(&mut reader, &opts.http_config_files, &opts.scripts) {
             Ok(inputs) => inputs,
             Err(error) => {
-                writeln!(diagnostics, "vole: {error}")?;
+                write_cli_error(opts.error_format, diagnostics, "input_error", &error)?;
                 return Ok(1);
             }
         };
@@ -1753,7 +2054,7 @@ fn run_test_http_subcommand(
         Some(path) => match reader.read_bytes(path, MAX_HTTP_BODY_BYTES, "request body") {
             Ok(bytes) => Some(STANDARD.encode(&bytes)),
             Err(error) => {
-                writeln!(diagnostics, "vole: {error}")?;
+                write_cli_error(opts.error_format, diagnostics, "input_error", &error)?;
                 return Ok(1);
             }
         },
@@ -1763,7 +2064,7 @@ fn run_test_http_subcommand(
         Some(path) => match reader.read_bytes(path, MAX_HTTP_BODY_BYTES, "response body") {
             Ok(bytes) => Some(STANDARD.encode(&bytes)),
             Err(error) => {
-                writeln!(diagnostics, "vole: {error}")?;
+                write_cli_error(opts.error_format, diagnostics, "input_error", &error)?;
                 return Ok(1);
             }
         },
@@ -1809,7 +2110,14 @@ fn run_test_http_subcommand(
         }
         payload["response"] = response;
     }
-    invoke_value_json("testHttp", payload, output, diagnostics)
+    invoke_value_json_formatted(
+        "testHttp",
+        payload,
+        opts.error_format,
+        "http_test_error",
+        output,
+        diagnostics,
+    )
 }
 
 fn generate_ca_cli(
@@ -2367,6 +2675,7 @@ fn dispatch_subcommand(
             diagnostics,
         )),
         "test-http" => Some(run_test_http_subcommand(args, input, output, diagnostics)),
+        "doctor" => Some(doctor::run_doctor_subcommand(args, output, diagnostics)),
         "generate-ca" => Some(run_generate_ca_subcommand(args, input, output, diagnostics)),
         "generate-age" => Some(run_generate_age_subcommand(args, output, diagnostics)),
         "derive-age" => Some(run_derive_age_subcommand(args, input, output, diagnostics)),
@@ -2389,6 +2698,7 @@ fn is_subcommand(name: &str) -> bool {
             | "explain-route"
             | "validate-config"
             | "test-http"
+            | "doctor"
             | "generate-ca"
             | "generate-age"
             | "derive-age"
@@ -2796,6 +3106,7 @@ mod tests {
 
     #[test]
     fn validate_config_and_test_http_and_generate_ca_cli_subcommands() {
+        let _http_lock = TEST_HTTP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let plugin = r#"
 name: Example API
 mitm:
@@ -2948,6 +3259,7 @@ scripts:
             "compose",
             "explain-route",
             "test-http",
+            "doctor",
             "generate-ca",
             "generate-age",
             "derive-age",
@@ -3343,8 +3655,11 @@ scripts:
         );
     }
 
+    static TEST_HTTP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_http_flag_mode_supports_plugins_scripts_headers_bodies_and_context() {
+        let _http_lock = TEST_HTTP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let req_script_url = "https://scripts.example.test/req.js";
         let resp_script_url = "https://scripts.example.test/resp.js";
@@ -3752,5 +4067,285 @@ $done({ headers, body: ($response.body || "") + ":resp" });
                 2
             );
         }
+    }
+
+    #[test]
+    fn log_format_flag_transports_normalized_value_and_rejects_invalid() {
+        for (arg, expected) in [
+            ("-log-format=json", "json"),
+            ("--log-format=JSON", "json"),
+            ("-log-format=text", "text"),
+        ] {
+            let value = request(parse(&[arg, "-t"]).unwrap());
+            assert_eq!(value["payload"]["logFormat"], expected);
+        }
+        let value = request(parse(&["--log-format", "json"]).unwrap());
+        assert_eq!(value["payload"]["logFormat"], "json");
+        assert!(
+            request(parse(&[]).unwrap())["payload"]
+                .get("logFormat")
+                .is_none()
+        );
+        assert!(parse(&["--log-format"]).is_err());
+        assert!(parse(&["--log-format=yaml"]).is_err());
+        assert_eq!(
+            request(parse(&["--log-format=json", "-v"]).unwrap()),
+            json!({"method": "version", "payload": {}})
+        );
+    }
+
+    #[test]
+    fn error_format_json_emits_structured_stderr_envelope_across_subcommands() {
+        let _http_lock = TEST_HTTP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let bad_cfg = dir.path().join("bad.yaml");
+        fs::write(&bad_cfg, "rules: ['MATCH,NoSuchTarget']\n").unwrap();
+        let bad_js = dir.path().join("bad.js");
+        fs::write(&bad_js, "function main() { throw new Error('secret'); }\n").unwrap();
+        let bad_plugin = dir.path().join("bad-plugin.yaml");
+        fs::write(
+            &bad_plugin,
+            "rewrites: [{match: '[unterminated', action: reject}]\n",
+        )
+        .unwrap();
+
+        // 1. validate-config validation error -> exit 1 JSON on stderr, empty stdout
+        let (code, out, err) = run_sub(
+            "validate-config",
+            &["-f", bad_cfg.to_str().unwrap(), "--error-format", "json"],
+            b"",
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let parsed: Value = serde_json::from_slice(&err).unwrap();
+        assert_eq!(parsed["ok"], Value::Bool(false));
+        assert_eq!(parsed["code"], "validation_error");
+        assert!(!parsed["error"].as_str().unwrap().is_empty());
+
+        // 2. validate-config usage error -> exit 2 JSON on stderr
+        let (code, out, err) = run_sub(
+            "validate-config",
+            &["--http-mitm", "--error-format=json"],
+            b"",
+        );
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        let parsed: Value = serde_json::from_slice(&err).unwrap();
+        assert_eq!(parsed["ok"], Value::Bool(false));
+        assert_eq!(parsed["code"], "usage_error");
+
+        // 3. compose execution error -> exit 1 JSON on stderr, still redacts JS exception
+        let (code, out, err) = run_sub(
+            "compose",
+            &[
+                "--override",
+                bad_js.to_str().unwrap(),
+                "--error-format=json",
+            ],
+            b"",
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let parsed: Value = serde_json::from_slice(&err).unwrap();
+        assert_eq!(parsed["ok"], Value::Bool(false));
+        assert_eq!(parsed["code"], "compose_error");
+        assert!(!parsed["error"].as_str().unwrap().contains("secret"));
+
+        // 4. explain-route execution error (invalid host) -> exit 1 JSON on stderr
+        let (code, out, err) = run_sub(
+            "explain-route",
+            &[
+                "-f",
+                bad_cfg.to_str().unwrap(),
+                "--host",
+                "127.1",
+                "--error-format",
+                "json",
+            ],
+            b"",
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let parsed: Value = serde_json::from_slice(&err).unwrap();
+        assert_eq!(parsed["ok"], Value::Bool(false));
+        assert_eq!(parsed["code"], "explain_error");
+
+        // 5. test-http execution error -> exit 1 JSON on stderr
+        let (code, out, err) = run_sub(
+            "test-http",
+            &[
+                "--plugin",
+                bad_plugin.to_str().unwrap(),
+                "--url",
+                "https://example.com/",
+                "--error-format",
+                "json",
+            ],
+            b"",
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let parsed: Value = serde_json::from_slice(&err).unwrap();
+        assert_eq!(parsed["ok"], Value::Bool(false));
+        assert_eq!(parsed["code"], "http_test_error");
+
+        // Invalid --error-format value exits 2
+        assert_eq!(
+            run_sub("validate-config", &["--error-format", "xml"], b"").0,
+            2
+        );
+    }
+
+    #[test]
+    fn explain_route_flag_mode_supports_data_dir_and_disabled_indices() {
+        let dir = tempfile::tempdir().unwrap();
+        let geodata_dir = dir.path().join("geodata");
+        fs::create_dir_all(&geodata_dir).unwrap();
+
+        // Minimal protobuf GeoSite DAT: code="cn", Domain suffix "cn.example"
+        fn varint(mut v: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    return out;
+                }
+            }
+        }
+        fn field_bytes(field: u32, payload: &[u8]) -> Vec<u8> {
+            let mut out = varint((u64::from(field) << 3) | 2);
+            out.extend(varint(payload.len() as u64));
+            out.extend_from_slice(payload);
+            out
+        }
+        let mut dom = varint(1 << 3);
+        dom.extend(varint(2)); // Domain suffix
+        dom.extend(field_bytes(2, b"cn.example"));
+        let mut site = field_bytes(1, b"cn");
+        site.extend(field_bytes(2, &dom));
+        let geosite_dat = field_bytes(1, &site);
+        fs::write(geodata_dir.join("geosite.dat"), geosite_dat).unwrap();
+
+        let config_path = dir.path().join("rules.yaml");
+        fs::write(
+            &config_path,
+            "rules:\n  - DOMAIN,skip.cn.example,REJECT\n  - GEOSITE,cn,DIRECT\n  - MATCH,REJECT\n",
+        )
+        .unwrap();
+
+        // Without -d, GEOSITE stops at external
+        let (code, out, err) = run_sub(
+            "explain-route",
+            &[
+                "-f",
+                config_path.to_str().unwrap(),
+                "--host",
+                "sub.cn.example",
+            ],
+            b"",
+        );
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out).unwrap()["reason"],
+            "external"
+        );
+
+        // With -d, GEOSITE resolves locally from cached geosite.dat
+        let (code, out, err) = run_sub(
+            "explain-route",
+            &[
+                "-f",
+                config_path.to_str().unwrap(),
+                "-d",
+                dir.path().to_str().unwrap(),
+                "--host",
+                "sub.cn.example",
+            ],
+            b"",
+        );
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["ruleIndex"], 1);
+        assert_eq!(parsed["path"], json!(["DIRECT"]));
+        assert!(parsed.get("reason").is_none());
+
+        // --disabled 0 skips rule 0 so skip.cn.example falls through to GEOSITE,cn -> DIRECT
+        let (code, out, err) = run_sub(
+            "explain-route",
+            &[
+                "-f",
+                config_path.to_str().unwrap(),
+                "-d",
+                dir.path().to_str().unwrap(),
+                "--host",
+                "skip.cn.example",
+                "--disabled",
+                "0",
+            ],
+            b"",
+        );
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["ruleIndex"], 1);
+        assert_eq!(parsed["path"], json!(["DIRECT"]));
+
+        // --disabled 0,1 skips both rule 0 and rule 1 -> MATCH,REJECT
+        let (code, out, err) = run_sub(
+            "explain-route",
+            &[
+                "-f",
+                config_path.to_str().unwrap(),
+                "--host",
+                "skip.cn.example",
+                "--disabled",
+                "0,1",
+            ],
+            b"",
+        );
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["ruleIndex"], 2);
+        assert_eq!(parsed["path"], json!(["REJECT"]));
+
+        // Invalid --disabled or -d - exits 2
+        for bad in ["", "0,,1", "-1", "abc", "0,"] {
+            assert_eq!(
+                run_sub(
+                    "explain-route",
+                    &[
+                        "-f",
+                        config_path.to_str().unwrap(),
+                        "--host",
+                        "example.com",
+                        "--disabled",
+                        bad,
+                    ],
+                    b"",
+                )
+                .0,
+                2
+            );
+        }
+        assert_eq!(
+            run_sub(
+                "explain-route",
+                &[
+                    "-f",
+                    config_path.to_str().unwrap(),
+                    "-d",
+                    "-",
+                    "--host",
+                    "example.com",
+                ],
+                b"",
+            )
+            .0,
+            2
+        );
     }
 }

@@ -304,6 +304,31 @@ impl PreparedCore {
         self.config.log_level
     }
 
+    #[cfg(feature = "invoke")]
+    pub(crate) fn mode(&self) -> crate::config::Mode {
+        self.config.mode
+    }
+
+    #[cfg(feature = "invoke")]
+    pub(crate) fn dns_enabled(&self) -> bool {
+        self.config.dns.enable
+    }
+
+    #[cfg(feature = "invoke")]
+    pub(crate) fn mixed_port(&self) -> Option<u16> {
+        self.config.mixed_port
+    }
+
+    #[cfg(feature = "invoke")]
+    pub(crate) fn proxy_count(&self) -> usize {
+        self.config.proxies.len()
+    }
+
+    #[cfg(feature = "invoke")]
+    pub(crate) fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
     #[cfg(test)]
     async fn prepare(yaml: &[u8], limits: ResourceLimits) -> io::Result<Self> {
         let config = Config::parse_yaml(yaml)
@@ -896,9 +921,18 @@ impl GraphBuilder {
             crate::routing::RematchTargets::new(&self.config.proxies),
         )
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        let route_targets =
-            RouteTargetDispatchers::with_proxy_groups(proxy_dispatchers, &proxy_groups)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let proxy_names = self
+            .config
+            .proxies
+            .iter()
+            .map(|proxy| Arc::from(proxy.tag.as_str()))
+            .collect();
+        let route_targets = RouteTargetDispatchers::with_named_proxy_groups(
+            proxy_dispatchers,
+            proxy_names,
+            &proxy_groups,
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let rules = self.rules.clone();
         let redir_host_entries = if self.config.dns.enable
             && !(self.config.dns.fake_ip.enabled && self.config.dns.fake_ip.disable_mapping)

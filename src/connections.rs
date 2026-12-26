@@ -157,14 +157,23 @@ struct Failure {
     dns_path: Arc<[&'static str]>,
     time: Timestamp,
     error: &'static str,
+    stage: Option<&'static str>,
+    detail: Option<String>,
 }
 impl Serialize for Failure {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct("ConnectionFailure", 9)?;
+        let count = 9 + usize::from(self.stage.is_some()) + usize::from(self.detail.is_some());
+        let mut state = serializer.serialize_struct("ConnectionFailure", count)?;
         self.details.serialize_fields(&mut state, &self.dns_path)?;
         state.serialize_field("id", &self.id)?;
         state.serialize_field("time", &self.time)?;
         state.serialize_field("error", self.error)?;
+        if let Some(stage) = self.stage {
+            state.serialize_field("stage", stage)?;
+        }
+        if let Some(detail) = &self.detail {
+            state.serialize_field("detail", detail)?;
+        }
         state.end()
     }
 }
@@ -358,9 +367,13 @@ impl Connection {
         }
     }
     pub fn failed(&self, error: &DispatchError) {
-        let Some(registry) = self.registry.upgrade() else {
-            return;
-        };
+        self.failed_with_diagnostic(error, None);
+    }
+    pub(crate) fn failed_with_diagnostic(
+        &self,
+        error: &DispatchError,
+        diagnostic: Option<&crate::outbound::OutboundDiagnostic>,
+    ) {
         let kind = match error {
             DispatchError::NotAllowed => "not_allowed",
             DispatchError::TimedOut => "timed_out",
@@ -368,12 +381,54 @@ impl Connection {
             DispatchError::NetworkUnreachable => "network_unreachable",
             _ => "outbound_failed",
         };
+        let stage = diagnostic.map(crate::outbound::OutboundDiagnostic::stage);
+        let detail = if let Some(diagnostic) = diagnostic {
+            Some(diagnostic.message().to_owned())
+        } else {
+            match error {
+                DispatchError::Other(message) => {
+                    Some(crate::outbound::bounded_diagnostic_message(message))
+                }
+                DispatchError::RuleEvaluation(failure) => {
+                    Some(crate::outbound::bounded_diagnostic_message(failure))
+                }
+                _ => None,
+            }
+        };
+        let host_owned;
+        let host = if !self.entry.details.metadata.host.is_empty() {
+            self.entry.details.metadata.host.as_ref()
+        } else if let Some(ip) = self.entry.details.metadata.destination_ip {
+            host_owned = ip.to_string();
+            &host_owned
+        } else {
+            ""
+        };
+        let proxy = self.entry.details.chains.first().map_or("", AsRef::as_ref);
+        tracing::warn!(
+            target: "vole::connections",
+            conn_id = %self.entry.id,
+            network = self.entry.details.metadata.network,
+            host = %host,
+            port = self.entry.details.metadata.destination_port,
+            rule = self.entry.details.rule,
+            proxy,
+            error = kind,
+            stage,
+            detail = detail.as_deref(),
+            "connection failed"
+        );
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
         let failure = Arc::new(Failure {
             id: self.entry.id,
             details: self.entry.details.clone(),
             dns_path: self.entry.dns_path.lock().unwrap().clone(),
             time: Timestamp::now(),
             error: kind,
+            stage,
+            detail,
         });
         let mut failures = registry.failures.lock().unwrap();
         if failures.len() == 32 {
@@ -690,5 +745,60 @@ mod tests {
         assert_eq!(snapshot["connections"][0]["dnsPath"], json!(["fallback"]));
         assert!(snapshot["errors"][0].get("start").is_none());
         assert!(snapshot["errors"][0].get("upload").is_none());
+        assert!(snapshot["errors"][0].get("stage").is_none());
+        assert!(snapshot["errors"][0].get("detail").is_none());
+    }
+
+    #[tokio::test]
+    async fn connection_failure_records_outbound_diagnostic_and_emits_structured_warn_log() {
+        let filtered = crate::logging::dispatch(crate::config::LogLevel::Warning);
+        let logs = tracing::dispatcher::with_default(&filtered, crate::logging::current).unwrap();
+        let registry = Arc::new(Registry::default());
+        let connection = registry.open(info());
+
+        let context = crate::outbound::EstablishContext::default();
+        let (result, diagnostic) = crate::outbound::capture_outbound_diagnostic(context.run_io(
+            "VLESS TLS/REALITY handshake",
+            async {
+                Err::<(), _>(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected alert handshake_failure",
+                ))
+            },
+        ))
+        .await;
+        let error = result.unwrap_err();
+        tracing::dispatcher::with_default(&filtered, || {
+            connection.failed_with_diagnostic(&error, diagnostic.as_ref());
+        });
+
+        let snapshot = view(&registry);
+        assert_eq!(snapshot["errors"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["errors"][0]["error"], "outbound_failed");
+        assert_eq!(snapshot["errors"][0]["stage"], "vless-security");
+        assert_eq!(
+            snapshot["errors"][0]["detail"],
+            "unexpected alert handshake_failure"
+        );
+
+        let history = logs.history(crate::config::LogLevel::Warning, None, 10);
+        let event = history
+            .records
+            .iter()
+            .map(|record| record.json(true))
+            .find(|record| record["target"] == "vole::connections")
+            .expect("vole::connections warn event");
+        assert_eq!(event["level"], "warn");
+        assert_eq!(event["message"], "connection failed");
+        assert_eq!(event["fields"]["host"], "example.com");
+        assert_eq!(event["fields"]["port"], 443);
+        assert_eq!(event["fields"]["rule"], "DomainSuffix");
+        assert_eq!(event["fields"]["proxy"], "edge");
+        assert_eq!(event["fields"]["error"], "outbound_failed");
+        assert_eq!(event["fields"]["stage"], "vless-security");
+        assert_eq!(
+            event["fields"]["detail"],
+            "unexpected alert handshake_failure"
+        );
     }
 }

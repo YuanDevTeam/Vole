@@ -322,6 +322,168 @@ impl GeoData {
             .map(|index| &self.ips[index])
             .filter(|category| category.has_selector(code))
     }
+
+    /// Loads already-cached GeoData assets from `data_dir` in strictly read-only
+    /// mode. Never creates directories, lock files, or state files, and never
+    /// touches the network. Missing or corrupt assets degrade independently.
+    #[cfg(any(feature = "invoke", test))]
+    #[must_use]
+    pub(crate) fn load_readonly_cached(data_dir: &Path, requirements: &GeoRequirements) -> Self {
+        use sha2::{Digest, Sha256};
+
+        if requirements.is_empty() || !fs::metadata(data_dir).is_ok_and(|meta| meta.is_dir()) {
+            return Self::EMPTY;
+        }
+        let store_dir = data_dir.join(crate::data_dir::GEODATA_DIR_NAME);
+        let defaults = crate::config::GeoDataUrls::default();
+        let urls = requirements.sources.as_deref().unwrap_or(&defaults);
+        let mmdb = !requirements.geodata_mode;
+
+        let regular_file =
+            |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file());
+        let cache_file = |slot: &str, file: &str, url: &str| -> Option<PathBuf> {
+            let digest = Sha256::digest(url.as_bytes());
+            let mut hex = String::with_capacity(64);
+            for byte in digest {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{byte:02x}");
+            }
+            let path = store_dir.join(slot).join(hex).join(file);
+            regular_file(&path).then_some(path)
+        };
+        let discover_country_in = |dir: &Path| -> Option<PathBuf> {
+            let entries = fs::read_dir(dir).ok()?;
+            let mut selected: Option<std::ffi::OsString> = None;
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(text) = name.to_str() else {
+                    continue;
+                };
+                if ["Country.mmdb", "geoip.db", "geoip.metadb"]
+                    .iter()
+                    .any(|file| text.eq_ignore_ascii_case(file))
+                    && entry.file_type().is_ok_and(|ft| ft.is_file())
+                    && selected.as_ref().is_none_or(|old| &name < old)
+                {
+                    selected = Some(name);
+                }
+            }
+            selected.map(|name| dir.join(name))
+        };
+
+        let mut sites = Vec::new();
+        let mut ips = Vec::new();
+        let mut country = None;
+        let mut asn = None;
+        let mut used = 0usize;
+        let mut peak = 0usize;
+
+        if requirements.requires(GeoDataKind::GeoSite) {
+            let url = service::resource_url(urls, GeoDataKind::GeoSite, requirements.geodata_mode);
+            let default_url =
+                service::resource_url(&defaults, GeoDataKind::GeoSite, requirements.geodata_mode);
+            let path = cache_file("geosite", GEOSITE_FILE_NAME, url).or_else(|| {
+                if url != default_url {
+                    return None;
+                }
+                let in_store = store_dir.join(GEOSITE_FILE_NAME);
+                if regular_file(&in_store) {
+                    return Some(in_store);
+                }
+                let in_root = data_dir.join(GEOSITE_FILE_NAME);
+                regular_file(&in_root).then_some(in_root)
+            });
+            if let Some(path) = path
+                && let Some(dir) = path.parent()
+                && let Ok(loaded) = load_sites_for_requirements(
+                    dir,
+                    requirements.code_set(GeoDataKind::GeoSite),
+                    used,
+                    peak,
+                )
+            {
+                sites = loaded.values;
+                used = loaded.used;
+                peak = loaded.peak;
+            }
+        }
+
+        if requirements.requires(GeoDataKind::GeoIp) {
+            let url = service::resource_url(urls, GeoDataKind::GeoIp, requirements.geodata_mode);
+            let default_url =
+                service::resource_url(&defaults, GeoDataKind::GeoIp, requirements.geodata_mode);
+            if mmdb {
+                let path = cache_file("mmdb", "geoip.metadb", url).or_else(|| {
+                    if url != default_url {
+                        return None;
+                    }
+                    discover_country_in(data_dir).or_else(|| discover_country_in(&store_dir))
+                });
+                if let Some(path) = path
+                    && let Ok(database) =
+                        country::CountryDb::load(&path, &requirements.ips.selectors)
+                    && let Some(total) = used.checked_add(database.capacity())
+                {
+                    used = total;
+                    peak = peak.max(used);
+                    country = Some(database);
+                }
+            } else {
+                let path = cache_file("geoip", GEOIP_FILE_NAME, url).or_else(|| {
+                    if url != default_url {
+                        return None;
+                    }
+                    let in_store = store_dir.join(GEOIP_FILE_NAME);
+                    if regular_file(&in_store) {
+                        return Some(in_store);
+                    }
+                    let in_root = data_dir.join(GEOIP_FILE_NAME);
+                    regular_file(&in_root).then_some(in_root)
+                });
+                if let Some(path) = path
+                    && let Some(dir) = path.parent()
+                    && let Ok(loaded) = load_ips_for_requirements(
+                        dir,
+                        requirements.code_set(GeoDataKind::GeoIp),
+                        used,
+                        peak,
+                    )
+                {
+                    ips = loaded.values;
+                    used = loaded.used;
+                    peak = loaded.peak;
+                }
+            }
+        }
+
+        if requirements.requires(GeoDataKind::Asn) {
+            let url = service::resource_url(urls, GeoDataKind::Asn, requirements.geodata_mode);
+            let default_url =
+                service::resource_url(&defaults, GeoDataKind::Asn, requirements.geodata_mode);
+            let path = cache_file("asn", ASN_FILE_NAME, url).or_else(|| {
+                if url != default_url {
+                    return None;
+                }
+                let in_store = store_dir.join(ASN_FILE_NAME);
+                if regular_file(&in_store) {
+                    return Some(in_store);
+                }
+                let in_root = data_dir.join(ASN_FILE_NAME);
+                regular_file(&in_root).then_some(in_root)
+            });
+            if let Some(path) = path
+                && let Some(dir) = path.parent()
+                && let Ok(database) = asn::AsnDb::load(dir)
+                && let Some(total) = used.checked_add(database.capacity())
+            {
+                used = total;
+                peak = peak.max(used);
+                asn = Some(database);
+            }
+        }
+
+        Self::from_loaded(sites, ips, country, asn, used, peak)
+    }
 }
 
 pub(crate) fn lan_selector(code: &str) -> bool {
@@ -723,6 +885,16 @@ impl GeoRequirements {
     #[must_use]
     pub fn with_geodata_mode(mut self, enabled: bool) -> Self {
         self.geodata_mode = enabled;
+        self
+    }
+
+    #[cfg(any(feature = "invoke", test))]
+    #[must_use]
+    pub(crate) fn with_sources(
+        mut self,
+        sources: Option<std::sync::Arc<crate::config::GeoDataUrls>>,
+    ) -> Self {
+        self.sources = sources;
         self
     }
 

@@ -194,15 +194,54 @@ Apple 使用 `TASK_VM_INFO` 的 `phys_footprint`，Windows 使用 `PROCESS_MEMOR
 | `/traffic` | `up/down/upTotal/downTotal` | 每秒 |
 | `/memory` | 与普通 GET 相同的 `inuse/oslimit` | 每秒，直接读取真实值 |
 | `/connections` | 与普通 GET 相同的业务快照 | 立即一次，其后按 `interval` 毫秒；缺省 1000，内部接受 100–60000 |
-| `/logs` | `type/payload`，或 `format=structured` 时的 `time/level/message/fields` | 有日志时 |
+| `/logs` | `type/payload`，或 `format=structured` 时的 `seq/ts/time/level/target/message/payload/fields` | 可选回放历史后，有新日志时 |
 
 **WebSocket `/traffic` 使用业务 Registry 的应用负载字节**，与 `/connections` 累计值一致；速率是本订阅实际采样间隔内的字节/秒。普通 GET `/traffic` 仍是 TUN L3 包统计，两者不能混用。Provider 更新不重置业务累计值。
 
-`/logs?level=info` 支持 debug/info/warning/error/silent，缺省 info，并受当前运行时 log-level 过滤，debug 同时接收 tracing 的 TRACE 事件。结构化 time 为 UTC 时分秒，warning 转为 warn。日志总线属于当前运行时，独立于宿主 tracing subscriber；完整保留已生成事件的 target、message 和所有字段，包括字符串、错误和 Debug 值，不按敏感字段脱敏或截断内容。它不提供历史回放。
+`/logs?level=info` 支持 `debug`/`info`/`warning`（及别名 `warn`）/`error`/`silent`，缺省 `info`，并受当前运行时 `log-level` 过滤，`debug` 同时接收 tracing 的 `TRACE` 事件。`format=structured` 返回结构化对象：
+
+```json
+{
+  "seq": 42,
+  "ts": "2026-12-26T02:55:12.345Z",
+  "time": "02:55:12",
+  "level": "warn",
+  "target": "vole::connections",
+  "message": "connection failed",
+  "payload": "vole::connections ...",
+  "fields": { "error": "outbound_failed" }
+}
+```
+
+其中 `seq` 为会话内单调递增序号（从 1 开始），`ts` 为毫秒精度 UTC RFC 3339 时间戳，`time` 保留 UTC `HH:MM:SS`，`level` 中 `warning` 转为 `warn`，`message` 为事件消息（缺失时回退到 `target`），`payload` 保留完整平铺文本，`fields` 为保留数值/布尔/字符串类型的 JSON 对象。日志总线属于当前运行时，独立于宿主 tracing subscriber；完整保留已生成事件的 `target`、`message` 和所有字段，包括字符串、错误和 Debug 值，不按敏感字段脱敏或截断内容。
+
+WebSocket `/logs` 支持可选查询参数 `replay=true|1|false|0`（默认 `false`）和 `since=<u64>`（隐含回放 `seq > since` 的缓冲记录）。订阅建立时在同一把锁下获取历史快照并挂接广播通道，先按 `level` 过滤回放缓冲事件，再推送实时事件（对 `seq > 0` 自动跳过 `seq <= last_replayed_seq`），确保不丢不重。
 
 HTTP/HTTPS 合计最多 4 个订阅，仍占用既有 8 条连接名额。每条输出消息最多 256 KiB，序列化扩容前检查；connections 订阅至多捕获 512 条引用，超预算关闭当前订阅，普通 REST 快照保持完整。接收缓冲/消息/帧各限 1 KiB，业务 Text/Binary 不作为 Controller 命令；Ping/Pong/Close 按协议处理。写入和控制帧 flush 最多 5 秒，慢客户端只保留当前发送消息，不排队后续快照。
 
-日志环仅在有订阅时创建，保留 64 条共享事件，不另设每秒条数限制；队列过载时慢订阅者会落后，最后订阅离开释放历史缓冲。WebSocket 仍受上述消息大小和写入期限约束，超出消息预算时关闭订阅，不发送被截断的事件。无订阅时不格式化日志，也不运行周期采样或日志轮询。Stop 取消并 join 当前连接任务，释放订阅许可与日志接收器。
+运行时日志总线始终维护容量为 512 条事件的内存环形历史缓冲（仅记录当前运行时 `log-level` 允许的事件，未启用的级别或 `silent` 模式不格式化事件字段）；广播通道仅在有 WebSocket 订阅时创建，容量 128 条共享事件，不另设每秒条数限制，最后订阅离开释放广播通道。队列过载导致慢订阅者落后时，订阅会收到一条合成的 `warn` 事件（`seq=0`、`target="vole::logging"`、`message="controller log subscriber lagged"`、`fields.dropped=<u64>`）而非静默丢弃。WebSocket 仍受上述消息大小和写入期限约束，超出消息预算时关闭订阅，不发送被截断的事件。无订阅时不运行周期采样或日志轮询。Stop 取消并 join 当前连接任务，释放订阅许可与日志接收器。
+
+## `GET /logs`
+
+非 WebSocket 的普通 `GET /logs` 从同一运行时 512 条环形缓冲返回历史快照，复用普通 REST 的 Bearer 鉴权与 CORS（不接受 `token` query）。支持可选查询参数：
+
+- `level`：同 WebSocket `/logs`，默认 `info`；
+- `since`：可选无符号 64 位整数，仅返回 `seq > since` 的记录（适合增量轮询）；
+- `limit`：可选非负整数，默认 256，上限钳位为 512；
+- `format`：`structured`（REST 默认）或 `plain`。
+
+重复或未知参数、非法值返回 400，方法非 GET 返回 405，未挂载日志总线返回 404。成功返回 `200 application/json`：
+
+```json
+{
+  "latestSeq": 42,
+  "earliestSeq": 1,
+  "level": "info",
+  "records": []
+}
+```
+
+响应正文严格限制在 256 KiB 内且不截断单条事件：省略 `since` 时按时间升序保留能装入预算的最新完整记录；指定 `since` 时从 `since` 之后按升序尽可能装入完整记录以便游标翻页。若单条匹配事件本身超过 256 KiB，返回 500 而不截断内容。
 
 ## `PUT /proxies/{name}`
 
@@ -290,8 +329,9 @@ Expire 为 Unix 秒。未知时省略该对象，缺失子项为 0；不以本�
   Controller 查询不追加身份查询，是否获取沿 `find-process-mode`；不查询 ASN。
   扩展字段 `dnsPath` 是当前建链任务实际经过的有界 DNS 阶段标签，例如缓存、policy、
   fallback、fake-IP 与解析角色；不包含上游地址、URL 或认证头。
-- 扩展字段 `errors` 最多保留最近 32 次建链/数据报失败的连接信息与固定错误码，
-  不返回底层错误原文。`memory` 是本次请求采集的当前进程内存占用字节数（口径同 `GET /memory` 的 `inuse`），不可用时为 null。
+- 扩展字段 `errors` 最多保留最近 32 次建链/数据报失败的连接信息与固定错误码 `error`；
+  当可用时另含可选的出站失败阶段 `stage` 与有界错误摘要 `detail`（最多 256 字节）。
+  `memory` 是本次请求采集的当前进程内存占用字节数（口径同 `GET /memory` 的 `inuse`），不可用时为 null。
 
 连接元数据保存原生地址、端口和时间，重复的节点、组及规则文本共享存储。
 查询只在短锁内取得连接引用，再固定计数和 DNS 路径并直接序列化；快照不保活
@@ -341,7 +381,7 @@ Expire 为 Unix 秒。未知时省略该对象，缺失子项为 0；不以本�
 RDATA 使用 DNS 展示格式；未知记录使用 RFC 3597 十六进制形式。Answer 保持数组，空权威与附加段省略。
 与 Mihomo 一样，此诊断接口跳过入口的 hosts、fake-IP 与 IPv6 响应过滤，返回上游真实答案；
 policy 与 fallback 仍生效。展示借用现有最多 4096 字节 wire 响应，不建立后台记录树或查询日志，
-JSON 转义和名称展开后的正文最多 256 KiB。DNS 关闭、查询失败、无效或截断的 wire 响应、输出超限返回 500，
+JSON 转义和名称展开后的正文最多 256 KiB。DNS 关闭、查询失败（返回 `DNS query failed: <有界错误摘要>`）、无效或截断的 wire 响应、输出超限返回 500，
 不以部分记录或伪造 TC 标记返回成功；该展示层不另加记录数量限制，上游仍沿用 DNS 解析预算。
 
 这些接口复用 Controller 的 Bearer 鉴权。目标与 DNS 路径只通过显式查询返回，
@@ -381,7 +421,7 @@ JSON 转义和名称展开后的正文最多 256 KiB。DNS 关闭、查询失败
 | `503 Service Unavailable` | 探测、资源更新或候选准备失败，订阅准入已满，配置应用忙碌或已停止 |
 | `504 Gateway Timeout` | 主动探测或配置应用等待超时 |
 
-公开范围为本文列出的版本、连接、规则、配置查询与在线应用、DNS、主动探测、内存、provider、代理组查询/选择/固定清除，以及四个 WebSocket 路径。它不承诺完整 Dashboard response；其他路径和方法不属于公共协议。
+公开范围为本文列出的版本、日志快照、连接、规则、配置查询与在线应用、DNS、主动探测、内存、provider、代理组查询/选择/固定清除，以及四个 WebSocket 路径。它不承诺完整 Dashboard response；其他路径和方法不属于公共协议。
 
 Windows WinRT VPN 的完整运行时和 Controller 位于独立 Session Host；桌面 Wintun 的
 Controller 位于普通业务运行时。宿主通过配置的 HTTP 地址直接访问实际 Running Session；

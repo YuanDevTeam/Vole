@@ -246,6 +246,10 @@ impl ProxyGroups {
         self.groups.len()
     }
 
+    pub(crate) fn group_name(&self, id: ProxyGroupId) -> Option<&str> {
+        self.groups.get(id.index()).map(|group| group.name.as_str())
+    }
+
     pub(crate) fn list_states(&self) -> Vec<ProxyGroupState> {
         self.groups.iter().map(SelectProxyGroup::state).collect()
     }

@@ -19,6 +19,7 @@ pub(crate) mod android;
 #[unsafe(no_mangle)]
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn VoleInvoke(request_json: *const c_char) -> *mut c_char {
+    crate::logging::install_panic_hook();
     if is_runtime_thread() {
         return allocate_response(runtime_thread_response());
     }
@@ -29,9 +30,18 @@ pub unsafe extern "C" fn VoleInvoke(request_json: *const c_char) -> *mut c_char 
     })) {
         Ok(Ok(request)) => invoke_bytes(request),
         Ok(Err(error)) => serialize_response(InvokeResponse::failure(error.message)),
-        Err(_) => serialize_response(InvokeResponse::failure(
-            "internal error: panic caught at the Vole Invoke boundary",
-        )),
+        Err(payload) => {
+            let detail = crate::logging::describe_panic(payload.as_ref());
+            tracing::error!(
+                target: "vole::panic",
+                boundary = "ffi",
+                detail = %detail,
+                "panic caught at the Vole Invoke boundary"
+            );
+            serialize_response(InvokeResponse::failure(format!(
+                "internal error: panic caught at the Vole Invoke boundary: {detail}"
+            )))
+        }
     };
     allocate_response(response)
 }

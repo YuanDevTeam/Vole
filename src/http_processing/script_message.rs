@@ -353,11 +353,13 @@ pub(crate) async fn run_traced(
                 } else {
                     "error"
                 };
-                tracing::debug!(
+                let detail = crate::outbound::bounded_diagnostic_message(&err);
+                tracing::warn!(
                     target: "vole::http_processing::script",
                     script = %script.name,
                     phase = ?phase,
                     reason,
+                    error = %detail,
                     "HTTP script failed; retaining input"
                 );
                 record_trace(

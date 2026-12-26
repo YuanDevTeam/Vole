@@ -1,14 +1,17 @@
 //! Pure, bounded static explanation of Vole routing rules for diagnostics UI.
 //!
 //! Uses Vole's canonical rule parser, domain normalizer, CIDR/IP-suffix/wildcard/regex
-//! matchers, and built-in LAN GeoIP rules. Never performs DNS, network I/O, or
-//! filesystem reads; stops conservatively at the first undecidable rule so a later
-//! `MATCH` never invents a misleading path.
+//! matchers, and built-in LAN GeoIP rules. Never performs DNS or network I/O; only
+//! reads already-cached local GeoData read-only when an explicit `dataDir` is supplied.
+//! Stops conservatively at the first undecidable rule so a later `MATCH` never invents
+//! a misleading path.
 
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv6Addr},
+    path::Path,
+    sync::Arc,
 };
 
 use crate::config::yaml::Value as YamlValue;
@@ -17,14 +20,17 @@ use url::{Host, Url};
 
 use crate::{
     config::{
-        MAX_CONFIG_BYTES, Network, ProxyId, RouteTargetId, RuleAction, RuleControl, RuleDecision,
-        RuleKind, RuleSpec, SubRuleId, outbound_type_supported, rules::parse_program_rule, yaml,
+        GeoDataUrls, MAX_CONFIG_BYTES, Network, ProxyId, RouteTargetId, RuleAction, RuleControl,
+        RuleDecision, RuleKind, RuleSpec, SubRuleId, outbound_type_supported,
+        rules::parse_program_rule, yaml,
     },
-    geodata::{lan_selector, matches_lan},
-    routing::{cidr_contains, domain_suffix_matches, normalize_domain_name, wildcard_matches},
+    geodata::{GeoData, GeoRequirements, lan_selector, matches_lan},
+    routing::{
+        GeoMatcher, cidr_contains, domain_suffix_matches, normalize_domain_name, wildcard_matches,
+    },
 };
 
-use super::InvokeFailure;
+use super::{InvokeFailure, InvokePath};
 
 // Two YAML documents (configYaml + activeConfigYaml), worst-case 6x JSON escaping,
 // plus bounded metadata fields.
@@ -51,6 +57,8 @@ pub(super) struct ExplainRoutePayload {
     pub choices: HashMap<String, String>,
     #[serde(default)]
     pub delays: HashMap<String, u64>,
+    #[serde(default)]
+    pub data_dir: Option<InvokePath>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -259,6 +267,16 @@ pub(super) fn explain_route(
     let target_host = normalize_lookup_host(&payload.host)
         .ok_or_else(|| InvokeFailure::invalid_request("invalid route lookup host"))?;
     let host_text = target_host.as_str();
+    let data_dir = match payload.data_dir {
+        Some(path) => {
+            let path = path.into_path();
+            if path.as_os_str().is_empty() {
+                return Err(InvokeFailure::invalid_request("dataDir is empty"));
+            }
+            Some(path)
+        }
+        None => None,
+    };
 
     let fallback_mode = payload
         .mode
@@ -425,6 +443,17 @@ pub(super) fn explain_route(
         }
     }
 
+    let geodata = data_dir.as_deref().and_then(|dir| {
+        load_cached_geodata(
+            dir,
+            &root,
+            &lines,
+            &disabled,
+            &sub_rule_programs,
+            &sub_rule_ids,
+        )
+    });
+
     let decision = RuleDecision::default();
     let mut evaluator = Evaluator {
         host: &target_host,
@@ -435,6 +464,7 @@ pub(super) fn explain_route(
         sub_rule_ids: &mut sub_rule_ids,
         sub_rule_programs: &mut sub_rule_programs,
         decision: &decision,
+        geodata: geodata.as_ref(),
     };
 
     for (index, line) in lines.iter().enumerate() {
@@ -537,6 +567,7 @@ struct Evaluator<'a> {
     sub_rule_ids: &'a mut HashMap<String, SubRuleId>,
     sub_rule_programs: &'a mut Vec<Option<Vec<String>>>,
     decision: &'a RuleDecision,
+    geodata: Option<&'a GeoData>,
 }
 
 impl Evaluator<'_> {
@@ -753,11 +784,21 @@ impl Evaluator<'_> {
                 None if spec.no_resolve => TriMatch::No,
                 None => TriMatch::Uncertain("dns"),
             },
-            RuleKind::GeoSite(_) => {
-                if self.host.ip().is_some() {
-                    TriMatch::No
+            RuleKind::GeoSite(code) => {
+                if let Some(domain) = self.host.domain() {
+                    if let Some(geodata) = self.geodata
+                        && geodata.geosite_available(code)
+                    {
+                        match geodata.matches_geosite_bounded(code, domain, self.decision) {
+                            Ok(true) => TriMatch::Yes,
+                            Ok(false) => TriMatch::No,
+                            Err(_) => TriMatch::Uncertain("unsupported"),
+                        }
+                    } else {
+                        TriMatch::Uncertain("external")
+                    }
                 } else {
-                    TriMatch::Uncertain("external")
+                    TriMatch::No
                 }
             }
             RuleKind::GeoIp(code) => {
@@ -771,17 +812,37 @@ impl Evaluator<'_> {
                         None if spec.no_resolve => TriMatch::No,
                         None => TriMatch::Uncertain("dns"),
                     }
-                } else if self.host.ip().is_some() {
-                    TriMatch::Uncertain("external")
+                } else if let Some(ip) = self.host.ip() {
+                    if let Some(geodata) = self.geodata
+                        && geodata.geoip_available(code)
+                    {
+                        if geodata.matches_geoip(code, ip) {
+                            TriMatch::Yes
+                        } else {
+                            TriMatch::No
+                        }
+                    } else {
+                        TriMatch::Uncertain("external")
+                    }
                 } else if spec.no_resolve {
                     TriMatch::No
                 } else {
                     TriMatch::Uncertain("dns")
                 }
             }
-            RuleKind::IpAsn(_) => {
-                if self.host.ip().is_some() {
-                    TriMatch::Uncertain("external")
+            RuleKind::IpAsn(code) => {
+                if let Some(ip) = self.host.ip() {
+                    if let Some(geodata) = self.geodata
+                        && geodata.asn_available()
+                    {
+                        if geodata.matches_asn(code, ip) {
+                            TriMatch::Yes
+                        } else {
+                            TriMatch::No
+                        }
+                    } else {
+                        TriMatch::Uncertain("external")
+                    }
                 } else if spec.no_resolve {
                     TriMatch::No
                 } else {
@@ -947,6 +1008,98 @@ impl TargetResolver<'_> {
         }
         result
     }
+}
+
+fn load_cached_geodata(
+    data_dir: &Path,
+    root: &crate::config::yaml::Mapping,
+    lines: &[String],
+    disabled: &HashSet<usize>,
+    sub_rule_programs: &[Option<Vec<String>>],
+    sub_rule_ids: &HashMap<String, SubRuleId>,
+) -> Option<GeoData> {
+    let mut specs = Vec::new();
+    let resolve = |raw: &str| -> crate::Result<RuleAction> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "MATCH" {
+            return Err(crate::VoleError::InvalidConfig(
+                "invalid rule target".into(),
+            ));
+        }
+        Ok(match trimmed {
+            "DIRECT" | "COMPATIBLE" => RuleAction::Direct,
+            "REJECT" => RuleAction::Reject,
+            "REJECT-DROP" => RuleAction::RejectDrop,
+            _ => RuleAction::Route(RouteTargetId::Proxy(ProxyId::new(0).expect("proxy id"))),
+        })
+    };
+    for (index, line) in lines.iter().enumerate() {
+        if disabled.contains(&index) {
+            continue;
+        }
+        if let Ok(spec) = parse_program_rule(line, &resolve, sub_rule_ids) {
+            specs.push(spec);
+        }
+    }
+    for program in sub_rule_programs.iter().flatten() {
+        for line in program {
+            if let Ok(spec) = parse_program_rule(line, &resolve, sub_rule_ids) {
+                specs.push(spec);
+            }
+        }
+    }
+    if specs.is_empty() {
+        return None;
+    }
+    let mut requirements = GeoRequirements::collect(&[], &[]).ok()?;
+    for spec in &specs {
+        if let Ok(req) = GeoRequirements::collect(std::slice::from_ref(spec), &[]) {
+            let _ = requirements.extend(&req);
+        }
+    }
+    if requirements.is_empty() {
+        return None;
+    }
+    let geodata_mode = root
+        .get("geodata-mode")
+        .and_then(YamlValue::as_bool)
+        .unwrap_or(false);
+    let mut urls = GeoDataUrls::default();
+    if let Some(YamlValue::Mapping(geox)) = root.get("geox-url") {
+        if let Some(value) = geox
+            .get("geosite")
+            .and_then(YamlValue::as_str)
+            .filter(|v| !v.is_empty())
+        {
+            urls.geosite = value.to_owned();
+        }
+        if let Some(value) = geox
+            .get("geoip")
+            .and_then(YamlValue::as_str)
+            .filter(|v| !v.is_empty())
+        {
+            urls.geoip = value.to_owned();
+        }
+        if let Some(value) = geox
+            .get("mmdb")
+            .and_then(YamlValue::as_str)
+            .filter(|v| !v.is_empty())
+        {
+            urls.mmdb = value.to_owned();
+        }
+        if let Some(value) = geox
+            .get("asn")
+            .and_then(YamlValue::as_str)
+            .filter(|v| !v.is_empty())
+        {
+            urls.asn = value.to_owned();
+        }
+    }
+    let requirements = requirements
+        .with_geodata_mode(geodata_mode)
+        .with_sources(Some(Arc::new(urls)));
+    let loaded = GeoData::load_readonly_cached(data_dir, &requirements);
+    (!loaded.is_empty()).then_some(loaded)
 }
 
 fn is_builtin_group_member(name: &str) -> bool {
@@ -1280,6 +1433,7 @@ mod tests {
             groups: None,
             choices: HashMap::new(),
             delays: HashMap::new(),
+            data_dir: None,
         })
         .unwrap()
     }
@@ -1348,6 +1502,7 @@ rules:
             groups: None,
             choices: HashMap::new(),
             delays: HashMap::new(),
+            data_dir: None,
         })
         .unwrap();
         assert_eq!(disabled.rule_index, Some(2));
@@ -1375,6 +1530,7 @@ rules:
             groups: None,
             choices: HashMap::new(),
             delays: HashMap::new(),
+            data_dir: None,
         })
         .unwrap();
         assert_eq!(stale.reason, Some("unsupported"));
@@ -1496,6 +1652,7 @@ rules:
             groups: None,
             choices: HashMap::new(),
             delays: HashMap::from([("a".into(), 90), ("b".into(), 30)]),
+            data_dir: None,
         })
         .unwrap();
         assert_eq!(measured.path, ["pick", "auto", "b"]);
@@ -1517,6 +1674,7 @@ rules:
             groups: None,
             choices: HashMap::new(),
             delays: HashMap::new(),
+            data_dir: None,
         })
         .unwrap();
         assert_eq!(changed.mode, "direct");
@@ -1565,6 +1723,7 @@ rules:
             groups: None,
             choices: HashMap::new(),
             delays: HashMap::new(),
+            data_dir: None,
         })
         .unwrap();
         assert_eq!(nested_escape.rule_index, Some(2));
@@ -1580,6 +1739,7 @@ rules:
             groups: None,
             choices: HashMap::new(),
             delays: HashMap::new(),
+            data_dir: None,
         })
         .unwrap();
         assert_eq!(pass_rule.rule_index, Some(1));
@@ -1658,6 +1818,7 @@ rules:
             groups: None,
             choices: HashMap::new(),
             delays: HashMap::new(),
+            data_dir: None,
         })
         .unwrap();
         assert_eq!(global_default.path, ["GLOBAL", "PROXY", "node-a"]);
@@ -1674,6 +1835,7 @@ rules:
             groups: None,
             choices: HashMap::new(),
             delays: HashMap::new(),
+            data_dir: None,
         })
         .unwrap();
         assert_eq!(global_empty.path, ["GLOBAL", "DIRECT"]);
@@ -1690,9 +1852,224 @@ rules:
             groups: None,
             choices: HashMap::new(),
             delays: HashMap::new(),
+            data_dir: None,
         })
         .unwrap();
         assert_eq!(global_explicit.path, ["GLOBAL", "REJECT"]);
         assert_eq!(global_explicit.reason, None);
+    }
+
+    fn varint(mut value: u64) -> Vec<u8> {
+        let mut output = Vec::new();
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            output.push(byte);
+            if value == 0 {
+                return output;
+            }
+        }
+    }
+
+    fn field_varint(field: u32, value: u64) -> Vec<u8> {
+        let mut output = varint(u64::from(field) << 3);
+        output.extend(varint(value));
+        output
+    }
+
+    fn field_bytes(field: u32, value: &[u8]) -> Vec<u8> {
+        let mut output = varint((u64::from(field) << 3) | 2);
+        output.extend(varint(value.len() as u64));
+        output.extend(value);
+        output
+    }
+
+    fn build_geosite_dat(code: &str, domain_suffix: &str) -> Vec<u8> {
+        let mut domain_rec = field_varint(1, 2); // Domain suffix
+        domain_rec.extend(field_bytes(2, domain_suffix.as_bytes()));
+        let mut site_rec = field_bytes(1, code.as_bytes());
+        site_rec.extend(field_bytes(2, &domain_rec));
+        field_bytes(1, &site_rec)
+    }
+
+    fn build_geoip_dat(code: &str, ipv4: [u8; 4], prefix: u64) -> Vec<u8> {
+        let mut cidr_rec = field_bytes(1, &ipv4);
+        cidr_rec.extend(field_varint(2, prefix));
+        let mut entry = field_bytes(1, code.as_bytes());
+        entry.extend(field_bytes(2, &cidr_rec));
+        field_bytes(1, &entry)
+    }
+
+    #[test]
+    fn offline_cached_geodata_resolves_geosite_geoip_mmdb_dat_and_asn_readonly() {
+        let dir = tempfile::tempdir().unwrap();
+        let geodata_dir = dir.path().join("geodata");
+        std::fs::create_dir_all(&geodata_dir).unwrap();
+
+        // Pre-seeded GeoSite DAT, Country MMDB, and ASN MMDB fixtures
+        std::fs::write(
+            geodata_dir.join("geosite.dat"),
+            build_geosite_dat("cn", "cn.example"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("Country.mmdb"),
+            include_bytes!("../../tests/fixtures/geodata/Country-Test.mmdb"),
+        )
+        .unwrap();
+        std::fs::write(
+            geodata_dir.join("ASN.mmdb"),
+            include_bytes!("../../tests/fixtures/geodata/GeoLite2-ASN-Test.mmdb"),
+        )
+        .unwrap();
+
+        let yaml = "\
+rules:
+  - GEOSITE,cn,DIRECT
+  - IP-ASN,6730,DIRECT
+  - IP-ASN,15169,DIRECT
+  - GEOIP,CN,REJECT
+  - MATCH,DIRECT
+";
+        let run = |host: &str, config: &str, data_dir: Option<&Path>| {
+            explain_route(ExplainRoutePayload {
+                host: host.into(),
+                config_yaml: config.into(),
+                mode: None,
+                active_config_yaml: None,
+                disabled: Vec::new(),
+                runtime_targets: None,
+                groups: None,
+                choices: HashMap::new(),
+                delays: HashMap::new(),
+                data_dir: data_dir.map(|p| InvokePath::from(p.to_path_buf())),
+            })
+            .unwrap()
+        };
+
+        // Without dataDir, GEOSITE stops at external
+        let no_dir = run("sub.cn.example", yaml, None);
+        assert_eq!(no_dir.rule_index, Some(0));
+        assert_eq!(no_dir.reason, Some("external"));
+
+        // With cached dataDir, GEOSITE matches cn.example locally
+        let matched_site = run("sub.cn.example", yaml, Some(dir.path()));
+        assert_eq!(matched_site.rule_index, Some(0));
+        assert_eq!(matched_site.path, ["DIRECT"]);
+        assert_eq!(matched_site.reason, None);
+
+        // Non-matching domain passes GEOSITE, then stops at IP-ASN (requires DNS without no-resolve)
+        let missed_site = run("other.example", yaml, Some(dir.path()));
+        assert_eq!(missed_site.rule_index, Some(1));
+        assert_eq!(missed_site.reason, Some("dns"));
+
+        // IP targets resolve IP-ASN (ASN MMDB) and GEOIP (Country MMDB) locally
+        let matched_asn_v6 = run("2001:1700::1", yaml, Some(dir.path()));
+        assert_eq!(matched_asn_v6.rule_index, Some(1));
+        assert_eq!(matched_asn_v6.path, ["DIRECT"]);
+        assert_eq!(matched_asn_v6.reason, None);
+
+        let matched_asn_v4 = run("1.0.0.1", yaml, Some(dir.path()));
+        assert_eq!(matched_asn_v4.rule_index, Some(2));
+        assert_eq!(matched_asn_v4.path, ["DIRECT"]);
+        assert_eq!(matched_asn_v4.reason, None);
+
+        // 1.2.3.4 misses ASN 6730/15169 and matches GEOIP,CN in Country-Test.mmdb
+        let matched_geoip = run("1.2.3.4", yaml, Some(dir.path()));
+        assert_eq!(matched_geoip.rule_index, Some(3));
+        assert_eq!(matched_geoip.path, ["REJECT"]);
+        assert_eq!(matched_geoip.reason, None);
+
+        // Disabling rule 2 lets 1.0.0.1 fall through to GEOIP,CN
+        let disabled_asn = explain_route(ExplainRoutePayload {
+            host: "1.0.0.1".into(),
+            config_yaml: yaml.into(),
+            mode: None,
+            active_config_yaml: None,
+            disabled: vec![2],
+            runtime_targets: None,
+            groups: None,
+            choices: HashMap::new(),
+            delays: HashMap::new(),
+            data_dir: Some(InvokePath::from(dir.path().to_path_buf())),
+        })
+        .unwrap();
+        assert_eq!(disabled_asn.rule_index, Some(3));
+        assert_eq!(disabled_asn.path, ["REJECT"]);
+        assert_eq!(disabled_asn.reason, None);
+
+        // 8000::1 misses ASN and GEOIP,CN -> MATCH,DIRECT
+        let missed_all_ip = run("8000::1", yaml, Some(dir.path()));
+        assert_eq!(missed_all_ip.rule_index, Some(4));
+        assert_eq!(missed_all_ip.path, ["DIRECT"]);
+        assert_eq!(missed_all_ip.reason, None);
+
+        // geodata-mode: true uses cached geoip.dat
+        std::fs::write(
+            geodata_dir.join("geoip.dat"),
+            build_geoip_dat("cn", [203, 0, 113, 0], 24),
+        )
+        .unwrap();
+        let dat_yaml = "geodata-mode: true\nrules:\n  - GEOIP,CN,DIRECT\n  - MATCH,REJECT\n";
+        let dat_hit = run("203.0.113.42", dat_yaml, Some(dir.path()));
+        assert_eq!(dat_hit.rule_index, Some(0));
+        assert_eq!(dat_hit.path, ["DIRECT"]);
+        assert_eq!(dat_hit.reason, None);
+
+        // Downloaded hashed cache layout under geodata/<slot>/<sha256(url)>/<file>
+        let hashed_root = tempfile::tempdir().unwrap();
+        let custom_url = "https://assets.example.test/custom-geosite.dat";
+        let digest = {
+            use sha2::{Digest, Sha256};
+            let mut out = String::with_capacity(64);
+            for byte in Sha256::digest(custom_url.as_bytes()) {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "{byte:02x}");
+            }
+            out
+        };
+        let slot_dir = hashed_root.path().join("geodata/geosite").join(&digest);
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        std::fs::write(
+            slot_dir.join("geosite.dat"),
+            build_geosite_dat("custom", "hashed.example"),
+        )
+        .unwrap();
+        let hashed_yaml = format!(
+            "geox-url:\n  geosite: {custom_url}\nrules:\n  - GEOSITE,custom,DIRECT\n  - MATCH,REJECT\n"
+        );
+        let hashed_hit = run("app.hashed.example", &hashed_yaml, Some(hashed_root.path()));
+        assert_eq!(hashed_hit.rule_index, Some(0));
+        assert_eq!(hashed_hit.path, ["DIRECT"]);
+        assert_eq!(hashed_hit.reason, None);
+        // Read-only guarantee: no lock or state files created
+        assert!(!hashed_root.path().join("geodata/state.json").exists());
+        assert!(!hashed_root.path().join("geodata/update.lock").exists());
+        assert!(!slot_dir.join("use.lock").exists());
+
+        // Missing dataDir does not create directories and falls back to external
+        let absent = dir.path().join("does-not-exist");
+        let missing = run("sub.cn.example", yaml, Some(&absent));
+        assert_eq!(missing.reason, Some("external"));
+        assert!(!absent.exists());
+
+        // Empty dataDir is rejected as invalid request
+        let empty_err = explain_route(ExplainRoutePayload {
+            host: "example.com".into(),
+            config_yaml: "rules: ['MATCH,DIRECT']".into(),
+            mode: None,
+            active_config_yaml: None,
+            disabled: Vec::new(),
+            runtime_targets: None,
+            groups: None,
+            choices: HashMap::new(),
+            delays: HashMap::new(),
+            data_dir: Some(InvokePath::Text(String::new())),
+        })
+        .unwrap_err();
+        assert!(empty_err.message.contains("dataDir is empty"));
     }
 }

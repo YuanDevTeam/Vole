@@ -377,6 +377,7 @@ pub unsafe extern "system" fn Java_io_github_yuandevteam_vole_NativeVole_nativeI
     _receiver: JObject,
     request: JByteArray,
 ) -> JByteArray {
+    crate::logging::install_panic_hook();
     if is_runtime_thread() {
         return unsafe { new_byte_array(env, &runtime_thread_response()) }
             .unwrap_or(ptr::null_mut());
@@ -387,9 +388,17 @@ pub unsafe extern "system" fn Java_io_github_yuandevteam_vole_NativeVole_nativeI
     let request = unsafe { copy_byte_array(env, request) }.unwrap_or_default();
     let response = match std::panic::catch_unwind(|| invoke_owned_bytes(request)) {
         Ok(response) => response,
-        Err(_) => {
-            br#"{"success":false,"data":null,"error":"panic caught at the Android JNI boundary"}"#
-                .to_vec()
+        Err(payload) => {
+            let detail = crate::logging::describe_panic(payload.as_ref());
+            tracing::error!(
+                target: "vole::panic",
+                boundary = "android_jni",
+                detail = %detail,
+                "panic caught at the Android JNI boundary"
+            );
+            crate::invoke::serialize_response(crate::invoke::InvokeResponse::failure(format!(
+                "panic caught at the Android JNI boundary: {detail}"
+            )))
         }
     };
     let response = zeroize::Zeroizing::new(response);

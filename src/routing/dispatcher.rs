@@ -95,6 +95,7 @@ pub struct ProxyDispatchers {
 
 struct DispatcherRegistry {
     proxies: Vec<Arc<dyn Dispatcher>>,
+    proxy_names: Vec<Arc<str>>,
     groups: Vec<Arc<dyn Dispatcher>>,
     proxy_groups: Option<Arc<ProxyGroups>>,
 }
@@ -114,14 +115,24 @@ impl ProxyDispatchers {
         Ok(Self {
             entries: Arc::new(DispatcherRegistry {
                 proxies,
+                proxy_names: Vec::new(),
                 groups: Vec::new(),
                 proxy_groups: None,
             }),
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn with_proxy_groups(
         proxies: Vec<Arc<dyn Dispatcher>>,
+        proxy_groups: &Arc<ProxyGroups>,
+    ) -> Result<Self, DispatchError> {
+        Self::with_named_proxy_groups(proxies, Vec::new(), proxy_groups)
+    }
+
+    pub(crate) fn with_named_proxy_groups(
+        proxies: Vec<Arc<dyn Dispatcher>>,
+        proxy_names: Vec<Arc<str>>,
         proxy_groups: &Arc<ProxyGroups>,
     ) -> Result<Self, DispatchError> {
         let groups = (0..proxy_groups.len())
@@ -135,10 +146,22 @@ impl ProxyDispatchers {
         Ok(Self {
             entries: Arc::new(DispatcherRegistry {
                 proxies,
+                proxy_names,
                 groups,
                 proxy_groups: Some(proxy_groups.clone()),
             }),
         })
+    }
+
+    fn proxy_name(&self, id: ProxyId) -> Option<&str> {
+        self.entries.proxy_names.get(id.index()).map(AsRef::as_ref)
+    }
+
+    fn group_name(&self, id: crate::config::ProxyGroupId) -> Option<&str> {
+        self.entries
+            .proxy_groups
+            .as_ref()
+            .and_then(|groups| groups.group_name(id))
     }
 
     #[must_use]
@@ -733,41 +756,109 @@ struct RouteDecision {
     selected: Option<Result<ResolvedProxyGroupLeaf, DispatchError>>,
 }
 
-fn log_route_decision(network: Network, decision: &RouteDecision) {
-    let destination_port = decision.destination.port();
-    match decision.action {
-        RuleAction::Route(RouteTargetId::Proxy(id)) => tracing::debug!(
-            ?network,
-            action = "proxy",
-            proxy_index = id.index(),
-            destination_port,
-            "routing decision"
-        ),
-        RuleAction::Route(RouteTargetId::Group(id)) => tracing::debug!(
-            ?network,
-            action = "proxy_group",
-            proxy_group_index = id.index(),
-            destination_port,
-            "routing decision"
-        ),
-        RuleAction::Direct => tracing::debug!(
-            ?network,
-            action = "direct",
-            destination_port,
-            "routing decision"
-        ),
-        RuleAction::Reject => tracing::debug!(
-            ?network,
-            action = "reject",
-            destination_port,
-            "routing decision"
-        ),
-        RuleAction::RejectDrop => tracing::debug!(
-            ?network,
-            action = "reject_drop",
-            destination_port,
-            "routing decision"
-        ),
+impl RoutingDispatcher {
+    fn log_route_decision(
+        &self,
+        network: Network,
+        decision: &RouteDecision,
+        resolved_target: Option<&ResolvedProxyGroupLeaf>,
+    ) {
+        if !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
+        let destination_port = decision.destination.port();
+        let host_owned;
+        let host = match &decision.metadata {
+            Destination::Domain { host, .. } => host.as_str(),
+            Destination::Ip(addr) => {
+                host_owned = addr.ip().to_string();
+                &host_owned
+            }
+        };
+        let rule_type = self
+            .rules
+            .rule(decision.rule_index)
+            .map_or("cached", |spec| {
+                super::diagnostics::rule_type_name(&spec.kind)
+            });
+        match decision.action {
+            RuleAction::Route(RouteTargetId::Proxy(id)) => {
+                let proxy = self
+                    .diagnostics
+                    .as_ref()
+                    .and_then(|diag| diag.proxy_names.get(id.index()).map(AsRef::as_ref))
+                    .or_else(|| self.route_targets.proxy_name(id));
+                tracing::debug!(
+                    target: "vole::routing",
+                    ?network,
+                    host,
+                    destination = %decision.metadata,
+                    destination_port,
+                    rule_index = decision.rule_index,
+                    rule_type,
+                    action = "proxy",
+                    proxy_index = id.index(),
+                    proxy,
+                    "routing decision"
+                );
+            }
+            RuleAction::Route(RouteTargetId::Group(id)) => {
+                let group = self.route_targets.group_name(id);
+                let proxy = resolved_target
+                    .and_then(|leaf| leaf.chain.first())
+                    .map(String::as_str);
+                tracing::debug!(
+                    target: "vole::routing",
+                    ?network,
+                    host,
+                    destination = %decision.metadata,
+                    destination_port,
+                    rule_index = decision.rule_index,
+                    rule_type,
+                    action = "proxy_group",
+                    proxy_group_index = id.index(),
+                    group,
+                    proxy,
+                    "routing decision"
+                );
+            }
+            RuleAction::Direct => tracing::debug!(
+                target: "vole::routing",
+                ?network,
+                host,
+                destination = %decision.metadata,
+                destination_port,
+                rule_index = decision.rule_index,
+                rule_type,
+                action = "direct",
+                proxy = "DIRECT",
+                "routing decision"
+            ),
+            RuleAction::Reject => tracing::debug!(
+                target: "vole::routing",
+                ?network,
+                host,
+                destination = %decision.metadata,
+                destination_port,
+                rule_index = decision.rule_index,
+                rule_type,
+                action = "reject",
+                proxy = "REJECT",
+                "routing decision"
+            ),
+            RuleAction::RejectDrop => tracing::debug!(
+                target: "vole::routing",
+                ?network,
+                host,
+                destination = %decision.metadata,
+                destination_port,
+                rule_index = decision.rule_index,
+                rule_type,
+                action = "reject_drop",
+                proxy = "REJECT-DROP",
+                "routing decision"
+            ),
+        }
     }
 }
 
@@ -1105,7 +1196,7 @@ impl RoutingDispatcher {
         if resolved_target.as_ref().is_some_and(|target| target.direct) {
             self.resolve_direct_destination(&mut decision).await?;
         }
-        log_route_decision(Network::Tcp, &decision);
+        self.log_route_decision(Network::Tcp, &decision, resolved_target.as_ref());
         Ok((decision, resolved_target))
     }
 
@@ -1184,13 +1275,16 @@ impl RoutingDispatcher {
         };
         if let Some(connection) = connection {
             let token = connection.token();
-            let result = tokio::select! { biased; () = token.cancelled() => Err(DispatchError::NotAllowed), result = setup => result };
+            let (result, diagnostic) = crate::outbound::capture_outbound_diagnostic(async {
+                tokio::select! { biased; () = token.cancelled() => Err(DispatchError::NotAllowed), result = setup => result }
+            })
+            .await;
             connection.dns_path(crate::dns::trace::snapshot());
             match result {
                 Ok(stream) => Ok(connection.stream(stream)),
                 Err(error) => {
                     if !connection.cancelled() {
-                        connection.failed(&error);
+                        connection.failed_with_diagnostic(&error, diagnostic.as_ref());
                     }
                     Err(error)
                 }
@@ -1673,12 +1767,18 @@ impl RoutedDatagramTransport {
                 return Ok(());
             }
             let (dispatcher, direct, chain) = match decision.action {
-                RuleAction::Direct => (self.router.direct.clone(), true, Vec::new()),
+                RuleAction::Direct => {
+                    self.router
+                        .log_route_decision(Network::Udp, &decision, None);
+                    (self.router.direct.clone(), true, Vec::new())
+                }
                 RuleAction::Route(_) => {
                     let leaf = decision
                         .selected
                         .take()
                         .expect("accepted route owns its selected leaf")?;
+                    self.router
+                        .log_route_decision(Network::Udp, &decision, Some(&leaf));
                     (leaf.dispatcher, leaf.direct, leaf.chain)
                 }
                 RuleAction::Reject | RuleAction::RejectDrop => unreachable!(),
@@ -1727,15 +1827,16 @@ impl RoutedDatagramTransport {
             // dedicated wires, including two names resolving to one endpoint.
             let share =
                 !restore && matches!(key, Destination::Ip(_)) && key == decision.destination;
-            let result = self
-                .open_managed_transport(dispatcher, &connection, share)
-                .await;
+            let (result, diagnostic) = crate::outbound::capture_outbound_diagnostic(
+                self.open_managed_transport(dispatcher, &connection, share),
+            )
+            .await;
             connection.dns_path(crate::dns::trace::snapshot());
             let transport = match result {
                 Ok(transport) => transport,
                 Err(error) => {
                     if !connection.cancelled() {
-                        connection.failed(&error);
+                        connection.failed_with_diagnostic(&error, diagnostic.as_ref());
                     }
                     return Err(error);
                 }
@@ -2540,7 +2641,9 @@ impl DatagramTransport for RoutedDatagramTransport {
             decision
         };
         if self.should_log_route_action(decision.action) {
-            log_route_decision(Network::Udp, &decision);
+            let resolved_target = decision.selected.as_ref().and_then(|res| res.as_ref().ok());
+            self.router
+                .log_route_decision(Network::Udp, &decision, resolved_target);
         }
         match decision.action {
             RuleAction::Route(id) => self.send_route(id, decision, datagram).await,
@@ -6029,6 +6132,77 @@ rules: ["MATCH,edge"]"#,
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn route_decision_debug_log_includes_host_rule_and_proxy_names() {
+        let filtered = crate::logging::dispatch(crate::config::LogLevel::Debug);
+        let logs = tracing::dispatcher::with_default(&filtered, crate::logging::current).unwrap();
+        let config = crate::config::Config::parse_yaml(
+            br#"
+mixed-port: 1080
+proxies:
+  - {name: edge-jp, type: socks5, server: 192.0.2.1, port: 1080}
+proxy-groups:
+  - {name: main-select, type: select, proxies: [edge-jp]}
+rules:
+  - DOMAIN-SUFFIX,example.com,main-select
+  - MATCH,edge-jp
+"#,
+        )
+        .unwrap();
+        let proxy: Arc<dyn Dispatcher> = Arc::new(RecordingDispatcher::default());
+        let direct: Arc<dyn Dispatcher> = Arc::new(RecordingDispatcher::default());
+        let groups =
+            ProxyGroups::new(&config.proxy_groups, vec![proxy.clone()], direct.clone()).unwrap();
+        let route_targets = RouteTargetDispatchers::with_named_proxy_groups(
+            vec![proxy],
+            vec![Arc::from("edge-jp")],
+            &groups,
+        )
+        .unwrap();
+        let rules = RuleSet::compile(config.rules.clone()).unwrap();
+        let router = RoutingDispatcher::new(
+            route_targets,
+            direct,
+            None,
+            rules,
+            Arc::new(EmptyGeoMatcher),
+        );
+
+        let _stream = tracing::instrument::WithSubscriber::with_subscriber(
+            router.connect_tcp(StreamSession {
+                metadata: Default::default(),
+                inbound: InboundKind::Http,
+                source: "127.0.0.1:40000".parse().unwrap(),
+                destination: Destination::Domain {
+                    host: "api.example.com".into(),
+                    port: 443,
+                },
+                sniffed_domain: None,
+            }),
+            filtered,
+        )
+        .await
+        .unwrap();
+
+        let history = logs.history(crate::config::LogLevel::Debug, None, 10);
+        let event = history
+            .records
+            .iter()
+            .map(|record| record.json(true))
+            .find(|record| {
+                record["target"] == "vole::routing" && record["message"] == "routing decision"
+            })
+            .expect("routing decision debug event");
+        assert_eq!(event["fields"]["host"], "api.example.com");
+        assert_eq!(event["fields"]["destination"], "api.example.com:443");
+        assert_eq!(event["fields"]["destination_port"], 443);
+        assert_eq!(event["fields"]["rule_index"], 0);
+        assert_eq!(event["fields"]["rule_type"], "DomainSuffix");
+        assert_eq!(event["fields"]["action"], "proxy_group");
+        assert_eq!(event["fields"]["group"], "main-select");
+        assert_eq!(event["fields"]["proxy"], "edge-jp");
     }
 }
 

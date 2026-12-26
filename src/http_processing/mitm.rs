@@ -222,7 +222,21 @@ mod enabled {
             }
             session.capture_original();
             session.sniffed_domain = Some(domain.clone());
-            let config = policy.authority.server_config(&domain)?;
+            let port = session.destination.port();
+            let config = policy
+                .authority
+                .server_config(&domain)
+                .inspect_err(|error| {
+                    let detail = crate::outbound::bounded_diagnostic_message(error);
+                    tracing::warn!(
+                        target: "vole::http_processing::mitm",
+                        host = %domain,
+                        port,
+                        stage = "cert-sign",
+                        error = %detail,
+                        "MITM certificate issuance failed"
+                    );
+                })?;
             let replay = Replay::new(prefix, stream);
             let operation = async {
                 let mut tls = tokio::time::timeout(
@@ -235,9 +249,26 @@ mod enabled {
                 )
                 .await
                 .map_err(|_| {
+                    tracing::warn!(
+                        target: "vole::http_processing::mitm",
+                        host = %domain,
+                        port,
+                        stage = "tls-handshake",
+                        error = "business TLS handshake timed out",
+                        "MITM TLS handshake timed out"
+                    );
                     io::Error::new(io::ErrorKind::TimedOut, "business TLS handshake timed out")
                 })?
-                .map_err(|_| {
+                .map_err(|error| {
+                    let detail = crate::outbound::bounded_diagnostic_message(&error);
+                    tracing::warn!(
+                        target: "vole::http_processing::mitm",
+                        host = %domain,
+                        port,
+                        stage = "tls-handshake",
+                        error = %detail,
+                        "MITM TLS handshake failed"
+                    );
                     io::Error::new(io::ErrorKind::InvalidData, "business TLS handshake failed")
                 })?;
                 // Keep the unused H1 body/relay state out of an H2 session.

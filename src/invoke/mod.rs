@@ -348,7 +348,18 @@ impl Engine {
         };
         match thread.join() {
             Ok(result) => result.map_err(InvokeFailure::from),
-            Err(_) => Err(InvokeFailure::internal("Vole runtime thread panicked")),
+            Err(payload) => {
+                let detail = crate::logging::describe_panic(payload.as_ref());
+                tracing::error!(
+                    target: "vole::panic",
+                    boundary = "runtime_thread",
+                    detail = %detail,
+                    "Vole runtime thread panicked"
+                );
+                Err(InvokeFailure::internal(format!(
+                    "Vole runtime thread panicked: {detail}"
+                )))
+            }
         }
     }
 
@@ -801,6 +812,7 @@ pub fn invoke_bytes(request: &[u8]) -> Vec<u8> {
 /// this to clear and release serialized configuration/key text before a long
 /// foreground session; borrowed FFI callers retain ownership of their input.
 pub fn invoke_owned_bytes(request: Vec<u8>) -> Vec<u8> {
+    crate::logging::install_panic_hook();
     let request = zeroize::Zeroizing::new(request);
     if is_runtime_thread() {
         return runtime_thread_response();
@@ -820,6 +832,7 @@ pub fn invoke_owned_bytes(request: Vec<u8>) -> Vec<u8> {
 /// It intentionally returns bytes so JNI never routes arbitrary JSON through
 /// Modified UTF-8 strings.
 pub(crate) fn invoke_bytes_admitted(request: &[u8]) -> Vec<u8> {
+    crate::logging::install_panic_hook();
     #[cfg(target_vendor = "apple")]
     let _logging = crate::platform::apple_logging::enter();
     #[cfg(target_os = "android")]
@@ -837,11 +850,21 @@ pub(crate) fn runtime_thread_response() -> Vec<u8> {
 }
 
 fn invoke_guarded(operation: impl FnOnce() -> Result<InvokeResponse, InvokeFailure>) -> Vec<u8> {
+    crate::logging::install_panic_hook();
     let response = match catch_unwind(AssertUnwindSafe(operation)) {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => InvokeResponse::failure(error.message),
-        Err(_) => {
-            InvokeResponse::failure("internal error: panic caught at the Vole Invoke boundary")
+        Err(payload) => {
+            let detail = crate::logging::describe_panic(payload.as_ref());
+            tracing::error!(
+                target: "vole::panic",
+                boundary = "invoke",
+                detail = %detail,
+                "panic caught at the Vole Invoke boundary"
+            );
+            InvokeResponse::failure(format!(
+                "internal error: panic caught at the Vole Invoke boundary: {detail}"
+            ))
         }
     };
     serialize_response(response)
@@ -851,16 +874,24 @@ fn invoke_instance_guarded<T>(
     controller: &Arc<CoreController>,
     operation: impl FnOnce() -> Result<T, InvokeFailure>,
 ) -> Result<T, InvokeFailure> {
+    crate::logging::install_panic_hook();
     match catch_unwind(AssertUnwindSafe(operation)) {
         Ok(result) => result,
-        Err(_) => {
-            controller.recover_after_panic()?;
+        Err(payload) => {
+            let detail = crate::logging::describe_panic(payload.as_ref());
+            tracing::error!(
+                target: "vole::panic",
+                boundary = "invoke_instance",
+                detail = %detail,
+                "panic caught at the Vole Invoke boundary"
+            );
+            controller.recover_after_panic(&detail)?;
             if controller.tombstoned.load(Ordering::Acquire) {
                 registry().remove_instance(controller);
             }
-            Err(InvokeFailure::internal(
-                "panic caught at the Vole Invoke boundary",
-            ))
+            Err(InvokeFailure::internal(format!(
+                "panic caught at the Vole Invoke boundary: {detail}"
+            )))
         }
     }
 }
@@ -1967,14 +1998,15 @@ impl CoreController {
         operation()
     }
 
-    fn recover_after_panic(&self) -> Result<(), InvokeFailure> {
+    fn recover_after_panic(&self, detail: &str) -> Result<(), InvokeFailure> {
         let _command = lock(&self.command);
         let (mut engine, had_tun) = {
             let mut inner = lock(&self.inner);
             let had_tun = inner.tun_lease.is_some();
             inner.prepared = None;
-            inner.last_error =
-                "internal error: panic caught at the Vole Invoke boundary".to_owned();
+            inner.last_error = bounded_error(format!(
+                "internal error: panic caught at the Vole Invoke boundary: {detail}"
+            ));
             match inner.lifecycle.state() {
                 LifecycleState::Running | LifecycleState::Failed => {
                     let _ = inner.lifecycle.transition(LifecycleState::Stopping);
@@ -2139,7 +2171,29 @@ fn run_engine(
         has_tun,
         allocator_relief,
     } = context;
-    tracing::info!(instance_id, has_tun, "Vole runtime engine starting");
+    let mode = match prepared.mode() {
+        crate::config::Mode::Rule => "rule",
+        crate::config::Mode::Direct => "direct",
+        crate::config::Mode::Global => "global",
+    };
+    let log_level = match prepared.log_level() {
+        crate::config::LogLevel::Silent => "silent",
+        crate::config::LogLevel::Error => "error",
+        crate::config::LogLevel::Warning => "warning",
+        crate::config::LogLevel::Info => "info",
+        crate::config::LogLevel::Debug => "debug",
+    };
+    tracing::info!(
+        instance_id,
+        mode,
+        log_level,
+        dns_enabled = prepared.dns_enabled(),
+        has_tun,
+        mixed_port = prepared.mixed_port().unwrap_or(0),
+        proxies = prepared.proxy_count(),
+        rules = prepared.rule_count(),
+        "Vole runtime engine starting"
+    );
     let result = run_engine_inner(instance_id, has_tun, prepared, tun, dialer, stop, startup);
     observe_tun_memory(has_tun, "stop-complete");
     if let Some(relief) = allocator_relief {
@@ -2152,6 +2206,7 @@ fn run_engine(
                 instance_id,
                 error_kind = ?error.kind(),
                 os_error = ?error.raw_os_error(),
+                error = %error,
                 "Vole runtime engine failed"
             );
         }
@@ -3952,7 +4007,10 @@ rules:
         let result = invoke_instance_guarded(&controller, || -> Result<(), InvokeFailure> {
             panic!("test panic while holding a TUN lease")
         });
-        assert!(result.unwrap_err().message.contains("panic caught"));
+        let err_message = result.unwrap_err().message;
+        assert!(err_message.contains("panic caught"));
+        assert!(err_message.contains("test panic while holding a TUN lease"));
+        assert!(err_message.contains("invoke/mod.rs"));
         assert_eq!(state(&instance_id)["data"]["state"], "stopped");
         assert_eq!(lock(&registry().platform).tun_owner, None);
         assert_eq!(prepare_private(&instance_id, payload)["success"], true);

@@ -180,6 +180,43 @@ fn effective_config(config: &Config) -> Value {
         "tun":{"enable":config.tun.enable,"device":config.tun.device,"file-descriptor":config.tun.file_descriptor,"mtu":config.tun.mtu,"udp-timeout":config.tun.udp_timeout.as_secs(),"auto-route":config.tun.auto_route,"auto-detect-interface":config.tun.auto_detect_interface,"dns-hijack":config.tun.dns_hijack.iter().map(ToString::to_string).collect::<Vec<_>>()}
     })
 }
+pub(super) fn rule_type_name(rule: &RuleKind) -> &'static str {
+    match rule {
+        RuleKind::Domain(_) => "Domain",
+        RuleKind::DomainSuffix(_) => "DomainSuffix",
+        RuleKind::DomainKeyword(_) => "DomainKeyword",
+        RuleKind::DomainWildcard(_) => "DomainWildcard",
+        RuleKind::DomainRegex(_) => "DomainRegex",
+        RuleKind::GeoSite(_) => "GeoSite",
+        RuleKind::GeoIp(_) => "GeoIP",
+        RuleKind::SrcGeoIp(_) => "SrcGeoIP",
+        RuleKind::IpAsn(_) => "IPASN",
+        RuleKind::SrcIpAsn(_) => "SrcIPASN",
+        RuleKind::InTypes(_) => "InType",
+        RuleKind::InNames(_) => "InName",
+        RuleKind::InUsers(_) => "InUser",
+        RuleKind::RematchNames(_) => "RematchName",
+        RuleKind::Process(rule) => rule.description(),
+        RuleKind::Uid(_) => "UID",
+        RuleKind::RuleSet { .. } => "RuleSet",
+        RuleKind::IpSuffix(_) => "IPSuffix",
+        RuleKind::SrcIpSuffix(_) => "SrcIPSuffix",
+        RuleKind::IpCidr(_) => "IPCIDR",
+        RuleKind::SrcIpCidr(_) => "SrcIPCIDR",
+        RuleKind::SrcPorts(_) => "SrcPort",
+        RuleKind::InPorts(_) => "InPort",
+        RuleKind::DstPorts(_) => "DstPort",
+        RuleKind::Network(_) => "Network",
+        RuleKind::Dscp(_) => "DSCP",
+        RuleKind::Match => "Match",
+        RuleKind::And(_) => "AND",
+        RuleKind::Or(_) => "OR",
+        RuleKind::Not(_) => "NOT",
+        RuleKind::Flow { predicate, .. } => rule_type_name(&predicate.kind),
+        RuleKind::SubRule { .. } => "SubRule",
+    }
+}
+
 fn rule_description(rule: &RuleKind) -> (&'static str, String) {
     match rule {
         RuleKind::Domain(s) => ("Domain", s.clone()),

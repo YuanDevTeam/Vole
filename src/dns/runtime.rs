@@ -2615,7 +2615,9 @@ impl RuntimeDns {
             Ok(result) => result,
             Err(_) => {
                 tracing::warn!(
-                    timeout_ms = QUERY_TIMEOUT.as_millis(),
+                    qname = %classified.question.name,
+                    qtype = classified.question.query_type,
+                    timeout_ms = QUERY_TIMEOUT.as_millis() as u64,
                     event = "runtime_dns_total_deadline",
                     "runtime DNS total query deadline expired"
                 );

@@ -32,7 +32,7 @@ pub const DEFAULT_ESTABLISH_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const MAX_OUTBOUND_DIAGNOSTIC_MESSAGE_BYTES: usize = 256;
 
 tokio::task_local! {
-    static OUTBOUND_DIAGNOSTIC: Arc<Mutex<Option<OutboundDiagnostic>>>;
+    static OUTBOUND_DIAGNOSTIC: std::cell::Cell<Option<OutboundDiagnostic>>;
 }
 
 /// One bounded, connection-local failure description for an opt-in diagnostic
@@ -64,57 +64,67 @@ impl OutboundDiagnostic {
 
 /// Captures the first outbound setup failure observed while `future` runs.
 ///
-/// The task-local slot is only installed by explicitly diagnostic local HTTP
-/// callers. Normal TUN, SOCKS5, and HTTP traffic therefore pays no allocation
-/// cost and cannot observe the diagnostic.
+/// The task-local slot is stored inline in the future with no heap allocation
+/// on the success path. Nested captures propagate their recorded diagnostic to
+/// any enclosing capture that has not recorded one yet.
 pub(crate) async fn capture_outbound_diagnostic<F>(
     future: F,
 ) -> (F::Output, Option<OutboundDiagnostic>)
 where
     F: Future,
 {
-    let slot = Arc::new(Mutex::new(None));
-    let output = OUTBOUND_DIAGNOSTIC.scope(slot.clone(), future).await;
-    let diagnostic = slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+    let (output, diagnostic) = OUTBOUND_DIAGNOSTIC
+        .scope(std::cell::Cell::new(None), async {
+            let output = future.await;
+            let diagnostic = OUTBOUND_DIAGNOSTIC.with(std::cell::Cell::take);
+            (output, diagnostic)
+        })
+        .await;
+    if let Some(captured) = &diagnostic {
+        let _ = OUTBOUND_DIAGNOSTIC.try_with(|outer| {
+            if let Some(existing) = outer.take() {
+                outer.set(Some(existing));
+            } else {
+                outer.set(Some(captured.clone()));
+            }
+        });
+    }
     (output, diagnostic)
 }
 
 fn record_io_diagnostic(operation: &'static str, error: &io::Error) -> String {
     let message = bounded_message(error);
-    record_diagnostic(operation, io_error_kind(error.kind()), message.clone());
+    record_diagnostic(operation, io_error_kind(error.kind()), || message.clone());
     message
 }
 
 fn record_dispatch_diagnostic(operation: &'static str, error: &DispatchError) {
-    let message = match error {
+    record_diagnostic(operation, error.diagnostic_code(), || match error {
         DispatchError::Other(message) => bounded_message(message),
         _ => bounded_message(error),
-    };
-    record_diagnostic(operation, error.diagnostic_code(), message);
+    });
 }
 
 fn record_timeout_diagnostic(operation: &'static str) {
-    record_diagnostic(
-        operation,
-        "timed_out",
-        "outbound setup deadline expired".to_owned(),
-    );
+    record_diagnostic(operation, "timed_out", || {
+        "outbound setup deadline expired".to_owned()
+    });
 }
 
-fn record_diagnostic(operation: &'static str, kind: &'static str, message: String) {
+fn record_diagnostic(
+    operation: &'static str,
+    kind: &'static str,
+    message: impl FnOnce() -> String,
+) {
     let _ = OUTBOUND_DIAGNOSTIC.try_with(|slot| {
-        let mut slot = slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.is_none() {
-            *slot = Some(OutboundDiagnostic {
+        if let Some(existing) = slot.take() {
+            slot.set(Some(existing));
+        } else {
+            slot.set(Some(OutboundDiagnostic {
                 stage: diagnostic_stage(operation),
                 kind,
-                message,
-            });
+                message: message(),
+            }));
         }
     });
 }
@@ -150,6 +160,10 @@ fn io_error_kind(kind: io::ErrorKind) -> &'static str {
         io::ErrorKind::UnexpectedEof => "unexpected_eof",
         _ => "other",
     }
+}
+
+pub(crate) fn bounded_diagnostic_message(value: &impl fmt::Display) -> String {
+    bounded_message(value)
 }
 
 fn bounded_message(value: &impl fmt::Display) -> String {
@@ -2820,6 +2834,23 @@ proxy-groups:
         assert_eq!(diagnostic.stage(), "physical-connect");
         assert_eq!(diagnostic.kind(), "timed_out");
         assert_eq!(diagnostic.message(), "outbound setup deadline expired");
+    }
+
+    #[tokio::test]
+    async fn nested_diagnostic_capture_propagates_to_outer_scope() {
+        let context = EstablishContext::default();
+        let ((result, inner), outer) = capture_outbound_diagnostic(capture_outbound_diagnostic(
+            context.run_io("VLESS TLS/REALITY handshake", async {
+                Err::<(), _>(io::Error::new(io::ErrorKind::InvalidData, "bad handshake"))
+            }),
+        ))
+        .await;
+        assert!(result.is_err());
+        let inner = inner.unwrap();
+        let outer = outer.unwrap();
+        assert_eq!(inner, outer);
+        assert_eq!(inner.stage(), "vless-security");
+        assert_eq!(inner.message(), "bad handshake");
     }
     #[cfg(any(feature = "outbound-shadowsocks", feature = "outbound-wireguard"))]
     #[tokio::test]

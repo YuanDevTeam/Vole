@@ -36,6 +36,8 @@ const CONTROLLER_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROLLER_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONTROLLER_CONNECTIONS: usize = 8;
 const MAX_CONTROLLER_BODY_BYTES: usize = 1024;
+const DEFAULT_LOGS_LIMIT: usize = 256;
+const MAX_LOGS_JSON_BYTES: usize = 256 * 1024;
 
 #[derive(Clone)]
 struct RequestContext {
@@ -379,6 +381,7 @@ async fn handle_request<S: ControllerIo>(
         proxy_groups,
         resources,
         cors,
+        logs,
         ..
     } = context;
     let outcome = cors.evaluate(&request.method, &request.headers);
@@ -480,6 +483,13 @@ async fn handle_request<S: ControllerIo>(
             cancellation,
         )
         .await;
+    }
+
+    if request.target == "/logs" || request.target.starts_with("/logs?") {
+        if request.method != "GET" {
+            return write_error(&mut stream, 405, "Method not allowed", &[("Allow", "GET")]).await;
+        }
+        return handle_logs(&mut stream, &request.target, logs.as_deref()).await;
     }
 
     if request.target.contains(['?', '#']) {
@@ -1157,15 +1167,204 @@ async fn write_json<T: Serialize, S: ControllerIo>(
     write_response(stream, status, &response_headers, &body).await
 }
 
+fn parse_log_level(value: &str) -> Option<crate::config::LogLevel> {
+    use crate::config::LogLevel;
+    Some(match value {
+        "debug" => LogLevel::Debug,
+        "info" => LogLevel::Info,
+        "warning" | "warn" => LogLevel::Warning,
+        "error" => LogLevel::Error,
+        "silent" => LogLevel::Silent,
+        _ => return None,
+    })
+}
+
+fn log_level_name(level: crate::config::LogLevel) -> &'static str {
+    use crate::config::LogLevel;
+    match level {
+        LogLevel::Silent => "silent",
+        LogLevel::Error => "error",
+        LogLevel::Warning => "warning",
+        LogLevel::Info => "info",
+        LogLevel::Debug => "debug",
+    }
+}
+
+struct LogsQuery {
+    level: crate::config::LogLevel,
+    since: Option<u64>,
+    limit: usize,
+    structured: bool,
+}
+
+fn parse_logs_query(target: &str) -> Result<LogsQuery, ()> {
+    if target.len() > 8192 || target.contains('#') {
+        return Err(());
+    }
+    let query = target.split_once('?').map_or("", |(_, query)| query);
+    let mut level = None;
+    let mut since = None;
+    let mut limit = None;
+    let mut format = None;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "level" if level.is_none() => level = Some(parse_log_level(&value).ok_or(())?),
+            "since" if since.is_none() => since = Some(value.parse::<u64>().map_err(|_| ())?),
+            "limit" if limit.is_none() => {
+                let parsed = value.parse::<usize>().map_err(|_| ())?;
+                limit = Some(parsed.min(crate::logging::LOG_HISTORY_CAPACITY));
+            }
+            "format" if format.is_none() => {
+                format = Some(match value.as_ref() {
+                    "structured" => true,
+                    "plain" => false,
+                    _ => return Err(()),
+                });
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(LogsQuery {
+        level: level.unwrap_or(crate::config::LogLevel::Info),
+        since,
+        limit: limit.unwrap_or(DEFAULT_LOGS_LIMIT),
+        structured: format.unwrap_or(true),
+    })
+}
+
+struct BoundedJsonWriter {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedJsonWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+}
+
+impl io::Write for BoundedJsonWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let needed = self
+            .bytes
+            .len()
+            .checked_add(bytes.len())
+            .filter(|size| *size <= self.limit)
+            .ok_or_else(|| io::Error::other("Controller JSON output exceeded budget"))?;
+        if needed > self.bytes.capacity() {
+            let capacity = self
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(256)
+                .max(needed)
+                .min(self.limit);
+            self.bytes
+                .try_reserve_exact(capacity - self.bytes.len())
+                .map_err(io::Error::other)?;
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn render_logs_json(
+    snapshot: &crate::logging::LogHistorySnapshot,
+    level: crate::config::LogLevel,
+    structured: bool,
+    forward: bool,
+) -> Result<Vec<u8>, ()> {
+    let prefix = format!(
+        "{{\"latestSeq\":{},\"earliestSeq\":{},\"level\":\"{}\",\"records\":[",
+        snapshot.latest_seq,
+        snapshot.earliest_seq,
+        log_level_name(level),
+    );
+    const SUFFIX: &[u8] = b"]}";
+    let overhead = prefix.len() + SUFFIX.len();
+    if overhead > MAX_LOGS_JSON_BYTES {
+        return Err(());
+    }
+    let mut remaining = MAX_LOGS_JSON_BYTES - overhead;
+    let mut encoded: Vec<Vec<u8>> = Vec::new();
+    let count = snapshot.records.len();
+    for step in 0..count {
+        let event = if forward {
+            &snapshot.records[step]
+        } else {
+            &snapshot.records[count - 1 - step]
+        };
+        let separator = usize::from(!encoded.is_empty());
+        if remaining <= separator {
+            break;
+        }
+        let mut writer = BoundedJsonWriter::new(remaining - separator);
+        if serde_json::to_writer(&mut writer, &event.json(structured)).is_err() {
+            if encoded.is_empty() {
+                return Err(());
+            }
+            break;
+        }
+        remaining -= separator + writer.bytes.len();
+        encoded.push(writer.bytes);
+    }
+    if !forward {
+        encoded.reverse();
+    }
+    let total =
+        overhead + encoded.iter().map(Vec::len).sum::<usize>() + encoded.len().saturating_sub(1);
+    let mut body = Vec::new();
+    body.try_reserve_exact(total).map_err(|_| ())?;
+    body.extend_from_slice(prefix.as_bytes());
+    for (index, item) in encoded.iter().enumerate() {
+        if index != 0 {
+            body.push(b',');
+        }
+        body.extend_from_slice(item);
+    }
+    body.extend_from_slice(SUFFIX);
+    Ok(body)
+}
+
+async fn handle_logs<S: ControllerIo>(
+    stream: &mut S,
+    target: &str,
+    logs: Option<&crate::logging::RuntimeLog>,
+) -> io::Result<()> {
+    let Ok(query) = parse_logs_query(target) else {
+        return write_error(stream, 400, "Bad request", &[]).await;
+    };
+    let Some(logs) = logs else {
+        return write_error(stream, 404, "Resource not found", &[]).await;
+    };
+    let snapshot = logs.history(query.level, query.since, query.limit);
+    let Ok(body) = render_logs_json(
+        &snapshot,
+        query.level,
+        query.structured,
+        query.since.is_some(),
+    ) else {
+        return write_error(stream, 500, "Log snapshot exceeds response budget", &[]).await;
+    };
+    write_response(stream, 200, &[("Content-Type", "application/json")], &body).await
+}
+
 async fn write_error<S: ControllerIo>(
     stream: &mut S,
     status: u16,
-    message: &'static str,
+    message: &str,
     headers: &[(&str, &str)],
 ) -> io::Result<()> {
     #[derive(Serialize)]
-    struct ErrorResponse {
-        message: &'static str,
+    struct ErrorResponse<'a> {
+        message: &'a str,
     }
     write_json(stream, status, &ErrorResponse { message }, headers).await
 }
@@ -1708,5 +1907,154 @@ mod tests {
             .expect("controller stop must cancel a partial body")
             .unwrap()
             .unwrap();
+    }
+
+    async fn dispatch_memory_request(context: RequestContext, raw: &str) -> String {
+        let (mut client, server) = tokio::io::duplex(512 * 1024);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(handle_connection(H1Io(server), context, cancel.clone()));
+        client.write_all(raw.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+        String::from_utf8(response).unwrap()
+    }
+
+    #[tokio::test]
+    async fn controller_rest_logs_supports_filtering_pagination_formats_and_bounds() {
+        let filtered = crate::logging::dispatch(crate::config::LogLevel::Debug);
+        let logs = tracing::dispatcher::with_default(&filtered, crate::logging::current).unwrap();
+        let context = RequestContext {
+            secret: Some(Arc::from("secret")),
+            dns_network: None,
+            traffic: None,
+            proxy_groups: test_groups(),
+            resources: None,
+            cors: Arc::new(cors::Policy::new(&Default::default())),
+            requests: tokio_util::task::TaskTracker::new(),
+            subscriptions: Arc::new(tokio::sync::Semaphore::new(websocket::MAX_SUBSCRIPTIONS)),
+            logs: Some(logs.clone()),
+        };
+
+        tracing::dispatcher::with_default(&filtered, || {
+            tracing::debug!(target: "vole::test", step = 1_u64, "dbg one");
+            tracing::info!(target: "vole::test", step = 2_u64, "info two");
+            tracing::warn!(target: "vole::test", step = 3_u64, "warn three");
+            tracing::error!(target: "vole::test", step = 4_u64, "err four");
+        });
+
+        let unauthorized =
+            dispatch_memory_request(context.clone(), "GET /logs HTTP/1.1\r\n\r\n").await;
+        assert!(unauthorized.starts_with("HTTP/1.1 401"));
+
+        let wrong_method = dispatch_memory_request(
+            context.clone(),
+            "POST /logs HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n",
+        )
+        .await;
+        assert!(wrong_method.starts_with("HTTP/1.1 405"));
+
+        // Default level=info, format=structured.
+        let default_res = dispatch_memory_request(
+            context.clone(),
+            "GET /logs HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n",
+        )
+        .await;
+        assert!(default_res.starts_with("HTTP/1.1 200 OK\r\n"));
+        let body: Value = serde_json::from_str(response_body(&default_res)).unwrap();
+        assert_eq!(body["earliestSeq"], 1);
+        assert_eq!(body["latestSeq"], 4);
+        assert_eq!(body["level"], "info");
+        let records = body["records"].as_array().unwrap();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0]["seq"], 2);
+        assert_eq!(records[0]["level"], "info");
+        assert_eq!(records[0]["target"], "vole::test");
+        assert_eq!(records[0]["message"], "info two");
+        assert_eq!(records[0]["fields"]["step"], 2);
+        assert_eq!(records[1]["level"], "warn");
+        assert_eq!(records[2]["level"], "error");
+
+        // Incremental polling with since + limit + debug level + plain format.
+        let paged = dispatch_memory_request(
+            context.clone(),
+            "GET /logs?level=debug&since=1&limit=2&format=plain HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n",
+        )
+        .await;
+        assert!(paged.starts_with("HTTP/1.1 200 OK\r\n"));
+        let paged: Value = serde_json::from_str(response_body(&paged)).unwrap();
+        assert_eq!(paged["level"], "debug");
+        assert_eq!(paged["records"].as_array().unwrap().len(), 2);
+        assert_eq!(paged["records"][0]["type"], "info");
+        assert!(
+            paged["records"][0]["payload"]
+                .as_str()
+                .unwrap()
+                .contains("info two")
+        );
+        assert_eq!(paged["records"][1]["type"], "warning");
+
+        // Limit above 512 clamps cleanly; invalid query params return 400.
+        let clamped = dispatch_memory_request(
+            context.clone(),
+            "GET /logs?level=warn&limit=9999 HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n",
+        )
+        .await;
+        assert!(clamped.starts_with("HTTP/1.1 200 OK\r\n"));
+        let clamped: Value = serde_json::from_str(response_body(&clamped)).unwrap();
+        assert_eq!(clamped["level"], "warning");
+        assert_eq!(clamped["records"].as_array().unwrap().len(), 2);
+
+        for invalid in [
+            "/logs?level=trace",
+            "/logs?since=-1",
+            "/logs?limit=abc",
+            "/logs?format=xml",
+            "/logs?unknown=1",
+            "/logs?level=info&level=debug",
+            "/logs#fragment",
+        ] {
+            let res = dispatch_memory_request(
+                context.clone(),
+                &format!("GET {invalid} HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n"),
+            )
+            .await;
+            assert!(res.starts_with("HTTP/1.1 400"), "{invalid}: {res}");
+        }
+
+        // Missing log bus returns 404.
+        let mut no_logs = context.clone();
+        no_logs.logs = None;
+        let missing = dispatch_memory_request(
+            no_logs,
+            "GET /logs HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n",
+        )
+        .await;
+        assert!(missing.starts_with("HTTP/1.1 404"));
+
+        // Bounded response drops older whole records rather than truncating individual events.
+        let big = "a".repeat(8 * 1024);
+        tracing::dispatcher::with_default(&filtered, || {
+            for index in 0..40_u64 {
+                tracing::info!(target: "vole::bulk", index, "{big}");
+            }
+        });
+        let bounded = dispatch_memory_request(
+            context,
+            "GET /logs?level=info&limit=512 HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n",
+        )
+        .await;
+        assert!(bounded.starts_with("HTTP/1.1 200 OK\r\n"));
+        let raw_body = response_body(&bounded);
+        assert!(raw_body.len() <= MAX_LOGS_JSON_BYTES);
+        let parsed: Value = serde_json::from_str(raw_body).unwrap();
+        let records = parsed["records"].as_array().unwrap();
+        assert!(!records.is_empty());
+        assert!(records.len() < 40);
+        // Newest complete record is preserved intact without truncation.
+        let last = records.last().unwrap();
+        assert_eq!(last["fields"]["index"], 39);
+        assert_eq!(last["message"].as_str().unwrap().len(), big.len());
     }
 }

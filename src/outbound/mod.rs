@@ -66,7 +66,7 @@ pub use connector::{
 };
 pub(crate) use connector::{
     IpVersionConnector, MAX_OUTBOUND_DIAGNOSTIC_MESSAGE_BYTES, OutboundDiagnostic,
-    capture_outbound_diagnostic,
+    bounded_diagnostic_message, capture_outbound_diagnostic,
 };
 pub use direct::DirectOutbound;
 pub(crate) use dns::{DnsExchange, DnsOutbound, dns_tcp_stream};

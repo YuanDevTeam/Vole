@@ -463,7 +463,7 @@ Linux 可用可选路径 `dnsNetworkPath` 读取启动时的物理 DNS 快照。
 字节或 UTF-16 code unit；不会通过有损字符串转换。编码保留不替代文件系统对路径的合法性检查。
 
 `run` 同步占用当前调用直到会话结束；同一运行时只允许一个前台运行操作。它消费进程的
-标准输入和退出信号，并安装有界 stderr 诊断，适用于前台进程宿主。嵌入式、服务或 VPN
+标准输入和退出信号，并安装有界 stderr 诊断（可选 `logFormat`: `"text"` 或 `"json"`，默认 `"text"`；`"json"` 按每行单条结构化 JSONL 输出 `ts`/`seq`/`level`/`target`/`message`/`fields`），适用于前台进程宿主。嵌入式、服务或 VPN
 宿主继续用普通业务生命周期方法和自身的退出机制。
 解析后的配置直接交给同一启动路径，不重复读取或解析。
 CLI 与普通 `start` 共用统一的 TUN allocator 策略、内存诊断和 Stop 后回收；
