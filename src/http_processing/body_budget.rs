@@ -298,9 +298,16 @@ impl BudgetedBytes {
         })
     }
 
-    #[cfg(all(test, unix, feature = "inbound-http"))]
+    #[cfg(test)]
     pub(crate) fn is_mapped_for_test(&self) -> bool {
-        matches!(self.bytes, Backing::Mapped(_))
+        #[cfg(all(unix, feature = "inbound-http"))]
+        {
+            matches!(self.bytes, Backing::Mapped(_))
+        }
+        #[cfg(not(all(unix, feature = "inbound-http")))]
+        {
+            false
+        }
     }
 
     #[cfg(test)]

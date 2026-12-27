@@ -255,6 +255,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "inbound-http", feature = "inbound-socks5"))]
     #[tokio::test]
     async fn ipv6_bind_failure_releases_ipv4_and_only_missing_family_is_optional() {
         let occupied = match bind_tcp("[::1]:0".parse().unwrap()) {
