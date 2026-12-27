@@ -26,7 +26,7 @@
 ## 开发与验证
 
 - [平台编译](../scripts/README.md)、[离线回归与独立容器入口](../tests/README.md)。
-- [CLI 与 tag 发布](cli.md)：五个参数、配置路径、共用内核入口和 CLI / FFI 统一发布。
+- [CLI 与 tag 发布](cli.md)：前台运行与校验参数、离线与诊断子命令（`validate-config`、`compose`、`explain-route`、`test-http`、`doctor`、`generate-ca`、AGE、`measure-delay`）及 CLI / FFI 统一发布。
 - [测试隔离](testing-isolation.md)：所有网络服务端必须容器化。
 - [验收边界](acceptance.md)：本地、CI、设备和发布证据分别记录。
 - [领域术语表](../GLOSSARY.md)、[架构决策](adr/)。

@@ -22,7 +22,7 @@ not establish the security of VLESS Encryption's protocol design.
 The implementation is official [BLAKE3 1.8.9](https://github.com/BLAKE3-team/BLAKE3/tree/1.8.9/c),
 installed as a static library. Linux musl uses the checksum-pinned upstream
 CMake source. Other targets use the official
-[vcpkg port](https://github.com/microsoft/vcpkg/tree/e456309491fd875487bf02b8a0dca76c1b1b00cc/ports/blake3).
+[vcpkg port](https://github.com/microsoft/vcpkg/tree/cc18cfca6967441217c7bacaf215e0c1855c870f/ports/blake3).
 [The manifest](../../scripts/native/blake3/vcpkg.json) locks the registry commit
 and exact port version. vcpkg manages release acquisition, checksum verification,
 its official Windows ARM patch and upstream license texts in the dependency cache.

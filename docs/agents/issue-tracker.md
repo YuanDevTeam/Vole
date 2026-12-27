@@ -14,7 +14,7 @@ Issues and specs for this repo live as GitHub issues in `YuanDevTeam/Vole`. Use 
 - **Apply / remove labels**: `gh issue edit <number> --repo YuanDevTeam/Vole --add-label "..."` / `--remove-label "..."`
 - **Close**: post the explanation with `gh issue comment <number> --repo YuanDevTeam/Vole --body "..."`, then `gh issue close <number> --repo YuanDevTeam/Vole`. On an already-closed issue, `gh issue close --comment` drops the comment and still exits 0.
 
-Before the first `gh issue create` of a session, verify `origin` and `gh repo view --json nameWithOwner` still resolve to `YuanDevTeam/Vole`. Never file issues into `mattpocock/skills`.
+Before the first `gh issue create` of a session, verify `origin` and `gh repo view --json nameWithOwner` still resolve to `YuanDevTeam/Vole`.
 
 ## Pull requests as a triage surface
 

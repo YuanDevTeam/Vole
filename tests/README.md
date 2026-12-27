@@ -73,7 +73,7 @@ cargo test --locked --features cli --bin vole cli::
 CLI 启动 DNS 快照参数和 Linux 文件校验使用以下定向检查：
 
 ```sh
-cargo test --locked --features cli --bin vole cli::dns_network_flag_transports_the_file_path_only_for_run_and_validate -- --exact
+cargo test --locked --features cli --bin vole cli::tests::dns_network_flag_transports_the_file_path_only_for_run_and_validate -- --exact
 cargo test --locked --features cli --lib invoke::foreground::tests::dns_network_snapshot_
 ```
 
