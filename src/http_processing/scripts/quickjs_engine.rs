@@ -366,139 +366,150 @@ pub(crate) fn evaluate(
         );
     }
     let context = Context::new(&runtime)?;
-    context.eval(PRELUDE, c"runtime.js", qjs::JS_EVAL_TYPE_GLOBAL as i32)?;
+    let result = (|| -> io::Result<EngineOutput> {
+        context.eval(PRELUDE, c"runtime.js", qjs::JS_EVAL_TYPE_GLOBAL as i32)?;
 
-    let global = context.check(unsafe { qjs::JS_GetGlobalObject(context.0) })?;
-    let req_obj = context.parse_json(input.request_json)?;
-    if !input.is_response_phase
-        && let Some(bytes) = input.body_bytes
-    {
-        match input.body_mode {
-            BodyMode::Text => {
-                let text = std::str::from_utf8(bytes).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 request body")
-                })?;
-                let body_val = context.new_string(text)?;
-                context.set_prop(req_obj.raw, c"body", body_val)?;
-            }
-            BodyMode::Bytes => {
-                let body_val = context.new_uint8_array(bytes)?;
-                context.set_prop(req_obj.raw, c"body", body_val)?;
-            }
-            BodyMode::None => {}
-        }
-    }
-    context.set_prop(global.raw, c"$request", req_obj)?;
-
-    if let Some(resp_json) = input.response_json {
-        let resp_obj = context.parse_json(resp_json)?;
-        if input.is_response_phase
+        let global = context.check(unsafe { qjs::JS_GetGlobalObject(context.0) })?;
+        let req_obj = context.parse_json(input.request_json)?;
+        if !input.is_response_phase
             && let Some(bytes) = input.body_bytes
         {
             match input.body_mode {
                 BodyMode::Text => {
                     let text = std::str::from_utf8(bytes).map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 response body")
+                        io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 request body")
                     })?;
                     let body_val = context.new_string(text)?;
-                    context.set_prop(resp_obj.raw, c"body", body_val)?;
+                    context.set_prop(req_obj.raw, c"body", body_val)?;
                 }
                 BodyMode::Bytes => {
                     let body_val = context.new_uint8_array(bytes)?;
-                    context.set_prop(resp_obj.raw, c"body", body_val)?;
+                    context.set_prop(req_obj.raw, c"body", body_val)?;
                 }
                 BodyMode::None => {}
             }
         }
-        context.set_prop(global.raw, c"$response", resp_obj)?;
-    }
+        context.set_prop(global.raw, c"$request", req_obj)?;
 
-    let arg_val = context.new_string(input.argument)?;
-    context.set_prop(global.raw, c"$argument", arg_val)?;
+        if let Some(resp_json) = input.response_json {
+            let resp_obj = context.parse_json(resp_json)?;
+            if input.is_response_phase
+                && let Some(bytes) = input.body_bytes
+            {
+                match input.body_mode {
+                    BodyMode::Text => {
+                        let text = std::str::from_utf8(bytes).map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 response body")
+                        })?;
+                        let body_val = context.new_string(text)?;
+                        context.set_prop(resp_obj.raw, c"body", body_val)?;
+                    }
+                    BodyMode::Bytes => {
+                        let body_val = context.new_uint8_array(bytes)?;
+                        context.set_prop(resp_obj.raw, c"body", body_val)?;
+                    }
+                    BodyMode::None => {}
+                }
+            }
+            context.set_prop(global.raw, c"$response", resp_obj)?;
+        }
 
-    let wrapped = wrap_script(input.source);
-    if let Err(err) = context.eval(&wrapped, c"script.js", qjs::JS_EVAL_TYPE_GLOBAL as i32) {
+        let arg_val = context.new_string(input.argument)?;
+        context.set_prop(global.raw, c"$argument", arg_val)?;
+
+        let wrapped = wrap_script(input.source);
+        context.eval(&wrapped, c"script.js", qjs::JS_EVAL_TYPE_GLOBAL as i32)?;
         if let Some(kind) = state.stopped() {
             return Err(kind.into());
         }
-        return Err(err);
-    }
-    if let Some(kind) = state.stopped() {
-        return Err(kind.into());
-    }
 
-    let finalize = context.check(unsafe {
-        qjs::JS_GetPropertyStr(context.0, global.raw, c"__voleFinalize".as_ptr())
-    })?;
-    let mut phase_arg = unsafe {
-        qjs::JS_Ext_NewSpecialValue(qjs::JS_TAG_BOOL, u32::from(input.is_response_phase))
-    };
-    let summary_val = context
-        .check(unsafe { qjs::JS_Call(context.0, finalize.raw, global.raw, 1, &mut phase_arg) })?;
-    let mut len = 0usize;
-    let ptr = unsafe { qjs::JS_ToCStringLen2(context.0, &mut len, summary_val.raw, false) };
-    if ptr.is_null() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "failed to read script summary",
-        ));
-    }
-    let summary_str = unsafe {
-        std::str::from_utf8(slice::from_raw_parts(ptr.cast::<u8>(), len))
-            .map(str::to_owned)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 summary"))
-    };
-    unsafe { qjs::JS_FreeCString(context.0, ptr) };
-    let raw: RawOutcome = serde_json::from_str(&summary_str?)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid script summary JSON"))?;
-
-    let to_fields =
-        |pairs: Vec<[String; 2]>| -> Fields { pairs.into_iter().map(|[k, v]| (k, v)).collect() };
-
-    match raw {
-        RawOutcome::Pass { logs } => Ok(EngineOutput {
-            action: EngineAction::Pass,
-            logs,
-        }),
-        RawOutcome::Abort { logs } => Ok(EngineOutput {
-            action: EngineAction::Abort,
-            logs,
-        }),
-        RawOutcome::Respond {
-            status,
-            headers,
-            body_kind,
-            logs,
-        } => {
-            let body = extract_result_body(&context, global.raw, &body_kind, budget)?;
-            Ok(EngineOutput {
-                action: EngineAction::Respond {
-                    status,
-                    headers: to_fields(headers),
-                    body,
-                },
-                logs,
-            })
+        let finalize = context.check(unsafe {
+            qjs::JS_GetPropertyStr(context.0, global.raw, c"__voleFinalize".as_ptr())
+        })?;
+        let mut phase_arg = unsafe {
+            qjs::JS_Ext_NewSpecialValue(qjs::JS_TAG_BOOL, u32::from(input.is_response_phase))
+        };
+        let summary_val = context.check(unsafe {
+            qjs::JS_Call(context.0, finalize.raw, global.raw, 1, &mut phase_arg)
+        })?;
+        let mut len = 0usize;
+        let ptr = unsafe { qjs::JS_ToCStringLen2(context.0, &mut len, summary_val.raw, false) };
+        if ptr.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "failed to read script summary",
+            ));
         }
-        RawOutcome::Modify {
-            url,
-            method,
-            status,
-            headers,
-            body_kind,
-            logs,
-        } => {
-            let body = extract_result_body(&context, global.raw, &body_kind, budget)?;
-            Ok(EngineOutput {
-                action: EngineAction::Modify {
-                    url,
-                    method,
-                    status,
-                    headers: headers.map(to_fields),
-                    body,
-                },
+        let summary_str = unsafe {
+            std::str::from_utf8(slice::from_raw_parts(ptr.cast::<u8>(), len))
+                .map(str::to_owned)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 summary"))
+        };
+        unsafe { qjs::JS_FreeCString(context.0, ptr) };
+        let raw: RawOutcome = serde_json::from_str(&summary_str?).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid script summary JSON")
+        })?;
+
+        let to_fields = |pairs: Vec<[String; 2]>| -> Fields {
+            pairs.into_iter().map(|[k, v]| (k, v)).collect()
+        };
+
+        match raw {
+            RawOutcome::Pass { logs } => Ok(EngineOutput {
+                action: EngineAction::Pass,
                 logs,
-            })
+            }),
+            RawOutcome::Abort { logs } => Ok(EngineOutput {
+                action: EngineAction::Abort,
+                logs,
+            }),
+            RawOutcome::Respond {
+                status,
+                headers,
+                body_kind,
+                logs,
+            } => {
+                let body = extract_result_body(&context, global.raw, &body_kind, budget)?;
+                Ok(EngineOutput {
+                    action: EngineAction::Respond {
+                        status,
+                        headers: to_fields(headers),
+                        body,
+                    },
+                    logs,
+                })
+            }
+            RawOutcome::Modify {
+                url,
+                method,
+                status,
+                headers,
+                body_kind,
+                logs,
+            } => {
+                let body = extract_result_body(&context, global.raw, &body_kind, budget)?;
+                Ok(EngineOutput {
+                    action: EngineAction::Modify {
+                        url,
+                        method,
+                        status,
+                        headers: headers.map(to_fields),
+                        body,
+                    },
+                    logs,
+                })
+            }
+        }
+    })();
+
+    match result {
+        Ok(output) => Ok(output),
+        Err(err) => {
+            if let Some(kind) = state.stopped() {
+                Err(kind.into())
+            } else {
+                Err(err)
+            }
         }
     }
 }
@@ -626,6 +637,25 @@ mod tests {
         .err()
         .expect("infinite loop must time out");
         assert_eq!(timeout_err.kind(), io::ErrorKind::TimedOut);
+
+        // Tight deadline expiring during runtime prelude/setup must still report TimedOut.
+        let prelude_timeout = evaluate(
+            EngineInput {
+                source: "while (true) {}",
+                is_response_phase: false,
+                request_json: req_json(),
+                response_json: None,
+                argument: "",
+                body_mode: BodyMode::None,
+                body_bytes: None,
+            },
+            &budget,
+            Instant::now() + Duration::from_micros(1),
+            &CancellationToken::new(),
+        )
+        .err()
+        .expect("tiny deadline must time out");
+        assert_eq!(prelude_timeout.kind(), io::ErrorKind::TimedOut);
 
         // Pre-cancelled token fails immediately with Interrupted.
         let cancelled = CancellationToken::new();
