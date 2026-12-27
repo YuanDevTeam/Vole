@@ -72,7 +72,7 @@ struct Jls {
     host: String,
     username: String,
     password: String,
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(default, deserialize_with = "deserialize_nullable_present_vec")]
     alpn: Option<Vec<String>>,
 }
 #[derive(Deserialize)]

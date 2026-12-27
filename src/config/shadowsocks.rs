@@ -78,7 +78,7 @@ pub(super) struct RawShadowTls {
     version: u8,
     host: String,
     password: String,
-    #[serde(default, deserialize_with = "super::deserialize_present_option")]
+    #[serde(default, deserialize_with = "super::deserialize_nullable_present_vec")]
     alpn: Option<Vec<String>>,
     #[serde(default)]
     skip_cert_verify: bool,
