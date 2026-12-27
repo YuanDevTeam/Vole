@@ -94,12 +94,12 @@ Changes to FFI, shared runtime, TUN, socket creation, TLS, or packaging also req
 
 ### Issue tracker
 
-Before GitHub issue or PR operations, read the [issue tracker](docs/agents/issue-tracker.md) for repository selection and request/spec conventions.
+Issues and specs are tracked in GitHub Issues for `YuanDevTeam/Vole` via `gh`. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
-Before triage or label operations, read the [five-role label mapping](docs/agents/triage-labels.md).
+Default five-role triage vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
 
 ### Domain docs
 
-Before codebase exploration or design, read the [single-context domain workflow](docs/agents/domain.md) for terminology and ADR rules.
+Single-context layout (`GLOSSARY.md` at repo root and `docs/adr/`). See `docs/agents/domain.md`.

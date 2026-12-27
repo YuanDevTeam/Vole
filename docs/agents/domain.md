@@ -1,17 +1,37 @@
-# Domain docs
+# Domain Docs
 
 Layout: single-context.
 
-Before exploring or designing:
+How the engineering skills should consume this repo's domain documentation when exploring the codebase.
 
-1. Read [CONTEXT.md](../../CONTEXT.md) at this repository's root.
-2. Read the ADRs under [docs/adr/](../adr/) relevant to the task.
+## Before exploring, read these
 
-If either is absent, continue without creating placeholders. Domain modeling
-creates terminology and decision records when they are actually resolved.
+- **`GLOSSARY.md`** at the repo root.
+- **`docs/adr/`**: read ADRs that touch the area you're about to work in.
 
-Use the glossary's terms in code, tests, issues, and proposals. Flag genuine
-terminology gaps for domain modeling.
+If any of these files don't exist, **proceed silently**. Don't flag their absence; don't suggest creating them upfront. The `/domain-modeling` skill (reached via `/grill-with-docs` and `/improve-codebase-architecture`) creates them lazily when terms or decisions actually get resolved.
 
-If a proposal conflicts with an accepted ADR, identify the ADR and explain
-why it should be reconsidered before changing that decision.
+## File structure
+
+Single-context repo:
+
+```
+/
+├── GLOSSARY.md
+├── docs/adr/
+│   ├── 0001-own-windows-vpn-provider-in-vole.md
+│   └── ...
+└── src/
+```
+
+## Use the glossary's vocabulary
+
+When your output names a domain concept (in an issue title, a refactor proposal, a hypothesis, a test name), use the term as defined in `GLOSSARY.md`. Don't drift to synonyms the glossary explicitly avoids.
+
+If the concept you need isn't in the glossary yet, that's a signal: either you're inventing language the project doesn't use (reconsider) or there's a real gap (note it for `/domain-modeling`).
+
+## Flag ADR conflicts
+
+If your output contradicts an existing ADR, surface it explicitly rather than silently overriding:
+
+> _Contradicts ADR-0005 (select proxy groups as session route targets), but worth reopening because…_
