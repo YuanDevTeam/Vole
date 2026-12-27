@@ -27,12 +27,13 @@ impl Dialer {
     }
 
     #[cfg(all(target_os = "linux", feature = "sing-mux"))]
-    pub(crate) async fn connect_server_tcp_controlled(
+    pub(crate) async fn connect_server_tcp_with_control(
         &self,
         endpoint: &ResolvedEndpoint,
         deadline: Instant,
+        capture: bool,
     ) -> io::Result<ServerTcpConnection> {
-        self.connect_server_tcp_inner(endpoint, deadline, true)
+        self.connect_server_tcp_inner(endpoint, deadline, capture)
             .await
     }
 

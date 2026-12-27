@@ -327,19 +327,24 @@ impl GrpcPool {
         };
         match existing {
             Some(pair) => Ok(pair),
-            None => {
-                let (raw, paths) = crate::resources::CarrierPaths::capture(connect()).await?;
-                let mut connection = self.establish(raw).await?;
-                connection.paths = paths;
-                let pair = connection.reserve(&self.connections)?;
-                let _admission = self.admission.lock().unwrap();
-                if self.cancellation.is_cancelled() {
-                    return Err(io::ErrorKind::ConnectionAborted.into());
-                }
-                self.connections.lock().unwrap().push(connection);
-                Ok(pair)
-            }
+            None => Box::pin(self.open_connection(connect)).await,
         }
+    }
+    async fn open_connection<F, Fut>(&self, connect: F) -> io::Result<(Sender, Lease)>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = io::Result<BoxStream>>,
+    {
+        let (raw, paths) = crate::resources::CarrierPaths::capture(connect()).await?;
+        let mut connection = self.establish(raw).await?;
+        connection.paths = paths;
+        let pair = connection.reserve(&self.connections)?;
+        let _admission = self.admission.lock().unwrap();
+        if self.cancellation.is_cancelled() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        self.connections.lock().unwrap().push(connection);
+        Ok(pair)
     }
     async fn establish(&self, raw: BoxStream) -> io::Result<Connection> {
         let empty = self.empty_data.then(super::h2_empty::Registry::default);

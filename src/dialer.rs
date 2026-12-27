@@ -1742,24 +1742,40 @@ impl Dialer {
                 any(target_os = "linux", target_vendor = "apple", windows, test)
             )
         ))]
-        if let Some(reset) = self.connection_reset.as_deref()
-            && addresses
-                .iter()
-                .any(|address| reset.tracks_destination(address.ip()))
         {
-            let token = reset.dial_token();
-            return tokio::select! {
+            let token = self.connection_reset.as_deref().and_then(|reset| {
+                addresses
+                    .iter()
+                    .any(|address| reset.tracks_destination(address.ip()))
+                    .then(|| reset.dial_token())
+            });
+            let cancelled = async {
+                match &token {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
                 biased;
-                () = token.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
-                result = dial => if token.is_cancelled() {
+                () = cancelled => Err(io::ErrorKind::ConnectionAborted.into()),
+                result = dial => if token.as_ref().is_some_and(CancellationToken::is_cancelled) {
                     Err(io::ErrorKind::ConnectionAborted.into())
                 } else {
                     result
                 },
-            };
+            }
         }
-        let _ = addresses;
-        dial.await
+        #[cfg(not(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        )))]
+        {
+            let _ = addresses;
+            dial.await
+        }
     }
 
     async fn connect_candidates(

@@ -898,48 +898,59 @@ impl SelectUpstream {
     }
 }
 
-async fn connect_direct_server(
-    dialer: &Dialer,
-    endpoint: &ResolvedEndpoint,
-    context: &EstablishContext,
-) -> Result<ConnectedStream, DispatchError> {
-    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
-    let (pinned_dialer, revoked) = dialer
-        .pin_proxy_network()
-        .map_err(|_| DispatchError::NetworkUnreachable)?;
-    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
-    let dialer = &pinned_dialer;
-    let stream = context
-        .run_io("physical proxy-server connect", async {
-            #[cfg(all(target_os = "linux", feature = "sing-mux"))]
-            if context.tcp_control.is_some() {
-                return dialer
-                    .connect_server_tcp_controlled(endpoint, context.deadline())
-                    .await;
-            }
-            dialer
-                .connect_server_tcp(endpoint, context.deadline())
-                .await
-        })
-        .await?;
-    #[cfg(all(target_os = "linux", feature = "sing-mux"))]
-    if let Some(capture) = &context.tcp_control {
-        capture.report(stream.control);
-    }
-    let io = stream.io;
-    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
-    let io = match revoked {
-        Some(revoked) => {
-            if revoked.is_cancelled() {
-                return Err(DispatchError::NetworkUnreachable);
-            }
-            android_network::stream(io, &revoked)
+fn connect_direct_server<'a>(
+    dialer: &'a Dialer,
+    endpoint: &'a ResolvedEndpoint,
+    context: &'a EstablishContext,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<ConnectedStream, DispatchError>> + Send + 'a>> {
+    // Erase this cold physical-dial future at the shared connector seam so
+    // layered outbound pools do not replicate dialer state across stack frames.
+    Box::pin(async move {
+        #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+        let (pinned_dialer, revoked) = dialer
+            .pin_proxy_network()
+            .map_err(|_| DispatchError::NetworkUnreachable)?;
+        #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+        let dialer = &pinned_dialer;
+        let stream = context
+            .run_io("physical proxy-server connect", async {
+                #[cfg(all(target_os = "linux", feature = "sing-mux"))]
+                {
+                    dialer
+                        .connect_server_tcp_with_control(
+                            endpoint,
+                            context.deadline(),
+                            context.tcp_control.is_some(),
+                        )
+                        .await
+                }
+                #[cfg(not(all(target_os = "linux", feature = "sing-mux")))]
+                {
+                    dialer
+                        .connect_server_tcp(endpoint, context.deadline())
+                        .await
+                }
+            })
+            .await?;
+        #[cfg(all(target_os = "linux", feature = "sing-mux"))]
+        if let Some(capture) = &context.tcp_control {
+            capture.report(stream.control);
         }
-        None => io,
-    };
-    Ok(ConnectedStream {
-        io,
-        effective_peer: Destination::Ip(stream.address),
+        let io = stream.io;
+        #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
+        let io = match revoked {
+            Some(revoked) => {
+                if revoked.is_cancelled() {
+                    return Err(DispatchError::NetworkUnreachable);
+                }
+                android_network::stream(io, &revoked)
+            }
+            None => io,
+        };
+        Ok(ConnectedStream {
+            io,
+            effective_peer: Destination::Ip(stream.address),
+        })
     })
 }
 

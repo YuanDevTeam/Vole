@@ -989,27 +989,27 @@ impl VlessOutbound {
                 ),
             ));
         }
-        Box::pin(async move {
-            let Some(xhttp) = xhttp else {
-                return Self::connect_transport_leg(upload_leg, session, context).await;
-            };
-            #[cfg(all(feature = "inbound-http", feature = "tun"))]
-            if let Some(route) = &upload_leg.http_h3_route {
-                upload_leg.prove_http_h3_route(route)?;
-                let deadline = context.deadline();
-                let connect = |leg: &'a VlessTransportLeg, version, session| async move {
-                    Self::connect_xhttp_leg(leg, version, session, context)
-                        .await
-                        .map_err(io::Error::other)
-                };
-                if let Some(download) = download {
+        let Some(xhttp) = xhttp else {
+            return Box::pin(Self::connect_transport_leg(upload_leg, session, context));
+        };
+        #[cfg(all(feature = "inbound-http", feature = "tun"))]
+        if let Some(route) = &upload_leg.http_h3_route {
+            let deadline = context.deadline();
+            if let Some(download) = download {
+                return Box::pin(async move {
+                    upload_leg.prove_http_h3_route(route)?;
                     let download_route = download
                         .transport
                         .http_h3_route
                         .as_ref()
                         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
                     download.transport.prove_http_h3_route(download_route)?;
-                    return context
+                    let connect = |leg: &'a VlessTransportLeg, version, session| async move {
+                        Self::connect_xhttp_leg(leg, version, session, context)
+                            .await
+                            .map_err(io::Error::other)
+                    };
+                    context
                         .run_io(
                             "VLESS XHTTP handshake",
                             xhttp.open_exclusive_bound_h3_with_download(
@@ -1024,31 +1024,102 @@ impl VlessOutbound {
                                 ),
                             ),
                         )
-                        .await;
-                }
-                return context
+                        .await
+                });
+            }
+            return Box::pin(async move {
+                upload_leg.prove_http_h3_route(route)?;
+                context
                     .run_io(
                         "VLESS XHTTP handshake",
-                        xhttp.open_exclusive_bound_h3(
-                            deadline,
-                            route.cancellation(),
-                            connect(upload_leg, xhttp.http_version(), session),
-                        ),
+                        xhttp.open_exclusive_bound_h3(deadline, route.cancellation(), async move {
+                            Self::connect_xhttp_leg(
+                                upload_leg,
+                                xhttp.http_version(),
+                                session,
+                                context,
+                            )
+                            .await
+                            .map_err(io::Error::other)
+                        }),
                     )
-                    .await;
+                    .await
+            });
+        }
+        let Some(download) = download else {
+            #[cfg(feature = "sing-mux")]
+            if let Some(capture) = context.h3_udp_capture() {
+                return Box::pin(async move {
+                    let (upload_client, upload_scope) = upload_leg.h2_lease(xhttp, context).await?;
+                    let xhttp = upload_client.as_ref();
+                    let operation = async {
+                        let upload = || {
+                            let session = session.clone();
+                            async move {
+                                Self::connect_xhttp_leg(
+                                    upload_leg,
+                                    xhttp.http_version(),
+                                    session,
+                                    context,
+                                )
+                                .await
+                                .map_err(io::Error::other)
+                            }
+                        };
+                        let connected = context
+                            .run_io(
+                                "VLESS XHTTP handshake",
+                                xhttp.open_transport_captured(context.deadline(), upload, capture),
+                            )
+                            .await?;
+                        tracing::debug!(stage = "xhttp", "VLESS transport stage completed");
+                        Ok(connected)
+                    };
+                    tokio::select! { biased;
+                        () = h2_scope_cancelled(upload_scope.as_ref()) => Err(h2_scope_closed()),
+                        result = operation => result,
+                    }
+                });
             }
+            return Box::pin(async move {
+                let (upload_client, upload_scope) = upload_leg.h2_lease(xhttp, context).await?;
+                let xhttp = upload_client.as_ref();
+                let operation = async {
+                    let upload = || {
+                        let session = session.clone();
+                        async move {
+                            Self::connect_xhttp_leg(
+                                upload_leg,
+                                xhttp.http_version(),
+                                session,
+                                context,
+                            )
+                            .await
+                            .map_err(io::Error::other)
+                        }
+                    };
+                    let connected = context
+                        .run_io(
+                            "VLESS XHTTP handshake",
+                            xhttp.open_transport(context.deadline(), upload),
+                        )
+                        .await?;
+                    tracing::debug!(stage = "xhttp", "VLESS transport stage completed");
+                    Ok(connected)
+                };
+                tokio::select! { biased;
+                    () = h2_scope_cancelled(upload_scope.as_ref()) => Err(h2_scope_closed()),
+                    result = operation => result,
+                }
+            });
+        };
+        Box::pin(async move {
             let (upload_client, upload_scope) = upload_leg.h2_lease(xhttp, context).await?;
             let xhttp = upload_client.as_ref();
-            let (download_client, download_scope) = match download {
-                Some(download) => {
-                    let (client, scope) = download
-                        .transport
-                        .h2_lease(&download.xhttp, context)
-                        .await?;
-                    (Some(client), scope)
-                }
-                None => (None, None),
-            };
+            let (download_client, download_scope) = download
+                .transport
+                .h2_lease(&download.xhttp, context)
+                .await?;
             let operation = async {
                 let upload = || {
                     let session = session.clone();
@@ -1058,22 +1129,6 @@ impl VlessOutbound {
                             .map_err(io::Error::other)
                     }
                 };
-                let Some(download) = download else {
-                    let connected = context
-                        .run_io("VLESS XHTTP handshake", async {
-                            #[cfg(feature = "sing-mux")]
-                            if let Some(capture) = context.h3_udp_capture() {
-                                return xhttp
-                                    .open_transport_captured(context.deadline(), upload, capture)
-                                    .await;
-                            }
-                            xhttp.open_transport(context.deadline(), upload).await
-                        })
-                        .await?;
-                    tracing::debug!(stage = "xhttp", "VLESS transport stage completed");
-                    return Ok(connected);
-                };
-
                 let download_stream = || {
                     let session = session.clone();
                     async move {
@@ -1092,7 +1147,7 @@ impl VlessOutbound {
                         "VLESS XHTTP handshake",
                         xhttp.open_with_download_transports(
                             context.deadline(),
-                            download_client.as_deref().expect("download client"),
+                            download_client.as_ref(),
                             upload,
                             download_stream,
                         ),
