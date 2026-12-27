@@ -66,7 +66,7 @@ cargo test --locked --features invoke --lib invoke::tests::update_dns_network
 cargo test --locked --features cli --bin vole cli::tests::
 ```
 
-覆盖配置准入、GeoData、选择与缓存、资源回收、Controller 内存传输和 Invoke 边界。全量 `invoke::tests::` 含监听用例，宿主执行应使用明确的过滤器。集成范围见[HTTP 会话边界](../docs/http-processing.md#会话边界)及 [Invoke API](../docs/invoke-api.md)。
+覆盖配置准入、GeoData、选择与缓存、资源回收、Controller 内存传输和 Invoke 边界。全量 `invoke::tests::` 共享全局实例注册表，执行时加 `--test-threads=1`。集成范围见[HTTP 会话边界](../docs/http-processing.md#会话边界)及 [Invoke API](../docs/invoke-api.md)。
 
 `invoke::compose::tests::` 验证完整覆写文件、全局与当前配置的列表顺序、同文件先声明后脚本、失败回滚和执行预算。Linux 隔离环境可另运行 `invoke::tests::start_accepts_final_yaml_after_host_replaces_composed_tun`，将宿主写入 TUN 设置后的最终 YAML 交给实例。
 
@@ -106,27 +106,22 @@ cargo test --locked --manifest-path crates/vole-netstack/Cargo.toml mapped_rx_
 ## HTTP 处理与 Invoke
 
 ```sh
-cargo test --locked --features invoke --lib http_processing::config::document::selector_sharing_tests::
 cargo test --locked --features invoke --lib http_processing::config::tests::
-cargo test --locked --features invoke --lib http_processing::script_config::tests::
-cargo test --locked --features invoke --lib http_processing::script_message::tests::
-cargo test --locked --features invoke --lib http_processing::tests::ingress_memory_tests::
-cargo test --locked --features invoke --lib http_processing::h1_boundary_tests::
-cargo test --locked --features invoke --lib http_processing::h2_tests:: -- --test-threads=1
 cargo test --locked --features invoke --lib http_processing::h2_frame_validation::
-cargo test --locked --features invoke --lib shared_collector
-cargo test --locked --features invoke --lib outbound::connector::http_reuse_memory_tests::
+cargo test --locked --features invoke --lib http_processing::body::tests::
+cargo test --locked --features invoke --lib http_processing::body_budget::tests::
+cargo test --locked --features invoke --lib http_processing::tests::sniffing_tests::
 cargo test --locked --features invoke --lib invoke::http::tests::
 cargo test --locked --features invoke --lib invoke::http::evaluation::tests::
 cargo test --locked --features invoke --lib invoke::tests::managed_plugin_validation
 cargo test --locked --features invoke,http-diagnostics --lib invoke::tests::http_diagnostics_
 ```
 
-该组覆盖规则与脚本静态校验、共享入口与原始 URL、内存 H1/H2 回包和分阶段匹配、正文的收集和回放、静态复用资格、私密输入与只读诊断。macOS 的真实脚本后端测试串行运行，避免独立用例争用进程内的单个执行许可：
+该组覆盖规则与脚本静态校验、共享入口与原始 URL、内存 H1/H2 回包和分阶段匹配、正文收集与预算、私密输入与只读诊断。脚本后端测试串行运行，避免独立用例争用进程内的单个执行许可：
 
 ```sh
 cargo test --locked --features invoke --lib http_processing::tests::script_h1_tests:: -- --test-threads=1
-cargo test --locked --features invoke --lib http_processing::scripts::tests:: -- --test-threads=1
+cargo test --locked --features invoke --lib quickjs_engine::tests:: -- --test-threads=1
 cargo test --locked --features invoke --lib platform::apple_runtime_qos::tests::
 ```
 
