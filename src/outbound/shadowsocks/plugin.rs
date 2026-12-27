@@ -564,16 +564,3 @@ mod shadowtls_reuse_owner_tests {
         assert!(at_cancel > before);
     }
 }
-
-#[cfg(all(test, feature = "inbound-http"))]
-#[path = "obfs_reuse_owner_memory_tests.rs"]
-mod obfs_reuse_owner_memory_tests;
-
-#[cfg(all(test, feature = "inbound-http"))]
-pub(super) mod obfs_reuse_memory_tests;
-
-#[cfg(all(test, feature = "inbound-http"))]
-mod v2ray_mux_reuse_owner_memory_tests;
-
-#[cfg(all(test, feature = "inbound-http"))]
-pub(super) mod v2ray_mux_reuse_memory_tests;

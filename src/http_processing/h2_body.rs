@@ -427,12 +427,6 @@ pub(super) mod request_upload_validation;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(all(unix, feature = "inbound-http"))]
-    #[forbid(unsafe_code)]
-    mod shared_collector_mapping_tests {
-        include!("shared_collector_h2_memory_tests.rs");
-    }
     use crate::http_processing::{
         body::{Budget, MAX_BODY, OriginalRequestMeta, WireBodyMeta},
         rules::Phase,

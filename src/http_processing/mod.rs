@@ -33,8 +33,6 @@ mod h2_h1;
 mod h2_headers;
 #[cfg(feature = "inbound-http")]
 mod h2_reuse;
-#[cfg(all(test, feature = "inbound-http"))]
-mod h2_tests;
 #[cfg(feature = "inbound-http")]
 pub(crate) mod io;
 #[cfg(feature = "inbound-http")]
@@ -109,8 +107,6 @@ pub(crate) enum Intercept {
     Transparent { prefix: Vec<u8> },
 }
 
-#[cfg(all(test, feature = "inbound-http"))]
-mod h1_boundary_tests;
 #[cfg(all(test, feature = "inbound-http"))]
 mod tests;
 

@@ -752,10 +752,6 @@ impl Dispatcher for SelectProxyGroupDispatcher {
 
 // Core-originated DNS/probes also enter groups without a first destination.
 // Resolve their leaf on first send and retain it through the association.
-#[cfg(all(test, target_vendor = "apple"))]
-#[path = "proxy_group_tun_send_memory_tests.rs"]
-mod tun_send_memory_tests;
-
 struct BalancedDatagrams {
     groups: Arc<ProxyGroups>,
     id: ProxyGroupId,

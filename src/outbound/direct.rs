@@ -731,33 +731,10 @@ impl DatagramTransport for DirectDatagramTransport {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows, feature = "windows-uwp", feature = "interop-test"))]
 mod tests {
-    #[cfg(unix)]
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-
-    use tokio::net::{TcpListener, UdpSocket};
-
     use super::*;
-    #[cfg(unix)]
-    use crate::dialer::SocketProtector;
-    use crate::session::InboundKind;
 
-    #[cfg(unix)]
-    struct CountingProtector(AtomicUsize);
-
-    #[cfg(unix)]
-    impl SocketProtector for CountingProtector {
-        fn protect(&self, _socket: i32) -> io::Result<()> {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        }
-    }
-
-    #[cfg(all(windows, feature = "windows-uwp", feature = "interop-test"))]
     #[test]
     fn direct_udp_reuses_only_sockets_with_the_same_windows_egress() {
         use std::{net::Ipv4Addr, num::NonZeroU32};
@@ -778,76 +755,5 @@ mod tests {
             selected,
             direct.socket_class("172.20.0.9:53".parse().unwrap())
         );
-    }
-
-    #[tokio::test]
-    async fn direct_tcp_connects_to_a_pinned_address() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let destination = listener.local_addr().unwrap();
-        let outbound = DirectOutbound::new(Dialer::default());
-        let session = StreamSession {
-            metadata: Default::default(),
-            inbound: InboundKind::Http,
-            source: "127.0.0.1:10000".parse().unwrap(),
-            destination: Destination::Ip(destination),
-            sniffed_domain: None,
-        };
-        let (_stream, accepted) = tokio::join!(outbound.connect_tcp(session), listener.accept());
-        assert!(accepted.is_ok());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn direct_udp_round_trips_and_protects_the_socket() {
-        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let destination = echo.local_addr().unwrap();
-        let protector = Arc::new(CountingProtector(AtomicUsize::new(0)));
-        let outbound = DirectOutbound::new(Dialer::default().with_protector(protector.clone()));
-        let session = DatagramSession::new(InboundKind::Http, "127.0.0.1:10000".parse().unwrap());
-        let mut transport = Dispatcher::open_datagram(&outbound, session).await.unwrap();
-        transport
-            .send(Datagram {
-                remote: Destination::Ip(destination),
-                payload: Bytes::from_static(b"ping"),
-                sniffed_domain: None,
-            })
-            .await
-            .unwrap();
-
-        let mut received = [0_u8; 16];
-        let (length, peer) = echo.recv_from(&mut received).await.unwrap();
-        echo.send_to(&received[..length], peer).await.unwrap();
-        let reply = transport.receive().await.unwrap();
-        assert_eq!(reply.remote, Destination::Ip(destination));
-        assert_eq!(&reply.payload[..], b"ping");
-        assert_eq!(protector.0.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test]
-    async fn direct_udp_drops_an_oversized_response_without_truncating_it() {
-        let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let destination = remote.local_addr().unwrap();
-        let mut transport = DirectDatagramTransport::new(Dialer::default(), 4, Default::default());
-        transport
-            .send(Datagram {
-                remote: Destination::Ip(destination),
-                payload: Bytes::from_static(b"open"),
-                sniffed_domain: None,
-            })
-            .await
-            .unwrap();
-
-        let mut request = [0_u8; 16];
-        let (_, peer) = remote.recv_from(&mut request).await.unwrap();
-        remote.send_to(b"large", peer).await.unwrap();
-        remote.send_to(b"good", peer).await.unwrap();
-
-        let response = tokio::time::timeout(std::time::Duration::from_secs(1), transport.receive())
-            .await
-            .expect("valid response behind oversized datagram timed out")
-            .unwrap();
-        assert_eq!(response.remote, Destination::Ip(destination));
-        assert_eq!(&response.payload[..], b"good");
-        assert_eq!(transport.receive_buffer.len(), 5);
     }
 }

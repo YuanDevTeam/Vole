@@ -21,18 +21,6 @@ pub(super) enum Decision {
 }
 
 impl HttpContext {
-    #[cfg(test)]
-    pub(super) fn plan(
-        &self,
-        original: Url,
-        method: http::Method,
-        session: StreamSession,
-        scheme: Scheme,
-        apply_url_actions: bool,
-    ) -> io::Result<Decision> {
-        self.plan_selected(original, method, session, scheme, (apply_url_actions, true))
-    }
-
     pub(super) fn plan_selected(
         &self,
         original: Url,

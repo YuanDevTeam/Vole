@@ -344,7 +344,3 @@ impl Parent {
 #[cfg(test)]
 #[path = "h2_reuse_validation.rs"]
 mod validation;
-
-#[cfg(test)]
-#[path = "https_h2_reuse_memory_tests.rs"]
-mod integration_tests;

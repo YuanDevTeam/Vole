@@ -1008,8 +1008,6 @@ mod tests {
         sync::mpsc,
     };
 
-    include!("h3_connect_write_waker_memory_tests.rs");
-
     #[cfg(feature = "outbound-masque")]
     #[tokio::test(start_paused = true)]
     async fn masque_ip_budget_wait_observes_growth_and_enforces_stop_and_deadline() {

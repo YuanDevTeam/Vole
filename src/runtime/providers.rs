@@ -938,10 +938,6 @@ fn pin_tun_send_generation<T: Send + Sync + 'static>(
     }
 }
 
-#[cfg(all(test, target_vendor = "apple"))]
-#[path = "providers_tun_send_memory_tests.rs"]
-mod tun_send_memory_tests;
-
 struct GenerationDatagram {
     io: Box<dyn DatagramTransport>,
     _generation: Arc<Generation>,

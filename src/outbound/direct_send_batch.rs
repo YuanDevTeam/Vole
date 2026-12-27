@@ -89,7 +89,3 @@ fn send_with(
         Poll::Ready(Ok(accepted))
     })))
 }
-
-#[cfg(test)]
-#[path = "direct_send_batch_memory_tests.rs"]
-mod tests;

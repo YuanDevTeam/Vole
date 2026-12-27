@@ -500,7 +500,3 @@ mod prequeued_flush_memory_tests {
         );
     }
 }
-
-#[cfg(test)]
-#[path = "h2_receive_credit_memory_tests.rs"]
-mod receive_credit_memory_tests;

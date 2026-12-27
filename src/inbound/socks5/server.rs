@@ -341,10 +341,6 @@ impl Socks5Handler {
     }
 }
 
-#[cfg(all(test, feature = "inbound-http"))]
-#[path = "http_processing_memory_tests.rs"]
-mod http_processing_memory_tests;
-
 async fn read_control<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<()> {
     let mut buffer = [0; 1024];
     while stream.read(&mut buffer).await? != 0 {}

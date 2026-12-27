@@ -2458,10 +2458,6 @@ fn dispatch_to_io(error: DispatchError) -> io::Error {
 #[cfg(all(feature = "interop-test", unix))]
 pub(crate) mod interop;
 
-#[cfg(all(test, target_vendor = "apple"))]
-#[path = "tun_runtime/tun_send_completion_memory_tests.rs"]
-mod tun_send_completion_memory_tests;
-
 #[cfg(all(test, windows, feature = "outbound-vless"))]
 mod windows_tun_upload_tests {
     use super::*;

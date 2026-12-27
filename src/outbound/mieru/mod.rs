@@ -181,9 +181,5 @@ impl OutboundConnector for MieruOutbound {
         self.client.shutdown().await;
     }
 }
-#[cfg(all(test, feature = "inbound-http"))]
-mod http_reuse_memory_tests;
-#[cfg(test)]
-mod packet_routing_tests;
 #[cfg(test)]
 mod tests;

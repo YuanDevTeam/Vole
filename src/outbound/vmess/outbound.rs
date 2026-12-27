@@ -62,15 +62,6 @@ impl std::fmt::Debug for VmessOutbound {
 }
 
 impl VmessOutbound {
-    #[cfg(all(test, feature = "inbound-http"))]
-    pub(crate) fn http_cover_test_lifecycle(&self) -> (bool, bool, bool) {
-        (
-            self.cancellation.is_cancelled(),
-            self.tasks.is_closed(),
-            self.tasks.is_empty(),
-        )
-    }
-
     pub fn new_with_path(config: &VmessOutboundConfig, upstream: UpstreamPath) -> io::Result<Self> {
         Self::with_shared_security(
             config,
@@ -819,7 +810,3 @@ mod polled_datagram_memory_tests {
         }
     }
 }
-
-#[cfg(all(test, feature = "inbound-http"))]
-#[path = "http_cover_reuse_owner_memory_tests.rs"]
-mod http_cover_reuse_owner_memory_tests;

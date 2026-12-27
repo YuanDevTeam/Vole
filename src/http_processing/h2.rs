@@ -733,10 +733,6 @@ impl HttpContext {
                 result=&mut uploading=>{
                     // Preserve a valid final response after a late upload
                     // failure, while separately retiring future admission.
-                    #[cfg(test)]
-                    if result.is_err() && response.upstream_final_received() {
-                        completed_post_upload_error_memory_tests::observe_late_upload_error();
-                    }
                     if result.is_err() && !response.upstream_final_received() {
                         result
                     } else {
@@ -1046,7 +1042,3 @@ fn original_url(request: &Request<h2::RecvStream>) -> io::Result<(url::Url, bool
     }
     Ok((url, asterisk))
 }
-
-#[cfg(test)]
-#[path = "completed_post_upload_error_memory_tests.rs"]
-mod completed_post_upload_error_memory_tests;

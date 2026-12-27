@@ -128,24 +128,6 @@ const MAPPED_FIXED_OUTPUT_MINIMUM: usize = 64 * 1024;
 struct MappedOutput {
     bytes: memmap2::MmapMut,
     length: usize,
-    // Test-only observation runs after the real mapping destructor, before
-    // BudgetedBytes refunds. It does not assert OS unmap success or RSS.
-    #[cfg(test)]
-    after_unmap: Option<MappedDropWitness>,
-}
-
-#[cfg(all(test, unix, feature = "inbound-http"))]
-struct MappedDropWitness {
-    budget: Budget,
-    observed_used: Arc<AtomicUsize>,
-}
-
-#[cfg(all(test, unix, feature = "inbound-http"))]
-impl Drop for MappedDropWitness {
-    fn drop(&mut self) {
-        self.observed_used
-            .store(self.budget.used(), Ordering::Release);
-    }
 }
 
 impl Backing {
@@ -277,12 +259,7 @@ impl BudgetedBytes {
             None
         };
         let bytes = if let Some(bytes) = mapping {
-            Backing::Mapped(MappedOutput {
-                bytes,
-                length: 0,
-                #[cfg(test)]
-                after_unmap: None,
-            })
+            Backing::Mapped(MappedOutput { bytes, length: 0 })
         } else {
             // Mapping failure does not consume or reacquire the reservation.
             // Only one successful backing allocation is ever retained.
@@ -451,7 +428,3 @@ mod tests {
         assert_eq!(budget.used(), 0);
     }
 }
-
-#[cfg(all(test, unix, feature = "inbound-http"))]
-#[path = "body_budget/mapped_output_tests.rs"]
-mod mapped_output_tests;

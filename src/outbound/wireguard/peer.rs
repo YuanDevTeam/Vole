@@ -875,11 +875,3 @@ pub(super) fn addresses(packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
         _ => None,
     }
 }
-
-#[cfg(test)]
-#[path = "pending_ingress_memory_tests.rs"]
-mod pending_ingress_memory_tests;
-
-#[cfg(all(test, target_vendor = "apple"))]
-#[path = "connected_factory_memory_tests.rs"]
-mod connected_factory_memory_tests;

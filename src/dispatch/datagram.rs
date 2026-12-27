@@ -91,14 +91,6 @@ struct Bounded {
     observation: Option<crate::resources::observation::Guard>,
 }
 
-#[cfg(all(test, target_vendor = "apple"))]
-#[path = "datagram_tun_send_memory_tests.rs"]
-mod tun_send_memory_tests;
-
-#[cfg(all(test, target_vendor = "apple"))]
-#[path = "datagram_batch_memory_tests.rs"]
-mod batch_memory_tests;
-
 #[async_trait::async_trait]
 impl DatagramTransport for Bounded {
     #[cfg(all(

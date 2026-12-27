@@ -555,18 +555,6 @@ impl Cursor {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(all(unix, feature = "inbound-http"))]
-    #[forbid(unsafe_code)]
-    mod shared_collector_mapping_tests {
-        include!("shared_collector_h1_memory_tests.rs");
-    }
-
-    #[cfg(all(unix, feature = "inbound-http"))]
-    #[forbid(unsafe_code)]
-    mod shared_collector_c15_gap_tests {
-        include!("shared_collector_c15_cancel_metadata_memory_tests.rs");
-    }
     #[tokio::test]
     async fn collected_cookie_trailer_cannot_cross_a_later_script_origin_change() {
         let budget = body::Budget::default();

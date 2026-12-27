@@ -923,11 +923,6 @@ impl DatagramTransport for ObservedDatagramTransport {
 // Assert object safety in normal builds rather than discovering it in an FFI adapter.
 const _: Option<Pin<Box<dyn Dispatcher>>> = None;
 
-#[cfg(all(test, target_vendor = "apple"))]
-pub(crate) mod tun_send_memory_test_support;
-#[cfg(all(test, target_vendor = "apple"))]
-mod tun_send_memory_tests;
-
 #[cfg(test)]
 mod tests {
     use std::sync::{

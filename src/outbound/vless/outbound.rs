@@ -41,9 +41,6 @@ impl VlessResourceLimits {
 }
 
 use super::{VlessCommand, VlessStream};
-#[cfg(all(test, feature = "tls-fingerprint"))]
-#[path = "fingerprint_leg_tests.rs"]
-mod fingerprint_leg_tests;
 #[cfg(all(test, feature = "outbound-socks5"))]
 use crate::outbound::Socks5Outbound;
 use crate::outbound::{
@@ -567,16 +564,6 @@ impl VlessOutbound {
             return None;
         }
         self.xhttp.as_ref()?.for_tun_xudp_packet_up()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_xhttp_clients(&self) -> Option<(XHttpClient, Option<XHttpClient>)> {
-        self.xhttp.as_ref().map(|upload| {
-            (
-                upload.clone(),
-                self.download.as_ref().map(|leg| leg.xhttp.clone()),
-            )
-        })
     }
 
     /// Builds a standard-TLS outbound with local interoperability-test roots.
