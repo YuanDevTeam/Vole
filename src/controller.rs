@@ -46,6 +46,7 @@ struct RequestContext {
     traffic: Option<Arc<TunTrafficStats>>,
     proxy_groups: Arc<ProxyGroups>,
     resources: Option<Arc<dyn crate::resource::control::RuntimeResources>>,
+    connection_reset: Option<Arc<dyn Fn() + Send + Sync>>,
     cors: Arc<cors::Policy>,
     requests: tokio_util::task::TaskTracker,
     subscriptions: Arc<tokio::sync::Semaphore>,
@@ -156,6 +157,7 @@ impl RuntimeController {
                 traffic,
                 proxy_groups,
                 resources: None,
+                connection_reset: None,
                 cors: Arc::new(cors::Policy::new(&config.cors)),
                 requests: tokio_util::task::TaskTracker::new(),
                 subscriptions: Arc::new(tokio::sync::Semaphore::new(websocket::MAX_SUBSCRIPTIONS)),
@@ -169,6 +171,15 @@ impl RuntimeController {
         resources: Option<Arc<dyn crate::resource::control::RuntimeResources>>,
     ) -> Self {
         self.context.resources = resources;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_connection_reset(
+        mut self,
+        connection_reset: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        self.context.connection_reset = connection_reset;
         self
     }
 
@@ -380,6 +391,7 @@ async fn handle_request<S: ControllerIo>(
         traffic,
         proxy_groups,
         resources,
+        connection_reset,
         cors,
         logs,
         ..
@@ -557,6 +569,20 @@ async fn handle_request<S: ControllerIo>(
             resources.rules()
         };
         return write_json(&mut stream, 200, &value, &[]).await;
+    }
+    if request.target == "/connections/reset" {
+        if request.method != "POST" {
+            return write_error(&mut stream, 405, "Method not allowed", &[("Allow", "POST")]).await;
+        }
+        if let Some(reset) = &connection_reset {
+            reset();
+            return write_response(&mut stream, 204, &[], &[]).await;
+        }
+        let Some(resources) = &resources else {
+            return write_error(&mut stream, 404, "Resource not found", &[]).await;
+        };
+        resources.connections().reset_outbound();
+        return write_response(&mut stream, 204, &[], &[]).await;
     }
     if request.target == "/connections" || request.target.starts_with("/connections/") {
         let Some(resources) = &resources else {

@@ -616,8 +616,15 @@ impl PreparedCore {
             let control = resources.as_ref().map(|resources| {
                 resources.clone() as Arc<dyn crate::resource::control::RuntimeResources>
             });
+            let connection_reset =
+                ResetConnectionsHandle::new(&proxy_graph.dialer, resources.as_ref());
+            let reset_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                connection_reset.reset(&[]);
+            });
             controller.map(|controller| {
-                let controller = controller.with_resources(control);
+                let controller = controller
+                    .with_resources(control)
+                    .with_connection_reset(Some(reset_fn));
                 #[cfg(target_os = "linux")]
                 let controller = controller.with_dns_network(proxy_graph.dialer.dns_sources());
                 controller
@@ -787,11 +794,18 @@ impl PreparedCore {
         let control = resources.as_ref().map(|resources| {
             resources.clone() as Arc<dyn crate::resource::control::RuntimeResources>
         });
+        let connection_reset =
+            ResetConnectionsHandle::new(&proxy_graph.dialer, resources.as_ref());
+        let reset_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            connection_reset.reset(&[]);
+        });
         let controller = self
             .bind_controller(Some(traffic_stats.clone()), proxy_groups)
             .await?
             .map(|controller| {
-                let controller = controller.with_resources(control.clone());
+                let controller = controller
+                    .with_resources(control.clone())
+                    .with_connection_reset(Some(reset_fn));
                 #[cfg(target_os = "linux")]
                 let controller = controller.with_dns_network(proxy_graph.dialer.dns_sources());
                 controller
@@ -1935,7 +1949,6 @@ impl std::fmt::Debug for RunningCore {
     }
 }
 
-#[cfg(feature = "invoke")]
 #[derive(Clone)]
 pub(crate) struct ResetConnectionsHandle {
     reset: Option<Arc<crate::egress::ConnectionReset>>,
@@ -1943,8 +1956,35 @@ pub(crate) struct ResetConnectionsHandle {
     connections: Option<Arc<crate::connections::Registry>>,
 }
 
-#[cfg(feature = "invoke")]
 impl ResetConnectionsHandle {
+    fn new(
+        dialer: &crate::dialer::Dialer,
+        resources: Option<&Arc<ProviderRuntime>>,
+    ) -> Self {
+        use crate::resource::control::RuntimeResources;
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
+        let reset = dialer.connection_reset().cloned();
+        #[cfg(not(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        )))]
+        let reset = None;
+        Self {
+            reset,
+            egress: dialer.egress_manager_arc(),
+            connections: resources.map(|resources| resources.connections()),
+        }
+    }
+
     pub(crate) fn reset(&self, keep_local_addrs: &[std::net::IpAddr]) {
         if let Some(reset) = &self.reset {
             reset.reset(keep_local_addrs);
@@ -1963,15 +2003,7 @@ impl ResetConnectionsHandle {
 impl RunningCore {
     #[cfg(feature = "invoke")]
     pub(crate) fn reset_connections_handle(&self) -> ResetConnectionsHandle {
-        use crate::resource::control::RuntimeResources;
-        ResetConnectionsHandle {
-            reset: self.proxy_graph.dialer.connection_reset().cloned(),
-            egress: self.proxy_graph.dialer.egress_manager_arc(),
-            connections: self
-                .resources
-                .as_ref()
-                .map(|resources| resources.connections()),
-        }
+        ResetConnectionsHandle::new(&self.proxy_graph.dialer, self.resources.as_ref())
     }
 
     pub(crate) fn config_apply_handle(

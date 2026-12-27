@@ -316,7 +316,6 @@ impl Registry {
     pub fn close_all(&self) {
         self.close_matching(false);
     }
-    #[cfg(feature = "invoke")]
     pub(crate) fn reset_outbound(&self) {
         self.close_matching(true);
     }

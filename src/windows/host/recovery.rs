@@ -46,7 +46,59 @@ const GUARD: &str = "vole/windows/network-intent.lock";
 const CONNECTING: &str = "vole/windows/network-activation.lock";
 const TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_RECHECK: Duration = Duration::from_millis(100);
+const SLEEP_JUMP_THRESHOLD: Duration = Duration::from_secs(2);
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Tracks active wait budget so a system S3/Hibernate sleep jump does not instantly
+/// expire a short teardown/disconnect wait before Windows finishes resuming.
+struct ActiveBudget {
+    remaining: Duration,
+    hard_deadline: Option<Instant>,
+}
+
+impl ActiveBudget {
+    fn new(limit: Duration) -> Self {
+        Self {
+            remaining: limit,
+            hard_deadline: single_attempt_probe().then(|| Instant::now() + limit),
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.remaining.is_zero()
+            || self
+                .hard_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    fn next_step(&self, cap: Duration) -> Duration {
+        let step = self.remaining.min(cap);
+        match self.hard_deadline {
+            Some(deadline) => step.min(deadline.saturating_duration_since(Instant::now())),
+            None => step,
+        }
+    }
+
+    fn charge(&mut self, started: Instant, max_active_step: Duration) {
+        let elapsed = started.elapsed();
+        let charged = if self.hard_deadline.is_none() && elapsed > SLEEP_JUMP_THRESHOLD {
+            // An OS sleep/hibernate jump occurred during a bounded wait; charge only
+            // one active polling slice so recovery retains its grace window after wake.
+            max_active_step
+        } else {
+            elapsed
+        };
+        self.remaining = self.remaining.saturating_sub(charged);
+    }
+
+    fn op_deadline(&self, floor: Duration) -> Instant {
+        let candidate = Instant::now() + self.remaining.max(floor);
+        match self.hard_deadline {
+            Some(deadline) => deadline.min(candidate),
+            None => candidate,
+        }
+    }
+}
 
 fn orderly_exit(code: u32, confirmed: bool) -> bool {
     // CoreApplication::Exit can terminate the AppContainer with code 1.
@@ -373,17 +425,20 @@ impl Intent {
         let Some(active) = self.active else {
             return Ok(());
         };
-        let deadline = Instant::now() + TIMEOUT;
-        while active.stamp.live(&self.root) && Instant::now() < deadline {
+        let mut budget = ActiveBudget::new(TIMEOUT);
+        while active.stamp.live(&self.root) && !budget.exhausted() {
             // Only recovery runs on this thread after the old runtime exits.
             // Wake on process exit, periodically checking for Stop or a new Start.
-            let wait = deadline
-                .saturating_duration_since(Instant::now())
-                .min(STOP_RECHECK);
+            let step_start = Instant::now();
+            let wait = budget.next_step(STOP_RECHECK);
             // SAFETY: the authenticated Provider handle belongs to this Intent.
             match unsafe { WaitForSingleObject(*self.provider, wait.as_millis().max(1) as u32) } {
-                WAIT_TIMEOUT => continue,
+                WAIT_TIMEOUT => {
+                    budget.charge(step_start, STOP_RECHECK);
+                    continue;
+                }
                 WAIT_OBJECT_0 => {
+                    budget.charge(step_start, STOP_RECHECK);
                     let mut code = 1;
                     // SAFETY: the live handle supports querying its exit code.
                     unsafe { GetExitCodeProcess(*self.provider, &mut code) }
@@ -397,11 +452,11 @@ impl Intent {
                     );
                     if !orderly_exit(code, confirmed)
                         || !active.stamp.live(&self.root)
-                        || Instant::now() >= deadline
+                        || budget.exhausted()
                     {
                         return Ok(());
                     }
-                    return active.reconnect(&self.root, deadline).await;
+                    return active.reconnect(&self.root, budget).await;
                 }
                 _ => return Err(io::Error::last_os_error()),
             }
@@ -449,7 +504,7 @@ impl Activated {
         Ok(matches.then_some(current))
     }
 
-    async fn reconnect(&self, root: &Path, deadline: Instant) -> io::Result<()> {
+    async fn reconnect(&self, root: &Path, mut budget: ActiveBudget) -> io::Result<()> {
         let agent = VpnManagementAgent::new().map_err(io::Error::other)?;
         // WinRT can publish connectivity after IP Helper has already signalled.
         // Notifications only prompt a fresh check. Neither registration nor
@@ -464,21 +519,25 @@ impl Activated {
             .ok()
             .map(NetworkEvents);
         loop {
-            if !self.stamp.live(root) || Instant::now() >= deadline {
+            if !self.stamp.live(root) || budget.exhausted() {
                 return Ok(());
             }
-            let Some(current) = self.profile(&agent, deadline).await? else {
+            let step_start = Instant::now();
+            let op_deadline = budget.op_deadline(Duration::from_secs(2));
+            let Some(current) = self.profile(&agent, op_deadline).await? else {
                 return Ok(());
             };
             match current.status {
                 Status::Disconnecting => {
-                    let until = deadline.min(Instant::now() + STOP_RECHECK);
+                    let until = Instant::now() + budget.next_step(STOP_RECHECK);
                     let _ = timeout_at(until, changed.notified()).await;
+                    budget.charge(step_start, STOP_RECHECK);
                 }
                 Status::Disconnected => break,
                 _ => return Ok(()), // Windows or another user action won.
             }
         }
+        let deadline = budget.hard_deadline.unwrap_or_else(|| Instant::now() + TIMEOUT);
         // A verified disconnect can be much longer than a shutdown or connect
         // timeout. The old graphs, pipes and Job have already been released.
         let signal = changed.clone();
@@ -797,5 +856,23 @@ mod tests {
         prepare(root, "Test", &always_on, true).unwrap();
         assert!(!second.live(root));
         assert!(Stamp::read(root).unwrap().is_none());
+    }
+
+    #[test]
+    fn active_budget_caps_sleep_jump_when_no_hard_deadline() {
+        let mut budget = ActiveBudget {
+            remaining: Duration::from_secs(10),
+            hard_deadline: None,
+        };
+        // Simulate an OS S3/Hibernate sleep jump of 60 seconds during a 100ms slice.
+        let before_sleep = Instant::now() - Duration::from_secs(60);
+        budget.charge(before_sleep, STOP_RECHECK);
+        assert!(!budget.exhausted());
+        assert_eq!(budget.remaining, Duration::from_secs(10) - STOP_RECHECK);
+
+        // Normal active wait below SLEEP_JUMP_THRESHOLD is charged directly.
+        let active_start = Instant::now() - Duration::from_millis(500);
+        budget.charge(active_start, STOP_RECHECK);
+        assert!(budget.remaining <= Duration::from_secs(10) - STOP_RECHECK - Duration::from_millis(500));
     }
 }
