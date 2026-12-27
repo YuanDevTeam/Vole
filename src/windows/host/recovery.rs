@@ -91,6 +91,10 @@ impl ActiveBudget {
         self.remaining = self.remaining.saturating_sub(charged);
     }
 
+    fn charge_elapsed(&mut self, started: Instant) {
+        self.remaining = self.remaining.saturating_sub(started.elapsed());
+    }
+
     fn op_deadline(&self, floor: Duration) -> Instant {
         let candidate = Instant::now() + self.remaining.max(floor);
         match self.hard_deadline {
@@ -522,16 +526,21 @@ impl Activated {
             if !self.stamp.live(root) || budget.exhausted() {
                 return Ok(());
             }
-            let step_start = Instant::now();
+            let op_start = Instant::now();
             let op_deadline = budget.op_deadline(Duration::from_secs(2));
             let Some(current) = self.profile(&agent, op_deadline).await? else {
                 return Ok(());
             };
+            budget.charge_elapsed(op_start);
             match current.status {
                 Status::Disconnecting => {
-                    let until = Instant::now() + budget.next_step(STOP_RECHECK);
+                    if budget.exhausted() {
+                        return Ok(());
+                    }
+                    let wait_start = Instant::now();
+                    let until = wait_start + budget.next_step(STOP_RECHECK);
                     let _ = timeout_at(until, changed.notified()).await;
-                    budget.charge(step_start, STOP_RECHECK);
+                    budget.charge(wait_start, STOP_RECHECK);
                 }
                 Status::Disconnected => break,
                 _ => return Ok(()), // Windows or another user action won.
@@ -878,5 +887,11 @@ mod tests {
         assert!(
             budget.remaining <= Duration::from_secs(10) - STOP_RECHECK - Duration::from_millis(500)
         );
+
+        // Slow operations exceeding SLEEP_JUMP_THRESHOLD still charge their full elapsed time.
+        let before_op = budget.remaining;
+        let slow_op_start = Instant::now() - Duration::from_secs(3);
+        budget.charge_elapsed(slow_op_start);
+        assert!(budget.remaining <= before_op - Duration::from_secs(3));
     }
 }

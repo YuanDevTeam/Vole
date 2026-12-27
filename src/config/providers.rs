@@ -1066,21 +1066,26 @@ fn admit_node(
     }
     identities.inline_node(&mut node)?;
     let kind = node_kind(&node).to_owned();
-    let validated = crate::config::yaml::from_value::<super::RawOutbound>(node.clone())
-        .map_err(|error| VoleError::InvalidConfig(error.to_string()))
-        .and_then(super::RawOutbound::normalize);
+    let validated = match crate::config::yaml::from_value::<super::RawOutbound>(node.clone()) {
+        Ok(raw) => raw.normalize().map_err(|error| (error, None)),
+        Err(error) => Err((
+            VoleError::InvalidConfig(error.to_string()),
+            Some("invalid proxy field schema"),
+        )),
+    };
     match validated {
         Ok(pending) => {
             validated_proxies.push(ValidatedNode { pending, kind });
         }
-        Err(error) => {
+        Err((error, fixed_reason)) => {
             identities.discard_last();
             *omitted_invalid_count += 1;
             if *omitted_invalid_count <= MAX_OMITTED_NODE_WARNINGS {
+                let reason = fixed_reason.map_or_else(|| error.to_string(), str::to_owned);
                 tracing::warn!(
                     target: "vole::config",
                     proxy_type = kind.as_str(),
-                    reason = %error,
+                    reason = reason.as_str(),
                     "omitting invalid proxy node"
                 );
             }

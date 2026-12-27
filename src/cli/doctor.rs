@@ -243,6 +243,7 @@ fn parse_doctor_flags(args: Vec<OsString>) -> Result<ParsedSubcommand<DoctorFlag
 struct DoctorError {
     code: &'static str,
     message: String,
+    body_limit_exceeded: bool,
 }
 
 impl DoctorError {
@@ -250,6 +251,7 @@ impl DoctorError {
         Self {
             code: "controller_unreachable",
             message: message.into(),
+            body_limit_exceeded: false,
         }
     }
 
@@ -257,6 +259,7 @@ impl DoctorError {
         Self {
             code: "controller_auth_error",
             message: message.into(),
+            body_limit_exceeded: false,
         }
     }
 
@@ -264,6 +267,38 @@ impl DoctorError {
         Self {
             code: "controller_error",
             message: message.into(),
+            body_limit_exceeded: false,
+        }
+    }
+
+    fn body_limit(message: impl Into<String>) -> Self {
+        Self {
+            code: "controller_error",
+            message: message.into(),
+            body_limit_exceeded: true,
+        }
+    }
+}
+
+enum EndpointResult {
+    Json(Value),
+    Unavailable,
+    Omitted(&'static str),
+}
+
+impl EndpointResult {
+    fn into_value(self) -> Value {
+        self.map_into_value(|value| value)
+    }
+
+    fn map_into_value(self, transform: impl FnOnce(Value) -> Value) -> Value {
+        match self {
+            Self::Json(value) => transform(value),
+            Self::Unavailable => Value::Null,
+            Self::Omitted(reason) => json!({
+                "omitted": true,
+                "reason": reason,
+            }),
         }
     }
 }
@@ -334,7 +369,7 @@ where
         read_chunked_body(&mut stream, remainder, path).await?
     } else if let Some(expected_len) = content_length {
         if expected_len > MAX_RESPONSE_BODY_BYTES {
-            return Err(DoctorError::protocol(format!(
+            return Err(DoctorError::body_limit(format!(
                 "controller response body exceeded limit for {path}"
             )));
         }
@@ -357,7 +392,7 @@ where
         body
     } else {
         if remainder.len() > MAX_RESPONSE_BODY_BYTES {
-            return Err(DoctorError::protocol(format!(
+            return Err(DoctorError::body_limit(format!(
                 "controller response body exceeded limit for {path}"
             )));
         }
@@ -370,7 +405,7 @@ where
                 break;
             }
             if body.len().saturating_add(read) > MAX_RESPONSE_BODY_BYTES {
-                return Err(DoctorError::protocol(format!(
+                return Err(DoctorError::body_limit(format!(
                     "controller response body exceeded limit for {path}"
                 )));
             }
@@ -463,7 +498,7 @@ where
             }
             if raw.len().saturating_add(read) > MAX_RESPONSE_BODY_BYTES + MAX_RESPONSE_HEADER_BYTES
             {
-                return Err(DoctorError::protocol(format!(
+                return Err(DoctorError::body_limit(format!(
                     "controller chunked response exceeded limit for {path}"
                 )));
             }
@@ -483,7 +518,7 @@ where
             break;
         }
         if out.len().saturating_add(chunk_size) > MAX_RESPONSE_BODY_BYTES {
-            return Err(DoctorError::protocol(format!(
+            return Err(DoctorError::body_limit(format!(
                 "controller response body exceeded limit for {path}"
             )));
         }
@@ -506,7 +541,7 @@ where
             }
             if raw.len().saturating_add(read) > MAX_RESPONSE_BODY_BYTES + MAX_RESPONSE_HEADER_BYTES
             {
-                return Err(DoctorError::protocol(format!(
+                return Err(DoctorError::body_limit(format!(
                     "controller chunked response exceeded limit for {path}"
                 )));
             }
@@ -532,13 +567,13 @@ async fn query_endpoint<S, F, Fut>(
     secret: Option<&str>,
     required: bool,
     request_timeout: Duration,
-) -> Result<Option<Value>, DoctorError>
+) -> Result<EndpointResult, DoctorError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     F: Fn() -> Fut,
     Fut: Future<Output = io::Result<S>>,
 {
-    let response = tokio::time::timeout(request_timeout, async {
+    let response = match tokio::time::timeout(request_timeout, async {
         let stream = connect().await.map_err(|err| {
             DoctorError::unreachable(format!(
                 "failed to connect to controller ({:?})",
@@ -548,21 +583,32 @@ where
         send_http_get(stream, host_header, path, secret).await
     })
     .await
-    .map_err(|_| DoctorError::unreachable(format!("controller request timed out for {path}")))??;
+    {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) if !required && error.body_limit_exceeded => {
+            return Ok(EndpointResult::Omitted("response_body_limit_exceeded"));
+        }
+        Ok(Err(error)) => return Err(error),
+        Err(_) => {
+            return Err(DoctorError::unreachable(format!(
+                "controller request timed out for {path}"
+            )));
+        }
+    };
 
     match response.status {
         200 => {
             let parsed: Value = serde_json::from_slice(&response.body).map_err(|_| {
                 DoctorError::protocol(format!("controller returned invalid JSON for {path}"))
             })?;
-            Ok(Some(parsed))
+            Ok(EndpointResult::Json(parsed))
         }
         401 | 403 => Err(DoctorError::auth(format!(
             "controller rejected authentication for {path} (HTTP {})",
             response.status
         ))),
-        404 if !required => Ok(None),
-        500..=599 if !required => Ok(None),
+        404 if !required => Ok(EndpointResult::Unavailable),
+        500..=599 if !required => Ok(EndpointResult::Unavailable),
         status => Err(DoctorError::protocol(format!(
             "controller returned HTTP {status} for {path}"
         ))),
@@ -730,7 +776,7 @@ where
         request_timeout,
     )
     .await?
-    .unwrap_or(Value::Null);
+    .into_value();
     let configs = query_endpoint(
         &connect,
         host_header,
@@ -740,7 +786,7 @@ where
         request_timeout,
     )
     .await?
-    .unwrap_or(Value::Null);
+    .into_value();
     let memory = query_endpoint(
         &connect,
         host_header,
@@ -750,7 +796,7 @@ where
         request_timeout,
     )
     .await?
-    .unwrap_or(Value::Null);
+    .into_value();
     let connections = query_endpoint(
         &connect,
         host_header,
@@ -760,8 +806,7 @@ where
         request_timeout,
     )
     .await?
-    .map(summarize_connections)
-    .unwrap_or(Value::Null);
+    .map_into_value(summarize_connections);
     let rules = query_endpoint(
         &connect,
         host_header,
@@ -771,8 +816,7 @@ where
         request_timeout,
     )
     .await?
-    .map(summarize_rules)
-    .unwrap_or(Value::Null);
+    .map_into_value(summarize_rules);
     let proxy_groups = query_endpoint(
         &connect,
         host_header,
@@ -782,8 +826,7 @@ where
         request_timeout,
     )
     .await?
-    .map(summarize_proxy_groups)
-    .unwrap_or(Value::Null);
+    .map_into_value(summarize_proxy_groups);
     let proxy_providers = query_endpoint(
         &connect,
         host_header,
@@ -793,8 +836,7 @@ where
         request_timeout,
     )
     .await?
-    .map(unwrap_providers_map)
-    .unwrap_or(Value::Null);
+    .map_into_value(unwrap_providers_map);
     let rule_providers = query_endpoint(
         &connect,
         host_header,
@@ -804,8 +846,7 @@ where
         request_timeout,
     )
     .await?
-    .map(unwrap_providers_map)
-    .unwrap_or(Value::Null);
+    .map_into_value(unwrap_providers_map);
     let geo = query_endpoint(
         &connect,
         host_header,
@@ -815,7 +856,7 @@ where
         request_timeout,
     )
     .await?
-    .unwrap_or(Value::Null);
+    .into_value();
     let logs_path = format!("/logs?level={log_level}&limit={log_limit}&format=structured");
     let logs = query_endpoint(
         &connect,
@@ -826,7 +867,7 @@ where
         request_timeout,
     )
     .await?
-    .unwrap_or(Value::Null);
+    .into_value();
 
     Ok(json!({
         "schema": "vole-doctor-v1",
@@ -1363,6 +1404,92 @@ mod tests {
         .unwrap_err();
         assert_eq!(timeout_err.code, "controller_unreachable");
         assert!(timeout_err.message.contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn oversized_optional_connections_snapshot_degrades_section_without_aborting_doctor() {
+        let report = collect_report_with_connector(
+            "http://127.0.0.1:9090",
+            "127.0.0.1:9090",
+            None,
+            "info",
+            256,
+            Duration::from_secs(2),
+            || async {
+                let (client, mut server) = tokio::io::duplex(8 * 1024);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        if find_header_end(&buf).is_some() {
+                            break;
+                        }
+                        let n = match server.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let text = String::from_utf8_lossy(&buf);
+                    let path = text
+                        .split("\r\n")
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let response = match path {
+                        "/version" => {
+                            let body = r#"{"meta":false,"version":"1.19.36"}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/configs" => {
+                            let body = r#"{"mode":"rule"}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/connections" => format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            MAX_RESPONSE_BODY_BYTES + 1
+                        ),
+                        "/memory" => {
+                            let body = r#"{"inuse":12345,"oslimit":null}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        _ => {
+                            let body = r#"{"message":"not found"}"#;
+                            format!(
+                                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                    };
+                    let _ = server.write_all(response.as_bytes()).await;
+                    let _ = server.shutdown().await;
+                });
+                Ok(client)
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report["schema"], "vole-doctor-v1");
+        assert_eq!(report["version"]["version"], "1.19.36");
+        assert_eq!(report["configs"]["mode"], "rule");
+        assert_eq!(report["memory"]["inuse"], 12345);
+        assert_eq!(
+            report["connections"],
+            json!({
+                "omitted": true,
+                "reason": "response_body_limit_exceeded",
+            })
+        );
     }
 
     #[test]

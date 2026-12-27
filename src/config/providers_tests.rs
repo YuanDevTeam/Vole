@@ -980,3 +980,42 @@ rules:
     let config = Config::parse_yaml(yaml).unwrap();
     assert_eq!(config.proxies.len(), 3);
 }
+
+#[test]
+fn omitted_malformed_proxy_warning_does_not_leak_raw_scalar_values() {
+    let secret = "super-secret-scalar-9f8e7d";
+    let yaml = format!(
+        r#"
+proxies:
+  - {{name: valid-direct, type: direct}}
+  - {{name: bad-socks, type: socks5, server: 192.0.2.1, port: '{secret}'}}
+rules: ['MATCH,valid-direct']
+"#
+    );
+    let dispatch = crate::logging::dispatch(crate::config::LogLevel::Warning);
+    let logs = tracing::dispatcher::with_default(&dispatch, || {
+        let config = Config::parse_yaml(yaml.as_bytes()).unwrap();
+        assert_eq!(config.proxies.len(), 1);
+        assert_eq!(config.proxies[0].tag, "valid-direct");
+        crate::logging::current().unwrap()
+    });
+    let history = logs.history(crate::config::LogLevel::Warning, None, 16);
+    assert!(
+        !history.records.is_empty(),
+        "expected warning log for omitted invalid proxy"
+    );
+    let rendered: String = history
+        .records
+        .iter()
+        .map(|entry| entry.json(true).to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("invalid proxy field schema"),
+        "expected fixed schema failure category in logs: {rendered}"
+    );
+    assert!(
+        !rendered.contains(secret),
+        "raw scalar value leaked into warning log: {rendered}"
+    );
+}

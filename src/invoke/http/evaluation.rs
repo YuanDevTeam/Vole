@@ -317,6 +317,9 @@ fn matching_scripts<'a>(
     phase: Phase,
     original: &'a Url,
 ) -> Vec<&'a CompiledScript> {
+    if !policy.allows_target(original) {
+        return Vec::new();
+    }
     let exclusions = policy.exclusions();
     let mitm_enabled = policy.settings().mitm_enabled;
     policy
@@ -600,5 +603,48 @@ scripts:
         assert_eq!(result["stages"].as_array().unwrap().len(), 1);
         assert_eq!(result["stages"][0]["scripts"].as_array().unwrap().len(), 1);
         assert_eq!(result["stages"][0]["scripts"][0]["outcome"], "respond");
+    }
+
+    #[test]
+    fn non_candidate_plain_http_port_is_ineligible_for_rewrites_and_scripts() {
+        let yaml = r#"
+rewrites:
+  - match: '^http://old\.example(?::\d+)?/ad'
+    action: reject
+scripts:
+  - name: broad
+    match: '^http://old\.example(?::\d+)?/'
+    type: request
+    source: '$done({ response: { status: 201, body: "local" } });'
+"#;
+        let bypassed = run(json!({
+            "httpConfigYaml": yaml,
+            "executeScripts": true,
+            "url": "http://old.example:8081/ad",
+            "request": {}
+        }));
+        assert_eq!(
+            bypassed["targetEligible"],
+            Value::Bool(false),
+            "{bypassed:#}"
+        );
+        assert_eq!(bypassed["url"]["outcome"], "unchanged", "{bypassed:#}");
+        assert!(bypassed["terminal"].is_null(), "{bypassed:#}");
+        assert!(
+            bypassed["stages"][0]["scripts"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "{bypassed:#}"
+        );
+
+        let matched = run(json!({
+            "httpConfigYaml": yaml,
+            "executeScripts": true,
+            "url": "http://old.example/ad",
+            "request": {}
+        }));
+        assert_eq!(matched["targetEligible"], Value::Bool(true), "{matched:#}");
+        assert_eq!(matched["url"]["outcome"], "reject", "{matched:#}");
     }
 }

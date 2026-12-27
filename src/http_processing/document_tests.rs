@@ -173,6 +173,20 @@ fn rewrites_parse_all_six_actions_capture_expansion_and_ports() {
     )
     .unwrap();
     assert!(!https_only.plain_port(80));
+
+    // Only explicit plaintext ^http:// patterns claim literal port 443.
+    let explicit_http_443 = Policy::compile(
+        "rewrites:\n  - {match: '^http://api\\.example\\.test:443/ad', action: reject}\n",
+    )
+    .unwrap();
+    assert!(explicit_http_443.plain_port(443));
+
+    let dual_scheme_443 = Policy::compile(
+        "rewrites:\n  - {match: '^https?://api\\.example\\.test:443/ad', action: reject}\n",
+    )
+    .unwrap();
+    assert!(!dual_scheme_443.plain_port(443));
+    assert!(dual_scheme_443.plain_port(80));
 }
 
 #[cfg(feature = "inbound-http")]

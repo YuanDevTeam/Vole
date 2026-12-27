@@ -295,7 +295,7 @@ impl Policy {
                     && self.mitm_hosts.matches_url(url)
                     && !self.exclusions.excludes_url(url)
             }
-            "http" => true,
+            "http" => self.plain_port(url.port_or_known_default().unwrap_or(80)),
             _ => false,
         }
     }

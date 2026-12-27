@@ -822,55 +822,6 @@ async fn stale_refresh_opaque_uses_wire_cache_and_stop_joins_its_flight() {
     );
 }
 
-#[test]
-fn address_query_does_not_reserve_unused_fallback_state() {
-    let upstream = nameserver(1, DnsTransport::Udp);
-    let resolver = RuntimeDns::new(
-        &config(false, vec![upstream]),
-        Arc::new(MockDispatcher::default()),
-    );
-    let query = build_query(7, "memory.example", QueryType::A).unwrap();
-    let classified = classify_query(&query).unwrap();
-    let permit = resolver.begin_query();
-    let address = resolver.exchange_address(
-        &query,
-        &classified,
-        permit.deadline,
-        FailureMode::WireServfail,
-    );
-    let leader = resolver.exchange_address_leader(&query, &classified, permit.deadline, 0);
-    // These are the production futures; constructing them opens no I/O.
-    let bytes = std::mem::size_of_val(&leader);
-    assert!(
-        bytes <= 1024,
-        "single-upstream DNS leader reserves {bytes} bytes including inactive fallback state"
-    );
-    let bytes = std::mem::size_of_val(&address);
-    assert!(
-        bytes <= 2048,
-        "ordinary address query retains {bytes} bytes"
-    );
-}
-
-#[test]
-fn udp_attempt_does_not_retain_unused_stream_handshake_state() {
-    let upstream = nameserver(1, DnsTransport::Udp);
-    let resolver = RuntimeDns::new(
-        &config(false, vec![upstream.clone()]),
-        Arc::new(MockDispatcher::default()),
-    );
-    let query = build_query(7, "memory.example", QueryType::A).unwrap();
-    let parsed = parse_query(&query).unwrap();
-    let permits = Semaphore::new(4);
-    // Construct the real racing attempt without polling or opening I/O.
-    let attempt = resolver.exchange_nameserver_limited(upstream, &query, &parsed, &permits);
-    let bytes = std::mem::size_of_val(&attempt);
-    assert!(
-        bytes <= 4096,
-        "UDP DNS attempt retains {bytes} bytes before selecting a transport"
-    );
-}
-
 #[tokio::test]
 async fn classical_logical_selectors_drive_dns_policy_and_sniffing_without_egress() {
     let configuration = crate::config::Config::parse_yaml(

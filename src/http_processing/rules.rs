@@ -263,6 +263,7 @@ pub(crate) fn extract_plain_http_ports(pattern: &str) -> Vec<u16> {
     if https_only {
         return Vec::new();
     }
+    let explicit_http = lower.starts_with("^http://") || lower.starts_with("^http:\\/\\/");
     let mut ports = vec![80];
     let bytes = pattern.as_bytes();
     let mut i = 0;
@@ -277,7 +278,7 @@ pub(crate) fn extract_plain_http_ports(pattern: &str) -> Vec<u16> {
                 && (end == bytes.len() || matches!(bytes[end], b'/' | b'\\' | b'$' | b'?' | b')'))
                 && let Ok(port) = pattern[start..end].parse::<u16>()
                 && port > 0
-                && port != 443
+                && (port != 443 || explicit_http)
             {
                 ports.push(port);
             }

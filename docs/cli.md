@@ -219,7 +219,7 @@ vole doctor --controller unix:///run/vole/controller.sock
 - `--log-limit <n>`：最多拉取的日志条数（`0`–`512`，默认 `256`）。
 - `--error-format <text|json>`：错误输出格式（默认 `text`）。
 
-`connections` 保留 `uploadTotal`、`downloadTotal`、`memory`、`activeCount`、`errors` 及最多 32 条活动连接抽样；`rules` 汇总 `totalCount` 与按 `hitCount` 降序排列的前 20 条 `topHits`；`proxyGroups` 汇总代理组的 `name`、`type`、`now`、`fixed` 与 `memberCount`。可选端点（如 `/providers/proxies`、`/providers/rules`、`/configs/geo`、`/logs`）返回 404 时记录为 `null` 并正常退出 0；Controller 不可达、认证失败（401）或核心 `/version`／`/configs` 失败返回 1；参数错误返回 2。
+`connections` 保留 `uploadTotal`、`downloadTotal`、`memory`、`activeCount`、`errors` 及最多 32 条活动连接抽样；`rules` 汇总 `totalCount` 与按 `hitCount` 降序排列的前 20 条 `topHits`；`proxyGroups` 汇总代理组的 `name`、`type`、`now`、`fixed` 与 `memberCount`。可选端点（如 `/connections`、`/providers/proxies`、`/providers/rules`、`/configs/geo`、`/logs`）返回 404 或 5xx 时记录为 `null`，响应体超过 4 MiB 上限时降级为 `{"omitted":true,"reason":"response_body_limit_exceeded"}` 并继续采集其余分段，正常退出 0；Controller 不可达、认证失败（401）或核心 `/version`／`/configs` 失败返回 1；参数错误返回 2。
 
 ### `vole generate-ca`
 
