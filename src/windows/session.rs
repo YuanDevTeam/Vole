@@ -793,7 +793,7 @@ async fn start_session(
         .and_then(|package| package.Id())
         .and_then(|id| id.FamilyName())
         .map_err(io::Error::other)?
-        .to_string();
+        .to_string_lossy();
     let ca = reference
         .read_http_ca(local_folder, &family, &snapshot)
         .map_err(io::Error::other)?;
@@ -1118,8 +1118,8 @@ fn package_folders() -> io::Result<(PathBuf, PathBuf)> {
         .and_then(|folder| folder.Path())
         .map_err(io::Error::other)?;
     Ok((
-        PathBuf::from(local.to_string()),
-        PathBuf::from(installed.to_string()),
+        PathBuf::from(local.to_os_string()),
+        PathBuf::from(installed.to_os_string()),
     ))
 }
 

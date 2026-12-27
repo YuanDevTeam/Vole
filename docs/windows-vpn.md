@@ -16,7 +16,7 @@ tun-rs 的 Wintun 后端，也不依赖外置 `wintun.dll`。Wintun 的 interrup
 - 前台：调用 Windows 桥接接口的完全信任宿主。
 - Provider：同 package family 的 AppContainer 应用。
 - Session Host：同一主 Application 的完全信任 extension，每个 VPN 会话一个独立进程，可选拥有同包 session backend。
-- Windows 依赖：`windows = 0.62.2`。
+- Windows 依赖：`windows = 0.101.0`。
 - Manifest：包含 `networkingVpnProvider` 和 `runFullTrust`，不配置产品级 loopback exemption。
 
 未安装的普通桌面进程没有 package identity，Windows VPN 桥接会失败关闭。

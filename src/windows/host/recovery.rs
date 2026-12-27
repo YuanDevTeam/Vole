@@ -334,7 +334,10 @@ impl Intent {
             {
                 continue;
             }
-            let name = profile.ProfileName().map_err(io::Error::other)?.to_string();
+            let name = profile
+                .ProfileName()
+                .map_err(io::Error::other)?
+                .to_string_lossy();
             if name.is_empty()
                 || name.len() > super::MAX_PROFILE_NAME_BYTES
                 || select_profile(&profiles, &environment.family_name, &name)
@@ -347,7 +350,7 @@ impl Intent {
                 &profile
                     .CustomConfiguration()
                     .map_err(io::Error::other)?
-                    .to_string(),
+                    .to_string_lossy(),
             )
             .map_err(io::Error::other)?;
             if configuration.snapshot_token() != self.token || !eligible(&configuration) {
@@ -438,7 +441,7 @@ impl Activated {
             .profile
             .CustomConfiguration()
             .map_err(io::Error::other)?;
-        let matches = WindowsProfileConfiguration::parse(&actual.to_string())
+        let matches = WindowsProfileConfiguration::parse(&actual.to_string_lossy())
             .ok()
             .as_ref()
             == Some(&self.configuration)

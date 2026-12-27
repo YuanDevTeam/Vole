@@ -291,7 +291,7 @@ fn verify_connected_route(
 ) -> Option<ConnectedRoute> {
     let prefix = ipv4(route.DestinationPrefix.Prefix)?;
     let prefix_length = route.DestinationPrefix.PrefixLength;
-    if route.Loopback
+    if route.Loopback != 0
         || route.InterfaceIndex != interface.index
         || luid_value(route.InterfaceLuid) != interface.luid
         || ipv4(best_source) != Some(interface.source)
@@ -365,25 +365,13 @@ impl WindowsRouteMonitor {
         };
         // SAFETY: Each successful registration owns one Arc reference until cancellation.
         monitor.register(|context, handle| unsafe {
-            NotifyRouteChange2(AF_INET, Some(route_changed), context, false, handle)
+            NotifyRouteChange2(AF_INET, Some(route_changed), context, 0, handle)
         })?;
         monitor.register(|context, handle| unsafe {
-            NotifyIpInterfaceChange(
-                AF_INET,
-                Some(interface_changed),
-                Some(context),
-                false,
-                handle,
-            )
+            NotifyIpInterfaceChange(AF_INET, Some(interface_changed), Some(context), 0, handle)
         })?;
         monitor.register(|context, handle| unsafe {
-            NotifyUnicastIpAddressChange(
-                AF_INET,
-                Some(address_changed),
-                Some(context),
-                false,
-                handle,
-            )
+            NotifyUnicastIpAddressChange(AF_INET, Some(address_changed), Some(context), 0, handle)
         })?;
         // A binding may have changed between the startup snapshot and registration.
         for interface in &monitor.epoch.interfaces {

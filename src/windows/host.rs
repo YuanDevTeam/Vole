@@ -452,7 +452,7 @@ fn start_vpn(payload: StartPayload) -> Result<Value, String> {
                     .profile
                     .CustomConfiguration()
                     .map_err(display_error)?
-                    .to_string();
+                    .to_string_lossy();
                 if current == profile_configuration_json
                     && existing.profile.AlwaysOn().map_err(display_error)? == always_on
                 {
@@ -472,7 +472,7 @@ fn start_vpn(payload: StartPayload) -> Result<Value, String> {
     let previous = existing
         .as_ref()
         .and_then(|existing| existing.profile.CustomConfiguration().ok())
-        .and_then(|value| WindowsProfileConfiguration::parse(&value.to_string()).ok())
+        .and_then(|value| WindowsProfileConfiguration::parse(&value.to_string_lossy()).ok())
         .and_then(|configuration| configuration.session_reference().ok());
     let profile = existing
         .as_ref()
@@ -555,7 +555,7 @@ fn stop_vpn(payload: ProfilePayload) -> Result<Value, String> {
         .profile
         .CustomConfiguration()
         .ok()
-        .and_then(|value| WindowsProfileConfiguration::parse(&value.to_string()).ok())
+        .and_then(|value| WindowsProfileConfiguration::parse(&value.to_string_lossy()).ok())
         .map(|configuration| configuration.snapshot_token().to_owned());
     if profile.status == VpnManagementConnectionStatus::Disconnected {
         cancellation?;
@@ -708,15 +708,15 @@ fn package_environment() -> Result<PackageEnvironment, String> {
         .Id()
         .and_then(|id| id.FamilyName())
         .map_err(display_error)?
-        .to_string();
+        .to_string_lossy();
     let local_folder = ApplicationData::Current()
         .and_then(|data| data.LocalFolder())
         .and_then(|folder| folder.Path())
         .map_err(display_error)?;
     Ok(PackageEnvironment {
         family_name,
-        local_folder: PathBuf::from(local_folder.to_string()),
-        installed_folder: PathBuf::from(installed_folder.to_string()),
+        local_folder: PathBuf::from(local_folder.to_os_string()),
+        installed_folder: PathBuf::from(installed_folder.to_os_string()),
     })
 }
 
@@ -749,7 +749,10 @@ fn select_profile(
         let status = plugin.ConnectionStatus().map_err(display_error)?;
         if !matches_profile_name(
             profile_name,
-            &plugin.ProfileName().map_err(display_error)?.to_string(),
+            &plugin
+                .ProfileName()
+                .map_err(display_error)?
+                .to_string_lossy(),
             status,
         )? {
             continue;
@@ -837,7 +840,7 @@ fn profile_status_data(
         .profile
         .CustomConfiguration()
         .map_err(display_error)?
-        .to_string();
+        .to_string_lossy();
     let token = WindowsProfileConfiguration::parse(&profile_configuration)
         .ok()
         .map(|configuration| configuration.snapshot_token().to_owned());
