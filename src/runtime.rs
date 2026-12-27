@@ -794,8 +794,7 @@ impl PreparedCore {
         let control = resources.as_ref().map(|resources| {
             resources.clone() as Arc<dyn crate::resource::control::RuntimeResources>
         });
-        let connection_reset =
-            ResetConnectionsHandle::new(&proxy_graph.dialer, resources.as_ref());
+        let connection_reset = ResetConnectionsHandle::new(&proxy_graph.dialer, resources.as_ref());
         let reset_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             connection_reset.reset(&[]);
         });
@@ -1957,10 +1956,7 @@ pub(crate) struct ResetConnectionsHandle {
 }
 
 impl ResetConnectionsHandle {
-    fn new(
-        dialer: &crate::dialer::Dialer,
-        resources: Option<&Arc<ProviderRuntime>>,
-    ) -> Self {
+    fn new(dialer: &crate::dialer::Dialer, resources: Option<&Arc<ProviderRuntime>>) -> Self {
         use crate::resource::control::RuntimeResources;
         #[cfg(any(
             feature = "invoke",

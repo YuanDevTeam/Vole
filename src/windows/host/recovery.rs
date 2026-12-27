@@ -537,7 +537,9 @@ impl Activated {
                 _ => return Ok(()), // Windows or another user action won.
             }
         }
-        let deadline = budget.hard_deadline.unwrap_or_else(|| Instant::now() + TIMEOUT);
+        let deadline = budget
+            .hard_deadline
+            .unwrap_or_else(|| Instant::now() + TIMEOUT);
         // A verified disconnect can be much longer than a shutdown or connect
         // timeout. The old graphs, pipes and Job have already been released.
         let signal = changed.clone();
@@ -873,6 +875,8 @@ mod tests {
         // Normal active wait below SLEEP_JUMP_THRESHOLD is charged directly.
         let active_start = Instant::now() - Duration::from_millis(500);
         budget.charge(active_start, STOP_RECHECK);
-        assert!(budget.remaining <= Duration::from_secs(10) - STOP_RECHECK - Duration::from_millis(500));
+        assert!(
+            budget.remaining <= Duration::from_secs(10) - STOP_RECHECK - Duration::from_millis(500)
+        );
     }
 }

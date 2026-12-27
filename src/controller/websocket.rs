@@ -424,6 +424,7 @@ mod tests {
                     registry: registry.clone(),
                     groups,
                 })),
+                connection_reset: None,
                 cors: Arc::new(super::super::cors::Policy::new(
                     &crate::config::ControllerCors::default(),
                 )),

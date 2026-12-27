@@ -1244,7 +1244,7 @@ impl UpstreamPath {
                 SelectUpstreamMember::Direct => endpoint
                     .as_ref()
                     .map(|endpoint| ResolvedUpstream::Direct(endpoint, dialer))
-                    .map_or_else(|| Ok(ResolvedUpstream::LazyDirect(dialer)), Ok),
+                    .map_or(Ok(ResolvedUpstream::LazyDirect(dialer)), Ok),
                 SelectUpstreamMember::Reject | SelectUpstreamMember::Control => {
                     Err(DispatchError::NotAllowed)
                 }

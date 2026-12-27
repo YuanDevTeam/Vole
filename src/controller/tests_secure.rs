@@ -9,6 +9,7 @@ fn context() -> RequestContext {
         traffic: None,
         proxy_groups: tests::test_groups(),
         resources: None,
+        connection_reset: None,
         cors: Arc::new(cors::Policy::new(&ControllerCors {
             allow_origins: vec!["https://*.example".into()],
             allow_private_network: true,
