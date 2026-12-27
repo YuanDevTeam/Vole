@@ -2910,26 +2910,42 @@ mod tests {
 
     #[test]
     fn provider_applies_snapshot_runtime_overrides() {
-        use crate::config::live_update::{RuntimeOverrides, TunRuntimeOverrides};
+        use crate::config::live_update::{
+            ControllerRuntimeOverrides, RuntimeOverrides, TunRuntimeOverrides,
+        };
 
         let overrides = RuntimeOverrides {
             ipv6: Some(false),
             tun: Some(TunRuntimeOverrides {
                 enable: Some(true),
+                file_descriptor: Some(0),
                 mtu: Some(1400),
                 auto_route: Some(true),
+                auto_detect_interface: Some(true),
                 ..TunRuntimeOverrides::default()
+            }),
+            controller: Some(ControllerRuntimeOverrides {
+                http: Some("127.0.0.1:0".into()),
+                tls: Some(String::new()),
+                unix: Some(String::new()),
+                secret: Some(zeroize::Zeroizing::new("secret".into())),
+                routing_mark: None,
             }),
             ..RuntimeOverrides::default()
         };
         let config = parse_provider_config_parts(
-            "mode: rule\nipv6: true\nrules:\n  - MATCH,DIRECT\n",
+            "mode: rule\nipv6: true\nexternal-controller-tls: 127.0.0.1:9443\nexternal-controller-unix: /tmp/stale.sock\ntun:\n  enable: false\n  file-descriptor: 9\n  auto-route: false\n  auto-detect-interface: false\nrules:\n  - MATCH,DIRECT\n",
             Some(&overrides),
         )
         .unwrap();
         assert!(!config.ipv6);
         assert!(config.tun.enable);
+        assert_eq!(config.tun.file_descriptor, 0);
         assert!(config.tun.auto_route);
+        assert!(config.tun.auto_detect_interface);
+        let controller = config.external_controller.as_ref().unwrap();
+        assert!(controller.tls_listen.is_none());
+        assert!(controller.unix_path.is_none());
         assert_eq!(validate_packet_channel_config(&config.tun).unwrap(), 1400);
     }
 

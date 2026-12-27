@@ -148,8 +148,8 @@ Provider 在安装路由前确定系统主传输及路由约束。它记录以�
 
 | `tun.auto-detect-interface` | 业务出口 |
 | --- | --- |
-| 省略或 `false` | 固定使用会话启动时选定的各族源地址和接口索引。 |
-| `true` | 先监听 IP Helper 变化，再从分族快照选择实际物理首跳。主传输双向唤醒验证通过后，其他符合路由策略的适配器也可获得批准。 |
+| `false`，或省略且 `tun.auto-route` 未开启 | 固定使用会话启动时选定的各族源地址和接口索引。 |
+| `true`，或省略且 `tun.auto-route: true` | 先监听 IP Helper 变化，再从分族快照选择实际物理首跳。主传输双向唤醒验证通过后，其他符合路由策略的适配器也可获得批准。宿主可通过 `runtimeOverrides.tun.autoDetectInterface` 显式锁定。 |
 
 Session Host 的每个非回环出站 socket 都必须同时绑定源地址和出口接口。
 

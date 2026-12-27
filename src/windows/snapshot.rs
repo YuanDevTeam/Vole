@@ -956,15 +956,16 @@ mod tests {
             ipv6: Some(false),
             tun: Some(TunRuntimeOverrides {
                 enable: Some(true),
-                file_descriptor: None,
+                file_descriptor: Some(0),
                 mtu: Some(1400),
-                auto_route: Some(false),
+                auto_route: Some(true),
+                auto_detect_interface: Some(true),
                 ..Default::default()
             }),
             controller: Some(ControllerRuntimeOverrides {
                 http: Some("127.0.0.1:0".into()),
-                tls: None,
-                unix: None,
+                tls: Some(String::new()),
+                unix: Some(String::new()),
                 secret: Some(zeroize::Zeroizing::new("secret-token".into())),
                 routing_mark: None,
             }),

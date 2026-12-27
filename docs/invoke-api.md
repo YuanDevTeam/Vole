@@ -294,7 +294,7 @@ Core 从来源开始，依次求值全局订阅、全局本地、当前配置订
 
 单次最多 64 份脚本。脚本 ID 由 1–96 个 ASCII 字母、数字、点、下划线或连字符组成，跨两个作用域唯一。源及最终 YAML 各至多 8 MiB。单份脚本至多 256 KiB，来源与所有脚本正文合计至多 16 MiB。单步 JS 时限 500 ms，链的总时限 5 秒。每步使用独立 QuickJS-NG 运行时（48 MiB 堆上限、512 KiB 栈上限、VM 中断回调），在当前调用返回前同步释放。
 
-所有覆写完成后，宿主既可以直接将纯组合 YAML 配合 `runtimeOverrides`（TUN fd/MTU/auto-route、IPv6、本地 Controller、初始 mode）交给 `start`，也可以在 YAML 中写入对应字段；宿主使用 `validateConfig` 校验主配置并直接读取其返回的 `summary` 摘要（`ipv6`、`tunMtu`、`dnsEnabled`、`configDigest`），无需在宿主侧重复解析或改写 YAML。预览、来源刷新和成功快照由调用方管理。
+所有覆写完成后，宿主既可以直接将纯组合 YAML 配合 `runtimeOverrides`（TUN fd/MTU/auto-route/auto-detect-interface、IPv6、本地 Controller、初始 mode）交给 `start`，也可以在 YAML 中写入对应字段；宿主使用 `validateConfig` 校验主配置并直接读取其返回的 `summary` 摘要（`ipv6`、`tunMtu`、`dnsEnabled`、`configDigest`），无需在宿主侧重复解析或改写 YAML。预览、来源刷新和成功快照由调用方管理。
 
 ### `validateConfig`
 
@@ -337,7 +337,7 @@ Core 从来源开始，依次求值全局订阅、全局本地、当前配置订
 ```
 
 `prepare` 方法、`tunFd` 与 `tunFraming` 旧顶层 payload 已删除，提交这些旧输入会失败。
-宿主既可在 YAML 的 `tun` 中声明资源参数，也可通过可选的 `runtimeOverrides`（`mode`、`ipv6`、`tun: {enable, fileDescriptor, mtu, autoRoute, includeUid, includeUidRange, excludeUid, excludeUidRange}`、`controller: {http, tls, unix, secret}`）在启动时以结构化方式覆写，避免在扩展进程内解析与回写 YAML；其中除 `mode` 外的宿主绑定会在后续在线 `PUT /configs` 热更新时自动重放，且启动前原始声明的 `tun.mtu` 仍作为热更新兼容基线参与校验。`runtimeOverrides` 的 JSON 编码在 Android 上限为 128 KiB，其他平台为 16 KiB。平台包格式由内核选择。配置了 HTTP `external-controller`（含 `127.0.0.1:0` 临时端口）时，`start` 与 `reconnect` 成功响应的 `data` 中包含实际绑定的 `"controllerHttp": "<ip>:<port>"` 字段；未配置时返回 `{}`。
+宿主既可在 YAML 的 `tun` 中声明资源参数，也可通过可选的 `runtimeOverrides`（`mode`、`ipv6`、`tun: {enable, fileDescriptor, mtu, autoRoute, autoDetectInterface, includeUid, includeUidRange, excludeUid, excludeUidRange}`、`controller: {http, tls, unix, secret}`）在启动时以结构化方式覆写，避免在扩展进程内解析与回写 YAML；其中除 `mode` 外的宿主绑定会在后续在线 `PUT /configs` 热更新时自动重放，且启动前原始声明的 `tun.mtu` 仍作为热更新兼容基线参与校验。`runtimeOverrides` 的 JSON 编码在 Android 上限为 128 KiB，其他平台为 16 KiB。平台包格式由内核选择。配置了 HTTP `external-controller`（含 `127.0.0.1:0` 临时端口）时，`start` 与 `reconnect` 成功响应的 `data` 中包含实际绑定的 `"controllerHttp": "<ip>:<port>"` 字段；未配置时返回 `{}`。
 
 同一命令内先准备配置，再获取平台资源并启动：
 
@@ -688,7 +688,7 @@ Android 与其他平台统一使用 Core 进程内的 QuickJS-NG 执行 HTTP 脚
 
 桥接把 YAML、进程顺序、路径和参数发布为 `vole-session-v2:<sha256>` Session Snapshot。参数引用的文件由调用方保持存在且不可变，Vole 不读取或摘要其内容。`getVpnStatus.data.snapshotToken` 返回该完整 Session token。
 
-- `startVpn` 的 payload 另支持可选的 `runtimeOverrides`（`mode`、`ipv6`、`tun: {enable, mtu, autoRoute}`、`controller: {http, tls, secret}`，其中 `tun.fileDescriptor` 不可非零、`tun.mtu` 限 `1280..=1400`、拒绝 `controller.unix`）以及与 `httpConfigYaml`/`httpConfigYamls` 互斥的托管 `httpPlugins`（沿用与 `start` 相同的原文、摘要和 `scripts` 缓存契约）。`runtimeOverrides` 中除 `mode` 外的宿主绑定会在后续在线 `PUT /configs` 热更新时自动重放，并保留纯 `configYaml` 的 `config-digest`。
+- `startVpn` 的 payload 另支持可选的 `runtimeOverrides`（`mode`、`ipv6`、`tun: {enable, fileDescriptor, mtu, autoRoute, autoDetectInterface}`、`controller: {http, tls, unix, secret}`，其中 `tun.fileDescriptor` 不可非零、`tun.mtu` 限 `1280..=1400`、`controller.unix` 仅可省略或空字符串以清除源配置声明）以及与 `httpConfigYaml`/`httpConfigYamls` 互斥的托管 `httpPlugins`（沿用与 `start` 相同的原文、摘要和 `scripts` 缓存契约）。`runtimeOverrides` 中除 `mode` 外的宿主绑定会在后续在线 `PUT /configs` 热更新时自动重放，并保留纯 `configYaml` 的 `config-digest`。
 - `startVpn`、`getVpnStatus` 与 `stopVpn` 除 `status` 与 `snapshotToken` 外，结合 Session Host 发布的非敏感运行回执同步返回 `controllerHttp`（支持 `127.0.0.1:0` 临时端口的实际绑定地址）、`configDigest`、`physicalEgress`（只读物理出口摘要）与 `cleanedUp`（`stopVpn` 有界等待断开与清理完成后报告是否清理完毕）。回执不包含 YAML、`secret` 或 CA 私钥。
 
 `startVpn` 请求按字段有界准入，支持完整 8 MiB 主配置、托管 HTTP 插件、`httpContext`、`runtimeOverrides` 与 `sessionBackend`；其余控制方法（`getEnvironment`、`getVpnStatus`、`stopVpn`、`getStartupTaskStatus`、`setStartupTaskEnabled`）限制在 64 KiB 以内。桥接负责安装包身份、按名称选择的 VPN profile、不可变 Session Snapshot、连接/断开命令和系统 VPN 状态；Provider 负责激活 Session Host。桥接不公开 profile CRUD、内部文件路径、backend 描述、参数、PID、管道名称或 Snapshot 维护。数据包、Controller 流量查询、代理组查询/切换和业务生命周期不经过该 JSON 桥接。

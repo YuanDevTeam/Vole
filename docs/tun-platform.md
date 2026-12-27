@@ -138,7 +138,7 @@ Android 的四类 UID 选择器合计最多 4096 项，每个范围计一项，�
 ## Linux 自建 TUN 的系统网络
 
 `tun.file-descriptor: 0` 的 Linux 路径支持 `auto-route` 和 `auto-detect-interface`，
-两者缺省 true。其他平台缺省 false；借用 fd 路径不修改宿主网络，无论这两个字段的值。
+两者缺省 true。Windows 在显式启用 `auto-route: true` 且省略 `auto-detect-interface` 时亦默认启用 `auto-detect-interface`，其余平台或未开启 `auto-route` 时缺省 false；借用 fd 路径不修改宿主网络，无论这两个字段的值。
 
 - `auto-detect-interface` 启用后，Linux 和 OpenWrt 使用 Netlink 跟踪链路、地址和主表路由。
   物理首跳按地址族选择本机地址、最长直连前缀或最低 metric 的默认路由，排除本次 TUN。
@@ -342,6 +342,6 @@ netstack 端点及纯 UDP codec，独立 crate 的通用 UDP endpoint 不在生�
 - Windows WinRT：Provider 为当前会话选择不可变的物理网络绑定；每个地址族只从非 link-local 地址中选择一个源 IP 和接口索引交给 Session Host，同时独立保留物理适配器全部去重的 on-link prefixes（包括 link-local）用于 VPN 路由。普通出站 socket 必须同时绑定源地址和 WinSock 接口索引。
 - Windows WinRT 只有配置中显式使用 `127.0.0.0/8` 范围内的 IPv4 字面量或 `::1` 的本地出站可以跳过物理绑定；物理代理服务器的域名解析到任何回环地址都会失败关闭。
 - Windows Wintun 在启用自动选卡或自动路由时监听地址、接口及路由变更，排除当前 Wintun。按本机地址、直连前缀、默认路由和接口与路由的合计 metric 选择出口。创建物理 socket 时以接口和源地址复核目标路由。旧绑定失效时停止复用，物理路径仍有效的活动连接可以排空。
-- UWP 的 Provider 通过 VpnChannel 配置路由和 DNS。开启 `auto-route` 时应用捕获与排除范围。显式开启 `auto-detect-interface` 后，Session Host 可在已批准的网卡之间调整新流。主传输失效或必需路由变化时，Provider 消抖复验后停止旧会话。符合条件的动态会话在清理完成并重新确认物理出口后请求重新连接，见 [Windows VPN](windows-vpn.md#网络变化)。
+- UWP 的 Provider 通过 VpnChannel 配置路由和 DNS。开启 `auto-route` 时应用捕获与排除范围。开启 `auto-detect-interface`（显式配置，或 `auto-route: true` 且省略时默认启用）后，Session Host 可在已批准的网卡之间调整新流。主传输失效或必需路由变化时，Provider 消抖复验后停止旧会话。符合条件的动态会话在清理完成并重新确认物理出口后请求重新连接，见 [Windows VPN](windows-vpn.md#网络变化)。
 
 主机测试只能证明帧、所有权、队列和生命周期逻辑；平台实测范围见 [验收矩阵](acceptance.md)。
