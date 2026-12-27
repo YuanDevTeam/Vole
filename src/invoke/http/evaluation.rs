@@ -396,23 +396,24 @@ async fn evaluate_stage(
 
     let wants_body = matched.iter().any(|s| s.body != BodyMode::None);
     let entity = if wants_body {
-        let decoded_bytes = match body_base64 {
-            Some(b64) => STANDARD
+        if let Some(b64) = body_base64 {
+            let decoded_bytes = STANDARD
                 .decode(b64)
-                .map_err(|_| InvokeFailure::invalid_request("invalid sample bodyBase64"))?,
-            None => Vec::new(),
-        };
-        let wire = WireBodyMeta::new(
-            &wire_headers,
-            request_meta,
-            phase,
-            response.as_ref().map(|r| r.status),
-            Some(decoded_bytes.len() as u64),
-            false,
-        );
-        if let Ok(mut tx) = Transaction::begin_shared(policy.body_budget(), &wire, true) {
-            if tx.push(&decoded_bytes).is_ok() {
-                Some(tx.finish_shared(false))
+                .map_err(|_| InvokeFailure::invalid_request("invalid sample bodyBase64"))?;
+            let wire = WireBodyMeta::new(
+                &wire_headers,
+                request_meta,
+                phase,
+                response.as_ref().map(|r| r.status),
+                Some(decoded_bytes.len() as u64),
+                false,
+            );
+            if let Ok(mut tx) = Transaction::begin_shared(policy.body_budget(), &wire, true) {
+                if tx.push(&decoded_bytes).is_ok() {
+                    Some(tx.finish_shared(false))
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -516,6 +517,8 @@ mod tests {
     use crate::http_processing::Policy;
 
     fn run(payload: Value) -> Value {
+        static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let parsed: TestPayload = serde_json::from_value(payload).unwrap();
         evaluate(parsed, TestResources::try_acquire().unwrap())
             .unwrap()
@@ -646,5 +649,47 @@ scripts:
         }));
         assert_eq!(matched["targetEligible"], Value::Bool(true), "{matched:#}");
         assert_eq!(matched["url"]["outcome"], "reject", "{matched:#}");
+    }
+
+    #[test]
+    fn omitted_body_base64_is_unknown_while_empty_string_provides_zero_byte_entity() {
+        let yaml = r#"
+scripts:
+  - name: body-reader
+    match: '^http://old\.example/body'
+    type: request
+    require-body: true
+    source: '$done({ body: ($request.body || "") + "seen" });'
+"#;
+        let omitted = run(json!({
+            "httpConfigYaml": yaml,
+            "executeScripts": true,
+            "url": "http://old.example/body",
+            "request": {"method": "POST"}
+        }));
+        assert_eq!(
+            omitted["stages"][0]["scripts"][0]["outcome"], "skipped",
+            "{omitted:#}"
+        );
+        assert_eq!(
+            omitted["stages"][0]["scripts"][0]["reason"], "body-unavailable",
+            "{omitted:#}"
+        );
+
+        let empty = run(json!({
+            "httpConfigYaml": yaml,
+            "executeScripts": true,
+            "url": "http://old.example/body",
+            "request": {"method": "POST", "bodyBase64": ""}
+        }));
+        assert_eq!(
+            empty["stages"][0]["scripts"][0]["outcome"], "modify",
+            "{empty:#}"
+        );
+        assert_eq!(
+            empty["stages"][0]["bodyBase64"],
+            STANDARD.encode("seen"),
+            "{empty:#}"
+        );
     }
 }

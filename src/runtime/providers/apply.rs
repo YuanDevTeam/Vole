@@ -998,7 +998,9 @@ mod http_tests {
             live.configs()["config-digest"],
             config_digest(initial.as_bytes())
         );
-        let geo = live.geodata_state().expect("geodata_state present");
+        let geo = live
+            .geodata_state(&CancellationToken::new())
+            .expect("geodata_state present");
         assert!(
             geo.get("geosite").is_some() && geo.get("geoip").is_some() && geo.get("asn").is_some()
         );

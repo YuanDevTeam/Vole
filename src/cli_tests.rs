@@ -979,9 +979,11 @@ $done({ headers, body: ($response.body || "") + ":resp" });
     assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
     let parsed: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(parsed["targetEligible"], Value::Bool(true));
-    assert_eq!(parsed["stages"][0]["scripts"][0]["outcome"], "modify");
-    let headers = parsed["stages"][0]["headers"].as_array().unwrap();
-    assert!(headers.iter().any(|h| h == &json!(["x-from-req", "none"])));
+    assert_eq!(parsed["stages"][0]["scripts"][0]["outcome"], "skipped");
+    assert_eq!(
+        parsed["stages"][0]["scripts"][0]["reason"],
+        "body-unavailable"
+    );
 
     // Full request + response sample evaluation with headers & bodies
     let (code, out, err) = run_sub(
@@ -1091,6 +1093,39 @@ $done({ headers, body: ($response.body || "") + ":resp" });
         .0,
         2
     );
+
+    // Multi-plugin CLI inputs scope --script entries per plugin instead of cloning all URLs.
+    let plugin_a = dir.path().join("plugin-a.yaml");
+    let plugin_b = dir.path().join("plugin-b.yaml");
+    let mut yaml_a = String::from("scripts:\n");
+    let mut yaml_b = String::from("scripts:\n");
+    let mut args = vec![
+        "--plugin".to_owned(),
+        plugin_a.to_str().unwrap().to_owned(),
+        "--plugin".to_owned(),
+        plugin_b.to_str().unwrap().to_owned(),
+    ];
+    let js_stub = dir.path().join("stub.js");
+    fs::write(&js_stub, "$done({});").unwrap();
+    for i in 0..10 {
+        let url_a = format!("https://scripts.example.com/a-{i}.js");
+        let url_b = format!("https://scripts.example.com/b-{i}.js");
+        yaml_a.push_str(&format!(
+            "  - {{name: a-{i}, match: '^http://a\\.example/', type: request, script-url: '{url_a}'}}\n"
+        ));
+        yaml_b.push_str(&format!(
+            "  - {{name: b-{i}, match: '^http://b\\.example/', type: request, script-url: '{url_b}'}}\n"
+        ));
+        args.push("--script".to_owned());
+        args.push(format!("{url_a}={}", js_stub.display()));
+        args.push("--script".to_owned());
+        args.push(format!("{url_b}={}", js_stub.display()));
+    }
+    fs::write(&plugin_a, &yaml_a).unwrap();
+    fs::write(&plugin_b, &yaml_b).unwrap();
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (code, _out, err) = run_sub("validate-config", &arg_refs, b"");
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
 }
 
 #[test]

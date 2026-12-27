@@ -174,7 +174,7 @@ impl RuntimeController {
         self
     }
 
-    #[allow(dead_code)]
+    #[cfg(any(feature = "inbound-http", feature = "inbound-socks5", feature = "tun"))]
     pub(crate) fn with_connection_reset(
         mut self,
         connection_reset: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -512,13 +512,17 @@ async fn handle_request<S: ControllerIo>(
         let Some(resources) = resources.as_ref().map(Arc::clone) else {
             return write_error(&mut stream, 404, "Resource not found", &[]).await;
         };
-        let value = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => return Ok(()),
-            result = tokio::task::spawn_blocking(move || resources.geodata_state()) => {
-                result.ok().flatten()
-            }
-        };
+        if cancellation.is_cancelled() {
+            return Ok(());
+        }
+        let geodata_cancel = cancellation.clone();
+        let value = tokio::task::spawn_blocking(move || resources.geodata_state(&geodata_cancel))
+            .await
+            .ok()
+            .flatten();
+        if cancellation.is_cancelled() {
+            return Ok(());
+        }
         let Some(value) = value else {
             return write_error(&mut stream, 404, "Resource not found", &[]).await;
         };
@@ -1258,34 +1262,52 @@ fn parse_logs_query(target: &str) -> Result<LogsQuery, ()> {
     })
 }
 
-struct BoundedJsonWriter {
+pub(super) struct BoundedJson {
     bytes: Vec<u8>,
     limit: usize,
+    min_growth: usize,
+    budget_error: &'static str,
 }
 
-impl BoundedJsonWriter {
-    fn new(limit: usize) -> Self {
+impl BoundedJson {
+    pub(super) fn new(limit: usize, min_growth: usize, budget_error: &'static str) -> Self {
         Self {
             bytes: Vec::new(),
             limit,
+            min_growth,
+            budget_error,
         }
+    }
+
+    pub(super) fn into_inner(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    #[cfg(test)]
+    pub(super) fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        self.bytes.capacity()
     }
 }
 
-impl io::Write for BoundedJsonWriter {
+impl io::Write for BoundedJson {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let needed = self
             .bytes
             .len()
             .checked_add(bytes.len())
             .filter(|size| *size <= self.limit)
-            .ok_or_else(|| io::Error::other("Controller JSON output exceeded budget"))?;
+            .ok_or_else(|| io::Error::other(self.budget_error))?;
         if needed > self.bytes.capacity() {
             let capacity = self
                 .bytes
                 .capacity()
                 .saturating_mul(2)
-                .max(256)
+                .max(self.min_growth)
                 .max(needed)
                 .min(self.limit);
             self.bytes
@@ -1331,15 +1353,20 @@ fn render_logs_json(
         if remaining <= separator {
             break;
         }
-        let mut writer = BoundedJsonWriter::new(remaining - separator);
+        let mut writer = BoundedJson::new(
+            remaining - separator,
+            256,
+            "Controller JSON output exceeded budget",
+        );
         if serde_json::to_writer(&mut writer, &event.json(structured)).is_err() {
             if encoded.is_empty() {
                 return Err(());
             }
             break;
         }
-        remaining -= separator + writer.bytes.len();
-        encoded.push(writer.bytes);
+        let bytes = writer.into_inner();
+        remaining -= separator + bytes.len();
+        encoded.push(bytes);
     }
     if !forward {
         encoded.reverse();

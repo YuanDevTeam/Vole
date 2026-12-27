@@ -2108,6 +2108,8 @@ fn parse_options() -> serde_saphyr::Options {
         budget: serde_saphyr::budget! {
             max_documents: 1,
             max_depth: 65,
+            max_nodes: 524_288,
+            enforce_alias_anchor_ratio: false,
         },
         strict_booleans: true,
         with_snippet: false,
@@ -2292,5 +2294,19 @@ mod tests {
         assert_eq!(value["node"]["udp"], Value::Bool(true));
         assert_eq!(value["node"]["country"], Value::String("NO".into()));
         assert_eq!(value["node"]["name"], Value::String("on".into()));
+    }
+
+    #[test]
+    fn allows_many_nodes_reusing_a_single_anchor_within_expansion_budget() {
+        let mut input = String::from("common: &common\n  type: direct\n  udp: true\nproxies:\n");
+        for i in 0..120 {
+            use std::fmt::Write as _;
+            let _ = writeln!(&mut input, "  - <<: *common\n    name: node-{i}");
+        }
+        let value = parse(input.as_bytes()).unwrap();
+        let proxies = value["proxies"].as_sequence().unwrap();
+        assert_eq!(proxies.len(), 120);
+        assert_eq!(proxies[119]["name"], Value::String("node-119".into()));
+        assert_eq!(proxies[119]["udp"], Value::Bool(true));
     }
 }

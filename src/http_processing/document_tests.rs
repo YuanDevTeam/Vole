@@ -1,8 +1,8 @@
 use super::*;
 
-#[cfg(feature = "inbound-http")]
 fn sha256_hex(input: &str) -> String {
-    let digest = Sha256::digest(input.as_bytes());
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(input.as_bytes());
     let mut out = String::with_capacity(64);
     for byte in digest {
         use std::fmt::Write as _;
@@ -808,6 +808,51 @@ scripts:
             .iter()
             .any(|(k, v)| k == "x-last" && v == "done")
     );
+}
+
+#[test]
+fn plugin_scripts_enforce_per_plugin_and_total_byte_budgets() {
+    // 4 managed plugins x (4 x 240 KiB = 960 KiB each) exceeds the 3 MiB total cap.
+    let big_script = format!("// {}", "a".repeat(240 * 1024));
+    let plugins: Vec<PluginInput> = (0..4)
+        .map(|plugin_idx| {
+            let mut scripts = BTreeMap::new();
+            let mut entries = String::from("scripts:\n");
+            for script_idx in 0..4 {
+                let url = format!("https://scripts.example.test/p{plugin_idx}/s{script_idx}.js");
+                use std::fmt::Write as _;
+                let _ = writeln!(
+                    &mut entries,
+                    "  - {{name: s{script_idx}, match: '^http://example\\.test/', type: request, script-url: '{url}'}}"
+                );
+                scripts.insert(url, big_script.clone());
+            }
+            PluginInput {
+                id: format!("plugin-{plugin_idx}"),
+                digest: sha256_hex(&entries),
+                yaml: entries,
+                scripts,
+            }
+        })
+        .collect();
+    assert!(Document::parse_managed(&plugins).is_err());
+
+    // 3 plugins (2.88 MiB total) remain within the 3 MiB total cap.
+    assert!(Document::parse_managed(&plugins[..3]).is_ok());
+
+    // Inline scripts expanded via YAML aliases still obey the 1 MiB per-plugin cap.
+    let inline_200k = format!("// {}", "b".repeat(200 * 1024));
+    let mut inline_yaml = format!(
+        "scripts:\n  - {{name: s0, match: '^http://example\\.test/', type: request, source: &src '{inline_200k}'}}\n"
+    );
+    for idx in 1..6 {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            &mut inline_yaml,
+            "  - {{name: s{idx}, match: '^http://example\\.test/', type: request, source: *src}}"
+        );
+    }
+    assert!(Document::parse(&inline_yaml).is_err());
 }
 
 #[cfg(not(feature = "inbound-http"))]

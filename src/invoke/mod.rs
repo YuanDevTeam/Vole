@@ -310,12 +310,13 @@ pub(crate) fn engine_runtime_builder() -> tokio::runtime::Builder {
     builder.event_interval(16);
     #[cfg(target_os = "android")]
     {
-        let parallelism = std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(1);
-        builder
-            .worker_threads(android_worker_threads(parallelism))
-            .global_queue_interval(8);
+        if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+            let parallelism = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1);
+            builder.worker_threads(android_worker_threads(parallelism));
+        }
+        builder.global_queue_interval(8);
     }
     builder
         .on_thread_start(move || {

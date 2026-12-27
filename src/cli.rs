@@ -915,20 +915,69 @@ fn read_http_plugin_inputs<R: Read>(
         remaining_scripts -= source.len();
         scripts.insert(url.clone(), source);
     }
+    let mut per_plugin_scripts: Vec<BTreeMap<String, String>> = if yamls.len() == 1 {
+        vec![scripts]
+    } else {
+        let mut assigned = vec![BTreeMap::new(); yamls.len()];
+        let mut matched_urls = std::collections::BTreeSet::new();
+        for (index, yaml) in yamls.iter().enumerate() {
+            for url in referenced_plugin_script_urls(yaml, &scripts) {
+                if let Some(source) = scripts.get(&url) {
+                    assigned[index].insert(url.clone(), source.clone());
+                    matched_urls.insert(url);
+                }
+            }
+        }
+        // Keep unreferenced --script bindings on plugin 0 so Core still validates them.
+        for (url, source) in scripts {
+            if !matched_urls.contains(&url) {
+                assigned[0].insert(url, source);
+            }
+        }
+        assigned
+    };
     let plugins: Vec<Value> = yamls
         .into_iter()
+        .zip(per_plugin_scripts.drain(..))
         .enumerate()
-        .map(|(index, yaml)| {
+        .map(|(index, (yaml, plugin_scripts))| {
             let digest = hex_sha256(yaml.as_bytes());
             json!({
                 "id": format!("plugin-{}", index + 1),
                 "yaml": yaml,
                 "digest": digest,
-                "scripts": scripts,
+                "scripts": plugin_scripts,
             })
         })
         .collect();
     Ok(LoadedHttpPlugins::ManagedPlugins(plugins))
+}
+
+fn referenced_plugin_script_urls(yaml: &str, available: &BTreeMap<String, String>) -> Vec<String> {
+    let options = serde_saphyr::options! {
+        budget: serde_saphyr::budget! {
+            max_documents: 1,
+            max_depth: 65,
+            enforce_alias_anchor_ratio: false,
+        },
+        with_snippet: false,
+        merge_keys: serde_saphyr::MergeKeyPolicy::Merge,
+    };
+    if let Ok(Value::Object(map)) = serde_saphyr::from_str_with_options::<Value>(yaml, options)
+        && let Some(Value::Array(entries)) = map.get("scripts")
+    {
+        return entries
+            .iter()
+            .filter_map(|entry| entry.get("script-url").and_then(Value::as_str))
+            .filter(|url| available.contains_key(*url))
+            .map(str::to_owned)
+            .collect();
+    }
+    available
+        .keys()
+        .filter(|url| yaml.contains(url.as_str()))
+        .cloned()
+        .collect()
 }
 
 #[derive(serde::Deserialize)]

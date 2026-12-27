@@ -232,16 +232,6 @@ impl RuntimeLog {
     }
 
     #[cfg(test)]
-    fn has_subscribers(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .channel
-            .as_ref()
-            .is_some_and(|sender| sender.receiver_count() != 0)
-    }
-
-    #[cfg(test)]
     pub(crate) fn subscribe(self: &Arc<Self>) -> LogSubscription {
         self.subscribe_with_replay(false, None).1
     }
@@ -795,7 +785,7 @@ mod tests {
             inner: Dispatch::none(),
             logs: logs.clone(),
         });
-        assert!(!logs.has_subscribers());
+        assert!(logs.state.lock().unwrap().channel.is_none());
         tracing::dispatcher::with_default(&filtered, || {
             tracing::info!(target:"vole::controller", bytes=1, secret="never-publish", "private target");
         });

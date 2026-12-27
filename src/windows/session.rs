@@ -961,8 +961,9 @@ async fn start_vole(
         }
     });
 
-    let mut dialer =
-        dialer_from_binding(&binding)?.with_physical_adapter(binding.adapter_id.as_str().into());
+    let mut dialer = dialer_from_binding(&binding)?
+        .with_physical_adapter(binding.adapter_id.as_str().into())
+        .with_connection_reset(Arc::new(crate::egress::ConnectionReset::default()));
     let route_monitor = if let Some(selection) = business {
         dialer = dialer.with_windows_egress(selection.ready_manager()?);
         None

@@ -871,6 +871,13 @@ impl GeoDataManager {
     }
 
     pub fn status(&self) -> Result<GeoDataStatus, GeoDataManagerError> {
+        self.status_with_cancellation(&CancellationToken::new())
+    }
+
+    pub(crate) fn status_with_cancellation(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<GeoDataStatus, GeoDataManagerError> {
         let _gate = lock(&self.status_gate);
         // Even refreshing the state file takes the registration lock. During
         // activation it must not stall observers behind reader drain or fsync.
@@ -880,7 +887,7 @@ impl GeoDataManager {
             active.overlay(&mut status);
             return Ok(status);
         }
-        let disk = self.refresh_durable_state(&CancellationToken::new())?;
+        let disk = self.refresh_durable_state(cancellation)?;
         Ok(self.overlay_live_progress(status_for_entry(&disk, lock(&self.registration).as_ref())))
     }
 

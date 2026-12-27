@@ -375,8 +375,6 @@ impl EgressManager {
 pub(crate) struct ConnectionReset {
     state: RwLock<ResetState>,
     revision: tokio::sync::watch::Sender<u64>,
-    #[cfg(test)]
-    track_loopback: AtomicBool,
 }
 
 struct ResetState {
@@ -394,8 +392,6 @@ impl Default for ConnectionReset {
                 dial_cancel: CancellationToken::new(),
             }),
             revision: tokio::sync::watch::Sender::new(0),
-            #[cfg(test)]
-            track_loopback: AtomicBool::new(false),
         }
     }
 }
@@ -411,21 +407,8 @@ impl ConnectionReset {
         self.revision.subscribe()
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_track_loopback(&self, enabled: bool) {
-        self.track_loopback.store(enabled, Ordering::Release);
-    }
-
     pub(crate) fn tracks_destination(&self, ip: IpAddr) -> bool {
-        let loopback = ip.to_canonical().is_loopback();
-        #[cfg(test)]
-        {
-            !loopback || self.track_loopback.load(Ordering::Acquire)
-        }
-        #[cfg(not(test))]
-        {
-            !loopback
-        }
+        !ip.to_canonical().is_loopback()
     }
 
     pub(crate) fn dial_token(&self) -> CancellationToken {

@@ -41,7 +41,7 @@ pub(crate) trait RuntimeResources: Send + Sync {
         None
     }
     fn configs(&self) -> serde_json::Value;
-    fn geodata_state(&self) -> Option<serde_json::Value> {
+    fn geodata_state(&self, _cancellation: &CancellationToken) -> Option<serde_json::Value> {
         None
     }
     fn rules(&self) -> serde_json::Value;

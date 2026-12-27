@@ -196,9 +196,10 @@ fn response(wire: &[u8], path: &[&'static str]) -> Result<Vec<u8>, ()> {
     if question.qclass().to_int() != 1 {
         return Err(());
     }
-    let mut body = BoundedJson(Vec::new());
+    let mut body =
+        super::BoundedJson::new(MAX_JSON_BYTES, 512, "DNS diagnostic output exceeded budget");
     serde_json::to_writer(&mut body, &Response { wire, path }).map_err(|_| ())?;
-    Ok(body.0)
+    Ok(body.into_inner())
 }
 
 struct Response<'a> {
@@ -310,35 +311,6 @@ impl<T: fmt::Display> Serialize for DisplayValue<T> {
         // serde_json streams Display through its escaping writer, without an
         // intermediate unbounded name/RDATA String or generic record tree.
         serializer.collect_str(&self.0)
-    }
-}
-
-struct BoundedJson(Vec<u8>);
-impl io::Write for BoundedJson {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let needed = self
-            .0
-            .len()
-            .checked_add(bytes.len())
-            .filter(|size| *size <= MAX_JSON_BYTES)
-            .ok_or_else(|| io::Error::other("DNS diagnostic output exceeded budget"))?;
-        if needed > self.0.capacity() {
-            let capacity = self
-                .0
-                .capacity()
-                .saturating_mul(2)
-                .max(512)
-                .max(needed)
-                .min(MAX_JSON_BYTES);
-            self.0
-                .try_reserve_exact(capacity - self.0.len())
-                .map_err(io::Error::other)?;
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -492,10 +464,14 @@ mod tests {
                 Ok(())
             }
         }
-        let mut writer = BoundedJson(Vec::new());
+        let mut writer = super::super::BoundedJson::new(
+            MAX_JSON_BYTES,
+            512,
+            "DNS diagnostic output exceeded budget",
+        );
         assert!(serde_json::to_writer(&mut writer, &DisplayValue(Escaped)).is_err());
-        assert!(writer.0.len() <= MAX_JSON_BYTES);
-        assert!(writer.0.capacity() <= MAX_JSON_BYTES);
+        assert!(writer.as_slice().len() <= MAX_JSON_BYTES);
+        assert!(writer.capacity() <= MAX_JSON_BYTES);
     }
 
     #[tokio::test]

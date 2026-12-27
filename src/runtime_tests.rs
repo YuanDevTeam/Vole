@@ -1246,6 +1246,13 @@ async fn current_tun_enables_local_icmp_echo() {
     let prepared = PreparedCore::prepare(CURRENT_TUN_CONFIG.as_bytes(), ResourceLimits::default())
         .await
         .unwrap();
+    #[cfg(target_os = "linux")]
+    let prepared = {
+        let mut prepared = prepared;
+        // Linux forwards non-local ICMP echo over real ping sockets by default.
+        prepared.config.tun.disable_icmp_forwarding = true;
+        prepared
+    };
     let reply = tun_echo_reply(prepared)
         .await
         .expect("TUN did not answer ICMP echo");

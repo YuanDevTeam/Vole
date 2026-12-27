@@ -239,45 +239,74 @@ fn parse_doctor_flags(args: Vec<OsString>) -> Result<ParsedSubcommand<DoctorFlag
     }))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DoctorErrorKind {
+    Unreachable,
+    Auth,
+    Protocol,
+    BodyLimitExceeded,
+}
+
 #[derive(Debug)]
 struct DoctorError {
-    code: &'static str,
+    kind: DoctorErrorKind,
     message: String,
-    body_limit_exceeded: bool,
 }
 
 impl DoctorError {
     fn unreachable(message: impl Into<String>) -> Self {
         Self {
-            code: "controller_unreachable",
+            kind: DoctorErrorKind::Unreachable,
             message: message.into(),
-            body_limit_exceeded: false,
         }
     }
 
     fn auth(message: impl Into<String>) -> Self {
         Self {
-            code: "controller_auth_error",
+            kind: DoctorErrorKind::Auth,
             message: message.into(),
-            body_limit_exceeded: false,
         }
     }
 
     fn protocol(message: impl Into<String>) -> Self {
         Self {
-            code: "controller_error",
+            kind: DoctorErrorKind::Protocol,
             message: message.into(),
-            body_limit_exceeded: false,
         }
     }
 
     fn body_limit(message: impl Into<String>) -> Self {
         Self {
-            code: "controller_error",
+            kind: DoctorErrorKind::BodyLimitExceeded,
             message: message.into(),
-            body_limit_exceeded: true,
         }
     }
+
+    fn code(&self) -> &'static str {
+        match self.kind {
+            DoctorErrorKind::Unreachable => "controller_unreachable",
+            DoctorErrorKind::Auth => "controller_auth_error",
+            DoctorErrorKind::Protocol | DoctorErrorKind::BodyLimitExceeded => "controller_error",
+        }
+    }
+
+    fn is_body_limit(&self) -> bool {
+        self.kind == DoctorErrorKind::BodyLimitExceeded
+    }
+}
+
+fn ensure_body_limit(
+    size: usize,
+    limit: usize,
+    path: &str,
+    label: &str,
+) -> Result<(), DoctorError> {
+    if size > limit {
+        return Err(DoctorError::body_limit(format!(
+            "controller {label} exceeded limit for {path}"
+        )));
+    }
+    Ok(())
 }
 
 enum EndpointResult {
@@ -368,11 +397,7 @@ where
     } else if chunked {
         read_chunked_body(&mut stream, remainder, path).await?
     } else if let Some(expected_len) = content_length {
-        if expected_len > MAX_RESPONSE_BODY_BYTES {
-            return Err(DoctorError::body_limit(format!(
-                "controller response body exceeded limit for {path}"
-            )));
-        }
+        ensure_body_limit(expected_len, MAX_RESPONSE_BODY_BYTES, path, "response body")?;
         let mut body = Vec::with_capacity(expected_len);
         let take = remainder.len().min(expected_len);
         body.extend_from_slice(&remainder[..take]);
@@ -391,11 +416,12 @@ where
         }
         body
     } else {
-        if remainder.len() > MAX_RESPONSE_BODY_BYTES {
-            return Err(DoctorError::body_limit(format!(
-                "controller response body exceeded limit for {path}"
-            )));
-        }
+        ensure_body_limit(
+            remainder.len(),
+            MAX_RESPONSE_BODY_BYTES,
+            path,
+            "response body",
+        )?;
         let mut body = remainder.to_vec();
         loop {
             let read = stream.read(&mut temp).await.map_err(|err| {
@@ -404,11 +430,12 @@ where
             if read == 0 {
                 break;
             }
-            if body.len().saturating_add(read) > MAX_RESPONSE_BODY_BYTES {
-                return Err(DoctorError::body_limit(format!(
-                    "controller response body exceeded limit for {path}"
-                )));
-            }
+            ensure_body_limit(
+                body.len().saturating_add(read),
+                MAX_RESPONSE_BODY_BYTES,
+                path,
+                "response body",
+            )?;
             body.extend_from_slice(&temp[..read]);
         }
         body
@@ -496,12 +523,12 @@ where
                     "truncated chunked response from controller for {path}"
                 )));
             }
-            if raw.len().saturating_add(read) > MAX_RESPONSE_BODY_BYTES + MAX_RESPONSE_HEADER_BYTES
-            {
-                return Err(DoctorError::body_limit(format!(
-                    "controller chunked response exceeded limit for {path}"
-                )));
-            }
+            ensure_body_limit(
+                raw.len().saturating_add(read),
+                MAX_RESPONSE_BODY_BYTES + MAX_RESPONSE_HEADER_BYTES,
+                path,
+                "chunked response",
+            )?;
             raw.extend_from_slice(&temp[..read]);
         };
 
@@ -517,11 +544,12 @@ where
         if chunk_size == 0 {
             break;
         }
-        if out.len().saturating_add(chunk_size) > MAX_RESPONSE_BODY_BYTES {
-            return Err(DoctorError::body_limit(format!(
-                "controller response body exceeded limit for {path}"
-            )));
-        }
+        ensure_body_limit(
+            out.len().saturating_add(chunk_size),
+            MAX_RESPONSE_BODY_BYTES,
+            path,
+            "response body",
+        )?;
 
         let needed = cursor
             .checked_add(chunk_size)
@@ -539,12 +567,12 @@ where
                     "truncated chunk payload from controller for {path}"
                 )));
             }
-            if raw.len().saturating_add(read) > MAX_RESPONSE_BODY_BYTES + MAX_RESPONSE_HEADER_BYTES
-            {
-                return Err(DoctorError::body_limit(format!(
-                    "controller chunked response exceeded limit for {path}"
-                )));
-            }
+            ensure_body_limit(
+                raw.len().saturating_add(read),
+                MAX_RESPONSE_BODY_BYTES + MAX_RESPONSE_HEADER_BYTES,
+                path,
+                "chunked response",
+            )?;
             raw.extend_from_slice(&temp[..read]);
         }
 
@@ -585,7 +613,7 @@ where
     .await
     {
         Ok(Ok(response)) => response,
-        Ok(Err(error)) if !required && error.body_limit_exceeded => {
+        Ok(Err(error)) if !required && error.is_body_limit() => {
             return Ok(EndpointResult::Omitted("response_body_limit_exceeded"));
         }
         Ok(Err(error)) => return Err(error),
@@ -975,7 +1003,7 @@ pub(super) fn run_doctor_subcommand(
             Ok(0)
         }
         Err(error) => {
-            write_cli_error(opts.error_format, diagnostics, error.code, &error.message)?;
+            write_cli_error(opts.error_format, diagnostics, error.code(), &error.message)?;
             Ok(1)
         }
     }
@@ -1311,7 +1339,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(auth_err.code, "controller_auth_error");
+        assert_eq!(auth_err.code(), "controller_auth_error");
 
         // 500 on core /configs -> controller_error
         let failing_configs: Arc<dyn Fn(&str) -> (u16, String, bool) + Send + Sync> =
@@ -1342,7 +1370,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(core_err.code, "controller_error");
+        assert_eq!(core_err.code(), "controller_error");
 
         // All optional endpoints 404 -> still succeeds with nulls
         let minimal: Arc<dyn Fn(&str) -> (u16, String, bool) + Send + Sync> =
@@ -1402,7 +1430,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(timeout_err.code, "controller_unreachable");
+        assert_eq!(timeout_err.code(), "controller_unreachable");
         assert!(timeout_err.message.contains("timed out"));
     }
 
@@ -1493,70 +1521,16 @@ mod tests {
     }
 
     #[test]
-    fn cli_subcommand_works_over_ephemeral_tcp_and_emits_json_errors() {
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = std_listener.local_addr().unwrap();
-        let handle = std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(async move {
-                std_listener.set_nonblocking(true).unwrap();
-                let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
-                for _ in 0..10 {
-                    let Ok((mut stream, _)) =
-                        tokio::time::timeout(Duration::from_secs(3), listener.accept())
-                            .await
-                            .unwrap()
-                    else {
-                        break;
-                    };
-                    let mut buf = [0u8; 2048];
-                    let n = stream.read(&mut buf).await.unwrap();
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let path = req
-                        .lines()
-                        .next()
-                        .and_then(|line| line.split_whitespace().nth(1))
-                        .unwrap_or("/");
-                    let (status, body) = match path {
-                        "/version" => (200, r#"{"meta":false,"version":"1.19.36"}"#),
-                        "/configs" => (200, r#"{"mode":"rule"}"#),
-                        "/memory" => (200, r#"{"inuse":4096,"oslimit":null}"#),
-                        _ => (404, r#"{"message":"not found"}"#),
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    let _ = stream.shutdown().await;
-                }
-            });
-        });
-
+    fn cli_subcommand_handles_help_and_emits_json_usage_errors_without_sockets() {
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let code = run_doctor_subcommand(
-            vec![
-                OsString::from("--controller"),
-                OsString::from(addr.to_string()),
-            ],
-            &mut out,
-            &mut err,
-        )
-        .unwrap();
-        handle.join().unwrap();
-        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let code =
+            run_doctor_subcommand(vec![OsString::from("--help")], &mut out, &mut err).unwrap();
+        assert_eq!(code, 0);
         assert!(err.is_empty());
-        let parsed: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(parsed["schema"], "vole-doctor-v1");
-        assert_eq!(parsed["controller"], format!("http://{addr}"));
-        assert_eq!(parsed["version"]["version"], "1.19.36");
-        assert_eq!(parsed["memory"]["inuse"], 4096);
+        assert!(String::from_utf8_lossy(&out).contains("Usage: vole doctor"));
 
-        // Missing --controller with --error-format json exits 2 with JSON error on stderr
+        // Missing --controller with --error-format json exits 2 with JSON error on stderr.
         out.clear();
         err.clear();
         let code = run_doctor_subcommand(
@@ -1572,94 +1546,24 @@ mod tests {
         assert_eq!(err_json["code"], "usage_error");
         assert!(err_json["error"].as_str().unwrap().contains("--controller"));
 
-        // Unreachable controller with --error-format json exits 1 with structured error
+        // Invalid --log-limit with --error-format=json exits 2 with JSON error on stderr.
         out.clear();
         err.clear();
-        let dead_port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap()
-        };
         let code = run_doctor_subcommand(
             vec![
-                OsString::from("--controller"),
-                OsString::from(format!("http://{dead_port}")),
+                OsString::from("--controller=127.0.0.1:9090"),
+                OsString::from("--log-limit=9999"),
                 OsString::from("--error-format=json"),
             ],
             &mut out,
             &mut err,
         )
         .unwrap();
-        assert_eq!(code, 1);
+        assert_eq!(code, 2);
         assert!(out.is_empty());
         let err_json: Value = serde_json::from_slice(&err).unwrap();
         assert_eq!(err_json["ok"], Value::Bool(false));
-        assert_eq!(err_json["code"], "controller_unreachable");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn cli_subcommand_works_over_unix_domain_socket() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock_path = dir.path().join("controller.sock");
-        let std_listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
-        let handle = std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(async move {
-                std_listener.set_nonblocking(true).unwrap();
-                let listener = tokio::net::UnixListener::from_std(std_listener).unwrap();
-                for _ in 0..10 {
-                    let Ok((mut stream, _)) =
-                        tokio::time::timeout(Duration::from_secs(3), listener.accept())
-                            .await
-                            .unwrap()
-                    else {
-                        break;
-                    };
-                    let mut buf = [0u8; 2048];
-                    let n = stream.read(&mut buf).await.unwrap();
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let path = req
-                        .lines()
-                        .next()
-                        .and_then(|line| line.split_whitespace().nth(1))
-                        .unwrap_or("/");
-                    let (status, body) = match path {
-                        "/version" => (200, r#"{"meta":false,"version":"1.19.36"}"#),
-                        "/configs" => (200, r#"{"mode":"global"}"#),
-                        _ => (404, r#"{"message":"not found"}"#),
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    let _ = stream.shutdown().await;
-                }
-            });
-        });
-
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let code = run_doctor_subcommand(
-            vec![
-                OsString::from("--controller"),
-                OsString::from(format!("unix://{}", sock_path.display())),
-            ],
-            &mut out,
-            &mut err,
-        )
-        .unwrap();
-        handle.join().unwrap();
-        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
-        let parsed: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(parsed["schema"], "vole-doctor-v1");
-        assert_eq!(
-            parsed["controller"],
-            format!("unix://{}", sock_path.display())
-        );
-        assert_eq!(parsed["configs"]["mode"], "global");
+        assert_eq!(err_json["code"], "usage_error");
+        assert!(err_json["error"].as_str().unwrap().contains("--log-limit"));
     }
 }

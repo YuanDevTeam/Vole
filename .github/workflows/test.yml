@@ -322,7 +322,7 @@ jobs:
           run_test 1 "$lib_test" security:: --skip config::
           run_test 1 "$lib_test" quickjs_engine::tests:: --test-threads=1
           run_test 1 "$lib_test" http_processing::tests::script_h1_tests:: --test-threads=1
-          run_test 1 "${test_command[@]}" --bin vole cli::tests::
+          run_test 1 "${test_command[@]}" --bin vole cli::
           run_test 1 "${test_command[@]}" --test quic_datagram_foundations pending_send_is_not_restarted_and_stop_cancels_without_waiting_for_writable -- --exact
       - name: Compile all test targets
         if: matrix.profile == 'debug'

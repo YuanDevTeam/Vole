@@ -302,10 +302,14 @@ async fn send_json<T: Serialize + Sync, S: AsyncRead + AsyncWrite + Unpin>(
     value: &T,
     cancel: &CancellationToken,
 ) -> io::Result<()> {
-    let mut bytes = BoundedJson(Vec::new());
+    let mut bytes = super::BoundedJson::new(
+        MAX_MESSAGE_BYTES,
+        1024,
+        "Controller subscription exceeds its message budget",
+    );
     serde_json::to_writer(&mut bytes, value)
         .map_err(|_| io::Error::other("Controller subscription exceeds its message budget"))?;
-    let text = String::from_utf8(bytes.0).expect("JSON is UTF-8");
+    let text = String::from_utf8(bytes.into_inner()).expect("JSON is UTF-8");
     tokio::select! { biased;
         () = cancel.cancelled() => Ok(()),
         result = tokio::time::timeout(CONTROLLER_BODY_TIMEOUT,socket.send(Message::Text(text.into()))) => result.map_err(|_| timed_out())?.map_err(|_| io::Error::other("Controller subscription closed")),
@@ -333,35 +337,6 @@ async fn incoming_message<S: AsyncRead + AsyncWrite + Unpin>(
         }
         None => Ok(false),
         _ => Err(io::Error::other("Invalid Controller subscription frame")),
-    }
-}
-struct BoundedJson(Vec<u8>);
-impl io::Write for BoundedJson {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self
-            .0
-            .len()
-            .checked_add(bytes.len())
-            .is_none_or(|size| size > MAX_MESSAGE_BYTES)
-        {
-            return Err(io::Error::other(
-                "Controller subscription exceeds its message budget",
-            ));
-        }
-        let needed = self.0.len() + bytes.len();
-        if needed > self.0.capacity() {
-            let target = needed
-                .max(self.0.capacity().max(1024).saturating_mul(2))
-                .min(MAX_MESSAGE_BYTES);
-            self.0
-                .try_reserve_exact(target - self.0.len())
-                .map_err(|_| io::Error::other("Controller message allocation failed"))?;
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -611,11 +586,15 @@ mod tests {
     #[test]
     fn controller_websocket_serialization_limits_before_growing_and_connections_are_not_truncated()
     {
-        let mut writer = BoundedJson(Vec::new());
+        let mut writer = super::super::BoundedJson::new(
+            MAX_MESSAGE_BYTES,
+            1024,
+            "Controller subscription exceeds its message budget",
+        );
         let value = vec!["x".repeat(1024); 512];
         assert!(serde_json::to_writer(&mut writer, &value).is_err());
-        assert!(writer.0.len() <= MAX_MESSAGE_BYTES);
-        assert!(writer.0.capacity() <= MAX_MESSAGE_BYTES);
+        assert!(writer.as_slice().len() <= MAX_MESSAGE_BYTES);
+        assert!(writer.capacity() <= MAX_MESSAGE_BYTES);
         let (_, registry) = context();
         let _connection = registry.open(info());
         assert!(registry.snapshot_bounded(0).is_none());

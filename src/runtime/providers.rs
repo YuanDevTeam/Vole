@@ -555,8 +555,11 @@ impl RuntimeResources for ProviderRuntime {
             .as_ref()
             .map_or(serde_json::Value::Null, |diagnostics| diagnostics.config())
     }
-    fn geodata_state(&self) -> Option<serde_json::Value> {
-        self.manager.status().ok().map(|status| status.to_json())
+    fn geodata_state(&self, cancellation: &CancellationToken) -> Option<serde_json::Value> {
+        self.manager
+            .status_with_cancellation(cancellation)
+            .ok()
+            .map(|status| status.to_json())
     }
     fn rules(&self) -> serde_json::Value {
         self.current.load().diagnostics.as_ref().map_or_else(

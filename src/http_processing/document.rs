@@ -1,7 +1,7 @@
 //! Shared HTTP rewrite plugin YAML parsing and static validation.
 use super::{
     MAX_ADDENDUM, MAX_DOCUMENTS, MAX_PLUGIN_SCRIPT_URLS, MAX_PLUGIN_SCRIPTS_BYTES,
-    MAX_SCRIPT_SOURCE_BYTES, PluginInput, PolicyCandidate, invalid,
+    MAX_SCRIPT_SOURCE_BYTES, MAX_TOTAL_SCRIPTS_BYTES, PluginInput, PolicyCandidate, invalid,
 };
 use crate::config::yaml::{Mapping, Value};
 use crate::{
@@ -112,6 +112,7 @@ impl Document {
     ) -> io::Result<Self> {
         let mut seen_ids = BTreeSet::new();
         let mut entries = Vec::with_capacity(plugins.len());
+        let mut total_scripts_bytes = 0usize;
         for plugin in plugins {
             if plugin.id.is_empty()
                 || plugin.id.len() > 64
@@ -137,6 +138,10 @@ impl Document {
                     .checked_add(source.len())
                     .filter(|n| *n <= MAX_PLUGIN_SCRIPTS_BYTES)
                     .ok_or_else(invalid)?;
+                total_scripts_bytes = total_scripts_bytes
+                    .checked_add(source.len())
+                    .filter(|n| *n <= MAX_TOTAL_SCRIPTS_BYTES)
+                    .ok_or_else(invalid)?;
             }
             entries.push((
                 plugin.yaml.as_str(),
@@ -156,6 +161,7 @@ impl Document {
         }
         let mut total_yaml = 0usize;
         let mut total_mitm = 0usize;
+        let mut total_scripts_bytes = 0usize;
         let mut budget = MAX_ADDENDUM * 4;
         let mut identity = Sha256::new();
         let mut plugins = Vec::with_capacity(entries.len());
@@ -202,6 +208,18 @@ impl Document {
                 &mut rules,
             )?;
 
+            let mut plugin_scripts_bytes = 0usize;
+            for source in cached_scripts.values() {
+                plugin_scripts_bytes = plugin_scripts_bytes
+                    .checked_add(source.len())
+                    .filter(|n| *n <= MAX_PLUGIN_SCRIPTS_BYTES)
+                    .ok_or_else(invalid)?;
+                total_scripts_bytes = total_scripts_bytes
+                    .checked_add(source.len())
+                    .filter(|n| *n <= MAX_TOTAL_SCRIPTS_BYTES)
+                    .ok_or_else(invalid)?;
+            }
+
             let mut script_urls_set = BTreeSet::new();
             let mut missing_urls_set = BTreeSet::new();
             let script_count = parse_scripts(
@@ -214,6 +232,8 @@ impl Document {
                 &mut script_urls_set,
                 &mut missing_urls_set,
                 &mut plain_ports,
+                &mut plugin_scripts_bytes,
+                &mut total_scripts_bytes,
                 &mut compiled_scripts,
             )?;
 
@@ -421,6 +441,8 @@ fn parse_scripts(
     script_urls: &mut BTreeSet<String>,
     missing_script_urls: &mut BTreeSet<String>,
     plain_ports: &mut BTreeSet<u16>,
+    plugin_scripts_bytes: &mut usize,
+    total_scripts_bytes: &mut usize,
     out: &mut Vec<CompiledScript>,
 ) -> io::Result<usize> {
     let Some(raw) = map.shift_remove("scripts") else {
@@ -520,6 +542,14 @@ fn parse_scripts(
         let resolved_source = match (inline_source, script_url) {
             (Some(src), None) => {
                 scripts::validate_source(&src)?;
+                *plugin_scripts_bytes = plugin_scripts_bytes
+                    .checked_add(src.len())
+                    .filter(|n| *n <= MAX_PLUGIN_SCRIPTS_BYTES)
+                    .ok_or_else(invalid)?;
+                *total_scripts_bytes = total_scripts_bytes
+                    .checked_add(src.len())
+                    .filter(|n| *n <= MAX_TOTAL_SCRIPTS_BYTES)
+                    .ok_or_else(invalid)?;
                 Some(src)
             }
             (None, Some(url)) => {

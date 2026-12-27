@@ -315,6 +315,9 @@ pub(crate) fn checked_url(input: &str) -> io::Result<Url> {
 
 pub(crate) fn offline_url(input: &str) -> io::Result<Url> {
     let trimmed = input.trim();
+    if trimmed.len() > MAX_URL {
+        return Err(invalid());
+    }
     let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
     checked_url(without_fragment)
 }
