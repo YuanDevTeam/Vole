@@ -1,15 +1,19 @@
-//! Shared script message transactions. HTTP adapters retain framing and I/O.
+//! Shared Surge/Loon/Stash-style script message transactions for H1, H2, and testHttp.
 use super::{
     Policy,
-    body::{self, Budget, BudgetedBytes, Entity, MAX_BODY},
+    body::{self, Budget, Entity},
     body_budget::Reservation,
+    diagnostics::{self, Counter},
     headers::{self, Fields},
-    rules::{self, Phase, RequestMatch, StaticResponse},
+    rules::{Phase, StaticResponse, checked_url},
     script_config::{BodyMode, CompiledScript},
+    scripts::{
+        self,
+        quickjs_engine::{EngineAction, EngineBody},
+    },
 };
 use bytes::Bytes;
-use serde::{Deserialize, Deserializer};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeSet,
     io,
@@ -18,12 +22,21 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+const PHASE_BUDGET: Duration = Duration::from_secs(1);
+
 #[derive(Clone)]
 pub(crate) struct OriginalSnapshot {
+    #[allow(dead_code)]
     pub(crate) url: Url,
     pub(crate) method: String,
     pub(crate) identity_allowed: bool,
     pub(crate) asterisk: bool,
+}
+
+impl OriginalSnapshot {
+    fn is_head(&self) -> bool {
+        self.method == "HEAD"
+    }
 }
 
 #[derive(Clone)]
@@ -48,7 +61,6 @@ pub(crate) struct Message {
     pub(crate) crossed_origin: bool,
     protected: BTreeSet<String>,
     partial_response: bool,
-    conditions: (u64, u64),
 }
 
 pub(crate) struct LocalResponse {
@@ -85,7 +97,7 @@ impl LocalResponse {
         };
         let mut headers = response.headers.clone();
         let mut body = Bytes::new();
-        if !head && !matches!(response.status, 204 | 304) {
+        if !head && !matches!(response.status, 204 | 205 | 304) {
             let length = response.body.len();
             if length > 0 {
                 if !identity_allowed {
@@ -94,8 +106,6 @@ impl LocalResponse {
                 let Some(reservation) = budget.reserve(length) else {
                     return empty(503);
                 };
-                // Retain the reservation until even H2's queued slices have
-                // released the immutable configuration bytes.
                 body = Bytes::from_owner(StaticBodyOwner {
                     body: response.body.clone(),
                     _reservation: reservation,
@@ -120,74 +130,15 @@ pub(crate) enum Outcome {
     Abort,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum BodyKind {
-    Text,
-    Bytes,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct BodyOutput {
-    pub(crate) kind: BodyKind,
-}
-
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
-    Option::<T>::deserialize(d)?
-        .map(Some)
-        .ok_or_else(|| serde::de::Error::custom("null is not an omitted script field"))
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
-pub(crate) enum HeaderOp {
-    Set { name: String, values: Vec<String> },
-    Add { name: String, values: Vec<String> },
-    Remove { name: String },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct HeaderField {
-    name: String,
-    value: String,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
-pub(crate) enum ScriptOutput {
-    Pass {},
-    Modify {
-        #[serde(default, deserialize_with = "present")]
-        url: Option<String>,
-        #[serde(default, deserialize_with = "present")]
-        method: Option<String>,
-        #[serde(default, deserialize_with = "present")]
-        status: Option<u16>,
-        #[serde(default, deserialize_with = "present")]
-        headers: Option<Vec<HeaderOp>>,
-        #[serde(default, deserialize_with = "present")]
-        body: Option<BodyOutput>,
-    },
-    Respond {
-        status: u16,
-        #[serde(default, deserialize_with = "present")]
-        headers: Option<Vec<HeaderField>>,
-        #[serde(default, deserialize_with = "present")]
-        body: Option<BodyOutput>,
-    },
-    Abort {},
-}
-
-fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP script result")
-}
-fn exhausted() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::OutOfMemory,
-        "HTTP script body workspace exceeded",
-    )
+#[derive(Clone, Debug)]
+pub(crate) struct ScriptTrace {
+    pub(crate) plugin_index: usize,
+    pub(crate) script_index: usize,
+    pub(crate) name: String,
+    pub(crate) body: BodyMode,
+    pub(crate) outcome: &'static str,
+    pub(crate) reason: Option<&'static str>,
+    pub(crate) logs: Vec<String>,
 }
 
 pub(crate) fn same_origin(a: &Url, b: &Url) -> bool {
@@ -213,7 +164,6 @@ impl Message {
             crossed_origin,
             protected: nominated(wire_headers),
             partial_response: false,
-            conditions: (0, 0),
         }
     }
 
@@ -237,18 +187,7 @@ impl Message {
             crossed_origin: false,
             protected: nominated(wire_headers),
             partial_response,
-            conditions: (0, 0),
         }
-    }
-
-    pub(crate) fn with_conditions(mut self, request: u64, response: u64) -> Self {
-        self.conditions = (request, response);
-        self
-    }
-
-    fn selection(&self) -> RequestMatch<'_> {
-        RequestMatch::from((&self.original.url, self.original.method.as_str()))
-            .with_conditions(self.conditions.0, self.conditions.1)
     }
 
     pub(crate) fn phase(&self) -> Phase {
@@ -258,1576 +197,555 @@ impl Message {
             Phase::Request
         }
     }
-
-    fn fields(&self) -> &Fields {
-        self.response
-            .as_ref()
-            .map_or(&self.request.headers, |r| &r.headers)
-    }
-
-    fn metadata(&self, mode: BodyMode) -> io::Result<Value> {
-        headers::check(&self.request.headers)?;
-        headers::check(self.fields())?;
-        let snapshot = |fields: &Fields| -> Value {
-            fields
-                .iter()
-                .map(|(name, value)| json!({"name":name.to_ascii_lowercase(),"value":value}))
-                .collect()
-        };
-        let mut input = json!({
-            "phase": if self.phase() == Phase::Request { "request" } else { "response" },
-            "original": {"url":self.original.url.as_str(),"method":self.original.method},
-            "request": {"url":self.request.url.as_str(),"method":self.request.method,
-                "headers":null},
-            "body": {"kind":match mode { BodyMode::None=>"not-requested",BodyMode::Text=>"text",BodyMode::Bytes=>"bytes"}},
-        });
-        *input
-            .get_mut("request")
-            .and_then(|request| request.get_mut("headers"))
-            .expect("request header slot is constructed above") = snapshot(&self.request.headers);
-        if let Some(response) = &self.response {
-            input["response"] = json!({"status":response.status,"headers":null});
-            *input
-                .get_mut("response")
-                .and_then(|response| response.get_mut("headers"))
-                .expect("response header slot is constructed above") = snapshot(&response.headers);
-        }
-        Ok(input)
-    }
-
-    fn check_header(&self, name: &str) -> io::Result<()> {
-        rules::validate_header_name(name)?;
-        if self.protected.contains(&name.to_ascii_lowercase())
-            || matches!(
-                name.to_ascii_lowercase().as_str(),
-                "proxy-authorization" | "proxy-authenticate" | "content-range"
-            )
-        {
-            return Err(invalid());
-        }
-        Ok(())
-    }
-
-    /// Validation and representation repair happen before replacing any input.
-    #[cfg(any(test, all(feature = "http-diagnostics", target_vendor = "apple")))]
-    pub(crate) fn apply(
-        &mut self,
-        output: ScriptOutput,
-        output_body: BudgetedBytes,
-        mode: BodyMode,
-    ) -> io::Result<Outcome> {
-        self.apply_checked(output, output_body, mode, |_, _| true)
-    }
-
-    fn apply_checked(
-        &mut self,
-        output: ScriptOutput,
-        output_body: BudgetedBytes,
-        mode: BodyMode,
-        allows_upstream: impl FnOnce(&Url, &Url) -> bool,
-    ) -> io::Result<Outcome> {
-        match output {
-            ScriptOutput::Pass {} => {
-                if !output_body.as_ref().is_empty() {
-                    return Err(invalid());
-                }
-                Ok(Outcome::Forward)
-            }
-            ScriptOutput::Abort {} => {
-                if !output_body.as_ref().is_empty() {
-                    return Err(invalid());
-                }
-                Ok(Outcome::Abort)
-            }
-            ScriptOutput::Modify {
-                url,
-                method,
-                status,
-                headers: operations,
-                body: result_body,
-            } => {
-                let request_phase = self.response.is_none();
-                if (request_phase && status.is_some())
-                    || (!request_phase && (url.is_some() || method.is_some()))
-                {
-                    return Err(invalid());
-                }
-                if request_phase
-                    && self.original.asterisk
-                    && (url.is_some() || method.is_some() || result_body.is_some())
-                {
-                    return Err(invalid());
-                }
-                let next_url = url.as_deref().map(rules::checked_url).transpose()?;
-                if let Some(url) = &next_url
-                    && !allows_upstream(&self.request.url, url)
-                {
-                    return Err(invalid());
-                }
-                let origin_changed = next_url
-                    .as_ref()
-                    .is_some_and(|url| !same_origin(&self.request.url, url));
-                if let Some(method) = &method {
-                    http::Method::from_bytes(method.as_bytes()).map_err(|_| invalid())?;
-                    if method.len() > headers::MAX_BYTES
-                        || (method != &self.request.method
-                            && (matches!(method.as_str(), "HEAD" | "CONNECT")
-                                || matches!(self.request.method.as_str(), "HEAD" | "CONNECT")))
-                    {
-                        return Err(invalid());
-                    }
-                }
-                if let Some(status) = status {
-                    let old = self.response.as_ref().ok_or_else(invalid)?.status;
-                    if !(200..=599).contains(&status)
-                        || (status != old
-                            && (self.partial_response
-                                || special_status(old)
-                                || special_status(status)))
-                    {
-                        return Err(invalid());
-                    }
-                }
-                let mut fields = self.fields().clone();
-                if origin_changed {
-                    headers::strip_origin_credentials(&mut fields);
-                }
-                if let Some(url) = &next_url {
-                    update_host(&mut fields, url);
-                }
-                if let Some(operations) = operations {
-                    self.apply_headers(&mut fields, operations)?;
-                }
-                let mut replacement = None;
-                if let Some(body) = result_body {
-                    if mode == BodyMode::None {
-                        return Err(invalid());
-                    }
-                    let baseline = self
-                        .body
-                        .as_ref()
-                        .and_then(Entity::logical)
-                        .ok_or_else(invalid)?;
-                    validate_body(&output_body, body.kind)?;
-                    if output_body.as_ref() != baseline {
-                        body::repair_metadata_kind(
-                            &mut fields,
-                            output_body.as_ref().len(),
-                            body.kind == BodyKind::Text,
-                        );
-                        replacement = Some(output_body);
-                    }
-                } else if !output_body.as_ref().is_empty() {
-                    return Err(invalid());
-                }
-                headers::check(&fields)?;
-                // This is the first commit. Every validation above is complete;
-                // rejecting a foreign owner leaves body and metadata intact.
-                if let Some(bytes) = replacement {
-                    self.body
-                        .as_mut()
-                        .expect("validated body input")
-                        .replace(bytes)
-                        .map_err(|_| invalid())?;
-                }
-                if let Some(response) = &mut self.response {
-                    response.headers = fields;
-                    if let Some(status) = status {
-                        response.status = status;
-                    }
-                } else {
-                    self.request.headers = fields;
-                    if let Some(url) = next_url {
-                        self.request.url = url;
-                    }
-                    if let Some(method) = method {
-                        self.request.method = method;
-                    }
-                    self.crossed_origin |= origin_changed;
-                }
-                Ok(Outcome::Forward)
-            }
-            ScriptOutput::Respond {
-                status,
-                headers: initial,
-                body: result_body,
-            } => {
-                if !(200..=599).contains(&status) || status == 206 {
-                    return Err(invalid());
-                }
-                let mut fields = Vec::new();
-                for field in initial.unwrap_or_default() {
-                    self.check_header(&field.name)?;
-                    rules::validate_header_value(&field.value)?;
-                    fields.push((field.name.to_ascii_lowercase(), field.value));
-                }
-                headers::check(&fields)?;
-                let length = output_body.as_ref().len();
-                if result_body.is_none() && length != 0 {
-                    return Err(invalid());
-                }
-                if let Some(body) = &result_body {
-                    validate_body(&output_body, body.kind)?;
-                }
-                let no_body = self.original.method == "HEAD" || matches!(status, 204 | 205 | 304);
-                if length != 0 && (no_body || !self.original.identity_allowed) {
-                    return Err(invalid());
-                }
-                if result_body
-                    .as_ref()
-                    .is_some_and(|body| body.kind == BodyKind::Text)
-                {
-                    repair_charset(&mut fields);
-                }
-                if !no_body || (status == 205 && self.original.method != "HEAD") {
-                    fields.push(("content-length".into(), length.to_string()));
-                }
-                headers::check(&fields)?;
-                let body = if result_body.is_some() && length != 0 {
-                    output_body.into_bytes()
-                } else {
-                    Bytes::new()
-                };
-                Ok(Outcome::Respond(LocalResponse {
-                    status,
-                    headers: fields,
-                    body,
-                }))
-            }
-        }
-    }
-
-    fn apply_headers(&self, fields: &mut Fields, operations: Vec<HeaderOp>) -> io::Result<()> {
-        if operations.len() > headers::MAX_FIELDS {
-            return Err(invalid());
-        }
-        let mut records = 0usize;
-        let mut values_total = 0usize;
-        for operation in operations {
-            let (name, values, set) = match operation {
-                HeaderOp::Set { name, values } => (name, Some(values), true),
-                HeaderOp::Add { name, values } => (name, Some(values), false),
-                HeaderOp::Remove { name } => (name, None, true),
-            };
-            self.check_header(&name)?;
-            let name = name.to_ascii_lowercase();
-            if set {
-                fields.retain(|(old, _)| !old.eq_ignore_ascii_case(&name));
-            }
-            if let Some(values) = values {
-                if values.is_empty() {
-                    return Err(invalid());
-                }
-                values_total = values_total.checked_add(values.len()).ok_or_else(invalid)?;
-                if values_total > headers::MAX_FIELDS {
-                    return Err(invalid());
-                }
-                for value in values {
-                    rules::validate_header_value(&value)?;
-                    records = records
-                        .checked_add(name.len() + value.len() + 32)
-                        .ok_or_else(invalid)?;
-                    if records > headers::MAX_BYTES {
-                        return Err(invalid());
-                    }
-                    fields.push((name.clone(), value));
-                }
-            } else {
-                records = records.checked_add(name.len() + 32).ok_or_else(invalid)?;
-                if records > headers::MAX_BYTES {
-                    return Err(invalid());
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-fn special_status(status: u16) -> bool {
-    matches!(status, 204 | 205 | 304 | 206)
-}
-fn update_host(fields: &mut Fields, url: &Url) {
-    for (name, value) in fields {
-        if name.eq_ignore_ascii_case("host") {
-            *value = url[url::Position::BeforeHost..url::Position::AfterPort].to_owned();
-        }
-    }
-}
-fn nominated(fields: &Fields) -> BTreeSet<String> {
-    fields
-        .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
-        .flat_map(|(_, value)| value.split(','))
-        .map(|value| value.trim().to_ascii_lowercase())
-        .collect()
-}
-fn validate_body(body: &BudgetedBytes, kind: BodyKind) -> io::Result<()> {
-    if body.as_ref().len() > MAX_BODY
-        || (kind == BodyKind::Text && std::str::from_utf8(body.as_ref()).is_err())
-    {
-        return Err(invalid());
-    }
-    Ok(())
-}
-fn repair_charset(fields: &mut Fields) {
-    for (name, value) in fields {
-        if name.eq_ignore_ascii_case("content-type") {
-            let mut pieces = value.split(';');
-            let mut result = pieces.next().unwrap_or_default().to_owned();
-            for piece in pieces {
-                if piece
-                    .split_once('=')
-                    .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("charset"))
-                {
-                    continue;
-                }
-                result.push(';');
-                result.push_str(piece);
-            }
-            result.push_str("; charset=utf-8");
-            *value = result;
-        }
-    }
-}
-fn readable_text(fields: &Fields, bytes: &[u8]) -> bool {
-    if std::str::from_utf8(bytes).is_err() {
-        return false;
-    }
-    let mut content_types = fields
-        .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"));
-    let Some((_, value)) = content_types.next() else {
-        return true;
-    };
-    if content_types.next().is_some() {
-        return false;
-    }
-    value.split(';').skip(1).all(|piece| {
-        !piece.split_once('=').is_some_and(|(name, value)| {
-            name.trim().eq_ignore_ascii_case("charset")
-                && !matches!(
-                    value.trim().trim_matches('"').to_ascii_lowercase().as_str(),
-                    "utf-8" | "utf8"
-                )
-        })
-    })
-}
-
-// Preserve the existing per-invocation output-owner charge while queued;
-// only its not-yet-allocated payload is deferred until the same lane is held.
-struct PendingPlanOutput<'a> {
-    budget: &'a Budget,
-    reservation: super::body_budget::Reservation,
-    bound: usize,
-}
-const _: () = assert!(
-    std::mem::size_of::<PendingPlanOutput<'static>>() <= std::mem::size_of::<BudgetedBytes>()
-);
-impl<'a> PendingPlanOutput<'a> {
-    fn new(
-        budget: &'a Budget,
-        bytes: Option<&[u8]>,
-        mode: BodyMode,
-        backend: super::scripts::Backend<'_>,
-    ) -> io::Result<Self> {
-        let bound = backend.output_bound(bytes.map_or(0, <[u8]>::len));
-        if !backend.is_plan()
-            || mode != BodyMode::Text
-            || bytes.is_none_or(|bytes| bytes.len() > MAX_BODY)
-            || bound > MAX_BODY
-        {
-            return Err(invalid());
-        }
-        let output_cost = BudgetedBytes::allocation_cost(bound).ok_or_else(exhausted)?;
-        let bookkeeping = BudgetedBytes::allocation_cost(0).ok_or_else(exhausted)?;
-        super::diagnostics::call_buffers_requested(0, output_cost, 0);
-        let reservation = budget.reserve(bookkeeping).ok_or_else(|| {
-            super::diagnostics::increment(super::diagnostics::Counter::CallBuffersBudgetRejected);
-            exhausted()
-        })?;
-        super::diagnostics::increment(super::diagnostics::Counter::PlanOutputPendingAdmitted);
-        Ok(Self {
-            budget,
-            reservation,
-            bound,
-        })
-    }
-    // The caller already owns InvocationLane. No wait and no second queue.
-    fn materialize(mut self) -> io::Result<CallBuffers> {
-        let payload = self.budget.reserve(self.bound).ok_or_else(|| {
-            super::diagnostics::increment(
-                super::diagnostics::Counter::PlanOutputPayloadBudgetRejected,
-            );
-            super::diagnostics::increment(super::diagnostics::Counter::CallBuffersBudgetRejected);
-            exhausted()
-        })?;
-        self.reservation.merge(payload).map_err(|_| invalid())?;
-        let output = BudgetedBytes::from_reserved_fixed_output(self.reservation, self.bound)
-            .ok_or_else(|| {
-                super::diagnostics::increment(
-                    super::diagnostics::Counter::CallBuffersAllocationRejected,
-                );
-                exhausted()
-            })?;
-        super::diagnostics::increment(super::diagnostics::Counter::CallBuffersAdmitted);
-        Ok(CallBuffers {
-            output,
-            bridge_workspace: None,
-        })
-    }
-}
-
-struct CallBuffers {
-    output: BudgetedBytes,
-    bridge_workspace: Option<super::body_budget::Reservation>,
-}
-impl CallBuffers {
-    fn with_output_bound(
-        budget: &Budget,
-        bytes: Option<&[u8]>,
-        mode: BodyMode,
-        output_bound: usize,
-    ) -> io::Result<Self> {
-        let bridge_cost = super::scripts::bridge_cost(
-            bytes.map(<[u8]>::len),
-            mode == BodyMode::Text,
-            output_bound,
-        )
-        .ok_or_else(exhausted)?;
-        let Some(bytes) = bytes else {
-            super::diagnostics::call_buffers_requested(0, 0, bridge_cost);
-            let bridge_workspace = if bridge_cost == 0 {
-                None
-            } else {
-                Some(budget.reserve(bridge_cost).ok_or_else(|| {
-                    super::diagnostics::increment(
-                        super::diagnostics::Counter::CallBuffersBudgetRejected,
-                    );
-                    exhausted()
-                })?)
-            };
-            super::diagnostics::increment(super::diagnostics::Counter::CallBuffersAdmitted);
-            return Ok(Self {
-                output: BudgetedBytes::empty(budget),
-                bridge_workspace,
-            });
-        };
-        if bytes.len() > MAX_BODY || output_bound > MAX_BODY {
-            return Err(invalid());
-        }
-        // QuickJS validates the actual UTF-8 length before reserving output.
-        // Let the bytes retained by the sender own that exact allocation.
-        let output_capacity = if cfg!(all(target_os = "android", feature = "http-js-quickjs"))
-            && mode == BodyMode::Text
-        {
-            0
-        } else {
-            // JSC's ASCII export can use one prepaid terminator byte.
-            super::body_budget::output_capacity(output_bound).ok_or_else(exhausted)?
-        };
-        let output_cost = BudgetedBytes::allocation_cost(output_capacity).ok_or_else(exhausted)?;
-        super::diagnostics::call_buffers_requested(0, output_cost, bridge_cost);
-        let mut all = budget
-            .reserve(output_cost.checked_add(bridge_cost).ok_or_else(exhausted)?)
-            .ok_or_else(|| {
-                super::diagnostics::increment(
-                    super::diagnostics::Counter::CallBuffersBudgetRejected,
-                );
-                exhausted()
-            })?;
-        let bridge_workspace = Some(all.split(bridge_cost).ok_or_else(exhausted)?);
-        let allocation_failed = || {
-            super::diagnostics::increment(
-                super::diagnostics::Counter::CallBuffersAllocationRejected,
-            );
-            exhausted()
-        };
-        let output =
-            BudgetedBytes::from_reserved(all, output_capacity).ok_or_else(allocation_failed)?;
-        super::diagnostics::increment(super::diagnostics::Counter::CallBuffersAdmitted);
-        Ok(Self {
-            output,
-            bridge_workspace,
-        })
-    }
-}
-
-fn script_metadata(message: &Message, script: &CompiledScript) -> io::Result<Value> {
-    let mut metadata = message.metadata(script.body)?;
-    if !script.parameters.is_empty() {
-        metadata["parameters"] =
-            serde_json::to_value(script.parameters.as_ref()).map_err(|_| invalid())?;
-    }
-    Ok(metadata)
 }
 
 pub(crate) async fn run(
     policy: &Policy,
-    original: &Url,
+    original_url: &Url,
     message: &mut Message,
     cancellation: &CancellationToken,
 ) -> io::Result<Outcome> {
-    run_until(
-        policy,
-        original,
-        message,
-        cancellation,
-        Instant::now() + Duration::from_secs(1),
-    )
-    .await
+    let (outcome, _) = run_traced(policy, original_url, message, cancellation, false).await?;
+    Ok(outcome)
 }
 
-type ScriptObserver<'a> =
-    dyn FnMut(&CompiledScript, &'static str, Option<&'static str>) + Send + 'a;
-
-#[cfg(feature = "invoke")]
-pub(crate) async fn run_observed(
+pub(crate) async fn run_traced(
     policy: &Policy,
+    original_url: &Url,
     message: &mut Message,
     cancellation: &CancellationToken,
-    observe: &mut ScriptObserver<'_>,
-) -> io::Result<Outcome> {
-    let original = message.original.url.clone();
-    run_until_observed(
-        policy,
-        &original,
-        message,
-        cancellation,
-        Instant::now() + Duration::from_secs(1),
-        Some(observe),
-    )
-    .await
+    capture_trace: bool,
+) -> io::Result<(Outcome, Vec<ScriptTrace>)> {
+    let phase = message.phase();
+    let phase_deadline = Instant::now() + PHASE_BUDGET;
+    let mut traces = Vec::new();
+    let exclusions = policy.exclusions();
+    let mitm_enabled = policy.settings().mitm_enabled;
+
+    for script in policy.scripts() {
+        if script.phase != phase || !script.matches(original_url, exclusions, mitm_enabled) {
+            continue;
+        }
+        diagnostics::increment(Counter::ScriptMatched);
+        if cancellation.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if Instant::now() >= phase_deadline {
+            record_trace(
+                &mut traces,
+                capture_trace,
+                script,
+                "skipped",
+                Some("phase-timeout"),
+                Vec::new(),
+            );
+            continue;
+        }
+
+        if message.original.asterisk && script.body != BodyMode::None {
+            diagnostics::increment(Counter::SkipAsteriskBody);
+            record_trace(
+                &mut traces,
+                capture_trace,
+                script,
+                "skipped",
+                Some("asterisk-body"),
+                Vec::new(),
+            );
+            continue;
+        }
+
+        let body_bytes = match script.body {
+            BodyMode::None => None,
+            BodyMode::Text => {
+                let Some(entity) = message.body.as_ref() else {
+                    diagnostics::increment(Counter::SkipBodyUnavailable);
+                    record_trace(
+                        &mut traces,
+                        capture_trace,
+                        script,
+                        "skipped",
+                        Some("body-unavailable"),
+                        Vec::new(),
+                    );
+                    continue;
+                };
+                if !entity.original_text_allowed() {
+                    diagnostics::increment(Counter::SkipTextUnavailable);
+                    record_trace(
+                        &mut traces,
+                        capture_trace,
+                        script,
+                        "skipped",
+                        Some("charset-unsupported"),
+                        Vec::new(),
+                    );
+                    continue;
+                }
+                let Some(bytes) = entity.logical_bytes() else {
+                    diagnostics::increment(Counter::SkipBodyUnavailable);
+                    record_trace(
+                        &mut traces,
+                        capture_trace,
+                        script,
+                        "skipped",
+                        Some("body-unavailable"),
+                        Vec::new(),
+                    );
+                    continue;
+                };
+                if std::str::from_utf8(&bytes).is_err() {
+                    diagnostics::increment(Counter::SkipTextUnavailable);
+                    record_trace(
+                        &mut traces,
+                        capture_trace,
+                        script,
+                        "skipped",
+                        Some("invalid-utf8"),
+                        Vec::new(),
+                    );
+                    continue;
+                }
+                Some(bytes)
+            }
+            BodyMode::Bytes => {
+                let Some(bytes) = message.body.as_ref().and_then(Entity::logical_bytes) else {
+                    diagnostics::increment(Counter::SkipBodyUnavailable);
+                    record_trace(
+                        &mut traces,
+                        capture_trace,
+                        script,
+                        "skipped",
+                        Some("body-unavailable"),
+                        Vec::new(),
+                    );
+                    continue;
+                };
+                Some(bytes)
+            }
+        };
+
+        let request_json = build_request_json(&message.request);
+        let response_json = message.response.as_ref().map(build_response_json);
+        let deadline = phase_deadline.min(Instant::now() + script.timeout);
+        let eval = scripts::evaluate(
+            script.source.clone(),
+            phase == Phase::Response,
+            request_json,
+            response_json,
+            script.argument.clone(),
+            script.body,
+            body_bytes,
+            policy.body_budget().clone(),
+            deadline,
+            cancellation.clone(),
+        )
+        .await;
+
+        let output = match eval {
+            Ok(output) => output,
+            Err(err) if cancellation.is_cancelled() || err.kind() == io::ErrorKind::Interrupted => {
+                return Err(err);
+            }
+            Err(err) => {
+                let reason = if err.kind() == io::ErrorKind::TimedOut {
+                    "timeout"
+                } else {
+                    "error"
+                };
+                let detail = crate::outbound::bounded_diagnostic_message(&err);
+                tracing::warn!(
+                    target: "vole::http_processing::script",
+                    script = %script.name,
+                    phase = ?phase,
+                    reason,
+                    error = %detail,
+                    "HTTP script failed; retaining input"
+                );
+                record_trace(
+                    &mut traces,
+                    capture_trace,
+                    script,
+                    "failed",
+                    Some(reason),
+                    Vec::new(),
+                );
+                continue;
+            }
+        };
+
+        let logs = output.logs;
+        match output.action {
+            EngineAction::Pass => {
+                diagnostics::increment(Counter::OutputAccepted);
+                record_trace(&mut traces, capture_trace, script, "pass", None, logs);
+            }
+            EngineAction::Abort => {
+                diagnostics::increment(Counter::OutputTerminal);
+                record_trace(&mut traces, capture_trace, script, "abort", None, logs);
+                return Ok((Outcome::Abort, traces));
+            }
+            EngineAction::Respond {
+                status,
+                headers,
+                body,
+            } => match build_local_response(status, headers, body, &message.original) {
+                Ok(local) => {
+                    diagnostics::increment(Counter::OutputTerminal);
+                    record_trace(&mut traces, capture_trace, script, "respond", None, logs);
+                    return Ok((Outcome::Respond(local), traces));
+                }
+                Err(reason) => {
+                    diagnostics::increment(Counter::OutputRejected);
+                    record_trace(
+                        &mut traces,
+                        capture_trace,
+                        script,
+                        "rejected",
+                        Some(reason),
+                        logs,
+                    );
+                }
+            },
+            EngineAction::Modify {
+                url,
+                method,
+                status,
+                headers,
+                body,
+            } => match apply_modify(message, phase, url, method, status, headers, body) {
+                Ok(()) => {
+                    diagnostics::increment(Counter::OutputAccepted);
+                    record_trace(&mut traces, capture_trace, script, "modify", None, logs);
+                }
+                Err(reason) => {
+                    diagnostics::increment(Counter::OutputRejected);
+                    record_trace(
+                        &mut traces,
+                        capture_trace,
+                        script,
+                        "rejected",
+                        Some(reason),
+                        logs,
+                    );
+                }
+            },
+        }
+    }
+
+    Ok((Outcome::Forward, traces))
 }
 
-fn report_backend_error(error: io::Error, script_name: &str, phase: Phase) -> io::Result<()> {
-    if matches!(
-        error.kind(),
-        io::ErrorKind::BrokenPipe
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::NotConnected
-            | io::ErrorKind::Unsupported
-    ) {
-        super::diagnostics::increment(super::diagnostics::Counter::BackendFatal);
-        tracing::warn!(target: "vole::http_processing::script", script = %script_name, phase = ?phase, error_kind = ?error.kind(), error = %error, "HTTP script backend failed");
-        Err(error)
+fn record_trace(
+    traces: &mut Vec<ScriptTrace>,
+    capture: bool,
+    script: &CompiledScript,
+    outcome: &'static str,
+    reason: Option<&'static str>,
+    logs: Vec<String>,
+) {
+    if capture {
+        traces.push(ScriptTrace {
+            plugin_index: script.plugin_index,
+            script_index: script.script_index,
+            name: script.name.clone(),
+            body: script.body,
+            outcome,
+            reason,
+            logs,
+        });
+    }
+}
+
+fn headers_to_json_object(fields: &Fields) -> Value {
+    let mut map = Map::new();
+    for (name, value) in fields {
+        match map.get_mut(name) {
+            None => {
+                map.insert(name.clone(), Value::String(value.clone()));
+            }
+            Some(Value::String(existing)) => {
+                let first = std::mem::take(existing);
+                *map.get_mut(name).unwrap() =
+                    Value::Array(vec![Value::String(first), Value::String(value.clone())]);
+            }
+            Some(Value::Array(arr)) => {
+                arr.push(Value::String(value.clone()));
+            }
+            _ => {}
+        }
+    }
+    Value::Object(map)
+}
+
+fn build_request_json(req: &RequestSnapshot) -> String {
+    json!({
+        "url": req.url.as_str(),
+        "method": req.method,
+        "headers": headers_to_json_object(&req.headers),
+    })
+    .to_string()
+}
+
+fn build_response_json(resp: &ResponseSnapshot) -> String {
+    json!({
+        "status": resp.status,
+        "statusCode": resp.status,
+        "headers": headers_to_json_object(&resp.headers),
+    })
+    .to_string()
+}
+
+fn is_forbidden_header(name: &str, protected: &BTreeSet<String>) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "host"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-length"
+            | "content-encoding"
+    ) || lower.starts_with(':')
+        || protected.contains(&lower)
+}
+
+fn merge_headers(
+    current: &Fields,
+    updated: Fields,
+    protected: &BTreeSet<String>,
+) -> Result<Fields, &'static str> {
+    let mut result = Fields::new();
+    // Preserve protocol-managed & connection-nominated headers from current snapshot.
+    for (name, value) in current {
+        if is_forbidden_header(name, protected) {
+            result.push((name.clone(), value.clone()));
+        }
+    }
+    for (name, value) in updated {
+        if is_forbidden_header(&name, protected) {
+            continue;
+        }
+        result.push((name, value));
+    }
+    headers::check(&result).map_err(|_| "invalid-headers")?;
+    Ok(result)
+}
+
+fn build_local_response(
+    status: u16,
+    raw_headers: Fields,
+    body: EngineBody,
+    original: &OriginalSnapshot,
+) -> Result<LocalResponse, &'static str> {
+    if !(200..=599).contains(&status) || status == 206 {
+        return Err("invalid-status");
+    }
+    let no_body_status = matches!(status, 204 | 205 | 304);
+    let mut headers = Fields::new();
+    let empty_protected = BTreeSet::new();
+    for (name, value) in raw_headers {
+        if is_forbidden_header(&name, &empty_protected)
+            || name.eq_ignore_ascii_case("content-range")
+        {
+            continue;
+        }
+        headers.push((name, value));
+    }
+    let bytes = match body {
+        EngineBody::None => Bytes::new(),
+        EngineBody::Text(b) | EngineBody::Bytes(b) => b.into_bytes(),
+    };
+    if (no_body_status || original.is_head()) && !bytes.is_empty() && no_body_status {
+        return Err("body-forbidden-for-status");
+    }
+    let body_bytes = if original.is_head() || no_body_status {
+        Bytes::new()
     } else {
-        tracing::warn!(target: "vole::http_processing::script", script = %script_name, phase = ?phase, error_kind = ?error.kind(), error = %error, "HTTP script failed");
-        Ok(())
+        if !bytes.is_empty() && !original.identity_allowed {
+            return Err("identity-not-allowed");
+        }
+        bytes
+    };
+    if !original.is_head() && !no_body_status {
+        headers.push(("Content-Length".into(), body_bytes.len().to_string()));
+    }
+    headers::check(&headers).map_err(|_| "invalid-headers")?;
+    Ok(LocalResponse {
+        status,
+        headers,
+        body: body_bytes,
+    })
+}
+
+fn apply_modify(
+    message: &mut Message,
+    phase: Phase,
+    url: Option<String>,
+    method: Option<String>,
+    status: Option<u16>,
+    updated_headers: Option<Fields>,
+    body: EngineBody,
+) -> Result<(), &'static str> {
+    match phase {
+        Phase::Request => {
+            if status.is_some() {
+                return Err("status-in-request");
+            }
+            if message.original.asterisk
+                && (url.is_some() || method.is_some() || !matches!(body, EngineBody::None))
+            {
+                return Err("asterisk-modification-forbidden");
+            }
+            let next_url = match url {
+                Some(raw) => checked_url(&raw).map_err(|_| "invalid-url")?,
+                None => message.request.url.clone(),
+            };
+            let next_method = match method {
+                Some(raw) => {
+                    let parsed =
+                        http::Method::from_bytes(raw.as_bytes()).map_err(|_| "invalid-method")?;
+                    if (matches!(parsed.as_str(), "HEAD" | "CONNECT")
+                        || matches!(message.request.method.as_str(), "HEAD" | "CONNECT"))
+                        && parsed.as_str() != message.request.method
+                    {
+                        return Err("method-change-forbidden");
+                    }
+                    parsed.as_str().to_owned()
+                }
+                None => message.request.method.clone(),
+            };
+            let crossed = !same_origin(&message.request.url, &next_url);
+            let mut next_headers = match updated_headers {
+                Some(h) => merge_headers(&message.request.headers, h, &message.protected)?,
+                None => message.request.headers.clone(),
+            };
+            if crossed {
+                headers::strip_origin_credentials(&mut next_headers);
+            }
+            update_host(&mut next_headers, &next_url);
+
+            match body {
+                EngineBody::None => {}
+                EngineBody::Text(bytes) => {
+                    body::repair_metadata_kind(&mut next_headers, bytes.as_ref().len(), true);
+                    headers::check(&next_headers).map_err(|_| "invalid-headers")?;
+                    install_entity(&mut message.body, bytes)?;
+                }
+                EngineBody::Bytes(bytes) => {
+                    body::repair_metadata_kind(&mut next_headers, bytes.as_ref().len(), false);
+                    headers::check(&next_headers).map_err(|_| "invalid-headers")?;
+                    install_entity(&mut message.body, bytes)?;
+                }
+            }
+
+            if crossed {
+                message.crossed_origin = true;
+            }
+            message.request.url = next_url;
+            message.request.method = next_method;
+            message.request.headers = next_headers;
+            Ok(())
+        }
+        Phase::Response => {
+            if url.is_some() || method.is_some() {
+                return Err("url-or-method-in-response");
+            }
+            let resp = message.response.as_mut().ok_or("missing-response")?;
+            let next_status = match status {
+                Some(code) => {
+                    if message.partial_response
+                        || matches!(resp.status, 204 | 205 | 304 | 206)
+                        || !(200..=599).contains(&code)
+                        || matches!(code, 204 | 205 | 304 | 206)
+                    {
+                        return Err("invalid-status");
+                    }
+                    code
+                }
+                None => resp.status,
+            };
+            let mut next_headers = match updated_headers {
+                Some(h) => merge_headers(&resp.headers, h, &message.protected)?,
+                None => resp.headers.clone(),
+            };
+
+            match body {
+                EngineBody::None => {}
+                EngineBody::Text(bytes) => {
+                    if message.original.is_head() || matches!(next_status, 204 | 205 | 304) {
+                        return Err("body-forbidden");
+                    }
+                    body::repair_metadata_kind(&mut next_headers, bytes.as_ref().len(), true);
+                    headers::check(&next_headers).map_err(|_| "invalid-headers")?;
+                    install_entity(&mut message.body, bytes)?;
+                }
+                EngineBody::Bytes(bytes) => {
+                    if message.original.is_head() || matches!(next_status, 204 | 205 | 304) {
+                        return Err("body-forbidden");
+                    }
+                    body::repair_metadata_kind(&mut next_headers, bytes.as_ref().len(), false);
+                    headers::check(&next_headers).map_err(|_| "invalid-headers")?;
+                    install_entity(&mut message.body, bytes)?;
+                }
+            }
+
+            resp.status = next_status;
+            resp.headers = next_headers;
+            Ok(())
+        }
     }
 }
 
-fn check_stage(cancellation: &CancellationToken, deadline: Instant) -> io::Result<()> {
-    if cancellation.is_cancelled() {
-        return Err(io::ErrorKind::Interrupted.into());
-    }
-    if Instant::now() >= deadline {
-        return Err(io::ErrorKind::TimedOut.into());
+fn install_entity(
+    slot: &mut Option<Entity>,
+    bytes: super::body_budget::BudgetedBytes,
+) -> Result<(), &'static str> {
+    if let Some(entity) = slot.as_mut() {
+        entity.replace(bytes).map_err(|_| "body-ledger-mismatch")?;
+    } else {
+        *slot = Some(Entity::from_budgeted(bytes));
     }
     Ok(())
 }
 
-async fn run_until(
-    policy: &Policy,
-    original: &Url,
-    message: &mut Message,
-    cancellation: &CancellationToken,
-    deadline: Instant,
-) -> io::Result<Outcome> {
-    run_until_observed(policy, original, message, cancellation, deadline, None).await
-}
-
-async fn run_until_observed(
-    policy: &Policy,
-    original: &Url,
-    message: &mut Message,
-    cancellation: &CancellationToken,
-    deadline: Instant,
-    mut observe: Option<&mut ScriptObserver<'_>>,
-) -> io::Result<Outcome> {
-    let mut record = |script: &CompiledScript, outcome, reason| {
-        if let Some(observe) = &mut observe {
-            observe(script, outcome, reason);
-        }
+fn update_host(headers: &mut Fields, url: &Url) {
+    let Some(host) = url.host_str() else {
+        return;
     };
-    if &message.original.url != original {
-        return Err(invalid());
-    }
-    check_stage(cancellation, deadline)?;
-    let phase = message.phase();
-    for script in policy
-        .scripts()
-        .iter()
-        .filter(|script| script.phase == phase)
-    {
-        if !script.matches(message.selection()) {
-            continue;
-        }
-        check_stage(cancellation, deadline)?;
-        super::diagnostics::increment(super::diagnostics::Counter::ScriptMatched);
-        if message.phase() == Phase::Request
-            && message.original.asterisk
-            && script.body != BodyMode::None
-        {
-            super::diagnostics::increment(super::diagnostics::Counter::SkipAsteriskBody);
-            record(script, "skipped", Some("asterisk-body"));
-            tracing::debug!(target: "vole::http_processing::script", script = %script.name, phase = ?phase, reason = "asterisk-body", "HTTP script skipped");
-            continue;
-        }
-        let bytes = if script.body == BodyMode::None {
-            None
-        } else {
-            let Some(bytes) = message.body.as_ref().and_then(Entity::logical) else {
-                super::diagnostics::increment(super::diagnostics::Counter::SkipBodyUnavailable);
-                record(script, "skipped", Some("body-unavailable"));
-                tracing::debug!(target: "vole::http_processing::script", script = %script.name, phase = ?phase, reason = "body-unavailable", "HTTP script skipped");
-                continue;
-            };
-            let text_readable = message.body.as_ref().is_some_and(|body| {
-                if body.changed() {
-                    readable_text(message.fields(), bytes)
-                } else {
-                    body.original_text_allowed() && std::str::from_utf8(bytes).is_ok()
-                }
-            });
-            if script.body == BodyMode::Text && !text_readable {
-                super::diagnostics::increment(super::diagnostics::Counter::SkipTextUnavailable);
-                record(script, "skipped", Some("text-unavailable"));
-                tracing::debug!(target: "vole::http_processing::script", script = %script.name, phase = ?phase, reason = "text-unavailable", "HTTP script skipped");
-                continue;
-            }
-            Some(bytes)
-        };
-        #[cfg(not(target_vendor = "apple"))]
-        let mut acquired_lane = if script.body == BodyMode::Bytes
-            && cfg!(all(
-                feature = "http-js-quickjs",
-                any(target_os = "android", target_os = "linux")
-            )) {
-            // Queue with the already collected input. Only an active
-            // invocation needs a metadata snapshot, output and bridge copies.
-            match super::scripts::InvocationLane::acquire_engine(cancellation, deadline).await {
-                Ok(lane) => Some(lane),
-                Err(error) => {
-                    check_stage(cancellation, deadline)?;
-                    let failure = report_backend_error(error, &script.name, phase);
-                    if failure.is_err() {
-                        record(script, "failed", Some("backend-fatal"));
-                    } else {
-                        record(script, "rolled-back", Some("invocation-timeout"));
-                    }
-                    failure?;
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-        let parameter_work = script.parameter_work_bytes();
-        let _parameters_owner = if parameter_work == 0 {
-            None
-        } else if let Some(owner) = policy.body_budget().reserve(parameter_work) {
-            Some(owner)
-        } else {
-            super::diagnostics::increment(super::diagnostics::Counter::SkipCallBuffers);
-            record(script, "skipped", Some("body-budget"));
-            continue;
-        };
-        let Ok(metadata) = script_metadata(message, script) else {
-            super::diagnostics::increment(super::diagnostics::Counter::SkipInputUnrepresentable);
-            record(script, "skipped", Some("input-unrepresentable"));
-            tracing::debug!(target: "vole::http_processing::script", script = %script.name, phase = ?phase, reason = "input-unrepresentable", "HTTP script skipped");
-            continue;
-        };
-        // Both references borrow the same immutable Entity owner. The witness
-        // adds ledger identity, never another input copy or reservation.
-        let borrowed = bytes.and_then(|_| message.body.as_ref().and_then(Entity::borrowed_body));
-        let backend = script.compiled.backend(&metadata, borrowed);
-        #[cfg(target_vendor = "apple")]
-        let mut acquired_lane = None;
-        let prepared_buffers = if backend.is_plan() {
-            match PendingPlanOutput::new(policy.body_budget(), bytes, script.body, backend) {
-                Err(error) => Err(error),
-                Ok(pending) => {
-                    let queued =
-                        super::scripts::InvocationLane::acquire_plan(cancellation, deadline).await;
-                    let lane = match queued {
-                        Ok(lane) => lane,
-                        Err(error) => {
-                            super::diagnostics::increment(
-                                super::diagnostics::Counter::PlanOutputQueueFailed,
-                            );
-                            check_stage(cancellation, deadline)?;
-                            let failure = report_backend_error(error, &script.name, phase);
-                            if failure.is_err() {
-                                record(script, "failed", Some("backend-fatal"));
-                            } else {
-                                record(script, "rolled-back", Some("invocation-timeout"));
-                            }
-                            failure?;
-                            continue;
-                        }
-                    };
-                    acquired_lane = Some(lane);
-                    pending.materialize()
-                }
-            }
-        } else {
-            #[cfg(all(target_os = "android", feature = "http-js-quickjs"))]
-            if script.body == BodyMode::Text {
-                // Wait with the collected input. Only the active QuickJS
-                // invocation needs to reserve its output and bridge workspace.
-                match super::scripts::InvocationLane::acquire_engine(cancellation, deadline).await {
-                    Ok(lane) => acquired_lane = Some(lane),
-                    Err(error) => {
-                        check_stage(cancellation, deadline)?;
-                        let failure = report_backend_error(error, &script.name, phase);
-                        if failure.is_err() {
-                            record(script, "failed", Some("backend-fatal"));
-                        } else {
-                            record(script, "rolled-back", Some("invocation-timeout"));
-                        }
-                        failure?;
-                        continue;
-                    }
-                }
-            }
-            CallBuffers::with_output_bound(
-                policy.body_budget(),
-                bytes,
-                script.body,
-                backend.output_bound(bytes.map_or(0, <[u8]>::len)),
-            )
-        };
-        let Ok(mut buffers) = prepared_buffers else {
-            if backend.is_plan() {
-                super::diagnostics::increment(super::diagnostics::Counter::PlanBuffersRejected);
-            }
-            super::diagnostics::increment(super::diagnostics::Counter::SkipCallBuffers);
-            record(script, "skipped", Some("body-budget"));
-            tracing::debug!(target: "vole::http_processing::script", script = %script.name, phase = ?phase, reason = "body-budget", "HTTP script skipped");
-            continue;
-        };
-        let result = if let Some(lane) = &acquired_lane {
-            super::scripts::evaluate_backend_in_lane(
-                backend,
-                &metadata,
-                borrowed,
-                &mut buffers.output,
-                buffers.bridge_workspace.as_ref(),
-                cancellation,
-                lane,
-            )
-        } else {
-            super::scripts::evaluate_backend_until(
-                backend,
-                &metadata,
-                // The typed witness borrows the actual sender-owned Bytes, through
-                // the same actual backend owner/TLS join. No raw slice retagging.
-                borrowed,
-                &mut buffers.output,
-                buffers.bridge_workspace.as_ref(),
-                cancellation,
-                deadline,
-            )
-            .await
-        };
-        drop(buffers.bridge_workspace.take());
-        drop(acquired_lane);
-        check_stage(cancellation, deadline)?;
-        let metadata = match result {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                let reason = if error.kind() == io::ErrorKind::TimedOut {
-                    "invocation-timeout"
-                } else {
-                    "execution-error"
-                };
-                let failure = report_backend_error(error, &script.name, phase);
-                if failure.is_err() {
-                    record(script, "failed", Some("backend-fatal"));
-                } else {
-                    record(script, "rolled-back", Some(reason));
-                }
-                failure?;
-                continue;
-            }
-        };
-        let mut accepted = "accepted";
-        let result = serde_json::from_value::<ScriptOutput>(metadata)
-            .map_err(|_| invalid())
-            .and_then(|output| {
-                if matches!(&output, ScriptOutput::Pass {}) {
-                    accepted = "passed";
-                }
-                message.apply_checked(
-                    output,
-                    buffers.output,
-                    script.body,
-                    |previous, candidate| script.allows_upstream(previous, candidate),
-                )
-            });
-        check_stage(cancellation, deadline)?;
-        match result {
-            Ok(Outcome::Forward) => {
-                super::diagnostics::increment(super::diagnostics::Counter::OutputAccepted);
-                record(script, accepted, None);
-            }
-            Ok(terminal) => {
-                super::diagnostics::increment(super::diagnostics::Counter::OutputTerminal);
-                record(
-                    script,
-                    if matches!(&terminal, Outcome::Abort) {
-                        "abort"
-                    } else {
-                        "respond"
-                    },
-                    None,
-                );
-                return Ok(terminal);
-            }
-            Err(error) => {
-                super::diagnostics::increment(super::diagnostics::Counter::OutputRejected);
-                record(script, "rolled-back", Some("invalid-result"));
-                tracing::warn!(target: "vole::http_processing::script", script = %script.name, phase = ?phase, error_kind = ?error.kind(), error = %error, "HTTP script result rejected")
-            }
+    let authority = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    let mut updated = false;
+    for (name, value) in headers.iter_mut() {
+        if name.eq_ignore_ascii_case("host") {
+            *value = authority.clone();
+            updated = true;
         }
     }
-    check_stage(cancellation, deadline)?;
-    Ok(Outcome::Forward)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_local_reply_keeps_queued_bytes_charged_and_omits_head_entities() {
-        let budget = Budget::default();
-        let response = StaticResponse {
-            status: 200,
-            headers: vec![("content-type".into(), "text/plain".into())],
-            body: Bytes::from_static(b"local"),
-        };
-        let head = LocalResponse::from_static(&response, true, false, &budget);
-        assert_eq!(head.status, 200);
-        assert_eq!(head.headers, response.headers);
-        assert!(head.body.is_empty());
-        assert_eq!(budget.used(), 0);
-        for (status, fields) in [
-            (204, vec![]),
-            (205, vec![("content-length".to_owned(), "0".to_owned())]),
-            (304, vec![]),
-        ] {
-            let configured = StaticResponse {
-                status,
-                headers: vec![],
-                body: Bytes::new(),
-            };
-            let reply = LocalResponse::from_static(&configured, false, false, &budget);
-            assert_eq!(reply.status, status);
-            assert_eq!(reply.headers, fields);
-            assert!(reply.body.is_empty());
-        }
-        let rejected = LocalResponse::from_static(&response, false, false, &budget);
-        assert_eq!(rejected.status, 406);
-        assert!(rejected.body.is_empty());
-
-        let reply = LocalResponse::from_static(&response, false, true, &budget);
-        let chunk = reply.body.slice(1..);
-        assert_eq!(budget.used(), 5);
-        drop(reply);
-        assert_eq!(budget.used(), 5);
-        assert_eq!(chunk.as_ref(), b"ocal");
-        drop(chunk);
-        assert_eq!(budget.used(), 0);
-
-        let full = budget
-            .reserve(super::super::body_budget::WORKSPACE)
-            .unwrap();
-        let unavailable = LocalResponse::from_static(&response, false, true, &budget);
-        assert_eq!(unavailable.status, 503);
-        assert!(unavailable.body.is_empty());
-        drop(full);
-        assert_eq!(budget.used(), 0);
-    }
-
-    fn request(budget: &Budget) -> Message {
-        let url = Url::parse("https://a.example/path").unwrap();
-        let fields = vec![
-            ("Authorization".into(), "old-secret".into()),
-            ("Cookie".into(), "a=1".into()),
-        ];
-        Message::request(
-            OriginalSnapshot {
-                url: url.clone(),
-                method: "GET".into(),
-                identity_allowed: true,
-                asterisk: false,
-            },
-            RequestSnapshot {
-                url,
-                method: "GET".into(),
-                headers: fields.clone(),
-            },
-            Some(Entity::identity(
-                BudgetedBytes::copy(budget, b"original").unwrap(),
-            )),
-            &fields,
-            false,
-        )
-    }
-    fn output(value: Value) -> ScriptOutput {
-        serde_json::from_value(value).unwrap()
-    }
-    fn apply(
-        message: &mut Message,
-        budget: &Budget,
-        value: Value,
-        bytes: &[u8],
-        mode: BodyMode,
-    ) -> io::Result<Outcome> {
-        message.apply(
-            output(value),
-            BudgetedBytes::copy(budget, bytes).unwrap(),
-            mode,
-        )
-    }
-
-    #[test]
-    fn candidate_failure_preserves_url_credentials_body_and_prior_success() {
-        let budget = Budget::default();
-        let mut message = request(&budget);
-        apply(&mut message, &budget, json!({"type":"modify","headers":[{"op":"add","name":"x-first","values":["accepted"]}]}), b"", BodyMode::None).unwrap();
-        assert!(apply(&mut message, &budget, json!({"type":"modify","url":"https://b.example/","headers":[{"op":"set","name":"x-bad","values":["bad\r\nvalue"]}],"body":{"kind":"text"}}), b"changed", BodyMode::Text).is_err());
-        assert_eq!(message.request.url.host_str(), Some("a.example"));
-        assert_eq!(
-            message.body.as_ref().unwrap().logical().unwrap(),
-            b"original"
-        );
-        assert!(
-            message
-                .request
-                .headers
-                .iter()
-                .any(|(n, v)| n == "Authorization" && v == "old-secret")
-        );
-        assert!(
-            message
-                .request
-                .headers
-                .iter()
-                .any(|(n, v)| n == "x-first" && v == "accepted")
-        );
-        assert!(!message.crossed_origin);
-        drop(message);
-        assert_eq!(budget.used(), 0);
-    }
-
-    #[test]
-    fn each_origin_transition_cleans_inherited_values_but_accepts_explicit_values() {
-        let budget = Budget::default();
-        let mut message = request(&budget);
-        apply(&mut message,&budget,json!({"type":"modify","url":"https://b.example/","headers":[{"op":"set","name":"authorization","values":["b-secret"]}]}),b"",BodyMode::None).unwrap();
-        assert_eq!(
-            message.request.headers,
-            vec![("authorization".into(), "b-secret".into())]
-        );
-        apply(
-            &mut message,
-            &budget,
-            json!({"type":"modify","url":"https://a.example/"}),
-            b"",
-            BodyMode::None,
-        )
-        .unwrap();
-        assert!(message.request.headers.is_empty());
-        assert!(message.crossed_origin);
-        apply(&mut message,&budget,json!({"type":"modify","url":"https://a.example:443/new","headers":[{"op":"add","name":"cookie","values":["a=new"]}]}),b"",BodyMode::None).unwrap();
-        apply(
-            &mut message,
-            &budget,
-            json!({"type":"modify","url":"https://a.example/path"}),
-            b"",
-            BodyMode::None,
-        )
-        .unwrap();
-        assert_eq!(
-            message.request.headers,
-            vec![("cookie".into(), "a=new".into())]
-        );
-    }
-
-    #[test]
-    fn repeated_header_values_and_control_record_limits_are_distinct() {
-        let budget = Budget::default();
-        let mut message = request(&budget);
-        apply(&mut message,&budget,json!({"type":"modify","headers":[{"op":"set","name":"x-values","values":["1","2"]},{"op":"add","name":"X-Values","values":["3"]}]}),b"",BodyMode::None).unwrap();
-        let values: Vec<_> = message
-            .request
-            .headers
-            .iter()
-            .filter(|(n, _)| n == "x-values")
-            .map(|(_, v)| v.as_str())
-            .collect();
-        assert_eq!(values, ["1", "2", "3"]);
-        let operations: Vec<_> = (0..101)
-            .map(|_| json!({"op":"set","name":"x-values","values":["one"]}))
-            .collect();
-        assert!(
-            apply(
-                &mut message,
-                &budget,
-                json!({"type":"modify","headers":operations}),
-                b"",
-                BodyMode::None
-            )
-            .is_err()
-        );
-        assert_eq!(
-            message
-                .request
-                .headers
-                .iter()
-                .filter(|(n, _)| n == "x-values")
-                .count(),
-            3
-        );
-    }
-
-    #[test]
-    fn protected_and_connection_nominated_fields_never_become_writable() {
-        let budget = Budget::default();
-        let mut message = request(&budget);
-        message.protected = nominated(&vec![("Connection".into(), "X-Hop".into())]);
-        for name in [
-            "Host",
-            "content-length",
-            "Proxy-Authorization",
-            "content-range",
-            "X-Hop",
-        ] {
-            assert!(
-                apply(
-                    &mut message,
-                    &budget,
-                    json!({"type":"modify","headers":[{"op":"remove","name":name}]}),
-                    b"",
-                    BodyMode::None
-                )
-                .is_err(),
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn request_host_snapshot_tracks_current_url_and_response_sees_final_request() {
-        let budget = Budget::default();
-        let mut message = request(&budget);
-        message
-            .request
-            .headers
-            .push(("Host".into(), "a.example".into()));
-        apply(
-            &mut message,
-            &budget,
-            json!({"type":"modify","url":"https://b.example:8443/final"}),
-            b"",
-            BodyMode::None,
-        )
-        .unwrap();
-        assert!(
-            message
-                .request
-                .headers
-                .iter()
-                .any(|(name, value)| name == "Host" && value == "b.example:8443")
-        );
-        let mut response = Message::response(
-            message.original.clone(),
-            message.request.clone(),
-            ResponseSnapshot {
-                status: 200,
-                headers: vec![],
-            },
-            None,
-            &vec![],
-        );
-        let input = response.metadata(BodyMode::None).unwrap();
-        assert_eq!(input["original"]["url"], "https://a.example/path");
-        assert_eq!(input["request"]["url"], "https://b.example:8443/final");
-        assert_eq!(
-            input["request"]["headers"],
-            json!([{"name":"host","value":"b.example:8443"}])
-        );
-        assert_eq!(input["body"], json!({"kind":"not-requested"}));
-        assert!(
-            apply(
-                &mut response,
-                &budget,
-                json!({"type":"modify","url":"https://a.example/"}),
-                b"",
-                BodyMode::None
-            )
-            .is_err()
-        );
-        assert_eq!(
-            response.request.url.as_str(),
-            "https://b.example:8443/final"
-        );
-    }
-
-    #[test]
-    fn method_status_and_phase_rules_cannot_change_http_message_classes() {
-        let budget = Budget::default();
-        let mut message = request(&budget);
-        for method in ["HEAD", "CONNECT", "bad method", ""] {
-            assert!(
-                apply(
-                    &mut message,
-                    &budget,
-                    json!({"type":"modify","method":method}),
-                    b"",
-                    BodyMode::None
-                )
-                .is_err()
-            );
-        }
-        apply(
-            &mut message,
-            &budget,
-            json!({"type":"modify","method":"PATCH"}),
-            b"",
-            BodyMode::None,
-        )
-        .unwrap();
-        assert_eq!(message.request.method, "PATCH");
-        assert!(
-            apply(
-                &mut message,
-                &budget,
-                json!({"type":"modify","status":201}),
-                b"",
-                BodyMode::None
-            )
-            .is_err()
-        );
-        message.response = Some(ResponseSnapshot {
-            status: 200,
-            headers: vec![],
-        });
-        for status in [101, 204, 205, 206, 304, 600] {
-            assert!(
-                apply(
-                    &mut message,
-                    &budget,
-                    json!({"type":"modify","status":status}),
-                    b"",
-                    BodyMode::None
-                )
-                .is_err()
-            );
-        }
-        apply(
-            &mut message,
-            &budget,
-            json!({"type":"modify","status":201}),
-            b"",
-            BodyMode::None,
-        )
-        .unwrap();
-        message.response.as_mut().unwrap().status = 204;
-        assert!(
-            apply(
-                &mut message,
-                &budget,
-                json!({"type":"modify","status":304}),
-                b"",
-                BodyMode::None
-            )
-            .is_err()
-        );
-        apply(
-            &mut message,
-            &budget,
-            json!({"type":"modify","status":204}),
-            b"",
-            BodyMode::None,
-        )
-        .unwrap();
-        assert!(
-            apply(
-                &mut message,
-                &budget,
-                json!({"type":"modify","url":"https://b.example/"}),
-                b"",
-                BodyMode::None
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn local_results_respect_identity_head_status_and_duplicate_cookie_values() {
-        let budget = Budget::default();
-        let mut message = request(&budget);
-        message.original.identity_allowed = false;
-        assert!(
-            apply(
-                &mut message,
-                &budget,
-                json!({"type":"respond","status":200,"body":{"kind":"bytes"}}),
-                b"new",
-                BodyMode::None
-            )
-            .is_err()
-        );
-        message.original.identity_allowed = true;
-        for status in [204, 205, 304, 206] {
-            assert!(
-                apply(
-                    &mut message,
-                    &budget,
-                    json!({"type":"respond","status":status,"body":{"kind":"text"}}),
-                    b"new",
-                    BodyMode::None
-                )
-                .is_err()
-            );
-        }
-        let Outcome::Respond(response)=apply(&mut message,&budget,json!({"type":"respond","status":200,"headers":[{"name":"Set-Cookie","value":"a=1"},{"name":"Set-Cookie","value":"b=2"}],"body":{"kind":"text"}}),b"new",BodyMode::None).unwrap() else { panic!("local response") };
-        assert_eq!(response.body, b"new".as_slice());
-        assert_eq!(
-            response
-                .headers
-                .iter()
-                .filter(|(n, _)| n == "set-cookie")
-                .count(),
-            2
-        );
-        message.original.method = "HEAD".into();
-        assert!(
-            apply(
-                &mut message,
-                &budget,
-                json!({"type":"respond","status":200,"body":{"kind":"bytes"}}),
-                b"new",
-                BodyMode::None
-            )
-            .is_err()
-        );
-        let Outcome::Respond(response) = apply(
-            &mut message,
-            &budget,
-            json!({"type":"respond","status":200}),
-            b"",
-            BodyMode::None,
-        )
-        .unwrap() else {
-            panic!("local HEAD")
-        };
-        assert!(!response.headers.iter().any(|(n, _)| n == "content-length"));
-    }
-
-    #[test]
-    fn binary_repair_does_not_guess_charset_and_metadata_failure_rolls_back() {
-        let budget = Budget::default();
-        let mut message = request(&budget);
-        message.request.headers = vec![
-            (
-                "content-type".into(),
-                "application/octet-stream; charset=latin1".into(),
-            ),
-            ("etag".into(), "old".into()),
-            ("content-encoding".into(), "gzip".into()),
-        ];
-        apply(
-            &mut message,
-            &budget,
-            json!({"type":"modify","body":{"kind":"bytes"}}),
-            &[0xff, 0x00],
-            BodyMode::Bytes,
-        )
-        .unwrap();
-        assert!(
-            message
-                .request
-                .headers
-                .iter()
-                .any(|(n, v)| n == "content-type" && v.ends_with("latin1"))
-        );
-        assert!(
-            !message
-                .request
-                .headers
-                .iter()
-                .any(|(n, _)| n == "etag" || n == "content-encoding")
-        );
-        assert!(!readable_text(
-            &message.request.headers,
-            message.body.as_ref().unwrap().logical().unwrap()
-        ));
-        apply(
-            &mut message,
-            &budget,
-            json!({"type":"modify","body":{"kind":"text"}}),
-            b"UTF-8",
-            BodyMode::Bytes,
-        )
-        .unwrap();
-        assert!(readable_text(
-            &message.request.headers,
-            message.body.as_ref().unwrap().logical().unwrap()
-        ));
-        message.request.headers = (0..100)
-            .map(|n| (format!("x-{n}"), "value".into()))
-            .collect();
-        assert!(
-            apply(
-                &mut message,
-                &budget,
-                json!({"type":"modify","body":{"kind":"text"}}),
-                b"must-rollback",
-                BodyMode::Text
-            )
-            .is_err()
-        );
-        assert_eq!(message.body.as_ref().unwrap().logical().unwrap(), b"UTF-8");
-    }
-
-    #[test]
-    fn null_unknown_union_and_body_mode_fail_closed() {
-        for value in [
-            json!(null),
-            json!({"type":"pass","body":{}}),
-            json!({"type":"abort","url":"https://example.com/"}),
-            json!({"type":"modify","url":null}),
-            json!({"type":"modify","body":{"kind":"not-requested"}}),
-            json!({"type":"modify","headers":[{"op":"remove","name":"x","values":[]}]}),
-            json!({"type":"respond","status":200.5}),
-        ] {
-            assert!(serde_json::from_value::<ScriptOutput>(value).is_err());
-        }
-        let budget = Budget::default();
-        let mut message = request(&budget);
-        assert!(
-            apply(
-                &mut message,
-                &budget,
-                json!({"type":"modify","body":{"kind":"bytes"}}),
-                b"",
-                BodyMode::None
-            )
-            .is_err()
-        );
-        message.original.asterisk = true;
-        assert!(
-            apply(
-                &mut message,
-                &budget,
-                json!({"type":"modify","method":"GET"}),
-                b"",
-                BodyMode::None
-            )
-            .is_err()
-        );
-    }
-
-    #[cfg(target_vendor = "apple")]
-    #[tokio::test(flavor = "current_thread")]
-    async fn bounded_output_arena_production_run_rolls_back_one_call_and_runs_the_next() {
-        let policy=Policy::compile(r#"targets:
-  - origins: [https://a.example]
-    rules:
-      - name: reject-protected-header
-        match: {path-exact: /path}
-        request:
-          js:
-            body: text
-            source: 'function rewrite(input){return {type:"modify",headers:[{op:"set",name:"host",values:["invalid.example"]}],body:{kind:"text",data:"bad"}};}'
-      - name: accepted-after-rollback
-        match: {path-exact: /path}
-        request:
-          js:
-            body: text
-            source: 'function rewrite(input){return {type:"modify",headers:[{op:"add",name:"x-bridge",values:["done"]}],body:{kind:"text",data:input.body.data.replaceAll("i","I")}};}'
-"#).unwrap();
-        let budget = policy.body_budget();
-        let mut message = request(budget);
-        let original = message.original.url.clone();
-        // Old input/MAX-output/3MAX bridge admission skips both calls here.
-        // Bounded copies fit, while total ledger and production lane stay fixed.
-        let held = budget
-            .reserve(super::super::body_budget::WORKSPACE - budget.used() - 2048)
-            .unwrap();
-        assert!(matches!(
-            run(&policy, &original, &mut message, &CancellationToken::new())
-                .await
-                .unwrap(),
-            Outcome::Forward
-        ));
-        assert_eq!(
-            message.body.as_ref().unwrap().logical().unwrap(),
-            b"orIgInal"
-        );
-        assert!(
-            message
-                .request
-                .headers
-                .iter()
-                .any(|(name, value)| name == "x-bridge" && value == "done")
-        );
-        assert!(
-            !message
-                .request
-                .headers
-                .iter()
-                .any(|(name, value)| name == "host" && value == "invalid.example")
-        );
-        let cancelled = CancellationToken::new();
-        cancelled.cancel();
-        assert!(
-            matches!(run(&policy,&original,&mut message,&cancelled).await,Err(error) if error.kind()==io::ErrorKind::Interrupted)
-        );
-        assert_eq!(
-            message.body.as_ref().unwrap().logical().unwrap(),
-            b"orIgInal"
-        );
-        drop(held);
-        drop(message);
-        assert_eq!(budget.used(), 0);
-    }
-
-    #[test]
-    fn metadata_only_calls_run_even_when_the_entire_body_workspace_is_held() {
-        let budget = Budget::default();
-        let url = Url::parse("https://a.example/").unwrap();
-        let mut message = Message::request(
-            OriginalSnapshot {
-                url: url.clone(),
-                method: "GET".into(),
-                identity_allowed: true,
-                asterisk: false,
-            },
-            RequestSnapshot {
-                url,
-                method: "GET".into(),
-                headers: vec![],
-            },
-            None,
-            &vec![],
-            false,
-        );
-        let held = budget
-            .reserve(super::super::body_budget::WORKSPACE)
-            .unwrap();
-        let buffers = CallBuffers::with_output_bound(&budget, None, BodyMode::None, 0).unwrap();
-        message.apply(output(json!({"type":"modify","headers":[{"op":"set","name":"x-meta","values":["yes"]}]})), buffers.output, BodyMode::None).unwrap();
-        assert_eq!(
-            message.request.headers,
-            vec![("x-meta".into(), "yes".into())]
-        );
-        assert!(
-            CallBuffers::with_output_bound(&budget, None, BodyMode::None, 0)
-                .unwrap()
-                .output
-                .prepare_output(1)
-                .is_err()
-        );
-        drop(held);
-        assert_eq!(budget.used(), 0);
-    }
-
-    #[test]
-    fn generated_205_has_explicit_zero_length_unless_head_semantics_take_precedence() {
-        let budget = Budget::default();
-        let mut message = request(&budget);
-        let Outcome::Respond(response) = apply(
-            &mut message,
-            &budget,
-            json!({"type":"respond","status":205}),
-            b"",
-            BodyMode::None,
-        )
-        .unwrap() else {
-            panic!("205 response")
-        };
-        assert_eq!(
-            response.headers,
-            vec![("content-length".into(), "0".into())]
-        );
-        message.original.method = "HEAD".into();
-        let Outcome::Respond(response) = apply(
-            &mut message,
-            &budget,
-            json!({"type":"respond","status":205}),
-            b"",
-            BodyMode::None,
-        )
-        .unwrap() else {
-            panic!("HEAD response")
-        };
-        assert!(response.headers.is_empty());
-    }
-
-    #[tokio::test]
-    async fn expired_stage_never_enters_backend_or_accepts_a_terminal_result() {
-        let policy = Policy::compile(
-            r#"targets:
-  - origins: [https://a.example]
-    rules:
-      - name: must-not-execute
-        match: {path-exact: /path}
-        request:
-          js:
-            source: 'function rewrite(input) { return {type:"abort"}; }'
-"#,
-        )
-        .unwrap();
-        let budget = Budget::default();
-        let mut message = request(&budget);
-        let original = message.original.url.clone();
-        let result = run_until(
-            &policy,
-            &original,
-            &mut message,
-            &CancellationToken::new(),
-            Instant::now() - Duration::from_millis(1),
-        )
-        .await;
-        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
-        assert_eq!(message.request.url, original);
-        assert_eq!(
-            message.body.as_ref().unwrap().logical().unwrap(),
-            b"original"
-        );
-        let cancelled = CancellationToken::new();
-        cancelled.cancel();
-        let result = run_until(
-            &policy,
-            &original,
-            &mut message,
-            &cancelled,
-            Instant::now() - Duration::from_millis(1),
-        )
-        .await;
-        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+    if !updated {
+        headers.insert(0, ("Host".into(), authority));
     }
 }
 
-#[cfg(test)]
-#[path = "script_message/borrowed_input_tests.rs"]
-mod borrowed_input_tests;
-
-#[cfg(all(test, target_vendor = "apple"))]
-#[path = "script_message/guard_coverage_tests.rs"]
-mod guard_coverage_tests;
-
-#[cfg(all(test, unix))]
-#[path = "script_message/mapped_output_tests.rs"]
-mod mapped_output_tests;
-
-#[cfg(all(test, target_vendor = "apple"))]
-#[path = "script_message/plan_yield_tests.rs"]
-mod plan_yield_tests;
+fn nominated(headers: &Fields) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("connection") {
+            for token in value.split(',') {
+                let token = token.trim();
+                if !token.is_empty() {
+                    names.insert(token.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    names
+}

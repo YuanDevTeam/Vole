@@ -82,9 +82,9 @@ rules:
 
 Replace the example endpoint and credentials. Vole caches GeoSite, GeoIP and ASN downloads by type and source under `<dataDir>/geodata`. GeoIP defaults to country MMDB (`geodata-mode: true` selects DAT). Missing required assets are downloaded through the configured route, and affected rules remain unavailable until loading succeeds. See the [complete configuration reference](docs/config.yaml) and [GeoData behavior](docs/geodata.md).
 
-`mixed-port` shares one TCP port between HTTP and SOCKS5 and enables SOCKS5 UDP on the same port. `allow-lan` controls binding independently of `authentication`: omitting `authentication` or using `[]` allows unauthenticated access on either loopback or wildcard addresses; configured credentials are checked by both HTTP and SOCKS5. Top-level `port`, `socks-port`, `udp` and `listeners` are rejected; proxy-node `port` and `udp` keep their outbound meanings.
+`mixed-port` shares one TCP port between HTTP and SOCKS5 and enables SOCKS5 UDP on the same port. `allow-lan` controls binding independently of `authentication`: omitting `authentication` or using `[]` allows unauthenticated access on either loopback or wildcard addresses; configured credentials are checked by both HTTP and SOCKS5. Top-level `default-proxy`, `port`, `socks-port`, `udp` and `listeners` are ignored for Mihomo compatibility; proxy-node `port` and `udp` keep their outbound meanings.
 
-Compatibility covers the documented subset of Mihomo fields. Unknown fields and unsupported combinations are rejected. See [current compatibility scope](docs/mihomo-compatibility.md) and the individual contracts for platform and protocol limits.
+Compatibility covers the documented subset of Mihomo fields: unknown or obsolete fields are ignored, unsupported proxy protocols and individual invalid proxy nodes in multi-node configs are omitted (failing if all declared supported nodes fail), and absent proxy-group members are pruned while preserving validation of supported fields and the remaining graph. See [current compatibility scope](docs/mihomo-compatibility.md) and the individual contracts for platform and protocol limits.
 
 Library hosts start an instance with inline `configYaml`; TUN device, file descriptor, MTU, DNS interception and UDP timeout belong to the `tun` configuration. Platform callbacks remain runtime-local. The CLI sends options through the same Invoke API, whose foreground operation reads the file selected by `-f`. Linux core-owned TUN can configure automatic routing and systemd-resolved DNS; borrowed descriptors and App platform networks remain host-owned.
 
@@ -98,7 +98,7 @@ vole -d /path/to/data -f ./config.yaml
 vole -t -f ./config.yaml
 ```
 
-`-d` selects the configuration/data directory; `-f` selects the configuration file independently. Relative paths use the launch working directory. Without `-f`, Vole reads `<data-dir>/config.yaml`; the directory defaults to the user's `.config/vole`, with Mihomo-style `XDG_CONFIG_HOME` fallback. `-f -` reads standard input. `VOLE_HOME_DIR` / `VOLE_CONFIG_FILE` provide environment defaults; explicit flags override them. `-t` only validates configuration, `-v` prints version/build identity, and `-h` prints help. See [CLI and tag releases](docs/cli.md).
+`-d` selects the configuration/data directory; `-f` selects the configuration file independently. Relative paths use the launch working directory. Without `-f`, Vole reads `<data-dir>/config.yaml`; the directory defaults to the user's `.config/vole`, with Mihomo-style `XDG_CONFIG_HOME` fallback. `-f -` reads standard input. `VOLE_HOME_DIR` / `VOLE_CONFIG_FILE` provide environment defaults; explicit flags override them. `-t` only validates configuration, `-v` prints version/build identity, and `-h` prints help. Additional subcommands cover offline config validation/composition/route explanation/HTTP script testing, CA & AGE key operations, delay probing, and live Controller diagnostics (`vole doctor`). See [CLI and tag releases](docs/cli.md).
 
 ## Platforms and integration
 
@@ -139,9 +139,10 @@ One public instance follows `initialize → createInstance → start(configYaml)
 Vole builds on and learns from public dependencies, protocol implementations and platform references:
 
 - TUN dependencies: the local [`vole-netstack`](crates/vole-netstack/README.md) uses [smoltcp](https://github.com/smoltcp-rs/smoltcp); Unix and Windows Wintun packet I/O use [tun-rs](https://github.com/tun-rs/tun-rs) (Apache-2.0).
+- Localized HTTP plugin metadata uses [oxilangtag](https://crates.io/crates/oxilangtag) (MIT) for language tag validation.
 - Provider case mapping uses Rust's standard Unicode case conversion through a bounded adapter.
 - HTTP/2 uses the official [h2](https://github.com/hyperium/h2) registry release (MIT).
-- HTTP JavaScript uses JavaScriptCore on Apple platforms. Android, Linux, and Windows use [QuickJS-NG](https://github.com/quickjs-ng/quickjs) through [libquickjs-ng-sys](https://crates.io/crates/libquickjs-ng-sys) (both MIT).
+- JavaScript overrides and HTTP rewrites use [QuickJS-NG](https://github.com/quickjs-ng/quickjs) through [libquickjs-ng-sys](https://crates.io/crates/libquickjs-ng-sys) (both MIT) across all platforms.
 - WireGuard: [boringtun](https://github.com/cloudflare/boringtun) (BSD-3-Clause), without host-device, FFI or JNI features.
 - [Wintun](https://www.wintun.net/): the runtime DLL is supplied by the host, not bundled. The upstream [API header](https://github.com/tun-rs/tun-rs/blob/2.8.11/src/platform/windows/tun/wintun.h) included by tun-rs is copyright 2018–2021 WireGuard LLC, licensed `GPL-2.0 OR MIT`; distribution of the linked API bindings must retain its copyright and MIT alternative license notice.
 - Offline archives: [sevenz-rust2](https://github.com/hasenbanck/sevenz-rust2) and [lzma-rust2](https://github.com/hasenbanck/lzma-rust2) (Apache-2.0), used through a bounded member reader.

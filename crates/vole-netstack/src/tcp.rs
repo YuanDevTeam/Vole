@@ -555,11 +555,7 @@ impl ByteQueue {
         let cache = self.map_cache.as_ref().and_then(Weak::upgrade);
         let mut bytes = self.lock();
         let count = bytes.read(target);
-        let was_backpressured = if count > 0 {
-            std::mem::take(&mut bytes.backpressured)
-        } else {
-            false
-        };
+        let was_backpressured = count > 0 && std::mem::take(&mut bytes.backpressured);
         let now_empty = bytes.is_empty();
         let retired = if now_empty && matches!(&bytes.storage, QueueStorage::Mapped(_)) {
             let QueueStorage::Mapped(ring) =

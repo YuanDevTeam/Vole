@@ -26,7 +26,7 @@ struct Material {
 fn material() -> Material {
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["cover.invalid".into()]).unwrap();
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = crate::security::ring_crypto_provider();
     provider.cipher_suites = vec![rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256];
     let provider = Arc::new(provider);
     let mut roots = RootCertStore::empty();

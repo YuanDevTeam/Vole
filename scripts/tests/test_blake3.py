@@ -73,10 +73,10 @@ class Blake3DependencyTests(unittest.TestCase):
 
     def test_all_apple_targets_select_their_sdk_and_minimum(self):
         expected = (
-            ("aarch64-apple-ios", "iOS", "iphoneos", "13.0"),
-            ("aarch64-apple-ios-sim", "iOS", "iphonesimulator", "14.0"),
-            ("aarch64-apple-darwin", "Darwin", "macosx", "11.0"),
-            ("x86_64-apple-darwin", "Darwin", "macosx", "10.15"),
+            ("aarch64-apple-ios", "iOS", "iphoneos", "15.0"),
+            ("aarch64-apple-ios-sim", "iOS", "iphonesimulator", "15.0"),
+            ("aarch64-apple-darwin", "Darwin", "macosx", "12.0"),
+            ("x86_64-apple-darwin", "Darwin", "macosx", "12.0"),
             ("aarch64-apple-tvos", "tvOS", "appletvos", "17.0"),
             ("aarch64-apple-tvos-sim", "tvOS", "appletvsimulator", "17.0"),
         )
@@ -102,6 +102,7 @@ class Blake3DependencyTests(unittest.TestCase):
     def test_android_keeps_the_selected_ndk_api_and_abi(self):
         for target, abi in (
             ("aarch64-linux-android", "arm64-v8a"),
+            ("armv7-linux-androideabi", "armeabi-v7a"),
             ("x86_64-linux-android", "x86_64"),
         ):
             with self.subTest(target=target):
@@ -238,7 +239,7 @@ class Blake3DependencyTests(unittest.TestCase):
 
         def download(command, environment):
             self.assertEqual(command[0], "curl")
-            self.assertTrue(command[-1].endswith("/1.8.7"))
+            self.assertTrue(command[-1].endswith("/1.8.9"))
             Path(command[command.index("--output") + 1]).write_bytes(b"bad archive")
 
         with (

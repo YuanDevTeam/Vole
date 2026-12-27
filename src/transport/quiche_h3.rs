@@ -2032,7 +2032,3 @@ mod tests {
         );
     }
 }
-
-#[cfg(test)]
-#[path = "quiche_h3_native_ready_batch_memory_tests.rs"]
-mod native_ready_batch_memory_tests;

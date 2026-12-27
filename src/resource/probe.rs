@@ -181,17 +181,42 @@ pub(crate) struct Observation {
     pub expected_matches: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DelayMode {
+    Cold,
+    /// Automatic health checks keep the first response if reuse fails.
+    Unified,
+    /// An explicit warm measurement requires a second response.
+    Warm,
+}
+
+impl DelayMode {
+    pub(crate) fn select(warm: Option<bool>, unified: bool) -> Self {
+        match warm {
+            Some(true) => Self::Warm,
+            None if unified => Self::Unified,
+            _ => Self::Cold,
+        }
+    }
+}
+
 pub(crate) async fn probe(
     target: &Target,
     dispatcher: Arc<dyn Dispatcher>,
     timeout: Duration,
-    unified: bool,
+    warm: bool,
     expected: &[(u16, u16)],
     cancel: &CancellationToken,
     security: &SecurityContext,
 ) -> io::Result<u64> {
     let observation = observe(
-        target, dispatcher, timeout, unified, expected, cancel, security,
+        target,
+        dispatcher,
+        timeout,
+        DelayMode::select(Some(warm), false),
+        expected,
+        cancel,
+        security,
     )
     .await?;
     if observation.expected_matches {
@@ -205,7 +230,7 @@ pub(crate) async fn observe(
     target: &Target,
     dispatcher: Arc<dyn Dispatcher>,
     timeout: Duration,
-    unified: bool,
+    mode: DelayMode,
     expected: &[(u16, u16)],
     cancel: &CancellationToken,
     security: &SecurityContext,
@@ -213,16 +238,21 @@ pub(crate) async fn observe(
     let operation = async {
         let mut started = Instant::now();
         let mut stream = connect(target, dispatcher, security).await?;
-        let mut status = head(&mut stream, target, unified).await?;
-        if unified {
+        let reuse = mode != DelayMode::Cold;
+        let mut status = head(&mut stream, target, reuse).await?;
+        if reuse {
             let second = Instant::now();
-            if let Ok(next) = head(&mut stream, target, false).await {
-                started = second;
-                status = next;
+            match head(&mut stream, target, false).await {
+                Ok(next) => {
+                    started = second;
+                    status = next;
+                }
+                Err(error) if mode == DelayMode::Warm => return Err(error),
+                Err(_) => {}
             }
         }
         Ok(Observation {
-            delay: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            delay: started.elapsed().as_millis().clamp(1, u64::MAX as u128) as u64,
             status,
             expected_matches: expected.is_empty()
                 || expected
@@ -345,7 +375,7 @@ mod tests {
             &Target::parse("http://example.test/").unwrap(),
             dispatcher,
             Duration::from_secs(1),
-            true,
+            DelayMode::Unified,
             &[(204, 204)],
             &CancellationToken::new(),
             &SecurityContext::new(),
@@ -353,6 +383,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(observation.status, 500);
+        assert!(observation.delay >= 1);
         assert!(!observation.expected_matches);
         peer.await.unwrap();
     }

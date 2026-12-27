@@ -10,58 +10,35 @@ fn shared_selector_meta(length: Option<u64>, fields: &Fields) -> WireBodyMeta {
 #[test]
 #[ignore = "physical Apple map fixture only; legal mmap fallback is not a semantic failure"]
 fn apple_shared_collector_mapping_path_fixture() {
-    let url = Url::parse("https://shared-collector.invalid/body").unwrap();
-    let native = rules("- {url: '.', action: request-body-replace, search: a, replacement: a}");
     for length in [65536, 65537, MAX_BODY] {
-        for script_body in [false, true] {
-            let budget = Budget::default();
-            let control = BudgetedBytes::new_fixed_output(&budget, length).unwrap();
-            assert!(
-                control.is_mapped_for_test(),
-                "physical map fixture unavailable"
-            );
-            drop(control);
-            let wire = shared_selector_meta(Some(length as u64), &vec![]);
-            let selected = if script_body {
-                &[][..]
-            } else {
-                native.as_slice()
-            };
-            let transaction = Transaction::begin_shared(
-                &budget,
-                selected,
-                &url,
-                Phase::Request,
-                &wire,
-                script_body,
-            )
-            .unwrap();
-            let raw = transaction.into_raw();
-            let actual = raw.is_mapped_for_test();
-            drop(raw);
-            assert_eq!(budget.used(), 0);
-            // Failure is meaningful only after the owner confirms mmap did
-            // not legitimately fail between the control and selector calls.
-            assert!(
-                actual,
-                "shared selector unmapped: inspect legal fallback vs old wiring"
-            );
-        }
+        let budget = Budget::default();
+        let control = BudgetedBytes::new_fixed_output(&budget, length).unwrap();
+        assert!(
+            control.is_mapped_for_test(),
+            "physical map fixture unavailable"
+        );
+        drop(control);
+        let wire = shared_selector_meta(Some(length as u64), &vec![]);
+        let transaction = Transaction::begin_shared(&budget, &wire, true).unwrap();
+        let raw = transaction.into_raw();
+        let actual = raw.is_mapped_for_test();
+        drop(raw);
+        assert_eq!(budget.used(), 0);
+        // Failure is meaningful only after the owner confirms mmap did
+        // not legitimately fail between the control and selector calls.
+        assert!(
+            actual,
+            "shared selector unmapped: inspect legal fallback vs old wiring"
+        );
     }
 }
 
 #[test]
-fn shared_unknown_sentinel_and_native_entry_keep_vector_and_original_limit() {
+fn shared_unknown_sentinel_keeps_vector_and_original_limit() {
     let budget = Budget::default();
-    let url = Url::parse("https://shared-collector.invalid/body").unwrap();
-    let native = rules("- {url: '.', action: request-body-replace, search: a, replacement: a}");
     let wire = shared_selector_meta(Some(65536), &vec![]);
-    let native_only = Transaction::begin(&budget, &native, &url, Phase::Request, &wire).unwrap();
-    assert!(!native_only.raw.is_mapped_for_test());
-    drop(native_only);
     let unknown = shared_selector_meta(None, &vec![]);
-    let mut transaction =
-        Transaction::begin_shared(&budget, &[], &url, Phase::Request, &unknown, true).unwrap();
+    let mut transaction = Transaction::begin_shared(&budget, &unknown, true).unwrap();
     assert!(!transaction.raw.is_mapped_for_test());
     if cfg!(target_os = "android") {
         assert_eq!(budget.used(), BudgetedBytes::allocation_cost(0).unwrap());
@@ -84,12 +61,12 @@ fn shared_unknown_sentinel_and_native_entry_keep_vector_and_original_limit() {
     drop(raw);
     let oversized = shared_selector_meta(Some(MAX_BODY as u64 + 1), &vec![]);
     assert!(matches!(
-        Transaction::begin_shared(&budget, &[], &url, Phase::Request, &oversized, true),
+        Transaction::begin_shared(&budget, &oversized, true),
         Err(Bypass::Size)
     ));
     assert!(matches!(
-        Transaction::begin_shared(&budget, &[], &url, Phase::Request, &wire, false),
-        Err(Bypass::NoRules)
+        Transaction::begin_shared(&budget, &wire, false),
+        Err(Bypass::ForbiddenBody)
     ));
     assert_eq!(budget.used(), 0);
 }
@@ -98,10 +75,8 @@ fn shared_unknown_sentinel_and_native_entry_keep_vector_and_original_limit() {
 fn shared_growth_keeps_the_original_prefix_when_replacement_cannot_be_paid() {
     const CHUNK: usize = 16 * 1024;
     let budget = Budget::default();
-    let url = Url::parse("https://shared-collector.invalid/body").unwrap();
     let unknown = shared_selector_meta(None, &vec![]);
-    let mut transaction =
-        Transaction::begin_shared(&budget, &[], &url, Phase::Request, &unknown, true).unwrap();
+    let mut transaction = Transaction::begin_shared(&budget, &unknown, true).unwrap();
     transaction.grow = true;
     transaction.raw = BudgetedBytes::new(&budget, 0).unwrap();
 
@@ -128,61 +103,48 @@ fn shared_growth_keeps_the_original_prefix_when_replacement_cannot_be_paid() {
 }
 
 #[test]
-fn large_shared_native_failure_and_header_failure_keep_original_raw() {
+fn large_shared_finish_and_replace_keep_ledger_exact() {
     let original = vec![b'a'; 65536];
-    let url = Url::parse("https://shared-collector.invalid/body").unwrap();
-    for header_failure in [false, true] {
-        let selected = rules(if header_failure {
-            "- {url: '.', action: request-body-replace, search: a, replacement: b}"
-        } else {
-            "- {url: '.', action: request-body-replace, search: a, replacement: b}\n- {url: '.', action: request-body-json-patch, patch: [{op: test, path: /ok, value: false}]}"
-        });
-        let budget = Budget::default();
-        let mut fields: Fields = vec![
-            ("Content-Length".into(), "65536".into()),
-            ("Content-Type".into(), "text/plain".into()),
-            ("X-Independent".into(), "kept".into()),
-        ];
-        if header_failure {
-            let used = fields
-                .iter()
-                .map(|(n, v)| n.len() + v.len() + 32)
-                .sum::<usize>();
-            fields.push((
-                "X-Pad".into(),
-                "p".repeat(crate::http_processing::headers::MAX_BYTES - used - 5 - 32),
-            ));
-        }
-        crate::http_processing::headers::check(&fields).unwrap();
-        let before = fields.clone();
-        let wire = shared_selector_meta(Some(original.len() as u64), &fields);
-        // false represents a native body plus metadata-only JS shared caller.
-        let mut transaction =
-            Transaction::begin_shared(&budget, &selected, &url, Phase::Request, &wire, false)
-                .unwrap();
-        transaction.push(&original).unwrap();
-        let source_pointer = transaction.raw.as_ref().as_ptr();
-        let entity = transaction.finish_shared(false, &mut fields);
-        assert!(!entity.changed());
-        assert_eq!(
-            entity.bypass,
-            Some(if header_failure {
-                Bypass::Budget
-            } else {
-                Bypass::Transform
-            })
-        );
-        assert_eq!(entity.wire().as_ptr(), source_pointer);
-        assert_eq!(entity.logical().unwrap(), original);
-        assert_eq!(fields, before);
-        let last = entity.wire().slice(65535..);
-        drop(entity);
-        assert_eq!(last.as_ref(), b"a");
-        assert_eq!(
-            budget.used(),
-            BudgetedBytes::allocation_cost(65536).unwrap()
-        );
-        drop(last);
-        assert_eq!(budget.used(), 0);
-    }
+    let budget = Budget::default();
+    let fields: Fields = vec![
+        ("Content-Length".into(), "65536".into()),
+        ("Content-Type".into(), "text/plain".into()),
+    ];
+    let wire = shared_selector_meta(Some(original.len() as u64), &fields);
+
+    // Trailers bypass decoding while keeping the original collected wire buffer.
+    let mut with_trailers = Transaction::begin_shared(&budget, &wire, true).unwrap();
+    with_trailers.push(&original).unwrap();
+    let ptr = with_trailers.raw.as_ref().as_ptr();
+    let entity = with_trailers.finish_shared(true);
+    assert!(!entity.changed());
+    assert_eq!(entity.bypass, Some(Bypass::Trailers));
+    assert_eq!(entity.wire().as_ptr(), ptr);
+    assert!(entity.logical_bytes().is_none());
+    let last = entity.wire().slice(65535..);
+    drop(entity);
+    assert_eq!(last.as_ref(), b"a");
+    assert_eq!(
+        budget.used(),
+        BudgetedBytes::allocation_cost(65536).unwrap()
+    );
+    drop(last);
+    assert_eq!(budget.used(), 0);
+
+    // Clean finish followed by replace releases the original allocation and charges the replacement.
+    let mut clean = Transaction::begin_shared(&budget, &wire, true).unwrap();
+    clean.push(&original).unwrap();
+    let mut entity = clean.finish_shared(false);
+    assert!(entity.bypass.is_none());
+    assert_eq!(entity.logical_bytes().unwrap().as_ref(), original.as_slice());
+    let replacement = BudgetedBytes::copy(&budget, b"short").unwrap();
+    entity
+        .replace(replacement)
+        .ok()
+        .expect("same-ledger replacement");
+    assert!(entity.changed());
+    assert_eq!(entity.wire().as_ref(), b"short");
+    assert_eq!(budget.used(), BudgetedBytes::allocation_cost(5).unwrap());
+    drop(entity);
+    assert_eq!(budget.used(), 0);
 }

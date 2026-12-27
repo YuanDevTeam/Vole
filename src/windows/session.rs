@@ -793,7 +793,7 @@ async fn start_session(
         .and_then(|package| package.Id())
         .and_then(|id| id.FamilyName())
         .map_err(io::Error::other)?
-        .to_string();
+        .to_string_lossy();
     let ca = reference
         .read_http_ca(local_folder, &family, &snapshot)
         .map_err(io::Error::other)?;
@@ -961,8 +961,9 @@ async fn start_vole(
         }
     });
 
-    let mut dialer =
-        dialer_from_binding(&binding)?.with_physical_adapter(binding.adapter_id.as_str().into());
+    let mut dialer = dialer_from_binding(&binding)?
+        .with_physical_adapter(binding.adapter_id.as_str().into())
+        .with_connection_reset(Arc::new(crate::egress::ConnectionReset::default()));
     let route_monitor = if let Some(selection) = business {
         dialer = dialer.with_windows_egress(selection.ready_manager()?);
         None
@@ -1118,8 +1119,8 @@ fn package_folders() -> io::Result<(PathBuf, PathBuf)> {
         .and_then(|folder| folder.Path())
         .map_err(io::Error::other)?;
     Ok((
-        PathBuf::from(local.to_string()),
-        PathBuf::from(installed.to_string()),
+        PathBuf::from(local.to_os_string()),
+        PathBuf::from(installed.to_os_string()),
     ))
 }
 

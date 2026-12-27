@@ -131,6 +131,7 @@ fn platform(_: Query, _: &mut Budget<'_>) -> io::Result<Identity> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn query_uses_preserved_ingress_tuple_not_sniff_or_proxy_target() {
         let mut session = crate::session::StreamSession {

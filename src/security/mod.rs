@@ -48,6 +48,16 @@ pub use tls::{
     TlsClientOptions, TlsVersions,
 };
 
+/// Returns Vole's approved `rustls` `*ring*` crypto provider.
+///
+/// Post-quantum TLS key exchange in Vole uses BoringSSL rather than `aws-lc-rs`;
+/// see `docs/tls-dependencies.md`.
+#[doc(hidden)]
+#[allow(deprecated)]
+pub fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 #[cfg(all(test, feature = "stream-security"))]
 mod client_identity_tests;
 

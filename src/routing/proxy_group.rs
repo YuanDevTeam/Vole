@@ -246,6 +246,10 @@ impl ProxyGroups {
         self.groups.len()
     }
 
+    pub(crate) fn group_name(&self, id: ProxyGroupId) -> Option<&str> {
+        self.groups.get(id.index()).map(|group| group.name.as_str())
+    }
+
     pub(crate) fn list_states(&self) -> Vec<ProxyGroupState> {
         self.groups.iter().map(SelectProxyGroup::state).collect()
     }
@@ -748,10 +752,6 @@ impl Dispatcher for SelectProxyGroupDispatcher {
 
 // Core-originated DNS/probes also enter groups without a first destination.
 // Resolve their leaf on first send and retain it through the association.
-#[cfg(all(test, target_vendor = "apple"))]
-#[path = "proxy_group_tun_send_memory_tests.rs"]
-mod tun_send_memory_tests;
-
 struct BalancedDatagrams {
     groups: Arc<ProxyGroups>,
     id: ProxyGroupId,

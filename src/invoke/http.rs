@@ -4,15 +4,69 @@ use crate::{
     config::Config,
     http_processing::{
         Policy,
-        config::{Document, HttpSettings, ParameterValue, PluginInput, PolicyCandidate},
+        config::{
+            Document, HttpSettings, MAX_ADDENDUM, MAX_DOCUMENTS, MAX_PLUGIN_SCRIPTS_BYTES,
+            MAX_TOTAL_SCRIPTS_BYTES, PluginInput, PolicyCandidate,
+        },
         private_context::CaMaterial,
     },
 };
 use serde::{Deserialize, Deserializer, de};
-use std::{collections::BTreeMap, io, sync::Arc};
+use std::{io, sync::Arc};
 use tokio_util::sync::CancellationToken;
 mod evaluation;
 pub(super) use evaluation::{TestPayload, TestResources, evaluate};
+
+pub(crate) const MAX_HTTP_SETTINGS_BYTES: usize = 160 * 1024;
+// Android can supply up to 4096 UID ranges (two u32 values each).
+pub(crate) const MAX_RUNTIME_OVERRIDES_BYTES: usize = if cfg!(target_os = "android") {
+    128 * 1024
+} else {
+    16 * 1024
+};
+
+pub(crate) fn check_context(
+    raw: &serde_json::value::RawValue,
+    allow_ca: bool,
+) -> Result<(), InvokeFailure> {
+    use crate::http_processing::private_context::{MAX_CA_INPUT, MAX_CA_PEM_BYTES};
+    use serde_json::value::RawValue;
+    #[derive(Deserialize)]
+    struct Context<'a> {
+        #[serde(borrow)]
+        ca: Option<&'a RawValue>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Ca<'a> {
+        #[serde(borrow)]
+        certificate: &'a RawValue,
+        #[serde(borrow)]
+        private_key: &'a RawValue,
+    }
+
+    let invalid = || InvokeFailure::invalid_request("invalid HTTP context or input limit exceeded");
+    if raw.get().len() > MAX_HTTP_SETTINGS_BYTES + MAX_CA_INPUT {
+        return Err(invalid());
+    }
+    let context: Context<'_> = serde_json::from_str(raw.get()).map_err(|_| invalid())?;
+    let ca_bytes = context.ca.map_or(0, |ca| ca.get().len());
+    if raw.get().len() - ca_bytes > MAX_HTTP_SETTINGS_BYTES || ca_bytes > MAX_CA_INPUT {
+        return Err(invalid());
+    }
+    if let Some(raw) = context.ca {
+        if !allow_ca {
+            return Err(InvokeFailure::invalid_request(
+                "this operation does not accept CA material",
+            ));
+        }
+        let ca: Ca<'_> = serde_json::from_str(raw.get()).map_err(|_| invalid())?;
+        for raw in [ca.certificate, ca.private_key] {
+            super::check_json_string_limit(raw.get(), MAX_CA_PEM_BYTES)?;
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn check_envelope(
     envelope: &super::RawRequestEnvelope<'_>,
@@ -32,6 +86,7 @@ pub(super) fn check_envelope(
         http_plugins: Option<&'a RawValue>,
         #[serde(borrow)]
         http_context: Option<&'a RawValue>,
+        allow_missing_scripts: Option<bool>,
         #[serde(borrow)]
         request: Option<&'a RawValue>,
         #[serde(borrow)]
@@ -41,19 +96,6 @@ pub(super) fn check_envelope(
         execute_scripts: Option<bool>,
         #[serde(borrow)]
         runtime_overrides: Option<&'a RawValue>,
-    }
-    #[derive(Deserialize)]
-    struct Context<'a> {
-        #[serde(borrow)]
-        ca: Option<&'a RawValue>,
-    }
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Ca<'a> {
-        #[serde(borrow)]
-        certificate: &'a RawValue,
-        #[serde(borrow)]
-        private_key: &'a RawValue,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -86,13 +128,18 @@ pub(super) fn check_envelope(
             "executeScripts requires testHttp",
         ));
     }
+    if input.allow_missing_scripts.is_some() && method != "validateConfig" {
+        return Err(InvokeFailure::invalid_request(
+            "allowMissingScripts requires validateConfig",
+        ));
+    }
     if input.runtime_overrides.is_some() && !matches!(method.as_str(), "start" | "reconnect") {
         return Err(InvokeFailure::invalid_request(
             "runtimeOverrides requires start or reconnect",
         ));
     }
     if let Some(raw) = input.runtime_overrides
-        && raw.get().len() > 16 * 1024
+        && raw.get().len() > MAX_RUNTIME_OVERRIDES_BYTES
     {
         return Err(InvokeFailure::invalid_request(
             "runtimeOverrides exceeds size limit",
@@ -132,30 +179,7 @@ pub(super) fn check_envelope(
         check_managed_values(plugins)?;
     }
     if let Some(raw) = input.http_context {
-        if raw.get().len()
-            > super::MAX_ERROR_BYTES
-                + super::MAX_ERROR_BYTES
-                + crate::http_processing::private_context::MAX_CA_INPUT
-        {
-            return Err(InvokeFailure::invalid_request(
-                "HTTP context exceeds input limit",
-            ));
-        }
-        let context: Context<'_> = serde_json::from_str(raw.get()).map_err(invalid)?;
-        if let Some(raw) = context.ca {
-            if !matches!(method.as_str(), "start" | "reconnect") {
-                return Err(InvokeFailure::invalid_request(
-                    "this operation does not accept CA material",
-                ));
-            }
-            let ca: Ca<'_> = serde_json::from_str(raw.get()).map_err(invalid)?;
-            for raw in [ca.certificate, ca.private_key] {
-                super::check_json_string_limit(
-                    raw.get(),
-                    crate::http_processing::private_context::MAX_CA_PEM_BYTES,
-                )?;
-            }
-        }
+        check_context(raw, matches!(method.as_str(), "start" | "reconnect"))?;
     }
     for raw in [input.request, input.response].into_iter().flatten() {
         let sample: Sample<'_> = serde_json::from_str(raw.get()).map_err(invalid)?;
@@ -204,13 +228,10 @@ pub(crate) fn plugin_conflict() -> InvokeFailure {
     InvokeFailure::invalid_request("httpPlugins is mutually exclusive with raw HTTP YAML fields")
 }
 
-pub(crate) const MAX_MANAGED_INPUT_BYTES: usize = 6
-    * (crate::http_processing::MAX_ADDENDUM
-        + crate::http_processing::config::MAX_PARAMETER_OVERRIDES)
-    + 256 * 1024;
+pub(crate) const MAX_MANAGED_INPUT_BYTES: usize =
+    6 * (MAX_ADDENDUM + MAX_TOTAL_SCRIPTS_BYTES) + 256 * 1024;
 
 pub(crate) fn check_managed_values(raw: &serde_json::value::RawValue) -> Result<(), InvokeFailure> {
-    use crate::http_processing::config::{MAX_ADDENDUM, MAX_DOCUMENTS, MAX_PARAMETER_OVERRIDES};
     use serde_json::value::RawValue;
 
     #[derive(Deserialize)]
@@ -223,9 +244,7 @@ pub(crate) fn check_managed_values(raw: &serde_json::value::RawValue) -> Result<
         #[serde(borrow)]
         digest: &'a RawValue,
         #[serde(borrow)]
-        parameters: Option<&'a RawValue>,
-        #[serde(borrow)]
-        permissions: Option<&'a RawValue>,
+        scripts: Option<&'a RawValue>,
     }
 
     struct Plugins;
@@ -237,9 +256,8 @@ pub(crate) fn check_managed_values(raw: &serde_json::value::RawValue) -> Result<
         }
 
         fn visit_seq<S: de::SeqAccess<'de>>(self, mut sequence: S) -> Result<(), S::Error> {
-            let mut remaining = MAX_ADDENDUM;
-            let mut overrides = MAX_PARAMETER_OVERRIDES * 6;
-            let mut grants = 128_usize * 1024;
+            let mut remaining_yaml = MAX_ADDENDUM;
+            let mut remaining_scripts = MAX_TOTAL_SCRIPTS_BYTES * 6;
             let mut count = 0;
             while let Some(raw) = sequence.next_element::<&'de RawValue>()? {
                 count += 1;
@@ -248,17 +266,20 @@ pub(crate) fn check_managed_values(raw: &serde_json::value::RawValue) -> Result<
                 }
                 let input: Input<'_> =
                     serde_json::from_str(raw.get()).map_err(de::Error::custom)?;
-                remaining -= super::bounded_json_string_len(input.yaml.get(), remaining)
+                remaining_yaml -= super::bounded_json_string_len(input.yaml.get(), remaining_yaml)
                     .map_err(|error| de::Error::custom(error.message))?;
                 super::check_json_string_limit(input.id.get(), 64)
                     .and_then(|()| super::check_json_string_limit(input.digest.get(), 64))
                     .map_err(|error| de::Error::custom(error.message))?;
-                overrides = overrides
-                    .checked_sub(input.parameters.map_or(0, |raw| raw.get().len()))
-                    .ok_or_else(|| de::Error::custom("HTTP parameter input limit exceeded"))?;
-                grants = grants
-                    .checked_sub(input.permissions.map_or(0, |raw| raw.get().len()))
-                    .ok_or_else(|| de::Error::custom("HTTP permission input limit exceeded"))?;
+                if let Some(scripts_raw) = input.scripts {
+                    let len = scripts_raw.get().len();
+                    if len > MAX_PLUGIN_SCRIPTS_BYTES * 6 + 64 * 1024 {
+                        return Err(de::Error::custom("HTTP plugin scripts exceed limit"));
+                    }
+                    remaining_scripts = remaining_scripts
+                        .checked_sub(len)
+                        .ok_or_else(|| de::Error::custom("HTTP scripts input limit exceeded"))?;
+                }
             }
             Ok(())
         }
@@ -287,7 +308,6 @@ pub(crate) fn check_document_values(
     single: Option<&serde_json::value::RawValue>,
     multiple: Option<&serde_json::value::RawValue>,
 ) -> Result<(), InvokeFailure> {
-    use crate::http_processing::MAX_ADDENDUM;
     const MAX_ARRAY_BYTES: usize = MAX_ADDENDUM * 6 + 64 * 1024;
     match (single, multiple) {
         (Some(_), Some(_)) => Err(InvokeFailure::invalid_request(
@@ -308,7 +328,7 @@ pub(crate) fn check_document_values(
                         sequence.next_element::<&serde_json::value::RawValue>()?
                     {
                         count += 1;
-                        if count > crate::http_processing::config::MAX_DOCUMENTS {
+                        if count > MAX_DOCUMENTS {
                             return Err(de::Error::custom("too many HTTP plugin documents"));
                         }
                         remaining -= super::bounded_json_string_len(document.get(), remaining)
@@ -337,7 +357,6 @@ pub(crate) struct HttpContextInput {
     mitm_enabled: bool,
     exclude_domains: Vec<String>,
     rewrite_enabled: bool,
-    allow_intercept_only: bool,
     pub(crate) ca: Option<CaMaterial>,
 }
 impl Default for HttpContextInput {
@@ -351,7 +370,6 @@ impl HttpContextInput {
             mitm_enabled: settings.mitm_enabled,
             exclude_domains: settings.exclude_domains,
             rewrite_enabled: settings.rewrite_enabled,
-            allow_intercept_only: settings.allow_intercept_only,
             ca,
         }
     }
@@ -362,7 +380,6 @@ impl HttpContextInput {
                 mitm_enabled: self.mitm_enabled,
                 exclude_domains: self.exclude_domains,
                 rewrite_enabled: self.rewrite_enabled,
-                allow_intercept_only: self.allow_intercept_only,
             },
             self.ca,
         )
@@ -393,14 +410,10 @@ pub(super) struct StartPayload {
     pub(super) foreground_overrides: super::foreground::ControllerOverrides,
     #[serde(skip)]
     pub(super) provider_paths: Option<Arc<crate::resource::paths::ProviderPaths>>,
-    #[serde(skip)]
-    pub(super) http_parameter_overrides: ParameterOverrides,
 }
 
-pub(super) type ParameterOverrides = BTreeMap<usize, BTreeMap<String, ParameterValue>>;
-
 pub(super) enum HttpInputs {
-    Raw(Vec<String>, ParameterOverrides),
+    Raw(Vec<String>),
     Managed(Vec<PluginInput>),
 }
 
@@ -409,25 +422,29 @@ impl HttpInputs {
         single: Option<String>,
         multiple: Option<Vec<String>>,
         managed: Option<Vec<PluginInput>>,
-        overrides: ParameterOverrides,
     ) -> Result<Option<Self>, InvokeFailure> {
         let raw = document_inputs(single, multiple)?;
         match (raw, managed) {
             (Some(_), Some(_)) => Err(plugin_conflict()),
             (_, Some(plugins)) => Ok(Some(Self::Managed(plugins))),
-            (Some(raw), None) => Ok(Some(Self::Raw(raw, overrides))),
-            (None, None) if overrides.is_empty() => Ok(None),
-            _ => Err(InvokeFailure::invalid_request(
-                "HTTP parameters require plugins",
-            )),
+            (Some(raw), None) => Ok(Some(Self::Raw(raw))),
+            (None, None) => Ok(None),
         }
     }
 
-    pub(super) fn candidate(&self) -> Result<Option<Arc<PolicyCandidate>>, InvokeFailure> {
+    pub(super) fn candidate(
+        &self,
+        allow_missing_scripts: bool,
+    ) -> Result<Option<Arc<PolicyCandidate>>, InvokeFailure> {
         let document = match self {
-            Self::Raw(documents, overrides) => return candidate_raw(documents, overrides),
+            Self::Raw(documents) if documents.is_empty() => return Ok(None),
+            Self::Raw(documents) => {
+                Document::parse_documents_with_options(documents, allow_missing_scripts)
+            }
             Self::Managed(plugins) if plugins.is_empty() => return Ok(None),
-            Self::Managed(plugins) => Document::parse_managed(plugins),
+            Self::Managed(plugins) => {
+                Document::parse_managed_with_options(plugins, allow_missing_scripts)
+            }
         };
         candidate_from_document(document)
     }
@@ -450,7 +467,10 @@ pub(crate) fn document_inputs(
 pub(crate) fn candidate(
     documents: &[String],
 ) -> Result<Option<Arc<PolicyCandidate>>, InvokeFailure> {
-    candidate_raw(documents, &ParameterOverrides::new())
+    if documents.is_empty() {
+        return Ok(None);
+    }
+    candidate_from_document(Document::parse_documents(documents))
 }
 
 #[cfg(all(windows, feature = "windows-uwp"))]
@@ -463,18 +483,8 @@ pub(crate) fn candidate_managed(
     candidate_from_document(Document::parse_managed(plugins))
 }
 
-pub(super) fn candidate_raw(
-    documents: &[String],
-    overrides: &ParameterOverrides,
-) -> Result<Option<Arc<PolicyCandidate>>, InvokeFailure> {
-    if documents.is_empty() && overrides.is_empty() {
-        return Ok(None);
-    }
-    candidate_from_document(Document::parse_overrides(documents, overrides))
-}
-
 fn candidate_from_document(
-    document: io::Result<Arc<Document>>,
+    document: io::Result<Document>,
 ) -> Result<Option<Arc<PolicyCandidate>>, InvokeFailure> {
     document
         .map(|document| Some(document.candidate()))
@@ -513,10 +523,11 @@ pub(crate) fn bind(
 
 pub(super) fn parse_inputs(
     inputs: Option<HttpInputs>,
+    allow_missing_scripts: bool,
 ) -> Result<Option<Arc<PolicyCandidate>>, InvokeFailure> {
     inputs
         .as_ref()
-        .map(HttpInputs::candidate)
+        .map(|i| i.candidate(allow_missing_scripts))
         .transpose()
         .map(Option::flatten)
 }
@@ -538,8 +549,9 @@ pub(super) fn attach(
 pub(super) fn static_policy(
     inputs: Option<HttpInputs>,
     context: Option<HttpContextInput>,
+    allow_missing_scripts: bool,
 ) -> Result<Option<Arc<Policy>>, InvokeFailure> {
-    let Some(candidate) = parse_inputs(inputs)? else {
+    let Some(candidate) = parse_inputs(inputs, allow_missing_scripts)? else {
         return if context.is_some() {
             Err(InvokeFailure::invalid_request(
                 "httpContext requires at least one HTTP plugin",
@@ -562,6 +574,25 @@ pub(super) fn static_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_exclusion_list_uses_the_settings_budget_independently_of_ca() {
+        use serde_json::{json, value::to_raw_value};
+        let domains: Vec<_> = (0..512)
+            .map(|n| format!("h{n}.{}.{}.example.org", "a".repeat(60), "b".repeat(60)))
+            .collect();
+        let mut settings = json!({"mitmEnabled":true, "excludeDomains":domains});
+        let raw = to_raw_value(&settings).unwrap();
+        assert!(raw.get().len() > 64 * 1024);
+        let payload =
+            json!({"configYaml":"rules: ['MATCH,DIRECT']", "httpContext":settings}).to_string();
+        super::super::decode_update_input(&payload).unwrap();
+        super::super::foreground::check_envelope(&payload).unwrap();
+        settings["ca"] = json!({"certificate":"cert","privateKey":"key"});
+        check_context(&to_raw_value(&settings).unwrap(), true).unwrap();
+        settings["excludeDomains"] = json!(["a".repeat(MAX_HTTP_SETTINGS_BYTES)]);
+        assert!(check_context(&to_raw_value(&settings).unwrap(), true).is_err());
+    }
 
     #[test]
     fn private_material_is_bounded_before_value_deserialization() {

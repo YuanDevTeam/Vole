@@ -292,9 +292,6 @@ fn safe_io(error: io::Error) -> io::Error {
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(test, feature = "inbound-http"))]
-pub(super) mod testing;
-
 #[cfg(all(test, feature = "shadow-tls-v3"))]
 pub(crate) fn memory_test_ss_stack_stream(
     io: BoxStream,

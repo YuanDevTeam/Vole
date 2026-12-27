@@ -318,6 +318,25 @@ fn sec1_private_key(der: &[u8]) -> io::Result<EcKey<Private>> {
     parse().map_err(|_| invalid("invalid MASQUE SEC1 private key"))
 }
 
+fn asn1_time_from_unix(unix_secs: i64) -> io::Result<Asn1Time> {
+    let dt = time::OffsetDateTime::from_unix_timestamp(unix_secs)
+        .map_err(|_| io::Error::other("invalid MASQUE certificate time"))?;
+    let year = dt.year();
+    if !(0..=9999).contains(&year) {
+        return Err(io::Error::other("invalid MASQUE certificate time"));
+    }
+    let formatted = format!(
+        "{year:04}{:02}{:02}{:02}{:02}{:02}Z",
+        u8::from(dt.month()),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+    );
+    Asn1Time::from_str_x509(&formatted)
+        .map_err(|_| io::Error::other("cannot create MASQUE certificate time"))
+}
+
 fn certificate(key: &PKeyRef<Private>, curve: Curve) -> io::Result<CertificateDer<'static>> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -328,6 +347,8 @@ fn certificate(key: &PKeyRef<Private>, curve: Curve) -> io::Result<CertificateDe
     let not_after = not_before
         .checked_add(24 * 60 * 60)
         .ok_or_else(|| io::Error::other("invalid MASQUE certificate time"))?;
+    let not_before = asn1_time_from_unix(not_before)?;
+    let not_after = asn1_time_from_unix(not_after)?;
     let build = || -> Result<Vec<u8>, boring::error::ErrorStack> {
         let mut cert = X509::builder()?;
         cert.set_version(2)?;
@@ -336,8 +357,6 @@ fn certificate(key: &PKeyRef<Private>, curve: Curve) -> io::Result<CertificateDe
         let name = X509Name::builder()?.build();
         cert.set_subject_name(&name)?;
         cert.set_issuer_name(&name)?;
-        let not_before = Asn1Time::from_unix(not_before)?;
-        let not_after = Asn1Time::from_unix(not_after)?;
         cert.set_not_before(&not_before)?;
         cert.set_not_after(&not_after)?;
         cert.set_pubkey(key)?;
@@ -1179,6 +1198,16 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(*seen.lock().unwrap(), Some(client_scheme));
+    }
+
+    #[test]
+    fn asn1_time_from_unix_handles_64_bit_timestamps() {
+        let epoch = asn1_time_from_unix(0).unwrap();
+        let post_2038 = asn1_time_from_unix(2_208_988_800).unwrap(); // 2040-01-01T00:00:00Z
+        let post_2050 = asn1_time_from_unix(2_682_288_000).unwrap(); // 2055-01-01T00:00:00Z
+        assert!(epoch.diff(&post_2038).unwrap().days > 0);
+        assert!(post_2038.diff(&post_2050).unwrap().days > 0);
+        assert!(asn1_time_from_unix(-62_167_219_201).is_err());
     }
 
     #[tokio::test]

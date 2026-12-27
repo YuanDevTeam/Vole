@@ -6,7 +6,7 @@ use std::{
     time::SystemTime,
 };
 
-use serde_yaml_ng::{Mapping, Value};
+use crate::config::yaml::{Mapping, Value};
 
 use super::MAX_CONFIG_BYTES;
 use crate::{Result, VoleError};
@@ -197,6 +197,19 @@ impl<'a> IdentityFiles<'a> {
         Ok(())
     }
 
+    pub(super) fn discard_last(&mut self) {
+        self.origins.pop();
+    }
+
+    pub(super) fn retain_indices(&mut self, keep: impl Fn(usize) -> bool) {
+        let mut index = 0;
+        self.origins.retain(|_| {
+            let retained = keep(index);
+            index += 1;
+            retained
+        });
+    }
+
     fn inline_pair(&mut self, map: &mut Mapping) -> Result<Option<Arc<IdentityFileOrigin>>> {
         let (Some(certificate), Some(private_key)) = (
             map.get("certificate").and_then(Value::as_str),
@@ -350,54 +363,8 @@ fn invalid_identity() -> VoleError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn file_budget_is_shared_and_rejects_non_regular_files() {
-        let directory = tempfile::tempdir().unwrap();
-        std::fs::write(directory.path().join("first"), "ab").unwrap();
-        std::fs::write(directory.path().join("second"), "cd").unwrap();
-        let mut files = IdentityFiles::new(Some(directory.path()));
-        files.remaining = 3;
-        assert_eq!(files.read("first").unwrap(), "ab");
-        assert!(files.read("second").is_err());
-        assert!(files.read(".").is_err());
-    }
-
-    #[test]
-    fn file_pair_metadata_and_reads_share_the_input_budget() {
-        let directory = tempfile::tempdir().unwrap();
-        let certificate = directory.path().join("certificate");
-        let private_key = directory.path().join("private-key");
-        std::fs::write(&certificate, "ab").unwrap();
-        std::fs::write(&private_key, "cd").unwrap();
-        let origin = IdentityFileOrigin {
-            certificate: certificate.clone(),
-            private_key,
-            initial: PairStamp::default(),
-        };
-        let mut remaining = 3;
-        assert!(origin.read(&mut remaining).is_err());
-        let mut remaining = 4;
-        let (cert, key, stamp) = origin.read(&mut remaining).unwrap();
-        assert_eq!((cert.as_str(), key.as_str(), remaining), ("ab", "cd", 0));
-        assert!(stamp == origin.stamp().unwrap());
-        assert_eq!(stamp.bytes(), 4);
-        // A sparse oversized file is rejected by metadata, before allocating
-        // or reading its content into an identity candidate.
-        OpenOptions::new()
-            .write(true)
-            .open(certificate)
-            .unwrap()
-            .set_len(MAX_CONFIG_BYTES as u64 + 1)
-            .unwrap();
-        assert!(origin.stamp().is_err());
-        let mut remaining = MAX_CONFIG_BYTES;
-        assert!(origin.read(&mut remaining).is_err());
-        assert_eq!(remaining, MAX_CONFIG_BYTES);
-    }
-}
+#[path = "identity_files_tests.rs"]
+mod tests;
 
 #[cfg(all(test, feature = "outbound-hysteria2"))]
 mod realm_tests {
@@ -441,7 +408,7 @@ mod realm_tests {
                 .identity
                 .is_some()
         );
-        let mut source: Value = serde_yaml_ng::from_slice(&bytes).unwrap();
+        let mut source: Value = crate::config::yaml::from_slice(&bytes).unwrap();
         let mut files = IdentityFiles::new(Some(directory.path()));
         files.remaining = 1;
         assert!(files.inline_node(&mut source["proxies"][0]).is_err());
@@ -670,7 +637,7 @@ mod http_reuse_security_memory_tests {
     #[cfg(feature = "ech")]
     fn dynamic_ech() -> StaticEchConfig {
         let raw: super::super::ech::RawEch =
-            serde_yaml_ng::from_str("enable: true\nquery-server-name: ech.memory.invalid\n")
+            crate::config::yaml::from_str("enable: true\nquery-server-name: ech.memory.invalid\n")
                 .unwrap();
         let ech = raw.normalize(false).unwrap().unwrap();
         assert!(ech.is_dynamic());

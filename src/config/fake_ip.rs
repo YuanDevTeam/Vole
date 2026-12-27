@@ -44,6 +44,13 @@ impl FakeIpRange {
             interface_address,
         }))
     }
+    pub(crate) fn tun_ipv4_pair(self) -> Option<(Ipv4Addr, Ipv4Addr)> {
+        let IpAddr::V4(network) = self.cidr.network else {
+            return None;
+        };
+        let base = u32::from(network);
+        Some((Ipv4Addr::from(base + 1), Ipv4Addr::from(base + 2)))
+    }
     pub(crate) fn bounds(self) -> (u128, u128) {
         let (base, width) = match self.cidr.network {
             IpAddr::V4(ip) => (u128::from(u32::from(ip)), 32),
@@ -136,5 +143,31 @@ impl RawDnsConfig {
             filter,
             rules,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tun_ipv4_pair_uses_first_two_usable_hosts_from_masked_network() {
+        for (input, expected_local, expected_dns) in [
+            ("198.18.0.0/15", "198.18.0.1", "198.18.0.2"),
+            ("198.18.0.0/16", "198.18.0.1", "198.18.0.2"),
+            ("198.18.0.1/16", "198.18.0.1", "198.18.0.2"),
+            ("198.19.0.1/16", "198.19.0.1", "198.19.0.2"),
+            ("198.18.0.8/29", "198.18.0.9", "198.18.0.10"),
+        ] {
+            let range = FakeIpRange::parse(input, false).unwrap().unwrap();
+            assert_eq!(
+                range.tun_ipv4_pair(),
+                Some((
+                    expected_local.parse().unwrap(),
+                    expected_dns.parse().unwrap()
+                )),
+                "{input}"
+            );
+        }
     }
 }

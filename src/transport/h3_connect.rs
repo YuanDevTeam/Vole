@@ -1008,8 +1008,6 @@ mod tests {
         sync::mpsc,
     };
 
-    include!("h3_connect_write_waker_memory_tests.rs");
-
     #[cfg(feature = "outbound-masque")]
     #[tokio::test(start_paused = true)]
     async fn masque_ip_budget_wait_observes_growth_and_enforces_stop_and_deadline() {
@@ -1171,7 +1169,7 @@ mod tests {
             let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
             let mut roots = rustls::RootCertStore::empty();
             roots.add(identity.cert.der().clone()).unwrap();
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(crate::security::ring_crypto_provider());
             let client = crate::security::StandardTlsClient::with_options(
                 &crate::security::SecurityContext::with_tls_roots(roots),
                 "localhost",

@@ -15,10 +15,10 @@ CONFIG_DIR = Path(__file__).resolve().parents[2] / "native/blake3"
 DEPENDENCY_NAMES = ("VOLE_BLAKE3_INCLUDE_DIR", "VOLE_BLAKE3_LIB_DIR")
 ARCHITECTURES = {"aarch64": "arm64", "x86_64": "x64", "armv7": "arm"}
 APPLE = {
-    "aarch64-apple-ios": ("iOS", "iphoneos", "IPHONEOS", "13.0"),
-    "aarch64-apple-ios-sim": ("iOS", "iphonesimulator", "IPHONEOS", "14.0"),
-    "aarch64-apple-darwin": ("Darwin", "macosx", "MACOSX", "11.0"),
-    "x86_64-apple-darwin": ("Darwin", "macosx", "MACOSX", "10.15"),
+    "aarch64-apple-ios": ("iOS", "iphoneos", "IPHONEOS", "15.0"),
+    "aarch64-apple-ios-sim": ("iOS", "iphonesimulator", "IPHONEOS", "15.0"),
+    "aarch64-apple-darwin": ("Darwin", "macosx", "MACOSX", "12.0"),
+    "x86_64-apple-darwin": ("Darwin", "macosx", "MACOSX", "12.0"),
     "aarch64-apple-tvos": ("tvOS", "appletvos", "TVOS", "17.0"),
     "aarch64-apple-tvos-sim": ("tvOS", "appletvsimulator", "TVOS", "17.0"),
 }
@@ -27,10 +27,10 @@ ANDROID_ABIS = {
     "x86_64-linux-android": "x86_64",
     "armv7-linux-androideabi": "armeabi-v7a",
 }
-# The official source digest used by the locked vcpkg BLAKE3 1.8.7 port.
+# The official source digest used by the locked vcpkg BLAKE3 1.8.9 port.
 BLAKE3_MUSL_SHA512 = (
-    "02374ce3c4fe11cabaf16ba1fb711058411818778dceccd7723b765aaf5436d2ec"
-    "1419c28ebce6b3085ff96384f80ddccbca10d992bdc997f4e7429320c310de"
+    "7054e5a0ad16c50c35f979a348b237a55d09121300884d9fff5eade5935ae9aa"
+    "343db32606e993f72e752e8a1eafe87aa3b99ea9bf8d5b9b35f3f45432e6c0d1"
 )
 
 
@@ -90,7 +90,7 @@ def _triplet(target: str, env: dict[str, str], backend: str) -> tuple[str, list[
             lines.append(f"set(VCPKG_CHAINLOAD_TOOLCHAIN_FILE {_quote(tracked[-1])})")
     elif target in ANDROID_ABIS:
         ndk = Path(env["ANDROID_NDK_HOME"]).resolve()
-        api = env.get("VOLE_CMAKE_ANDROID_API", env.get("VOLE_ANDROID_API", "24"))
+        api = env.get("VOLE_CMAKE_ANDROID_API", env.get("VOLE_ANDROID_API", "26"))
         if not api.isdigit() or int(api) < 21:
             raise ValueError("Android BLAKE3 API must be 21 or newer")
         lines += [

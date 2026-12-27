@@ -71,7 +71,7 @@ fn endpoint(peer: &Chain, identities: &[&Chain]) -> Arc<ServerConfig> {
     for identity in identities {
         roots.add(identity.certificates[2].clone()).unwrap();
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::security::ring_crypto_provider());
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),
         provider.clone(),

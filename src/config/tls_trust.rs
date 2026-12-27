@@ -131,11 +131,12 @@ mod tests {
             "custom-certifactes: [./ca.pem]",
             "custom-certifactes: [null]",
         ] {
-            assert!(serde_yaml_ng::from_str::<TlsTrustConfig>(value).is_err());
+            assert!(crate::config::yaml::from_str::<TlsTrustConfig>(value).is_err());
         }
-        let trust: TlsTrustConfig =
-            serde_yaml_ng::from_str("custom-certifactes: []\ncustom-certificates: [./ignored.pem]")
-                .unwrap();
+        let trust: TlsTrustConfig = crate::config::yaml::from_str(
+            "custom-certifactes: []\ncustom-certificates: [./ignored.pem]",
+        )
+        .unwrap();
         assert!(trust.certificates.is_empty());
     }
 }

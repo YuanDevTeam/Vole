@@ -3,7 +3,7 @@ use super::{
     Policy,
     body::{self, BudgetedBytes, OriginalRequestMeta, Transaction, WireBodyMeta},
     headers::Fields,
-    rules::{HeaderView, Phase, RequestMatch},
+    rules::Phase,
 };
 use super::{
     script_config::BodyMode,
@@ -36,7 +36,6 @@ pub(crate) struct Message<'a> {
     pub(crate) policy: &'a Policy,
     pub(crate) original: &'a Url,
     pub(crate) request: &'a RequestHead,
-    pub(crate) request_conditions: u64,
     pub(crate) h3_fallback: bool,
     pub(crate) meta: OriginalRequestMeta,
     pub(crate) continued: AtomicBool,
@@ -45,20 +44,15 @@ pub(crate) struct Message<'a> {
 }
 
 impl Message<'_> {
-    fn selection(&self, response_conditions: u64) -> RequestMatch<'_> {
-        RequestMatch::from((self.original, self.request.method.as_str()))
-            .with_conditions(self.request_conditions, response_conditions)
-    }
-
     pub(crate) fn suppress_continue(&self) -> bool {
         self.continued.load(Ordering::Relaxed)
     }
     pub(crate) async fn request<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
         &self,
-        reader: &mut R,
-        writer: &mut W,
+        _reader: &mut R,
+        _writer: &mut W,
         plan: &mut RequestPlan,
-        config: &HttpServerConfig,
+        _config: &HttpServerConfig,
     ) -> io::Result<PreparedBody> {
         if let Some(prepared) = self
             .prepared
@@ -68,53 +62,7 @@ impl Message<'_> {
         {
             return Ok(prepared);
         }
-        let wire = WireBodyMeta::new(
-            &self.request.headers,
-            &self.meta,
-            Phase::Request,
-            None,
-            length(plan.body),
-            !plan.upgrade.is_empty(),
-        );
-        let transaction = Transaction::begin(
-            self.policy.body_budget(),
-            self.policy.rules(),
-            self.selection(0),
-            Phase::Request,
-            &wire,
-        )
-        .ok();
-        if transaction.is_some()
-            && self
-                .request
-                .headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("expect"))
-        {
-            framing::write_timed(
-                writer,
-                b"HTTP/1.1 100 Continue\r\n\r\n",
-                config.header_timeout,
-            )
-            .await?;
-            framing::timeout_io(config.header_timeout, writer.flush()).await?;
-            self.continued.store(true, Ordering::Relaxed);
-            plan.edit_headers(|fields| {
-                fields.retain(|(name, _)| !name.eq_ignore_ascii_case("expect"))
-            })?;
-        }
-        let mut prepared = probe(
-            reader,
-            plan.body,
-            &plan.trailer_blocklist,
-            config.body_idle_timeout,
-            transaction,
-        )
-        .await?;
-        if prepared.result.is_some() {
-            plan.edit_headers(|fields| prepared.finalize_headers(fields))?;
-        }
-        Ok(prepared)
+        Ok(PreparedBody::original(plan.body))
     }
 
     pub(crate) async fn response<R: AsyncBufRead + Unpin>(
@@ -124,10 +72,6 @@ impl Message<'_> {
         config: &HttpServerConfig,
     ) -> io::Result<PreparedBody> {
         let body = response.body(&self.request.method);
-        let response_conditions = self
-            .policy
-            .response_conditions(response.status, HeaderView::Fields(response.headers()));
-        let selection = self.selection(response_conditions);
         let wire = WireBodyMeta::new(
             response.headers(),
             &self.meta,
@@ -136,35 +80,33 @@ impl Message<'_> {
             length(body),
             response.status == 101,
         );
+        let exclusions = self.policy.exclusions();
+        let mitm_enabled = self.policy.settings().mitm_enabled;
         let scripts = self.scripts.as_ref().filter(|_| {
-            self.policy
-                .scripts()
-                .iter()
-                .any(|script| script.phase == Phase::Response && script.matches(selection))
+            self.policy.scripts().iter().any(|script| {
+                script.phase == Phase::Response
+                    && script.matches(self.original, exclusions, mitm_enabled)
+            })
         });
         let original_fields = scripts.map(|_| response.headers().clone());
-        self.apply_response_headers(response, selection, scripts.is_none())?;
+        if scripts.is_none() && self.h3_fallback {
+            response.edit_headers(super::headers::alt_svc::filter_fields)?;
+        }
         if let Some(script) = scripts {
             let wants_body = self.policy.scripts().iter().any(|s| {
-                s.phase == Phase::Response && s.body != BodyMode::None && s.matches(selection)
+                s.phase == Phase::Response
+                    && s.body != BodyMode::None
+                    && s.matches(self.original, exclusions, mitm_enabled)
             });
-            let transaction = Transaction::begin_shared(
-                self.policy.body_budget(),
-                self.policy.rules(),
-                selection,
-                Phase::Response,
-                &wire,
-                wants_body,
-            )
-            .ok();
-            let mut fields = response.headers().clone();
+            let transaction =
+                Transaction::begin_shared(self.policy.body_budget(), &wire, wants_body).ok();
+            let fields = response.headers().clone();
             let (mut prepared, entity) = prepare_shared(
                 reader,
                 body,
                 response.trailer_blocklist(),
                 config.body_idle_timeout,
                 transaction,
-                &mut fields,
             )
             .await?;
             let mut message = script_message::Message::response(
@@ -176,8 +118,7 @@ impl Message<'_> {
                 },
                 entity,
                 original_fields.as_ref().expect("script wire headers"),
-            )
-            .with_conditions(self.request_conditions, response_conditions);
+            );
             let outcome = match script_message::run(
                 self.policy,
                 self.original,
@@ -227,46 +168,14 @@ impl Message<'_> {
                 }
             }
         }
-        let transaction = Transaction::begin(
-            self.policy.body_budget(),
-            self.policy.rules(),
-            selection,
-            Phase::Response,
-            &wire,
-        )
-        .ok();
-        let mut prepared = probe(
-            reader,
-            body,
-            response.trailer_blocklist(),
-            config.body_idle_timeout,
-            transaction,
-        )
-        .await?;
-        if prepared.result.is_some() {
-            response.edit_headers(|fields| prepared.finalize_headers(fields))?;
-        }
-        Ok(prepared)
+        Ok(PreparedBody::original(body))
     }
 
-    /// Informational responses and successful upgrades have no body stage,
-    /// but their ordinary fields still participate in the response pipeline.
     pub(crate) fn response_headers(&self, response: &mut ResponseHead) -> io::Result<()> {
-        self.apply_response_headers(response, self.selection(0), true)
-    }
-
-    fn apply_response_headers(
-        &self,
-        response: &mut ResponseHead,
-        selection: RequestMatch<'_>,
-        final_headers: bool,
-    ) -> io::Result<()> {
-        response.edit_headers(|fields| {
-            super::headers::apply(self.policy.rules(), selection, Phase::Response, fields);
-            if final_headers && self.h3_fallback {
-                super::headers::alt_svc::filter_fields(fields);
-            }
-        })
+        if self.h3_fallback {
+            response.edit_headers(super::headers::alt_svc::filter_fields)?;
+        }
+        Ok(())
     }
 }
 
@@ -319,7 +228,6 @@ pub(crate) struct PreparedBody {
     framing: Body,
     cursor: Option<Cursor>,
     prefix: Option<BudgetedBytes>,
-    result: Option<body::ResultBody>,
     buffered: Option<Bytes>,
     origin_replaced: bool,
 }
@@ -329,7 +237,6 @@ impl PreparedBody {
             framing: Body::Length(bytes.len() as u64),
             cursor: Some(Cursor::new(Body::Empty)),
             prefix: None,
-            result: None,
             buffered: Some(bytes),
             origin_replaced: true,
         }
@@ -340,21 +247,11 @@ impl PreparedBody {
         }
         self.buffered = Some(entity.into_wire());
     }
-    fn finalize_headers(&mut self, fields: &mut Fields) {
-        if let Some(mut result) = self.result.take() {
-            result.finalize_headers(fields);
-            if result.changed {
-                self.framing = Body::Length(result.body.as_ref().len() as u64);
-            }
-            self.prefix = Some(result.body);
-        }
-    }
     pub(crate) fn original(body: Body) -> Self {
         Self {
             framing: body,
             cursor: None,
             prefix: None,
-            result: None,
             buffered: None,
             origin_replaced: false,
         }
@@ -383,11 +280,9 @@ impl PreparedBody {
         dechunk: bool,
         observed: &AtomicBool,
     ) -> io::Result<()> {
-        // Cursor framing is the real source, not the rewritten output length.
-        // Unknown/generated sources and chunked/trailer paths gain no proof.
         let fixed_source = match self.cursor.as_ref() {
             Some(cursor) => matches!(cursor.body, Body::Empty | Body::Length(_)),
-            None => self.buffered.is_none() && self.prefix.is_none() && self.result.is_none(),
+            None => self.buffered.is_none() && self.prefix.is_none(),
         };
         let eligible = fixed_source
             && !self.origin_replaced
@@ -480,8 +375,7 @@ pub(crate) async fn prepare_shared<R: AsyncBufRead + Unpin>(
     framing: Body,
     blocklist: &HashSet<String>,
     idle: Duration,
-    transaction: Option<Transaction<'_>>,
-    fields: &mut Fields,
+    transaction: Option<Transaction>,
 ) -> io::Result<(PreparedBody, Option<body::Entity>)> {
     let Some(mut transaction) = transaction else {
         return Ok((PreparedBody::original(framing), None));
@@ -490,12 +384,11 @@ pub(crate) async fn prepare_shared<R: AsyncBufRead + Unpin>(
     let mut bytes = [0u8; framing::COPY_BUFFER];
     loop {
         if cursor.done || matches!(cursor.body, Body::Empty | Body::Length(0)) {
-            let entity = transaction.finish_shared(!cursor.trailers.is_empty(), fields);
+            let entity = transaction.finish_shared(!cursor.trailers.is_empty());
             let mut prepared = PreparedBody {
                 framing,
                 cursor: Some(cursor),
                 prefix: None,
-                result: None,
                 buffered: None,
                 origin_replaced: false,
             };
@@ -516,7 +409,6 @@ pub(crate) async fn prepare_shared<R: AsyncBufRead + Unpin>(
                     framing,
                     cursor: Some(cursor),
                     prefix: Some(transaction.into_raw()),
-                    result: None,
                     buffered: None,
                     origin_replaced: false,
                 },
@@ -527,12 +419,11 @@ pub(crate) async fn prepare_shared<R: AsyncBufRead + Unpin>(
             .read(reader, &mut bytes[..available], idle, blocklist)
             .await?;
         if count == 0 {
-            let entity = transaction.finish_shared(!cursor.trailers.is_empty(), fields);
+            let entity = transaction.finish_shared(!cursor.trailers.is_empty());
             let mut prepared = PreparedBody {
                 framing,
                 cursor: Some(cursor),
                 prefix: None,
-                result: None,
                 buffered: None,
                 origin_replaced: false,
             };
@@ -545,7 +436,6 @@ pub(crate) async fn prepare_shared<R: AsyncBufRead + Unpin>(
                     framing,
                     cursor: Some(cursor),
                     prefix: Some(transaction.into_raw()),
-                    result: None,
                     buffered: None,
                     origin_replaced: false,
                 },
@@ -572,72 +462,6 @@ async fn send<W: AsyncWrite + Unpin>(
         framing::write_timed(writer, b"\r\n", idle).await?;
     }
     Ok(())
-}
-
-async fn probe<R: AsyncBufRead + Unpin>(
-    reader: &mut R,
-    body: Body,
-    blocklist: &HashSet<String>,
-    idle: Duration,
-    transaction: Option<Transaction<'_>>,
-) -> io::Result<PreparedBody> {
-    let Some(mut transaction) = transaction else {
-        return Ok(PreparedBody::original(body));
-    };
-    let mut cursor = Cursor::new(body);
-    let mut bytes = [0u8; framing::COPY_BUFFER];
-    loop {
-        if cursor.done || matches!(cursor.body, Body::Empty | Body::Length(0)) {
-            let result = transaction.finish(!cursor.trailers.is_empty());
-            return Ok(PreparedBody {
-                framing: body,
-                cursor: Some(cursor),
-                prefix: None,
-                result: Some(result),
-                buffered: None,
-                origin_replaced: false,
-            });
-        }
-        let available = transaction.remaining().min(bytes.len());
-        if available == 0 {
-            super::diagnostics::body_bypass(
-                super::diagnostics::BodyPoint::Collection,
-                body::Bypass::Size,
-            );
-            return Ok(PreparedBody {
-                framing: body,
-                cursor: Some(cursor),
-                prefix: Some(transaction.into_raw()),
-                result: None,
-                buffered: None,
-                origin_replaced: false,
-            });
-        }
-        let count = cursor
-            .read(reader, &mut bytes[..available], idle, blocklist)
-            .await?;
-        if count == 0 {
-            let result = transaction.finish(!cursor.trailers.is_empty());
-            return Ok(PreparedBody {
-                framing: body,
-                cursor: Some(cursor),
-                prefix: None,
-                result: Some(result),
-                buffered: None,
-                origin_replaced: false,
-            });
-        }
-        if transaction.push(&bytes[..count]).is_err() {
-            return Ok(PreparedBody {
-                framing: body,
-                cursor: Some(cursor),
-                prefix: Some(transaction.into_raw()),
-                result: None,
-                buffered: None,
-                origin_replaced: false,
-            });
-        }
-    }
 }
 
 struct Cursor {
@@ -731,43 +555,26 @@ impl Cursor {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(all(unix, feature = "inbound-http"))]
-    #[forbid(unsafe_code)]
-    mod shared_collector_mapping_tests {
-        include!("shared_collector_h1_memory_tests.rs");
-    }
-
-    #[cfg(all(unix, feature = "inbound-http"))]
-    #[forbid(unsafe_code)]
-    mod shared_collector_c15_gap_tests {
-        include!("shared_collector_c15_cancel_metadata_memory_tests.rs");
-    }
     #[tokio::test]
     async fn collected_cookie_trailer_cannot_cross_a_later_script_origin_change() {
         let budget = body::Budget::default();
-        let original = Url::parse("http://a.example/").unwrap();
         let meta = OriginalRequestMeta::new("POST", &vec![]);
         let wire = WireBodyMeta::new(&vec![], &meta, Phase::Request, None, None, false);
-        let transaction =
-            Transaction::begin_shared(&budget, &[], &original, Phase::Request, &wire, true)
-                .unwrap();
+        let transaction = Transaction::begin_shared(&budget, &wire, true).unwrap();
         let mut reader = b"3\r\nold\r\n0\r\nCookie: old-secret\r\n\r\n".as_slice();
-        let mut fields = vec![];
         let (prepared, entity) = prepare_shared(
             &mut reader,
             Body::Chunked,
             &HashSet::new(),
             Duration::from_secs(1),
             Some(transaction),
-            &mut fields,
         )
         .await
         .unwrap();
         assert!(
             entity
                 .as_ref()
-                .is_some_and(|entity| entity.logical().is_none())
+                .is_some_and(|entity| entity.logical_bytes().is_none())
         );
         let mut final_blocklist = HashSet::new();
         final_blocklist.insert("cookie".into());
@@ -787,19 +594,9 @@ mod tests {
         drop(entity);
         assert_eq!(budget.used(), 0);
     }
-    fn rules() -> Vec<super::super::rules::Rule> {
-        let value: serde_yaml_ng::Value =
-            serde_yaml_ng::from_str("{url: '.', action: response-body-set, value: changed}")
-                .unwrap();
-        vec![
-            super::super::rules::Rule::compile(serde_yaml_ng::from_value(value).unwrap(), &mut 0)
-                .unwrap(),
-        ]
-    }
+
     #[tokio::test]
-    async fn entity_probe_preserves_overflow_and_late_trailers() {
-        let rules = rules();
-        let url = Url::parse("http://example.com/").unwrap();
+    async fn shared_collector_preserves_overflow_and_late_trailers() {
         let meta = OriginalRequestMeta::new("GET", &vec![]);
         let wire = WireBodyMeta::new(&vec![], &meta, Phase::Response, Some(200), None, false);
         let budget = body::Budget::default();
@@ -808,9 +605,8 @@ mod tests {
         input.extend_from_slice(&payload);
         input.extend_from_slice(b"\r\n0\r\n\r\n");
         let mut reader = input.as_slice();
-        let transaction =
-            Transaction::begin(&budget, &rules, &url, Phase::Response, &wire).unwrap();
-        let prepared = probe(
+        let transaction = Transaction::begin_shared(&budget, &wire, true).unwrap();
+        let (prepared, entity) = prepare_shared(
             &mut reader,
             Body::Chunked,
             &HashSet::new(),
@@ -819,6 +615,7 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(entity.is_none());
         let mut output = vec![];
         prepared
             .transfer(
@@ -835,9 +632,8 @@ mod tests {
         assert_eq!(budget.used(), 0);
 
         let mut reader = b"3\r\nold\r\n0\r\nX-End: present\r\n\r\n".as_slice();
-        let transaction =
-            Transaction::begin(&budget, &rules, &url, Phase::Response, &wire).unwrap();
-        let mut prepared = probe(
+        let transaction = Transaction::begin_shared(&budget, &wire, true).unwrap();
+        let (prepared, entity) = prepare_shared(
             &mut reader,
             Body::Chunked,
             &HashSet::new(),
@@ -846,7 +642,8 @@ mod tests {
         )
         .await
         .unwrap();
-        prepared.finalize_headers(&mut vec![]);
+        assert!(entity.as_ref().is_some_and(|e| e.logical_bytes().is_none()));
+        drop(entity);
         let mut output = vec![];
         prepared
             .transfer(
@@ -859,18 +656,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(output, b"3\r\nold\r\n0\r\nX-End: present\r\n\r\n");
+        assert_eq!(budget.used(), 0);
     }
+
     #[tokio::test]
     async fn known_length_commits_only_complete_entities() {
-        let rules = rules();
-        let url = Url::parse("http://example.com/").unwrap();
         let budget = body::Budget::default();
         let meta = OriginalRequestMeta::new("GET", &vec![]);
         let wire = WireBodyMeta::new(&vec![], &meta, Phase::Response, Some(200), Some(3), false);
-        let transaction =
-            Transaction::begin(&budget, &rules, &url, Phase::Response, &wire).unwrap();
+        let transaction = Transaction::begin_shared(&budget, &wire, true).unwrap();
         let mut reader = b"old".as_slice();
-        let mut prepared = probe(
+        let (mut prepared, entity) = prepare_shared(
             &mut reader,
             Body::Length(3),
             &HashSet::new(),
@@ -879,8 +675,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut fields = vec![("Content-Length".into(), "3".into())];
-        prepared.finalize_headers(&mut fields);
+        let mut entity = entity.expect("complete entity");
+        assert_eq!(entity.logical_bytes().unwrap().as_ref(), b"old");
+        let replacement = BudgetedBytes::copy(&budget, b"changed").unwrap();
+        entity.replace(replacement).ok().expect("replace entity");
+        prepared.install_entity(entity);
         let mut output = vec![];
         prepared
             .transfer(
@@ -893,12 +692,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(output, b"changed");
-        assert_eq!(fields, vec![("Content-Length".into(), "7".into())]);
+        assert_eq!(budget.used(), 0);
+
         let wire = WireBodyMeta::new(&vec![], &meta, Phase::Response, Some(200), Some(4), false);
-        let transaction =
-            Transaction::begin(&budget, &rules, &url, Phase::Response, &wire).unwrap();
+        let transaction = Transaction::begin_shared(&budget, &wire, true).unwrap();
         assert!(
-            probe(
+            prepare_shared(
                 &mut b"old".as_slice(),
                 Body::Length(4),
                 &HashSet::new(),
@@ -908,5 +707,6 @@ mod tests {
             .await
             .is_err()
         );
+        assert_eq!(budget.used(), 0);
     }
 }

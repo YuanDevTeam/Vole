@@ -15,8 +15,10 @@ TUIC v5 的 native／quic 服务端互通目标为官方 [Itsusinn/tuic](https:/
 
 配置名称以 [Mihomo v1.19.32](https://github.com/MetaCubeX/mihomo/tree/88dcbf7f1614a67c3b36b848ee3592dfa92ada36) 为参考。
 Vole 消费的字段与限制以 [config.yaml](config.yaml) 为准。
-校验和启动忽略主 YAML 中的未知或已移除字段，跳过不支持的代理协议，再删除不存在的代理组成员。
-保留对有效配置结构、已支持字段取值和剩余依赖图的校验。旧版 `dns.fallback-filter.geosite` 会被忽略，
+校验和启动忽略主 YAML 中的未知或已移除字段，跳过不支持的代理协议以及多节点配置中单个校验失败的节点，
+再删除不存在的代理组成员并级联剔除依赖该节点的 `dialer-proxy`；若已声明的支持协议节点全部校验失败，
+仍返回首个节点错误。保留对有效配置结构、已支持字段取值、文件身份边界和剩余依赖图的校验。
+VLESS/VMess/Trojan 接受 `network: raw` 作为 `tcp` 别名；URI 订阅逐行跳过非法或不支持的单条节点（预算/取消与全量失败仍拒绝）。旧版 `dns.fallback-filter.geosite` 会被忽略，
 `nameserver-policy` 支持 geosite 选择器。
 
 | 范围 | 当前支持 |
@@ -98,7 +100,9 @@ Vole 消费的字段与限制以 [config.yaml](config.yaml) 为准。
   客户端下一跳、转发、DHCP、RA、防火墙和 NAT 由宿主及网络配置管理。捕获范围与恢复见 [TUN 契约](tun-platform.md#linux-捕获范围)。
   六类进程规则与 find-process-mode 按真实可获取的本机身份工作，UID 仅 Linux/Android；
   不复制 port-only、跨 namespace 或任一同 UID 进程的弱归属推断。权限、预算或平台无法证明时未知，
-  不提权、不增加 Android owner 回调；范围和扫描预算见配置契约。
+  不提权。Android 可通过[宿主回调](invoke-api.md#android-protect)确认来源 UID；
+  回调返回已确认 UID 或 Unknown 时直接采纳结果、不再扫描 `/proc`，仅回调不可用时回退 `/proc`。
+  范围和扫描预算见配置契约。
 
 平台编译、内存回归、CLI 对照诊断、协议互通和压力测试是不同的验证层次，见
 [验收边界](acceptance.md)。任一层通过都不代表所有字段取值、组合、平台或真机行为已验证。

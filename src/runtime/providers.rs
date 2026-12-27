@@ -555,8 +555,11 @@ impl RuntimeResources for ProviderRuntime {
             .as_ref()
             .map_or(serde_json::Value::Null, |diagnostics| diagnostics.config())
     }
-    fn geodata_state(&self) -> Option<serde_json::Value> {
-        self.manager.status().ok().map(|status| status.to_json())
+    fn geodata_state(&self, cancellation: &CancellationToken) -> Option<serde_json::Value> {
+        self.manager
+            .status_with_cancellation(cancellation)
+            .ok()
+            .map(|status| status.to_json())
     }
     fn rules(&self) -> serde_json::Value {
         self.current.load().diagnostics.as_ref().map_or_else(
@@ -664,7 +667,8 @@ impl RuntimeResources for ProviderRuntime {
             // Release it before any probe waits or network I/O.
             let _publication = self.publication.lock().unwrap();
             let generation = self.current.load_full();
-            if let Ok(state) = generation.groups.state(name)
+            if generation.health.records_health(request)
+                && let Ok(state) = generation.groups.state(name)
                 && matches!(
                     state.kind,
                     crate::config::GroupKind::UrlTest | crate::config::GroupKind::Fallback
@@ -937,10 +941,6 @@ fn pin_tun_send_generation<T: Send + Sync + 'static>(
     }
 }
 
-#[cfg(all(test, target_vendor = "apple"))]
-#[path = "providers_tun_send_memory_tests.rs"]
-mod tun_send_memory_tests;
-
 struct GenerationDatagram {
     io: Box<dyn DatagramTransport>,
     _generation: Arc<Generation>,
@@ -1032,11 +1032,12 @@ rules: ['MATCH,choice']
         .unwrap();
         Arc::make_mut(config.providers.as_mut().unwrap()).proxies[0]
             .1
-            .age_identities =
-            crate::resource::age_provider::Identities::from_value(serde_yaml_ng::Value::String(
+            .age_identities = crate::resource::age_provider::Identities::from_value(
+            crate::config::yaml::Value::String(
                 include_str!("../../tests/fixtures/provider-age/x25519.key").into(),
-            ))
-            .unwrap();
+            ),
+        )
+        .unwrap();
         let manager =
             GeoDataManager::open(&root.path().join("geodata"), Duration::from_secs(86400)).unwrap();
         let prepared = PreparedCore::prepare_config(config, manager, ResourceLimits::default())

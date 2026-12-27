@@ -46,7 +46,8 @@ SRC-IP-ASN,<asn>,<target>
 - 前置 `!` 对整个正向匹配结果取反：`!cn@ads` 是 NOT(匹配 `cn@ads`)，不是“没有 ads 的记录”。
   `cn@!ads` 查找字面 key `!ads`；`geolocation-!cn` 是字面分类名。
 - GeoIP 支持前置 `!`，不支持属性或单条多个 code。`lan` 是内置分类：私有、未指定、
-  回环、多播与链路本地单播地址；来源与目标均可使用，不读取 GeoIP 资产。
+  回环、多播与链路本地单播地址；来源与目标均可使用，不读取 GeoIP 资产。`private` 仍按
+  GeoIP 资产正常注册与匹配，在 GeoIP 资产尚未就绪时回落到内置私网/CGNAT/回环/链路本地判定。
 - `IP-ASN` 的 payload 逐字匹配 ASN 十进制值，不转换 `AS` 前缀或补零；
   `src` 和 `SRC-IP-ASN` 使用实际来源 IP，不触发 DNS。不可用的 ASN 不触发惰性 DNS。
 - rule 模式按顺序首条命中，未命中 DIRECT；可选的 `MATCH` 使用 `DIRECT`、`REJECT`、实际代理节点或代理组。
@@ -111,20 +112,14 @@ GeoSite、GeoIP DAT 和 ASN 分别从 `dataDir/geodata` 直接读取 `geosite.da
 `.db`、`.metadb` 和 `.mmdb` 是文件命名；实际 schema 由 MMDB metadata 识别，不使用 SQLite。
 MaxMind 国家代码按 ASCII 大小写折叠，sing/Meta 保留原字符串大小写。国家库与 DAT 二选一，
 GEOIP、来源规则、classical/地址选择器及 DNS fallback 共用一个国家库快照。
-MaxMind/sing 使用 owned Reader，查询借用字符串。Meta 完整校验后优先将配置引用的
-分类投影为与 DAT 共用的紧凑 CIDR，正反选择器共享分类，保留多 code、IPv4/IPv6、
-别名地址及无记录地址的语义；构建完成后释放原始文件缓冲，磁盘资产保持原样。
-投影不更省内存、遍历不适合或记录无法按 Meta schema 解码时，保留原 Reader，
-不截断记录或拒绝原本可用的库。Reader 路径的多 code 临时索引只保存字符串引用。
+国家库采用 64 KiB 固定块缓存流式遍历搜索树，对 MaxMind、sing 和 Meta 三种 schema 均优先在校验后将配置引用的分类投影为与 DAT 共用的紧凑 CIDR，正反选择器共享分类，保留多 code、IPv4/IPv6、别名地址及无记录地址的语义；构建完成后释放临时流式缓冲，磁盘资产保持原样。
+当数据段超过 2 MiB、投影不更省内存、遍历不适合或记录无法按对应 schema 解码时，回退至 owned Reader，不截断记录或拒绝原本可用的库。校验与投影阶段的临时辅助结构均有固定上界并采用可失败分配。Reader 路径的多 code 临时索引只保存字符串引用。
 不建立逐地址缓存。缺库、坏索引和无效记录
 不通过反选成为全匹配；有效库的无记录地址按空 code 集合处理。
-保留 maxminddb 的默认单次解码与索引验证保护；解码错误不当作合法的空记录。
-官方 `sing-geoip` / `Meta-geoip0` 的空 description 可加载：只在元数据图已完整验证且
-唯一错误为描述为空时，以临时描述完成原库的全部索引与数据校验，再恢复原字节和元数据。
-此兼容不改写磁盘资产，不放宽指针、separator 或数据图验证。
+保留 MMDB 2.0 元数据字段类型、指针、separator、树深度与完整数据图验证；解码错误不当作合法的空记录。
+官方 `sing-geoip` / `Meta-geoip0` 的空 description 可在原字节上直接完成全部元数据、索引与数据图校验，不改写磁盘资产，也不放宽其他库的非空描述约束。
 
-国家 MMDB 更新与 ASN 同样先借用候选字节完整校验，旧读者排空后构建国家库表示，
-或将同一缓冲移动到 owned Reader；
+国家 MMDB 更新先基于打开的文件句柄与有界（<= 2 MiB）数据段完成流式校验，不在旧读者排空期间常驻整份文件；旧读者排空后再投影构建国家库表示或按需回退 owned Reader；
 无效候选、取消或提交失败保留/恢复旧代。DAT 与 MMDB 即便指向同一 URL，也各自维护下载文件、ETag 和更新周期。
 暂存与原子替换都在选定来源的目录内完成。
 
@@ -180,12 +175,14 @@ geo-update-interval: 24
   `geo-auto-update` 只控制可用资产的周期检查。修改下载地址、格式或更新策略仍需重新启动会话。
 - 下载按当前 mode 与业务规则选路，未命中使用 DIRECT；可选目标包含内置动作、节点和代理组。选中代理组时，每次新建下载物理 transport 时沿嵌套组解析到当时选中的叶节点；失败不自动换成员，也不隐式回退 DIRECT 或系统代理。
 - 缺失资产立即检查；失败后按 1 分钟、5 分钟、15 分钟、1 小时退避，之后保持 1 小时上限。成功后恢复配置的更新周期。
-- `global-ua` 控制资源请求的 User-Agent，默认 `Vole/` 加 Core 版本；`etag-support` 默认 true，false 时不发送条件请求。ETag、SHA-256、精确来源 URL 的摘要、脱敏 origin 和下次检查时间保存在 Vole 管理的状态中。
+- `global-ua` 控制资源请求的 User-Agent，默认 `clash.meta/<Core版本> mihomo/<Core版本> vole/<Core版本>`；`etag-support` 默认 true，false 时不发送条件请求。ETag、SHA-256、精确来源 URL 的摘要、脱敏 origin 和下次检查时间保存在 Vole 管理的状态中。
   身份摘要包含认证和 query，改变来源不会复用另一份凭据的 ETag。旧无凭据来源可导出摘要；旧带凭据元数据不授权 304。
   合法 304 在匹配器
   已可用时只推进调度；有必需种类不可用时，先按相同重载流程从本地资产恢复匹配器。
 - 下载以固定大小缓冲流式写入同目录暂存文件，自动解压 gzip 并校验完整性；SHA-256 与字节计数针对解压内容，不限制资产总字节。
-  保留 90 秒期限、取消、HTTPS/HTTP 解析边界和字节计数溢出检查。流式落盘期间保留当前快照；文件大小、wire 结构和 staging 检查通过后，先卸载并排空旧匹配器，再构建候选。分类需求校验成功后原子替换文件，SHA-256 随状态保存；失败保留上一份磁盘资产，不保证恢复旧内存快照。
+  下载、校验与落盘阶段通过进程内状态在 `getGeoDataState` 与 `GET /configs/geo` 中实时回报 `progress`（`phase`、`downloadedBytes`、`totalBytes`、`bytesPerSecond`），完成后自动清除。
+  校验与落盘期间，状态查询读取提交前的资源元数据和当前阶段，无需等待旧读者排空或文件同步。轮询可能错过短暂的阶段。
+  下载期限为 300 秒，保留取消、HTTPS/HTTP 解析边界和字节计数溢出检查。流式落盘期间保留当前快照；文件大小、wire 结构和 staging 检查通过后，先卸载并排空旧匹配器，再构建候选。分类需求校验成功后原子替换文件，SHA-256 随状态保存；失败保留上一份磁盘资产，不保证恢复旧内存快照。
 - 跨进程更新锁和原子重命名只保护共享数据目录，不提供多实例调度协议。
 
 ## GeoSite 匹配

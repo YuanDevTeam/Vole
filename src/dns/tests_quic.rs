@@ -372,7 +372,7 @@ impl Peer {
     ) -> (Arc<Self>, rustls::RootCertStore) {
         let certificate = rcgen::generate_simple_self_signed(vec!["dns.example".into()]).unwrap();
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            crate::security::ring_crypto_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -742,7 +742,7 @@ async fn dns_quic_h3_goaway_drains_existing_query_and_opens_new_connection() {
         let old_lease = dns
             .start_quic(&server, super::super::quic::Kind::H3)
             .unwrap()
-            .finish()
+            .finish(|| true)
             .await
             .unwrap();
         let request_dns = dns.clone();

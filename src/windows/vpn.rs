@@ -36,6 +36,7 @@ use windows::{
     Win32::{
         Foundation::{
             CLASS_E_CLASSNOTAVAILABLE, E_BOUNDS, E_FAIL, ERROR_BUFFER_OVERFLOW, NO_ERROR,
+            WIN32_ERROR,
         },
         NetworkManagement::IpHelper::{
             GET_ADAPTERS_ADDRESSES_FLAGS, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
@@ -462,7 +463,7 @@ fn read_adapters(
         }
         if status != NO_ERROR.0 {
             return Err(Error::new(
-                HRESULT::from_win32(status),
+                WIN32_ERROR(status).to_hresult(),
                 "GetAdaptersAddresses failed",
             ));
         }
@@ -522,11 +523,11 @@ fn network_identity(profile: &ConnectionProfile) -> Result<NetworkIdentity> {
     let names = profile.GetNetworkNames()?;
     let mut network_names = Vec::with_capacity(names.Size()? as usize);
     for index in 0..names.Size()? {
-        network_names.push(names.GetAt(index)?.to_string());
+        network_names.push(names.GetAt(index)?.to_string_lossy());
     }
     network_names.sort_unstable();
     Ok(NetworkIdentity {
-        profile_name: profile.ProfileName()?.to_string(),
+        profile_name: profile.ProfileName()?.to_string_lossy(),
         network_names,
     })
 }
@@ -1223,11 +1224,15 @@ impl VpnProvider {
     fn connect_inner(&self, channel: &VpnChannel) -> Result<()> {
         let local_folder = local_folder()?;
         let profile = WindowsProfileConfiguration::parse(
-            &channel.Configuration()?.CustomField()?.to_string(),
+            &channel.Configuration()?.CustomField()?.to_string_lossy(),
         )?;
         let token = profile.snapshot_token().to_owned();
-        let installed_folder =
-            PathBuf::from(Package::Current()?.InstalledLocation()?.Path()?.to_string());
+        let installed_folder = PathBuf::from(
+            Package::Current()?
+                .InstalledLocation()?
+                .Path()?
+                .to_os_string(),
+        );
         let snapshot = SessionReference::parse(&token)?.read(&local_folder, &installed_folder)?;
         let config = parse_provider_config(&snapshot)?;
         if config.ipv6 != profile.ipv6_enabled() {
@@ -1260,7 +1265,7 @@ impl VpnProvider {
         let front_port = transport
             .Information()?
             .LocalPort()?
-            .to_string()
+            .to_string_lossy()
             .parse::<NonZeroU16>()
             .map_err(|_| Error::new(E_FAIL, "invalid Windows VPN wake transport port"))?;
 
@@ -1805,7 +1810,9 @@ extern "system" fn DllGetActivationFactory(
 ) -> HRESULT {
     catch_unwind(AssertUnwindSafe(|| {
         if *name == CLASS_NAME {
-            factory.write(Some(CLASS_FACTORY.to_interface())).into()
+            factory
+                .write(Some(CLASS_FACTORY.get().to_interface()))
+                .into()
         } else {
             _ = factory.write(None);
             CLASS_E_CLASSNOTAVAILABLE
@@ -2057,7 +2064,7 @@ fn local_folder() -> Result<PathBuf> {
         ApplicationData::Current()?
             .LocalFolder()?
             .Path()?
-            .to_string(),
+            .to_os_string(),
     ))
 }
 
@@ -2447,7 +2454,12 @@ mod tests {
         for (index, address) in destinations.iter().enumerate() {
             let route = ipv4.GetAt(index as u32 + 2).unwrap();
             assert_eq!(
-                route.Address().unwrap().DisplayName().unwrap().to_string(),
+                route
+                    .Address()
+                    .unwrap()
+                    .DisplayName()
+                    .unwrap()
+                    .to_string_lossy(),
                 address.to_string()
             );
             assert_eq!(route.PrefixSize().unwrap(), 32);
@@ -2512,7 +2524,12 @@ mod tests {
             let route = ipv4.GetAt(index as u32).unwrap();
             assert_eq!(route.PrefixSize().unwrap(), 32);
             assert_eq!(
-                route.Address().unwrap().DisplayName().unwrap().to_string(),
+                route
+                    .Address()
+                    .unwrap()
+                    .DisplayName()
+                    .unwrap()
+                    .to_string_lossy(),
                 address.to_string()
             );
         }
@@ -2550,7 +2567,12 @@ mod tests {
             let route = ipv4.GetAt(index as u32).unwrap();
             assert_eq!(route.PrefixSize().unwrap(), 32);
             assert_eq!(
-                route.Address().unwrap().DisplayName().unwrap().to_string(),
+                route
+                    .Address()
+                    .unwrap()
+                    .DisplayName()
+                    .unwrap()
+                    .to_string_lossy(),
                 expected.to_string()
             );
         }
@@ -2888,26 +2910,42 @@ mod tests {
 
     #[test]
     fn provider_applies_snapshot_runtime_overrides() {
-        use crate::config::live_update::{RuntimeOverrides, TunRuntimeOverrides};
+        use crate::config::live_update::{
+            ControllerRuntimeOverrides, RuntimeOverrides, TunRuntimeOverrides,
+        };
 
         let overrides = RuntimeOverrides {
             ipv6: Some(false),
             tun: Some(TunRuntimeOverrides {
                 enable: Some(true),
+                file_descriptor: Some(0),
                 mtu: Some(1400),
                 auto_route: Some(true),
+                auto_detect_interface: Some(true),
                 ..TunRuntimeOverrides::default()
+            }),
+            controller: Some(ControllerRuntimeOverrides {
+                http: Some("127.0.0.1:0".into()),
+                tls: Some(String::new()),
+                unix: Some(String::new()),
+                secret: Some(zeroize::Zeroizing::new("secret".into())),
+                routing_mark: None,
             }),
             ..RuntimeOverrides::default()
         };
         let config = parse_provider_config_parts(
-            "mode: rule\nipv6: true\nrules:\n  - MATCH,DIRECT\n",
+            "mode: rule\nipv6: true\nexternal-controller-tls: 127.0.0.1:9443\nexternal-controller-unix: /tmp/stale.sock\ntun:\n  enable: false\n  file-descriptor: 9\n  auto-route: false\n  auto-detect-interface: false\nrules:\n  - MATCH,DIRECT\n",
             Some(&overrides),
         )
         .unwrap();
         assert!(!config.ipv6);
         assert!(config.tun.enable);
+        assert_eq!(config.tun.file_descriptor, 0);
         assert!(config.tun.auto_route);
+        assert!(config.tun.auto_detect_interface);
+        let controller = config.external_controller.as_ref().unwrap();
+        assert!(controller.tls_listen.is_none());
+        assert!(controller.unix_path.is_none());
         assert_eq!(validate_packet_channel_config(&config.tun).unwrap(), 1400);
     }
 

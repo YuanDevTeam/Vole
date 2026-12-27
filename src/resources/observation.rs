@@ -258,13 +258,31 @@ pub(crate) fn task<F: Future>(future: F) -> impl Future<Output = F::Output> {
 pub struct ObservedIo<T> {
     inner: T,
     _guard: Guard,
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     path: Option<crate::egress::Lease>,
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     waiters: [Option<Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>>; 2],
 }
 impl<T> ObservedIo<T> {
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     pub(crate) fn track_path(mut self, path: Option<crate::egress::Lease>) -> io::Result<Self> {
         if let Some(lease) = &path {
             lease.check()?;
@@ -274,8 +292,22 @@ impl<T> ObservedIo<T> {
         Ok(self)
     }
 
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
-    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
+    #[cfg_attr(
+        not(any(
+            feature = "invoke",
+            target_os = "linux",
+            target_vendor = "apple",
+            windows
+        )),
+        allow(dead_code)
+    )]
     pub(crate) fn path(&self) -> Option<&crate::egress::Lease> {
         self.path.as_ref()
     }
@@ -292,7 +324,13 @@ impl<T> ObservedIo<T> {
     where
         T: Unpin,
     {
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
         if self
             .path
             .as_ref()
@@ -303,7 +341,13 @@ impl<T> ObservedIo<T> {
         let result = op(Pin::new(&mut self.inner), cx);
         // Register after Pending. The initial poll also observes revocation
         // during the IO itself. Split streams need independent wakers.
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
         if result.is_pending()
             && let Some(path) = &self.path
         {
@@ -313,7 +357,13 @@ impl<T> ObservedIo<T> {
                 return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
             }
         }
-        #[cfg(not(all(feature = "tun", any(target_os = "linux", windows, test))))]
+        #[cfg(not(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        )))]
         let _ = writing;
         result
     }
@@ -322,9 +372,21 @@ impl<T> ObservedIo<T> {
         Self {
             inner,
             _guard: guard,
-            #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+            #[cfg(any(
+                feature = "invoke",
+                all(
+                    feature = "tun",
+                    any(target_os = "linux", target_vendor = "apple", windows, test)
+                )
+            ))]
             path: None,
-            #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+            #[cfg(any(
+                feature = "invoke",
+                all(
+                    feature = "tun",
+                    any(target_os = "linux", target_vendor = "apple", windows, test)
+                )
+            ))]
             waiters: [None, None],
         }
     }

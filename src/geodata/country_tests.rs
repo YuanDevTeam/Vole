@@ -846,3 +846,121 @@ fn country_streaming_rejects_self_loop_inside_ipv4_subtree() {
     assert!(country::CountryDb::load(&path, &["cn".into()]).is_err());
     assert!(country::CountryCandidate::load(&path).is_err());
 }
+
+#[test]
+fn country_streaming_rejects_wrong_metadata_wire_types_and_duplicate_keys() {
+    let base = meta_projection_fixture(false, &[("1.2.3.0", 24, 0)], &[b"\x42cn"], &[]);
+    let marker = b"\xab\xcd\xefMaxMind.com";
+    let marker_at = base
+        .windows(marker.len())
+        .rposition(|part| part == marker)
+        .unwrap();
+    let meta_start = marker_at + marker.len();
+
+    // 1. Wrong wire type: encode record_size (uint16, 0xa1 24) as uint32 (0xc1 24).
+    let mut wrong_type = base.clone();
+    let rs_key = wrong_type[meta_start..]
+        .windows(11)
+        .position(|part| part == b"record_size")
+        .unwrap()
+        + meta_start
+        + 11;
+    assert_eq!(wrong_type[rs_key], 0xa1);
+    wrong_type[rs_key] = 0xc1;
+    assert!(country::verify_country_mmdb(&mut wrong_type).is_err());
+
+    // 2. Duplicate metadata key: increment map count by 1 and append another ip_version.
+    let mut duplicate = base.clone();
+    assert_eq!(duplicate[meta_start] & 0xe0, 0xe0);
+    duplicate[meta_start] += 1;
+    duplicate.extend_from_slice(b"\x4aip_version\xa1\x04");
+    assert!(country::verify_country_mmdb(&mut duplicate).is_err());
+}
+
+#[test]
+fn country_streaming_supports_28_and_32_bit_records_and_bounded_decode_cache() {
+    // Verify 28-bit and 32-bit record_size streaming decoding against maxminddb::Reader.
+    for record_size in [28_u16, 32_u16] {
+        // 1 node: left = data offset 0 ("cn"), right = empty (node_count = 1).
+        let left = 1_u32 + 16;
+        let right = 1_u32;
+        let mut bytes = Vec::new();
+        if record_size == 28 {
+            bytes.extend_from_slice(&[
+                ((left >> 16) & 0xff) as u8,
+                ((left >> 8) & 0xff) as u8,
+                (left & 0xff) as u8,
+                (((left >> 24) & 0x0f) << 4) as u8 | ((right >> 24) & 0x0f) as u8,
+                ((right >> 16) & 0xff) as u8,
+                ((right >> 8) & 0xff) as u8,
+                (right & 0xff) as u8,
+            ]);
+        } else {
+            bytes.extend_from_slice(&left.to_be_bytes());
+            bytes.extend_from_slice(&right.to_be_bytes());
+        }
+        bytes.extend_from_slice(&[0; 16]);
+        bytes.extend_from_slice(b"\x42cn");
+        let marker = b"\xab\xcd\xefMaxMind.com";
+        let start = META
+            .windows(marker.len())
+            .position(|part| part == marker)
+            .unwrap();
+        let mut metadata = META[start..].to_vec();
+        let nc = metadata
+            .windows(10)
+            .position(|part| part == b"node_count")
+            .unwrap()
+            + 10;
+        metadata.splice(nc..nc + 2, [0xc4, 0, 0, 0, 1]);
+        let iv = metadata
+            .windows(10)
+            .position(|part| part == b"ip_version")
+            .unwrap()
+            + 11;
+        metadata[iv] = 4;
+        let rs = metadata
+            .windows(11)
+            .position(|part| part == b"record_size")
+            .unwrap()
+            + 12;
+        metadata[rs] = record_size as u8;
+        bytes.extend_from_slice(&metadata);
+
+        let reader = maxminddb::Reader::from_source(bytes.as_slice()).unwrap();
+        reader.verify().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("r{record_size}.metadb"));
+        fs::write(&path, &bytes).unwrap();
+        let db = country::CountryDb::load(&path, &["cn".into(), "!cn".into()]).unwrap();
+        assert!(db.matches("cn", "1.2.3.4".parse().unwrap()));
+        assert!(!db.matches("cn", "128.0.0.1".parse().unwrap()));
+        assert!(db.matches("!cn", "128.0.0.1".parse().unwrap()));
+    }
+
+    // High-cardinality data section (> DECODED_CACHE_SLOTS = 4096) exercises cache eviction.
+    let mut records: Vec<[u8; 3]> = Vec::with_capacity(5000);
+    for i in 0..5000_usize {
+        records.push(if i % 2 == 0 { *b"\x42cn" } else { *b"\x42us" });
+    }
+    let record_slices: Vec<&[u8]> = records.iter().map(|r| r.as_slice()).collect();
+    let mut routes: Vec<(String, u8, usize)> = Vec::with_capacity(5000);
+    for i in 0..5000_u32 {
+        let a = 10 + (i / 256) as u8;
+        let b = (i % 256) as u8;
+        routes.push((format!("{a}.{b}.0.0"), 16, i as usize));
+    }
+    let route_refs: Vec<(&str, u8, usize)> = routes
+        .iter()
+        .map(|(ip, prefix, rec)| (ip.as_str(), *prefix, *rec))
+        .collect();
+    let bytes = meta_projection_fixture(false, &route_refs, &record_slices, &[]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("many_records.metadb");
+    fs::write(&path, &bytes).unwrap();
+    let db = country::CountryDb::load(&path, &["cn".into(), "us".into()]).unwrap();
+    assert!(db.matches("cn", "10.0.1.1".parse().unwrap()));
+    assert!(db.matches("us", "10.1.1.1".parse().unwrap()));
+    assert!(db.matches("cn", "29.134.1.1".parse().unwrap()));
+    assert!(db.matches("us", "29.135.1.1".parse().unwrap()));
+}

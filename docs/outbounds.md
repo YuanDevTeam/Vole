@@ -397,7 +397,7 @@ begin_shutdown 同步禁止新流、清空空闲并取消所有会话；shutdown
 
 ## Trojan
 
-固定 TLS，network 为 tcp/ws/grpc，默认 tcp。ws 可选标准 WebSocket 或 HTTPUpgrade。
+固定 TLS，network 为 tcp/ws/grpc，默认 tcp（接受 `raw` 作为 `tcp` 别名）。ws 可选标准 WebSocket 或 HTTPUpgrade。
 密码为非空原始 UTF-8，不 trim，
 认证为 SHA-224 小写十六进制。无认证 ACK：本地建链成功不代表密码通过，负例须检查
 原站零业务字节。
@@ -453,7 +453,7 @@ none 只关闭 body 加密，仍验证响应身份；不能启用 global-padding
 请求提交后，服务端可等待业务上传再发送响应头，不继承旧建立期限。响应 AEAD、身份和长度仍须
 验证通过才交付下行数据；失败关闭、传输自身的握手期限、取消和 Stop 边界不变。
 
-network 省略/空串为 tcp，另支持 ws/grpc/http/h2；均可明文或 TLS，安全身份范围见上文。tls 默认 false，
+network 省略/空串/`raw` 为 tcp，另支持 ws/grpc/http/h2；均可明文或 TLS，安全身份范围见上文。tls 默认 false，
 关闭时禁止 TLS 字段，即便空串、空列表或 false。认证名依次为 servername、WS Host
 去端口、server；HTTP 伪装 Host/H2 authority 不替代认证名。WS 需 http/1.1，gRPC/H2 需 h2。
 TLS 支持独立的 `name-cert-verify` 和成对内联 PEM 或文件路径 `certificate/private-key` 客户端身份。

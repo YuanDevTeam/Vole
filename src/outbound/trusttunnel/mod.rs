@@ -105,23 +105,29 @@ impl ClientTransport {
         match self {
             Self::H2(pool) => match observer {
                 Some(observer) => {
-                    pool.open_connect_observed(request, context.deadline(), observer, || {
-                        factory.connect(session, context)
-                    })
+                    Box::pin(pool.open_connect_observed(
+                        request,
+                        context.deadline(),
+                        observer,
+                        || factory.connect(session, context),
+                    ))
                     .await
                 }
                 None => {
-                    pool.open_connect(request, context.deadline(), || {
+                    Box::pin(pool.open_connect(request, context.deadline(), || {
                         factory.connect(session, context)
-                    })
+                    }))
                     .await
                 }
             },
             Self::H3(pool) => {
                 let setup = context.clone();
-                pool.open_connect(request, context.deadline(), observer, move || async move {
-                    factory.connect_quic(session, &setup).await
-                })
+                Box::pin(pool.open_connect(
+                    request,
+                    context.deadline(),
+                    observer,
+                    move || async move { factory.connect_quic(session, &setup).await },
+                ))
                 .await
             }
         }
@@ -135,16 +141,16 @@ impl ClientTransport {
     ) -> io::Result<()> {
         match self {
             Self::H2(pool) => {
-                pool.probe(request, context.deadline(), || {
+                Box::pin(pool.probe(request, context.deadline(), || {
                     factory.connect(session, context)
-                })
+                }))
                 .await
             }
             Self::H3(pool) => {
                 let setup = context.clone();
-                pool.probe(request, context.deadline(), move || async move {
+                Box::pin(pool.probe(request, context.deadline(), move || async move {
                     factory.connect_quic(session, &setup).await
-                })
+                }))
                 .await
             }
         }

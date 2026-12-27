@@ -1,8 +1,8 @@
 //! Startup resources are owned by the host; a live candidate only replaces graphs.
 use super::providers::ProviderTemplate;
+use crate::config::yaml::{Mapping, Value};
 use crate::{Result, VoleError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_yaml_ng::{Mapping, Value};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use zeroize::{Zeroize, Zeroizing};
@@ -46,6 +46,16 @@ pub(crate) struct TunRuntimeOverrides {
     pub(crate) mtu: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) auto_route: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) auto_detect_interface: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) include_uid: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) include_uid_range: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) exclude_uid: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) exclude_uid_range: Option<Vec<String>>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -144,6 +154,60 @@ impl RuntimeOverrides {
             }
             if let Some(auto_route) = tun_ov.auto_route {
                 tun.insert("auto-route".into(), Value::Bool(auto_route));
+            }
+            if let Some(auto_detect_interface) = tun_ov.auto_detect_interface {
+                tun.insert(
+                    "auto-detect-interface".into(),
+                    Value::Bool(auto_detect_interface),
+                );
+            }
+            if let Some(include_uid) = &tun_ov.include_uid {
+                tun.insert(
+                    "include-uid".into(),
+                    Value::Sequence(
+                        include_uid
+                            .iter()
+                            .copied()
+                            .map(|uid| Value::Number(uid.into()))
+                            .collect(),
+                    ),
+                );
+            }
+            if let Some(include_uid_range) = &tun_ov.include_uid_range {
+                tun.insert(
+                    "include-uid-range".into(),
+                    Value::Sequence(
+                        include_uid_range
+                            .iter()
+                            .cloned()
+                            .map(Value::String)
+                            .collect(),
+                    ),
+                );
+            }
+            if let Some(exclude_uid) = &tun_ov.exclude_uid {
+                tun.insert(
+                    "exclude-uid".into(),
+                    Value::Sequence(
+                        exclude_uid
+                            .iter()
+                            .copied()
+                            .map(|uid| Value::Number(uid.into()))
+                            .collect(),
+                    ),
+                );
+            }
+            if let Some(exclude_uid_range) = &tun_ov.exclude_uid_range {
+                tun.insert(
+                    "exclude-uid-range".into(),
+                    Value::Sequence(
+                        exclude_uid_range
+                            .iter()
+                            .cloned()
+                            .map(Value::String)
+                            .collect(),
+                    ),
+                );
             }
         }
         if let Some(ctrl) = &self.controller {
@@ -382,7 +446,7 @@ mod tests {
 
     #[test]
     fn runtime_overrides_apply_preserve_digest_and_guard_raw_tun_mtu() {
-        let yaml = b"mode: rule\nipv6: true\ntun: {enable: false}\nexternal-controller: 127.0.0.1:9090\nrules: ['MATCH,DIRECT']\n";
+        let yaml = b"mode: rule\nipv6: true\ntun: {enable: false, auto-detect-interface: true}\nexternal-controller: 127.0.0.1:9090\nexternal-controller-tls: 127.0.0.1:9443\nexternal-controller-unix: /tmp/stale.sock\nrules: ['MATCH,DIRECT']\n";
         let overrides = RuntimeOverrides {
             mode: Some("global".into()),
             ipv6: Some(false),
@@ -391,6 +455,8 @@ mod tests {
                 file_descriptor: Some(19),
                 mtu: Some(1500),
                 auto_route: Some(false),
+                auto_detect_interface: Some(false),
+                ..Default::default()
             }),
             controller: Some(ControllerRuntimeOverrides {
                 http: Some("127.0.0.1:26790".into()),
@@ -407,28 +473,46 @@ mod tests {
         assert_eq!(started.tun.file_descriptor, 19);
         assert_eq!(started.tun.mtu, 1500);
         assert!(!started.tun.auto_route);
+        assert!(!started.tun.auto_detect_interface);
         assert_eq!(started.raw_tun_mtu(), None);
         assert_eq!(started.config_digest(), Some(config_digest(yaml).as_str()));
-        assert_eq!(
-            started.external_controller.as_ref().unwrap().listen.port(),
-            26790
-        );
-        assert_eq!(
-            started
-                .external_controller
-                .as_ref()
-                .unwrap()
-                .secret
-                .as_deref(),
-            Some("secret-token")
-        );
+        let controller = started.external_controller.as_ref().unwrap();
+        assert_eq!(controller.listen.port(), 26790);
+        assert!(controller.tls_listen.is_none());
+        assert!(controller.unix_path.is_none());
+        assert_eq!(controller.secret.as_deref(), Some("secret-token"));
         assert!(started.runtime_overrides().unwrap().mode.is_none());
 
-        // Live reload changing rules only stays compatible when startup overrides are replayed.
-        let same_mtu = b"mode: rule\nipv6: true\ntun: {enable: false}\nrules: ['MATCH,REJECT']\n";
+        // Live reload changing rules (or toggling profile auto-detect-interface) stays compatible
+        // because startup overrides replay before normalization.
+        let same_mtu =
+            b"mode: rule\nipv6: true\ntun: {enable: false, auto-detect-interface: true}\nrules: ['MATCH,REJECT']\n";
         let next_ok =
             Config::parse_yaml_with_overrides(same_mtu, None, started.runtime_overrides()).unwrap();
+        assert!(!next_ok.tun.auto_detect_interface);
         assert!(startup_compatible(&started, &next_ok));
+
+        // Explicit autoDetectInterface: true overrides a profile's auto-detect-interface: false.
+        let force_detect = RuntimeOverrides {
+            tun: Some(TunRuntimeOverrides {
+                enable: Some(true),
+                file_descriptor: Some(0),
+                auto_route: Some(true),
+                auto_detect_interface: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let forced = Config::parse_yaml_with_overrides(
+            b"tun: {enable: false, file-descriptor: 9, auto-route: false, auto-detect-interface: false}\nrules: ['MATCH,DIRECT']\n",
+            None,
+            Some(&force_detect),
+        )
+        .unwrap();
+        assert!(forced.tun.enable);
+        assert_eq!(forced.tun.file_descriptor, 0);
+        assert!(forced.tun.auto_route);
+        assert!(forced.tun.auto_detect_interface);
 
         // Live reload explicitly setting a different tun.mtu requires reconnect even when host overrides mtu.
         let diff_mtu = b"mode: rule\nipv6: true\ntun: {mtu: 1400}\nrules: ['MATCH,REJECT']\n";

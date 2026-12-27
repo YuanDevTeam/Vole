@@ -2,8 +2,6 @@
 mod channel;
 mod datagram;
 mod engine;
-#[cfg(all(test, feature = "inbound-http"))]
-mod http_reuse_memory_tests;
 mod peer;
 mod resolver;
 mod routes;

@@ -31,7 +31,17 @@ impl NamedDirectOutbound {
 
 #[async_trait]
 impl OutboundConnector for NamedDirectOutbound {
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    fn is_direct(&self) -> bool {
+        true
+    }
+
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     fn capture_datagram_peer(&self, peer: std::net::SocketAddr) -> Result<(), DispatchError> {
         self.dialer.capture_datagram_peer(peer)?;
         Ok(())

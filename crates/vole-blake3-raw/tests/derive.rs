@@ -8,7 +8,7 @@ fn links_the_required_official_c_library_version() {
     }
     // SAFETY: the public API returns a static NUL-terminated version string.
     let version = unsafe { std::ffi::CStr::from_ptr(blake3_version()) };
-    assert_eq!(version.to_bytes(), b"1.8.7");
+    assert_eq!(version.to_bytes(), b"1.8.9");
 }
 
 #[test]

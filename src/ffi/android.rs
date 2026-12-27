@@ -17,7 +17,7 @@ use std::{
     },
 };
 
-use crate::dialer::SocketProtector;
+use crate::dialer::{ConnectionOwnerUid, SocketProtector};
 use tokio_util::sync::CancellationToken;
 
 use crate::invoke::{
@@ -44,14 +44,17 @@ const JNI_FALSE: JBoolean = 0;
 const JNI_TRUE: JBoolean = 1;
 
 // JNINativeInterface function-table indices from the JNI specification.
+const JNI_FIND_CLASS: usize = 6;
 const JNI_EXCEPTION_OCCURRED: usize = 15;
 const JNI_EXCEPTION_CLEAR: usize = 17;
 const JNI_NEW_GLOBAL_REF: usize = 21;
 const JNI_DELETE_GLOBAL_REF: usize = 22;
 const JNI_DELETE_LOCAL_REF: usize = 23;
 const JNI_GET_OBJECT_CLASS: usize = 31;
+const JNI_IS_INSTANCE_OF: usize = 32;
 const JNI_GET_METHOD_ID: usize = 33;
 const JNI_CALL_BOOLEAN_METHOD_A: usize = 39;
+const JNI_CALL_INT_METHOD_A: usize = 51;
 const JNI_GET_ARRAY_LENGTH: usize = 171;
 const JNI_NEW_BYTE_ARRAY: usize = 176;
 const JNI_GET_BYTE_ARRAY_REGION: usize = 200;
@@ -125,6 +128,7 @@ struct JniSocketProtector {
     vm: usize,
     controller: usize,
     protect_method: usize,
+    owner_uid_method: Option<usize>,
     network: RwLock<Option<BoundNetwork>>,
 }
 
@@ -243,6 +247,80 @@ impl SocketProtector for JniSocketProtector {
             ))
         }
     }
+
+    fn connection_owner_uid(
+        &self,
+        network: crate::config::Network,
+        source: std::net::SocketAddr,
+        destination: std::net::SocketAddr,
+    ) -> ConnectionOwnerUid {
+        let Some(method) = self.owner_uid_method else {
+            return ConnectionOwnerUid::Unavailable;
+        };
+        let vm = self.vm as JavaVm;
+        let Some((env, attached)) = (unsafe { current_env(vm) }) else {
+            return ConnectionOwnerUid::Unknown;
+        };
+
+        let protocol: JInt = match network {
+            crate::config::Network::Tcp => libc::IPPROTO_TCP,
+            crate::config::Network::Udp => libc::IPPROTO_UDP,
+        };
+        let src_bytes: &[u8] = match source.ip() {
+            std::net::IpAddr::V4(ip) => &ip.octets()[..],
+            std::net::IpAddr::V6(ip) => &ip.octets()[..],
+        };
+        let dst_bytes: &[u8] = match destination.ip() {
+            std::net::IpAddr::V4(ip) => &ip.octets()[..],
+            std::net::IpAddr::V6(ip) => &ip.octets()[..],
+        };
+
+        let src_array = unsafe { new_byte_array(env, src_bytes) };
+        let dst_array = if src_array.is_some() {
+            unsafe { new_byte_array(env, dst_bytes) }
+        } else {
+            None
+        };
+        let uid = if let (Some(src_array), Some(dst_array)) = (src_array, dst_array) {
+            let arguments = [
+                JValue { i: protocol },
+                JValue { l: src_array },
+                JValue {
+                    i: JInt::from(source.port()),
+                },
+                JValue { l: dst_array },
+                JValue {
+                    i: JInt::from(destination.port()),
+                },
+            ];
+            unsafe {
+                call_int_method(
+                    env,
+                    self.controller as JObject,
+                    method as JMethodId,
+                    arguments.as_ptr(),
+                )
+            }
+        } else {
+            -1
+        };
+        let had_exception = unsafe { clear_pending_exception(env) };
+        if let Some(array) = dst_array {
+            unsafe { delete_local_ref(env, array) };
+        }
+        if let Some(array) = src_array {
+            unsafe { delete_local_ref(env, array) };
+        }
+        if attached && !retain_worker_attachment(vm) {
+            let _ = unsafe { detach_current_thread(vm) };
+        }
+
+        if !had_exception && uid >= 0 {
+            ConnectionOwnerUid::Resolved(uid as u32)
+        } else {
+            ConnectionOwnerUid::Unknown
+        }
+    }
 }
 
 impl Drop for JniSocketProtector {
@@ -299,6 +377,7 @@ pub unsafe extern "system" fn Java_io_github_yuandevteam_vole_NativeVole_nativeI
     _receiver: JObject,
     request: JByteArray,
 ) -> JByteArray {
+    crate::logging::install_panic_hook();
     if is_runtime_thread() {
         return unsafe { new_byte_array(env, &runtime_thread_response()) }
             .unwrap_or(ptr::null_mut());
@@ -309,9 +388,17 @@ pub unsafe extern "system" fn Java_io_github_yuandevteam_vole_NativeVole_nativeI
     let request = unsafe { copy_byte_array(env, request) }.unwrap_or_default();
     let response = match std::panic::catch_unwind(|| invoke_owned_bytes(request)) {
         Ok(response) => response,
-        Err(_) => {
-            br#"{"success":false,"data":null,"error":"panic caught at the Android JNI boundary"}"#
-                .to_vec()
+        Err(payload) => {
+            let detail = crate::logging::describe_panic(payload.as_ref());
+            tracing::error!(
+                target: "vole::panic",
+                boundary = "android_jni",
+                detail = %detail,
+                "panic caught at the Android JNI boundary"
+            );
+            crate::invoke::serialize_response(crate::invoke::InvokeResponse::failure(format!(
+                "panic caught at the Android JNI boundary: {detail}"
+            )))
         }
     };
     let response = zeroize::Zeroizing::new(response);
@@ -437,6 +524,11 @@ unsafe fn register_controller(
     if unsafe { clear_pending_exception(env) } {
         return Err(());
     }
+    let owner_uid_method = unsafe { find_owner_uid_method(env, controller) };
+    if unsafe { clear_pending_exception(env) } {
+        return Err(());
+    }
+    let owner_uid_method = owner_uid_method?.map(|m| m as usize);
     let Some(global_controller) = (unsafe { new_global_ref(env, controller) }) else {
         let _ = unsafe { clear_pending_exception(env) };
         return Err(());
@@ -450,6 +542,7 @@ unsafe fn register_controller(
         vm,
         controller: global_controller as usize,
         protect_method: protect_method as usize,
+        owner_uid_method,
         network: RwLock::new(network),
     });
     replace_android_socket_protector(Some(protector)).map_err(|_| ())
@@ -462,6 +555,43 @@ unsafe fn find_protect_method(env: JniEnv, controller: JObject) -> Option<JMetho
     let method = unsafe { get_method_id(env, class, name.as_ptr(), signature.as_ptr()) };
     unsafe { delete_local_ref(env, class) };
     method
+}
+
+unsafe fn find_owner_uid_method(env: JniEnv, controller: JObject) -> Result<Option<JMethodId>, ()> {
+    let class = unsafe { get_object_class(env, controller) }.ok_or(())?;
+    let name = c"resolveConnectionOwnerUid";
+    let signature = c"(I[BI[BI)I";
+    let method = unsafe { get_method_id(env, class, name.as_ptr(), signature.as_ptr()) };
+    unsafe { delete_local_ref(env, class) };
+    if method.is_some() {
+        return Ok(method);
+    }
+    // Only a genuinely absent method permits a legacy protector. In
+    // particular an allocation failure must not silently disable the guard.
+    let exception = unsafe { take_pending_exception(env) }?.ok_or(())?;
+    let missing = unsafe { is_missing_method(env, exception) };
+    unsafe { delete_local_ref(env, exception) };
+    if missing { Ok(None) } else { Err(()) }
+}
+
+unsafe fn is_missing_method(env: JniEnv, exception: JObject) -> bool {
+    let (Some(find), Some(check)) = (unsafe { env_function(env, JNI_FIND_CLASS) }, unsafe {
+        env_function(env, JNI_IS_INSTANCE_OF)
+    }) else {
+        return false;
+    };
+    // SAFETY: FindClass and IsInstanceOf have these JNINativeInterface signatures.
+    let find: unsafe extern "system" fn(JniEnv, *const c_char) -> JObject =
+        unsafe { transmute(find) };
+    let check: unsafe extern "system" fn(JniEnv, JObject, JObject) -> JBoolean =
+        unsafe { transmute(check) };
+    let class = unsafe { find(env, c"java/lang/NoSuchMethodError".as_ptr()) };
+    if class.is_null() {
+        return false;
+    }
+    let missing = unsafe { check(env, exception, class) } == JNI_TRUE;
+    unsafe { delete_local_ref(env, class) };
+    missing
 }
 
 unsafe fn current_env(vm: JavaVm) -> Option<(JniEnv, bool)> {
@@ -631,25 +761,47 @@ unsafe fn call_boolean_method(
     unsafe { function(env, object, method, arguments) }
 }
 
+unsafe fn call_int_method(
+    env: JniEnv,
+    object: JObject,
+    method: JMethodId,
+    arguments: *const JValue,
+) -> JInt {
+    let Some(pointer) = (unsafe { env_function(env, JNI_CALL_INT_METHOD_A) }) else {
+        return -1;
+    };
+    // SAFETY: function-table slot is specified by JNINativeInterface.
+    let function: unsafe extern "system" fn(JniEnv, JObject, JMethodId, *const JValue) -> JInt =
+        unsafe { transmute(pointer) };
+    unsafe { function(env, object, method, arguments) }
+}
+
 /// Returns true for an exception or for an unusable exception API.
 unsafe fn clear_pending_exception(env: JniEnv) -> bool {
-    let Some(occurred_pointer) = (unsafe { env_function(env, JNI_EXCEPTION_OCCURRED) }) else {
-        return true;
-    };
+    match unsafe { take_pending_exception(env) } {
+        Ok(None) => false,
+        Ok(Some(exception)) => {
+            unsafe { delete_local_ref(env, exception) };
+            true
+        }
+        Err(()) => true,
+    }
+}
+
+unsafe fn take_pending_exception(env: JniEnv) -> Result<Option<JObject>, ()> {
+    let occurred_pointer = unsafe { env_function(env, JNI_EXCEPTION_OCCURRED) }.ok_or(())?;
     // SAFETY: function-table slot is specified by JNINativeInterface.
     let occurred: unsafe extern "system" fn(JniEnv) -> JObject =
         unsafe { transmute(occurred_pointer) };
     let exception = unsafe { occurred(env) };
     if exception.is_null() {
-        return false;
+        return Ok(None);
     }
-    if let Some(clear_pointer) = unsafe { env_function(env, JNI_EXCEPTION_CLEAR) } {
-        // SAFETY: function-table slot is specified by JNINativeInterface.
-        let clear: unsafe extern "system" fn(JniEnv) = unsafe { transmute(clear_pointer) };
-        unsafe { clear(env) };
-    }
-    unsafe { delete_local_ref(env, exception) };
-    true
+    let clear_pointer = unsafe { env_function(env, JNI_EXCEPTION_CLEAR) }.ok_or(())?;
+    // SAFETY: function-table slot is specified by JNINativeInterface.
+    let clear: unsafe extern "system" fn(JniEnv) = unsafe { transmute(clear_pointer) };
+    unsafe { clear(env) };
+    Ok(Some(exception))
 }
 
 unsafe fn env_function(env: JniEnv, index: usize) -> Option<*const c_void> {

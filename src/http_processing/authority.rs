@@ -95,7 +95,7 @@ impl Authority {
             certificate,
             not_before,
             not_after,
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: Arc::new(crate::security::ring_crypto_provider()),
             state: Mutex::new(State {
                 leaves: VecDeque::new(),
                 bytes: 0,
@@ -116,12 +116,18 @@ impl Authority {
                 Ok(rustls::pki_types::ServerName::DnsName(_))
             )
         {
-            return Err(invalid());
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid MITM server name",
+            ));
         }
         let now = Instant::now();
         let unix = ASN1Time::now().timestamp();
         if unix < self.not_before || unix >= self.not_after {
-            return Err(invalid());
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "MITM CA certificate expired or not yet valid",
+            ));
         }
         let mut state = self.state.lock().map_err(|_| invalid())?;
         let mut index = 0;
@@ -142,8 +148,14 @@ impl Authority {
             entry.used = now;
             return Ok(entry.config.clone());
         }
-        let key = KeyPair::generate().map_err(|_| invalid())?;
-        let mut params = CertificateParams::new(vec![name.into()]).map_err(|_| invalid())?;
+        let key =
+            KeyPair::generate().map_err(|_| io::Error::other("MITM leaf key generation failed"))?;
+        let mut params = CertificateParams::new(vec![name.into()]).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid MITM certificate subject",
+            )
+        })?;
         params.not_before = ASN1Time::from_timestamp((unix - 300).max(self.not_before))
             .map_err(|_| invalid())?
             .to_datetime();
@@ -156,22 +168,24 @@ impl Authority {
         params.use_authority_key_identifier_extension = true;
         let leaf = params
             .signed_by(&key, &self.issuer)
-            .map_err(|_| invalid())?;
+            .map_err(|_| io::Error::other("MITM leaf certificate signing failed"))?;
         let private = key.serialize_der();
         // Include a conservative fixed cost for the rustls config and signer.
         let bytes = leaf.der().len() + self.certificate.len() + private.len() + name.len() + 4096;
         if bytes > MAX_LEAF_BYTES {
-            return Err(invalid());
+            return Err(io::Error::other(
+                "MITM leaf certificate exceeded cache budget",
+            ));
         }
         let mut config = ServerConfig::builder_with_provider(self.provider.clone())
             .with_safe_default_protocol_versions()
-            .map_err(|_| invalid())?
+            .map_err(|_| io::Error::other("MITM TLS protocol setup failed"))?
             .with_no_client_auth()
             .with_single_cert(
                 vec![leaf.der().clone(), self.certificate.clone()],
                 PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(private)),
             )
-            .map_err(|_| invalid())?;
+            .map_err(|_| io::Error::other("MITM TLS server config build failed"))?;
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         config.send_tls13_tickets = 0;
         config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});

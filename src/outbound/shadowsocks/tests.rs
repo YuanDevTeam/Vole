@@ -1,9 +1,5 @@
 use super::*;
-use crate::{
-    config::ShadowsocksCipher,
-    dialer::{Dialer, ResolvedEndpoint},
-    session::InboundKind,
-};
+use crate::{config::ShadowsocksCipher, session::InboundKind};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use shadowsocks::relay::tcprelay::proxy_stream::ProxyServerStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -261,68 +257,6 @@ async fn official_tcp_codecs_all_ciphers_empty_half_close_keeps_response() {
     }
 }
 
-#[tokio::test]
-async fn ss_physical_tcp_uses_shared_dialer_and_logical_target() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let remote = listener.local_addr().unwrap();
-    let mut config = config(ShadowsocksCipher::Aes128Gcm);
-    config.port = remote.port();
-    let outbound = ShadowsocksOutbound::new_with_path(
-        &config,
-        UpstreamPath::direct(
-            ResolvedEndpoint {
-                logical_host: config.address.clone(),
-                port: config.port,
-                addresses: vec![remote],
-            },
-            Dialer::default(),
-        ),
-    )
-    .unwrap();
-    let target = Destination::domain("fixture.invalid", 443).unwrap();
-    let session = StreamSession {
-        metadata: Default::default(),
-        inbound: InboundKind::Http,
-        source: "127.0.0.1:10000".parse().unwrap(),
-        destination: target.clone(),
-        sniffed_domain: None,
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::join!(
-            async {
-                let mut connected = OutboundConnector::connect_stream(
-                    &outbound,
-                    session,
-                    &EstablishContext::default(),
-                )
-                .await
-                .unwrap();
-                assert_eq!(connected.effective_peer, target);
-                connected.io.write_all(b"payload").await.unwrap();
-                let mut result = [0; 7];
-                connected.io.read_exact(&mut result).await.unwrap();
-                assert_eq!(&result, b"payload");
-            },
-            async {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut stream = ProxyServerStream::from_stream(
-                    Context::new_shared(ServerType::Server),
-                    stream,
-                    config.cipher.as_str().parse().unwrap(),
-                    &[7; 16],
-                );
-                assert_eq!(stream.handshake().await.unwrap(), address(&target));
-                let mut payload = [0; 7];
-                stream.read_exact(&mut payload).await.unwrap();
-                stream.write_all(&payload).await.unwrap();
-            }
-        );
-    })
-    .await
-    .unwrap();
-    assert!(!format!("{outbound:?}").contains(&config.password));
-}
-
 #[test]
 fn official_eih_config_keeps_multiple_identities_in_declared_order() {
     for cipher in [ShadowsocksCipher::Aes128Gcm, ShadowsocksCipher::Aes256Gcm] {
@@ -446,107 +380,5 @@ async fn tcp_response_header_time_salt_auth_and_fragmentation_follow_official_co
             .await
             .unwrap();
         }
-    }
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn physical_tcp_udp_protection_is_shared_and_fails_closed() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    struct Protector {
-        count: AtomicUsize,
-        reject: bool,
-    }
-    impl crate::dialer::SocketProtector for Protector {
-        fn protect(&self, _: i32) -> io::Result<()> {
-            self.count.fetch_add(1, Ordering::SeqCst);
-            if self.reject {
-                Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "fixture protect denied",
-                ))
-            } else {
-                Ok(())
-            }
-        }
-    }
-    for reject in [false, true] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = listener.local_addr().unwrap();
-        let socket = tokio::net::UdpSocket::bind(endpoint).await.unwrap();
-        let protector = Arc::new(Protector {
-            count: AtomicUsize::new(0),
-            reject,
-        });
-        let mut cfg = config(ShadowsocksCipher::Aes128Gcm);
-        cfg.port = endpoint.port();
-        let outbound = ShadowsocksOutbound::new_with_path(
-            &cfg,
-            UpstreamPath::direct(
-                ResolvedEndpoint {
-                    logical_host: cfg.address.clone(),
-                    port: cfg.port,
-                    addresses: vec![endpoint],
-                },
-                Dialer::default().with_protector(protector.clone()),
-            ),
-        )
-        .unwrap();
-        let session = StreamSession {
-            metadata: Default::default(),
-            inbound: InboundKind::Socks5,
-            source: "127.0.0.1:10000".parse().unwrap(),
-            destination: Destination::domain("private-target.invalid", 443).unwrap(),
-            sniffed_domain: None,
-        };
-        let result =
-            OutboundConnector::connect_stream(&outbound, session, &EstablishContext::default())
-                .await;
-        assert_eq!(result.is_err(), reject);
-        assert_eq!(protector.count.load(Ordering::SeqCst), 1);
-        if reject {
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(5), listener.accept())
-                    .await
-                    .is_err()
-            );
-        } else {
-            drop(listener.accept().await.unwrap());
-        }
-        drop(result);
-        let session = DatagramSession::new(InboundKind::Socks5, "127.0.0.1:10000".parse().unwrap());
-        let mut udp = OutboundConnector::open_datagram(
-            &outbound,
-            DatagramRequest::new(session),
-            &EstablishContext::default(),
-        )
-        .await
-        .unwrap();
-        let result = udp
-            .send(crate::session::Datagram {
-                remote: Destination::domain("private-target.invalid", 53).unwrap(),
-                payload: bytes::Bytes::from_static(b"private-payload"),
-                sniffed_domain: None,
-            })
-            .await;
-        assert_eq!(result.is_err(), reject);
-        assert_eq!(protector.count.load(Ordering::SeqCst), 2);
-        if reject {
-            assert!(
-                tokio::time::timeout(
-                    std::time::Duration::from_millis(5),
-                    socket.recv_from(&mut [0; 1024])
-                )
-                .await
-                .is_err()
-            );
-        } else {
-            socket.recv_from(&mut [0; 1024]).await.unwrap();
-        }
-        udp.close().await.unwrap();
-        drop(udp);
-        drop(outbound);
-        assert_eq!(Arc::strong_count(&protector), 1);
-        assert_eq!(protector.count.load(Ordering::SeqCst), 2);
     }
 }

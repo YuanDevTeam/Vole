@@ -74,6 +74,8 @@ pub fn interop_tun_udp_association(
         tun_mtu: 1_500,
         udp_timeout: Duration::from_secs(30),
         sniffer: None,
+        #[cfg(any(target_os = "android", test))]
+        uid_filter: None,
         cancellation: cancellation.clone(),
     };
     let task = Box::pin(observation::task(async move {

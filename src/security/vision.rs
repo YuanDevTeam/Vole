@@ -19,7 +19,7 @@ mod tests {
     use tokio_rustls::TlsAcceptor;
     fn pair(profile: Option<crate::config::ClientFingerprint>) -> (StandardTlsClient, TlsAcceptor) {
         let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::security::ring_crypto_provider());
         let mut roots = RootCertStore::empty();
         roots.add(identity.cert.der().clone()).unwrap();
         let context = SecurityContext {

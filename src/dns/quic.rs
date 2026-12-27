@@ -110,7 +110,13 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static> Pool<K> {
     pub(super) fn disable_idle(&self) {
         self.max_idle.store(0, Ordering::Release);
     }
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     pub(super) fn retain(&self, current: impl Fn(&K) -> bool) {
         let mut state = self.state.lock().unwrap();
         state.initializing.retain(|key, _| current(key));
@@ -286,7 +292,7 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static> Pending<K> {
         self.protocol = Some((&mut self.ready).await.map_err(|_| closed())??);
         Ok(())
     }
-    pub(super) fn publish(mut self) -> io::Result<Lease<K>> {
+    pub(super) fn publish(mut self, still_current: impl FnOnce() -> bool) -> io::Result<Lease<K>> {
         let connection = Arc::new(Connection {
             protocol: self.protocol.take().ok_or_else(closed)?,
             metadata: self.metadata.clone(),
@@ -297,6 +303,7 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static> Pending<K> {
             let _admission = self.owner.admission.lock().unwrap();
             if self.owner.cancel.is_cancelled()
                 || !connection.metadata.healthy.load(Ordering::Acquire)
+                || !still_current()
             {
                 return Err(closed());
             }
@@ -315,9 +322,12 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static> Pending<K> {
             owner: Arc::downgrade(&self.owner),
         })
     }
-    pub(super) async fn finish(mut self) -> io::Result<Lease<K>> {
+    pub(super) async fn finish(
+        mut self,
+        still_current: impl FnOnce() -> bool,
+    ) -> io::Result<Lease<K>> {
         self.wait_ready().await?;
-        self.publish()
+        self.publish(still_current)
     }
     pub(super) async fn cancel(mut self) {
         self.cancel.cancel();

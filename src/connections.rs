@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Only owned presentation data is retained, never its resource generation.
 pub(crate) struct ConnectionInfo {
+    pub direct: bool,
     pub metadata: ConnectionMetadata,
     pub chains: Vec<Arc<str>>,
     pub provider_chains: Vec<Arc<str>>,
@@ -110,6 +111,7 @@ pub(crate) struct Registry {
     closed: AtomicBool,
 }
 struct Entry {
+    local_only: bool,
     id: uuid::Uuid,
     details: Arc<Details>,
     dns_path: Mutex<Arc<[&'static str]>>,
@@ -155,14 +157,23 @@ struct Failure {
     dns_path: Arc<[&'static str]>,
     time: Timestamp,
     error: &'static str,
+    stage: Option<&'static str>,
+    detail: Option<String>,
 }
 impl Serialize for Failure {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct("ConnectionFailure", 9)?;
+        let count = 9 + usize::from(self.stage.is_some()) + usize::from(self.detail.is_some());
+        let mut state = serializer.serialize_struct("ConnectionFailure", count)?;
         self.details.serialize_fields(&mut state, &self.dns_path)?;
         state.serialize_field("id", &self.id)?;
         state.serialize_field("time", &self.time)?;
         state.serialize_field("error", self.error)?;
+        if let Some(stage) = self.stage {
+            state.serialize_field("stage", stage)?;
+        }
+        if let Some(detail) = &self.detail {
+            state.serialize_field("detail", detail)?;
+        }
         state.end()
     }
 }
@@ -212,6 +223,12 @@ impl Registry {
     }
     fn open_counted(self: &Arc<Self>, info: ConnectionInfo, business_totals: bool) -> Connection {
         let entry = Arc::new(Entry {
+            // A proxy to a loopback target can still use an external physical hop.
+            local_only: info.direct
+                && info
+                    .metadata
+                    .destination_ip
+                    .is_some_and(|ip| ip.to_canonical().is_loopback()),
             id: uuid::Builder::from_random_bytes(rand::random()).into_uuid(),
             details: Arc::new(Details {
                 metadata: info.metadata,
@@ -274,7 +291,7 @@ impl Registry {
         Snapshot {
             connections,
             failures,
-            memory: crate::memory::resident_bytes(),
+            memory: crate::memory::current_bytes(),
             upload: self.totals.upload.load(Ordering::Relaxed),
             download: self.totals.download.load(Ordering::Relaxed),
         }
@@ -297,7 +314,20 @@ impl Registry {
         }
     }
     pub fn close_all(&self) {
-        let entries = std::mem::take(&mut *self.entries.lock().unwrap());
+        self.close_matching(false);
+    }
+    pub(crate) fn reset_outbound(&self) {
+        self.close_matching(true);
+    }
+    fn close_matching(&self, keep_loopback: bool) {
+        let entries = {
+            let mut entries = self.entries.lock().unwrap();
+            let mut closing = std::mem::take(&mut *entries);
+            if keep_loopback {
+                entries.extend(closing.extract_if(.., |_, entry| entry.local_only));
+            }
+            closing
+        };
         for entry in entries.into_values() {
             entry.cancel.cancel();
         }
@@ -336,9 +366,13 @@ impl Connection {
         }
     }
     pub fn failed(&self, error: &DispatchError) {
-        let Some(registry) = self.registry.upgrade() else {
-            return;
-        };
+        self.failed_with_diagnostic(error, None);
+    }
+    pub(crate) fn failed_with_diagnostic(
+        &self,
+        error: &DispatchError,
+        diagnostic: Option<&crate::outbound::OutboundDiagnostic>,
+    ) {
         let kind = match error {
             DispatchError::NotAllowed => "not_allowed",
             DispatchError::TimedOut => "timed_out",
@@ -346,12 +380,54 @@ impl Connection {
             DispatchError::NetworkUnreachable => "network_unreachable",
             _ => "outbound_failed",
         };
+        let stage = diagnostic.map(crate::outbound::OutboundDiagnostic::stage);
+        let detail = if let Some(diagnostic) = diagnostic {
+            Some(diagnostic.message().to_owned())
+        } else {
+            match error {
+                DispatchError::Other(message) => {
+                    Some(crate::outbound::bounded_diagnostic_message(message))
+                }
+                DispatchError::RuleEvaluation(failure) => {
+                    Some(crate::outbound::bounded_diagnostic_message(failure))
+                }
+                _ => None,
+            }
+        };
+        let host_owned;
+        let host = if !self.entry.details.metadata.host.is_empty() {
+            self.entry.details.metadata.host.as_ref()
+        } else if let Some(ip) = self.entry.details.metadata.destination_ip {
+            host_owned = ip.to_string();
+            &host_owned
+        } else {
+            ""
+        };
+        let proxy = self.entry.details.chains.first().map_or("", AsRef::as_ref);
+        tracing::warn!(
+            target: "vole::connections",
+            conn_id = %self.entry.id,
+            network = self.entry.details.metadata.network,
+            host = %host,
+            port = self.entry.details.metadata.destination_port,
+            rule = self.entry.details.rule,
+            proxy,
+            error = kind,
+            stage,
+            detail = detail.as_deref(),
+            "connection failed"
+        );
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
         let failure = Arc::new(Failure {
             id: self.entry.id,
             details: self.entry.details.clone(),
             dns_path: self.entry.dns_path.lock().unwrap().clone(),
             time: Timestamp::now(),
             error: kind,
+            stage,
+            detail,
         });
         let mut failures = registry.failures.lock().unwrap();
         if failures.len() == 32 {
@@ -472,6 +548,7 @@ mod tests {
 
     fn info() -> ConnectionInfo {
         ConnectionInfo {
+            direct: false,
             metadata: ConnectionMetadata {
                 network: "tcp",
                 inbound_type: "Socks5",
@@ -494,6 +571,28 @@ mod tests {
     fn view(registry: &Registry) -> Value {
         serde_json::to_value(registry.snapshot()).unwrap()
     }
+    #[cfg(feature = "invoke")]
+    #[test]
+    fn reset_preserves_only_direct_loopback_sessions_until_shutdown() {
+        let registry = Arc::new(Registry::default());
+        let open = |ip: &str, direct| {
+            let mut session = info();
+            session.direct = direct;
+            session.metadata.destination_ip = Some(ip.parse().unwrap());
+            registry.open(session)
+        };
+        let local = open("127.0.0.1", true);
+        let local_v6 = open("::1", true);
+        let local_mapped = open("::ffff:127.0.0.1", true);
+        let proxied = open("127.0.0.1", false);
+        let external = open("192.0.2.1", true);
+        registry.reset_outbound();
+        assert!(proxied.cancelled() && external.cancelled());
+        assert!(!local.cancelled() && !local_v6.cancelled() && !local_mapped.cancelled());
+        registry.shutdown();
+        assert!(local.cancelled() && local_v6.cancelled() && local_mapped.cancelled());
+    }
+
     #[tokio::test]
     async fn connection_query_counts_and_close_wakes_blocked_io() {
         let registry = Arc::new(Registry::default());
@@ -645,5 +744,60 @@ mod tests {
         assert_eq!(snapshot["connections"][0]["dnsPath"], json!(["fallback"]));
         assert!(snapshot["errors"][0].get("start").is_none());
         assert!(snapshot["errors"][0].get("upload").is_none());
+        assert!(snapshot["errors"][0].get("stage").is_none());
+        assert!(snapshot["errors"][0].get("detail").is_none());
+    }
+
+    #[tokio::test]
+    async fn connection_failure_records_outbound_diagnostic_and_emits_structured_warn_log() {
+        let filtered = crate::logging::dispatch(crate::config::LogLevel::Warning);
+        let logs = tracing::dispatcher::with_default(&filtered, crate::logging::current).unwrap();
+        let registry = Arc::new(Registry::default());
+        let connection = registry.open(info());
+
+        let context = crate::outbound::EstablishContext::default();
+        let (result, diagnostic) = crate::outbound::capture_outbound_diagnostic(context.run_io(
+            "VLESS TLS/REALITY handshake",
+            async {
+                Err::<(), _>(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected alert handshake_failure",
+                ))
+            },
+        ))
+        .await;
+        let error = result.unwrap_err();
+        tracing::dispatcher::with_default(&filtered, || {
+            connection.failed_with_diagnostic(&error, diagnostic.as_ref());
+        });
+
+        let snapshot = view(&registry);
+        assert_eq!(snapshot["errors"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["errors"][0]["error"], "outbound_failed");
+        assert_eq!(snapshot["errors"][0]["stage"], "vless-security");
+        assert_eq!(
+            snapshot["errors"][0]["detail"],
+            "unexpected alert handshake_failure"
+        );
+
+        let history = logs.history(crate::config::LogLevel::Warning, None, 10);
+        let event = history
+            .records
+            .iter()
+            .map(|record| record.json(true))
+            .find(|record| record["target"] == "vole::connections")
+            .expect("vole::connections warn event");
+        assert_eq!(event["level"], "warn");
+        assert_eq!(event["message"], "connection failed");
+        assert_eq!(event["fields"]["host"], "example.com");
+        assert_eq!(event["fields"]["port"], 443);
+        assert_eq!(event["fields"]["rule"], "DomainSuffix");
+        assert_eq!(event["fields"]["proxy"], "edge");
+        assert_eq!(event["fields"]["error"], "outbound_failed");
+        assert_eq!(event["fields"]["stage"], "vless-security");
+        assert_eq!(
+            event["fields"]["detail"],
+            "unexpected alert handshake_failure"
+        );
     }
 }

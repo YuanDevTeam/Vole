@@ -16,7 +16,7 @@ tun-rs 的 Wintun 后端，也不依赖外置 `wintun.dll`。Wintun 的 interrup
 - 前台：调用 Windows 桥接接口的完全信任宿主。
 - Provider：同 package family 的 AppContainer 应用。
 - Session Host：同一主 Application 的完全信任 extension，每个 VPN 会话一个独立进程，可选拥有同包 session backend。
-- Windows 依赖：`windows = 0.62.2`。
+- Windows 依赖：`windows = 0.101.0`。
 - Manifest：包含 `networkingVpnProvider` 和 `runFullTrust`，不配置产品级 loopback exemption。
 
 未安装的普通桌面进程没有 package identity，Windows VPN 桥接会失败关闭。
@@ -148,8 +148,8 @@ Provider 在安装路由前确定系统主传输及路由约束。它记录以�
 
 | `tun.auto-detect-interface` | 业务出口 |
 | --- | --- |
-| 省略或 `false` | 固定使用会话启动时选定的各族源地址和接口索引。 |
-| `true` | 先监听 IP Helper 变化，再从分族快照选择实际物理首跳。主传输双向唤醒验证通过后，其他符合路由策略的适配器也可获得批准。 |
+| `false`，或省略且 `tun.auto-route` 未开启 | 固定使用会话启动时选定的各族源地址和接口索引。 |
+| `true`，或省略且 `tun.auto-route: true` | 先监听 IP Helper 变化，再从分族快照选择实际物理首跳。主传输双向唤醒验证通过后，其他符合路由策略的适配器也可获得批准。宿主可通过 `runtimeOverrides.tun.autoDetectInterface` 显式锁定。 |
 
 Session Host 的每个非回环出站 socket 都必须同时绑定源地址和出口接口。
 
@@ -420,8 +420,8 @@ Stopped { version, packet_counters, transport_counters }
 - [`CoIncrementMTAUsage`](https://learn.microsoft.com/windows/win32/api/combaseapi/nf-combaseapi-coincrementmtausage)
 
 
-`startVpn` 使用 `httpConfigYaml`、有序 `httpConfigYamls` 或托管 `httpPlugins`（三者互斥）接收[独立 HTTP 插件](http-processing.md)原文与实例权限，通过 `httpContext` 接收本机设置及私密 CA，并可传入 `runtimeOverrides`（在 Session Host 启动和在线 `PUT /configs` 重放宿主绑定）。canonical Session Snapshot 固定主设置、`runtimeOverrides`、插件输入、本机非私密设置和公开 CA 指纹，参与 token。私钥仅在当前用户 DPAPI sidecar 中，entropy 绑定 package family 与 token，先发布 sidecar 再发布普通快照。随机密文不参与 token。
+`startVpn` 使用 `httpConfigYaml`、有序 `httpConfigYamls` 或托管 `httpPlugins`（三者互斥）接收[独立 HTTP 插件](http-processing.md)原文及宿主预取脚本缓存，通过 `httpContext` 接收本机设置及私密 CA，并可传入 `runtimeOverrides`（在 Session Host 启动和在线 `PUT /configs` 重放宿主绑定）。canonical Session Snapshot 固定主设置、`runtimeOverrides`、插件输入、本机非私密设置和公开 CA 指纹，参与 token。私钥仅在当前用户 DPAPI sidecar 中，entropy 绑定 package family 与 token，先发布 sidecar 再发布普通快照。随机密文不参与 token。
 
 Session Host 完成 token 握手后初始化 `LocalState/vole` 数据目录与 Provider 路径上下文，读取并解密 sidecar，复验 token、CA 身份和证私匹配，根据快照中的原文或托管插件编译规则。私密 sidecar 随当前／上一份快照保留并同步清理。
 
-主配置上限 8 MiB，独立 HTTP 插件原文合计最多 1 MiB，`runtimeOverrides` 最多 16 KiB。普通 Session Snapshot 在写出前精确计算 JSON 转义后的大小，只预留实际所需字节。`startVpn` 按字段有界准入，其余控制方法上限 64 KiB。公开 CA 身份使用证书 DER 的 SHA-256，使用时验证有效期、CA 约束和证私匹配。实际 Windows DPAPI 与 VPN 需在目标平台验证。
+主配置上限 8 MiB，独立 HTTP 插件原文合计最多 1 MiB，`runtimeOverrides` 最多 16 KiB。非私密 HTTP 设置最多 160 KiB，包含最多 512 个 MITM 排除域名。普通 Session Snapshot 在写出前精确计算 JSON 转义后的大小，只预留实际所需字节。`startVpn` 按字段有界准入，其余控制方法上限 64 KiB。公开 CA 身份使用证书 DER 的 SHA-256，使用时验证有效期、CA 约束和证私匹配。实际 Windows DPAPI 与 VPN 需在目标平台验证。

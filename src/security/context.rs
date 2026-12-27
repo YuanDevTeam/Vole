@@ -52,7 +52,7 @@ impl SecurityContext {
         let mut unique = std::collections::HashSet::new();
         roots.roots.retain(|root| unique.insert(root.clone()));
         Self {
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: Arc::new(crate::security::ring_crypto_provider()),
             tls_roots: Arc::new(roots),
             identities: Arc::default(),
         }
@@ -61,7 +61,7 @@ impl SecurityContext {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: Arc::new(crate::security::ring_crypto_provider()),
             tls_roots: Arc::new(webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect()),
             identities: Arc::default(),
         }
@@ -70,7 +70,7 @@ impl SecurityContext {
     #[cfg(any(test, feature = "interop-test"))]
     pub(crate) fn with_tls_roots(tls_roots: RootCertStore) -> Self {
         Self {
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: Arc::new(crate::security::ring_crypto_provider()),
             tls_roots: Arc::new(tls_roots),
             identities: Arc::default(),
         }
@@ -106,8 +106,9 @@ mod tests {
             "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
             STANDARD.encode(certificate.der())
         );
-        let trust = serde_yaml_ng::from_value::<crate::config::TlsTrustConfig>(
-            serde_yaml_ng::to_value(serde_json::json!({"custom-certifactes": [pem]})).unwrap(),
+        let trust = crate::config::yaml::from_value::<crate::config::TlsTrustConfig>(
+            crate::config::yaml::to_value(serde_json::json!({"custom-certifactes": [pem]}))
+                .unwrap(),
         )
         .unwrap();
         let context = SecurityContext::with_certificates(&trust, vec![certificate.der().clone()]);

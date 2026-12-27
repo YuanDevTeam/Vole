@@ -19,12 +19,11 @@ use crate::http_processing::{
     config::{Document, HttpSettings, PluginInput},
     private_context::CaMaterial,
 };
+use crate::invoke::http::{MAX_HTTP_SETTINGS_BYTES, MAX_RUNTIME_OVERRIDES_BYTES};
 
 pub(crate) const SESSION_DIRECTORY: &str = "vole/windows/sessions";
 const SESSION_TOKEN_PREFIX: &str = "vole-session-v2:";
 const SESSION_REVISION: u32 = 2;
-const MAX_HTTP_SETTINGS_SNAPSHOT_BYTES: usize = 64 * 1024;
-const MAX_RUNTIME_OVERRIDES_SNAPSHOT_BYTES: usize = 16 * 1024;
 // Backend validation limits paths to 8 KiB and arguments to 128 KiB in total.
 // Their worst-case JSON escaping, process fields and separators fit in 1 MiB.
 const MAX_BACKEND_SNAPSHOT_BYTES: usize = 1024 * 1024;
@@ -33,8 +32,8 @@ const MAX_BACKEND_SNAPSHOT_BYTES: usize = 1024 * 1024;
 // This is only a read ceiling: publication allocates the exact encoded size.
 const MAX_SESSION_SNAPSHOT_BYTES: usize = MAX_CONFIG_BYTES * 6
     + crate::invoke::http::MAX_MANAGED_INPUT_BYTES
-    + MAX_HTTP_SETTINGS_SNAPSHOT_BYTES
-    + MAX_RUNTIME_OVERRIDES_SNAPSHOT_BYTES
+    + MAX_HTTP_SETTINGS_BYTES
+    + MAX_RUNTIME_OVERRIDES_BYTES
     + MAX_BACKEND_SNAPSHOT_BYTES
     + 1024;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -436,10 +435,10 @@ impl SessionSnapshot {
     fn to_canonical_json(&self) -> Result<Vec<u8>> {
         validate_config_yaml(&self.config_yaml)?;
         if let Some(overrides) = &self.runtime_overrides {
-            serialized_size(overrides, MAX_RUNTIME_OVERRIDES_SNAPSHOT_BYTES)?;
+            serialized_size(overrides, MAX_RUNTIME_OVERRIDES_BYTES)?;
         }
         if let Some(http) = &self.http {
-            serialized_size(&http.settings, MAX_HTTP_SETTINGS_SNAPSHOT_BYTES)?;
+            serialized_size(&http.settings, MAX_HTTP_SETTINGS_BYTES)?;
         }
         if let Some(backend) = &self.session_backend {
             serialized_size(backend, MAX_BACKEND_SNAPSHOT_BYTES)?;
@@ -490,7 +489,7 @@ pub(crate) fn validate_windows_runtime_overrides(
     let Some(overrides) = overrides else {
         return Ok(());
     };
-    serialized_size(overrides, MAX_RUNTIME_OVERRIDES_SNAPSHOT_BYTES)?;
+    serialized_size(overrides, MAX_RUNTIME_OVERRIDES_BYTES)?;
     if let Some(tun) = &overrides.tun {
         if tun.file_descriptor.is_some_and(|fd| fd != 0) {
             return Err(Error::new(
@@ -502,6 +501,16 @@ pub(crate) fn validate_windows_runtime_overrides(
             return Err(Error::new(
                 E_FAIL,
                 "Windows VPN runtimeOverrides tun.mtu must be 1280..=1400",
+            ));
+        }
+        if tun.include_uid.is_some()
+            || tun.include_uid_range.is_some()
+            || tun.exclude_uid.is_some()
+            || tun.exclude_uid_range.is_some()
+        {
+            return Err(Error::new(
+                E_FAIL,
+                "Windows VPN runtimeOverrides does not accept UID filters",
             ));
         }
     }
@@ -521,7 +530,7 @@ pub(crate) fn validate_windows_runtime_overrides(
 
 fn validate_http_snapshot(input: Option<&HttpSessionSnapshot>) -> Result<()> {
     if let Some(input) = input {
-        serialized_size(&input.settings, MAX_HTTP_SETTINGS_SNAPSHOT_BYTES)?;
+        serialized_size(&input.settings, MAX_HTTP_SETTINGS_BYTES)?;
         let document = match (!input.documents.is_empty(), !input.plugins.is_empty()) {
             (true, false) => Document::parse_documents(&input.documents),
             (false, true) => Document::parse_managed(&input.plugins),
@@ -683,11 +692,14 @@ mod tests {
     #[test]
     fn snapshot_preserves_plugin_yaml_verbatim() {
         let documents = vec![
-            "# comment\ntargets: [{origins: ['http://example.com'], rules: [{request: {url: {reject: true}}}]}]\n".into(),
-            "targets: [{origins: ['http://a.example.com'], rules: [{request: {url: {reject: true}}}]}]".into(),
+            "# comment\nrewrites: [{match: '^http://example\\.com/', action: reject}]\n".into(),
+            "rewrites: [{match: '^http://a\\.example\\.com/', action: reject}]".into(),
         ];
         let settings = HttpSettings {
             rewrite_enabled: false,
+            exclude_domains: (0..512)
+                .map(|n| format!("h{n}.{}.{}.example.org", "a".repeat(60), "b".repeat(60)))
+                .collect(),
             ..Default::default()
         };
         let snapshot = SessionSnapshot {
@@ -856,7 +868,7 @@ mod tests {
         let main = "tun: {enable: true}".to_owned();
         let initial =
             publish_snapshot(local.path(), install.path(), main.clone(), None, None).unwrap();
-        let http = vec!["targets: [{origins: ['http://example.com'], rules: [{request: {url: {reject: true}}}]}]".into()];
+        let http = vec!["rewrites: [{match: '^http://example\\.com/', action: reject}]".into()];
         let updated = publish_snapshot(
             local.path(),
             install.path(),
@@ -884,11 +896,11 @@ mod tests {
         let local = tempfile::tempdir().unwrap();
         let install = install_root();
         let ca = crate::http_processing::private_context::test_material();
-        let documents: Vec<String> =
-            vec!["targets: [{origins: ['https://example.com'], intercept-only: true}]".into()];
+        let documents: Vec<String> = vec![
+            "mitm: ['example.com']\nrewrites: [{match: '^https://example\\.com/ad', action: reject-dict}]".into(),
+        ];
         let settings = HttpSettings {
             mitm_enabled: true,
-            allow_intercept_only: true,
             ..Default::default()
         };
         let publish = |main: &str| {
@@ -941,28 +953,29 @@ mod tests {
 
         let local = tempfile::tempdir().unwrap();
         let install = install_root();
-        let yaml = "targets: [{origins: ['http://example.com'], rules: [{request: {url: {reject: true}}}]}]";
+        let yaml = "rewrites: [{match: '^http://example\\.com/', action: reject}]";
         let digest = snapshot_digest(yaml.as_bytes());
         let plugin = PluginInput {
             id: "plugin-a".into(),
             yaml: yaml.into(),
             digest,
-            parameters: Default::default(),
-            permissions: Default::default(),
+            scripts: Default::default(),
         };
         let overrides = RuntimeOverrides {
             mode: Some("rule".into()),
             ipv6: Some(false),
             tun: Some(TunRuntimeOverrides {
                 enable: Some(true),
-                file_descriptor: None,
+                file_descriptor: Some(0),
                 mtu: Some(1400),
-                auto_route: Some(false),
+                auto_route: Some(true),
+                auto_detect_interface: Some(true),
+                ..Default::default()
             }),
             controller: Some(ControllerRuntimeOverrides {
                 http: Some("127.0.0.1:0".into()),
-                tls: None,
-                unix: None,
+                tls: Some(String::new()),
+                unix: Some(String::new()),
                 secret: Some(zeroize::Zeroizing::new("secret-token".into())),
                 routing_mark: None,
             }),
@@ -1019,5 +1032,14 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_windows_runtime_overrides(Some(&bad_unix)).is_err());
+
+        let bad_uid = RuntimeOverrides {
+            tun: Some(TunRuntimeOverrides {
+                exclude_uid: Some(vec![1000]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(validate_windows_runtime_overrides(Some(&bad_uid)).is_err());
     }
 }

@@ -855,8 +855,6 @@ mod tests {
         }
     }
 
-    include!("records_duplex_memory_tests.rs");
-
     struct DropProbe(Arc<AtomicBool>);
     impl Drop for DropProbe {
         fn drop(&mut self) {

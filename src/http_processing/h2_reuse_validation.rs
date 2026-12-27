@@ -387,20 +387,6 @@ async fn unsupported_alpn() -> io::Result<Value> {
         json!({"id":"h2-unexpected-alpn-rejected","passed":rejected && never_registered && released,"rejected":rejected,"neverRegistered":never_registered,"ioOwnersReleased":released}),
     )
 }
-#[cfg(all(target_vendor = "apple", feature = "http-diagnostics"))]
-pub(super) fn run() -> io::Result<Value> {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        return Err(io::ErrorKind::WouldBlock.into());
-    }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
-    let result = runtime.block_on(async { timeout(Duration::from_secs(5), probes()).await });
-    drop(runtime);
-    let mut result = result.map_err(|_| io::ErrorKind::TimedOut)??;
-    result["runtimeDropped"] = json!(true);
-    Ok(result)
-}
 
 #[cfg(test)]
 mod tests {

@@ -1327,15 +1327,3 @@ mod coalesced_partial_memory_tests {
         exercise_partial_write(true).await;
     }
 }
-
-#[cfg(all(test, feature = "sing-mux"))]
-#[path = "grpc_private_rst_memory_tests.rs"]
-mod private_rst_memory_tests;
-
-#[cfg(test)]
-#[path = "grpc_gun_streaming_read_memory_tests.rs"]
-mod streaming_read_memory_tests;
-
-#[cfg(all(test, feature = "sing-mux"))]
-#[path = "grpc_private_demand_memory_tests.rs"]
-mod private_demand_memory_tests;

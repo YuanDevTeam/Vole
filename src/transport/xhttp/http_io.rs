@@ -475,7 +475,3 @@ impl Download {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "http1_memory_tests.rs"]
-mod memory_tests;

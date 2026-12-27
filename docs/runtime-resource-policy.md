@@ -12,8 +12,7 @@
 6. 平台内存采样是尽力而为的遥测，不改变生命周期结果。
 
 长期业务引擎（FFI 的 TUN / 非 TUN 及 Windows Session Host）统一使用
-Tokio `new_multi_thread()`，不按 TUN 分叉，不自行读取 CPU 数或设置 worker 数。
-worker 数遵循 Tokio 默认行为（包括其 `TOKIO_WORKER_THREADS` 环境覆盖）；
+Tokio `new_multi_thread()`，不按 TUN 分叉。非 Android 平台不自行设置 worker 数，遵循 Tokio 默认行为（包括其 `TOKIO_WORKER_THREADS` 环境覆盖）；Android 默认将 worker 数钳制在 1–4 之间（若显式设置 `TOKIO_WORKER_THREADS` 则仍以环境变量为准），以控制移动端扩展进程内存与线程栈开销。
 线程栈使用 Tokio / Rust 默认值，不固定为 1 MiB。
 Apple 和 Android 的运行时每 16 次任务轮询检查 I/O 与定时器事件。 Android 每 8 次任务轮询检查全局任务队列。
 Apple 引擎在自建 owner 及 Tokio 新线程入口尽力请求 USER_INITIATED QoS。
@@ -329,7 +328,7 @@ IP-only协议接点持有`ResolutionContext`，runtime DNS通过Weak绑定，不
 - 同组成功选择是线性化的，不同组独立；选择失败不改变状态，也不创建重试或自动 failover 任务。
 - 切换不扫描或迁移现有 TCP、UDP、DNS transport，不刷新 DNS cache/singleflight 或 TCP pool；资源仍由原所有者按既有 timeout、EOF、取消和 stop 语义回收。
 - Controller 同时最多跟踪 8 个连接任务，包含最多 4 个 WebSocket 订阅。header、body 和输出各有 5 秒 I/O 期限；普通 PUT body 最大 1 KiB，`PUT /configs` 在取得独立配置应用许可后允许最多 8 MiB，并使用配置候选的 90 秒总期限。超时、超限和解析失败只终止当前请求。
-- WebSocket 按需采样，不为每个订阅保存历史快照；输出 JSON 在扩容前限制 256 KiB，连接快照先限制 512 个引用。客户端缓冲/消息/帧各 1 KiB，慢写取消当前订阅。日志总线仅在订阅时保留 64 条共享事件，不截断事件内容或另设每秒条数限制；无订阅不格式化或轮询，Stop join 连接并释放订阅。
+- WebSocket 按需采样，不为每个订阅保存历史快照；输出 JSON 在扩容前限制 256 KiB，连接快照先限制 512 个引用。客户端缓冲/消息/帧各 1 KiB，慢写取消当前订阅。运行时日志总线常驻容量为 512 条事件的内存环形历史缓冲（供 `GET /logs` 与 `replay`/`since` 回放使用，仅格式化当前运行时 `log-level` 允许的事件，不截断内容或另设每秒条数限制）；WebSocket 广播通道仅在有订阅时创建，容量 128 条共享事件，最后订阅离开后释放，Stop 等待连接任务并释放订阅。
 
 完整接口见 [运行时 Controller](controller-api.md)。
 

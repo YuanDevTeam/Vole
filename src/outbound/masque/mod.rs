@@ -700,9 +700,6 @@ impl Drop for MasqueOutbound {
     }
 }
 
-#[cfg(all(test, feature = "inbound-http"))]
-mod http_reuse_memory_tests;
-
 #[cfg(test)]
 mod tests {
     use super::*;

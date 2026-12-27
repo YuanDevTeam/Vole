@@ -142,7 +142,7 @@ jobs:
             label: Android
             platform: android
             runner: ubuntu-24.04
-            targets: aarch64-linux-android,x86_64-linux-android
+            targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
             target: ""
             backend: ""
             archive: vole-ffi-android.tar.gz

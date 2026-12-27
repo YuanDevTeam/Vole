@@ -31,6 +31,23 @@ impl Policy {
         host: Option<&str>,
         mapped: bool,
     ) -> Result<Plan, crate::config::MatchFailure> {
+        self.plan_inner(source, destination, host, mapped, false)
+    }
+    pub(crate) fn plan_stale_fake_ip(
+        self: &Arc<Self>,
+        source: SocketAddr,
+        destination: &Destination,
+    ) -> Result<Plan, crate::config::MatchFailure> {
+        self.plan_inner(source, destination, None, false, true)
+    }
+    fn plan_inner(
+        self: &Arc<Self>,
+        source: SocketAddr,
+        destination: &Destination,
+        host: Option<&str>,
+        mapped: bool,
+        stale_fake_ip: bool,
+    ) -> Result<Plan, crate::config::MatchFailure> {
         let decision = crate::config::RuleDecision::default();
         let snapshot = self.geo.routing_snapshot();
         let geo = snapshot.as_deref().unwrap_or(self.geo.as_ref());
@@ -43,7 +60,8 @@ impl Policy {
             };
         let active = self.config.enable
             && !blocked
-            && ((host.is_none() && self.config.parse_pure_ip)
+            && (stale_fake_ip
+                || (host.is_none() && self.config.parse_pure_ip)
                 || (mapped && self.config.force_dns_mapping)
                 || match host {
                     Some(host) => self.force.matches(host, geo, &decision)?,
@@ -292,6 +310,26 @@ sniffer:
                     Some("api.force.example"),
                     true
                 )
+                .unwrap()
+                .tcp_enabled()
+        );
+        // Stale fake-IPs admit sniffing even with parse-pure-ip: false, while
+        // still honoring skip-src-address and skip-dst-address exclusions.
+        assert!(
+            policy
+                .plan_stale_fake_ip(source, &destination)
+                .unwrap()
+                .tcp_enabled()
+        );
+        assert!(
+            !policy
+                .plan_stale_fake_ip("192.0.2.2:99".parse().unwrap(), &destination)
+                .unwrap()
+                .tcp_enabled()
+        );
+        assert!(
+            !policy
+                .plan_stale_fake_ip(source, &Destination::Ip("203.0.113.1:443".parse().unwrap()),)
                 .unwrap()
                 .tcp_enabled()
         );

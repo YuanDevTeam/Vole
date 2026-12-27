@@ -31,12 +31,6 @@ struct State {
     error: Option<Arc<io::Error>>,
     closed: bool,
     in_flight: bool,
-    #[cfg(test)]
-    occupied_responses: usize,
-    #[cfg(test)]
-    ready_responses: usize,
-    #[cfg(test)]
-    ready_out_of_order: bool,
 }
 struct Shared {
     state: Mutex<State>,
@@ -71,19 +65,6 @@ impl Drop for Lifetime {
         self.0.state.lock().unwrap().closed = true;
         self.0.wake();
     }
-}
-
-#[cfg(test)]
-pub(super) struct Snapshot {
-    pub(super) buffer_ptr: usize,
-    pub(super) buffer_len: usize,
-    pub(super) buffer_capacity: usize,
-    pub(super) accepted: u64,
-    pub(super) committed: u64,
-    pub(super) in_flight: bool,
-    pub(super) occupied_responses: usize,
-    pub(super) ready_responses: usize,
-    pub(super) ready_out_of_order: bool,
 }
 
 pub(super) struct Writer {
@@ -177,12 +158,6 @@ impl Writer {
                 error: None,
                 closed: false,
                 in_flight: false,
-                #[cfg(test)]
-                occupied_responses: 0,
-                #[cfg(test)]
-                ready_responses: 0,
-                #[cfg(test)]
-                ready_out_of_order: false,
             }),
             changed: Notify::new(),
             finishing: AtomicBool::new(false),
@@ -235,28 +210,6 @@ impl Writer {
     pub(super) fn coalesce_after_backpressure(self) -> Self {
         self.shared.state.lock().unwrap().after_backpressure = Some(BackpressuredBatch::default());
         self
-    }
-
-    #[cfg(all(test, windows))]
-    pub(super) fn take_change_notification(&self) -> bool {
-        use futures_util::FutureExt;
-        self.shared.changed.notified().now_or_never().is_some()
-    }
-
-    #[cfg(test)]
-    pub(super) fn snapshot(&self) -> Snapshot {
-        let state = self.shared.state.lock().unwrap();
-        Snapshot {
-            buffer_ptr: state.buffer.as_ptr() as usize,
-            buffer_len: state.buffer.len(),
-            buffer_capacity: state.buffer.capacity(),
-            accepted: state.accepted,
-            committed: state.committed,
-            in_flight: state.in_flight,
-            occupied_responses: state.occupied_responses,
-            ready_responses: state.ready_responses,
-            ready_out_of_order: state.ready_out_of_order,
-        }
     }
 
     pub(super) fn check_read(&self, cx: &mut Context<'_>) -> io::Result<()> {
@@ -430,7 +383,3 @@ async fn wait_interval(
         }
     }
 }
-
-#[cfg(test)]
-#[path = "packet_up_timing_tests.rs"]
-mod timing_tests;

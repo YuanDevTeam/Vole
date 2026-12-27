@@ -14,7 +14,7 @@ pub mod data_dir;
 pub mod dialer;
 pub mod dispatch;
 pub mod dns;
-#[cfg(any(test, feature = "tun"))]
+#[cfg(any(test, feature = "tun", feature = "invoke"))]
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod egress;
 pub mod error;

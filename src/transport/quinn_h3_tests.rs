@@ -88,22 +88,6 @@ impl quinn::AsyncUdpSocket for Socket {
     }
 }
 
-/// Reuse the existing bounded passive socket for production-driver fixtures.
-#[cfg(feature = "outbound-vless")]
-pub(crate) fn memory_socket(
-    send: mpsc::Sender<Bytes>,
-    receive: mpsc::Receiver<Bytes>,
-    local: SocketAddr,
-    peer: SocketAddr,
-) -> Arc<dyn quinn::AsyncUdpSocket> {
-    Arc::new(Socket {
-        send,
-        receive: Mutex::new(receive),
-        local,
-        peer,
-    })
-}
-
 pub(crate) struct Pair {
     pub(crate) client: quinn::Connection,
     server: quinn::Connection,
@@ -118,7 +102,7 @@ pub(crate) struct Pair {
 impl Pair {
     pub(crate) async fn new(server_stream_credit: u32) -> Self {
         let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::security::ring_crypto_provider());
         let mut roots = rustls::RootCertStore::empty();
         roots.add(identity.cert.der().clone()).unwrap();
         let mut client_tls = rustls::ClientConfig::builder_with_provider(provider.clone())

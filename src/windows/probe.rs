@@ -26,7 +26,7 @@ pub(super) fn replace(
     let port = socket
         .Information()?
         .LocalPort()?
-        .to_string()
+        .to_string_lossy()
         .parse::<NonZeroU16>()
         .map_err(|_| Error::new(E_FAIL, "invalid Windows VPN replacement port"))?;
     socket

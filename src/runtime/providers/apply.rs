@@ -446,7 +446,7 @@ mod tests {
             let mut roots = rustls::RootCertStore::empty();
             roots.add(certificate.cert.der().clone()).unwrap();
             let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                crate::security::ring_crypto_provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -827,7 +827,7 @@ mod http_tests {
         std::fs::write(&path, "proxies: [{name: first, type: direct}]").unwrap();
         let yaml = "proxy-providers: {fixture: {type: file, path: nodes.yaml}}\nproxy-groups: [{name: chosen, type: select, use: [fixture]}]\nrules: ['MATCH,chosen']\n";
         let mut config = Config::parse_yaml(yaml.as_bytes()).unwrap();
-        let plugin = "targets: [{origins: ['http://example.com'], rules: [{request: {url: {reject: true}}}]}]";
+        let plugin = "rewrites: [{match: '^http://example\\.com/', action: reject}]";
         let policy = crate::http_processing::config::Document::parse(plugin)
             .unwrap()
             .static_policy()
@@ -973,6 +973,7 @@ mod http_tests {
                 file_descriptor: Some(23),
                 mtu: Some(1500),
                 auto_route: Some(false),
+                ..Default::default()
             }),
             controller: Some(ControllerRuntimeOverrides {
                 http: Some("127.0.0.1:26790".into()),
@@ -997,7 +998,9 @@ mod http_tests {
             live.configs()["config-digest"],
             config_digest(initial.as_bytes())
         );
-        let geo = live.geodata_state().expect("geodata_state present");
+        let geo = live
+            .geodata_state(&CancellationToken::new())
+            .expect("geodata_state present");
         assert!(
             geo.get("geosite").is_some() && geo.get("geoip").is_some() && geo.get("asn").is_some()
         );

@@ -1,7 +1,8 @@
 # Vole 配置的完整示例。
 #
 # 本文列出 Vole 消费的主配置字段。校验和运行时忽略无法识别或已移除的字段，
-# 跳过不支持的代理协议，并从代理组中删除不存在的成员。有效成员保留原有顺序。
+# 跳过不支持的代理协议以及多节点配置中单个校验失败的节点，并从代理组中删除不存在的成员。
+# 若已声明的支持协议节点全部失败，仍返回节点错误。有效成员保留原有顺序。
 # 支持 anchor、alias 和 YAML merge。有语法问题的 YAML、自定义 tag 和已支持字段的非法值仍会失败。
 # 原始配置上限 8 MiB，展开预算 32 MiB，嵌套最多 64 层；递归 alias 失败。
 # 顶层 port、socks-port、udp 和 listeners 会忽略；代理节点的 port / udp 仍有效。
@@ -62,13 +63,13 @@ profile:
   store-selected: true
   store-fake-ip: false # true：dataDir/fake-ip.redb 持久化双向映射与分配位置
 
-# 资源下载使用 global-ua（缺省 Vole/ 加 Core 版本）；etag-support 缺省 true。
+# 资源下载使用 global-ua（缺省 clash.meta/<Core 版本> mihomo/<Core 版本> vole/<Core 版本>）；etag-support 缺省 true。
 # geodata-mode 默认 false，使用国家 MMDB；true 使用 GeoIP DAT。此示例显式选择 DAT。
 # URL 缺省 MetaCubeX meta-rules-dat latest DAT / 国家 MMDB / ASN MMDB。
 # URL 以域名为主机、无 fragment，生产构建使用 HTTPS；userinfo 用于 HTTP Basic。
 # HTTP 资源自动流式解压 gzip，状态只保存来源摘要与脱敏 origin。
 # 自动更新默认 false。启动与在线应用后都获取缺失的必需资产。周期单位小时，默认 24，0 关闭周期检查。
-global-ua: "Vole/0.1.0"
+global-ua: "clash.meta/1.19.36 mihomo/1.19.36 vole/1.19.36"
 etag-support: true
 geodata-mode: true
 geox-url:
@@ -171,7 +172,7 @@ tun:
   # icmp-timeout: 10 # 仅 Linux；0 同缺省，其他平台不要填写
   # disable-icmp-forwarding: false # 仅 Linux；true 保留本地合成回应
   # auto-route: true # Linux、Wintun 自动路由。UWP 按下方 CIDR 捕获，始终保留 VPN 必需路由和 DNS
-  # auto-detect-interface: true # Linux、Wintun 和 UWP 动态选卡，UWP 默认固定绑定
+  # auto-detect-interface: true # Linux 缺省 true；Windows 开启 auto-route 且省略时亦默认 true，UWP 未开 auto-route 或显式 false 为固定绑定
   # inet6-address: ["fdfe:dcba:9876::1/126"] # 顶层 ipv6 关闭时不添加；[] 关闭 IPv6 捕获
   # route-address: [] # 各地址族省略时捕获其默认网段；亦接受 inet4-route-address / inet6-route-address
   # route-exclude-address: ["192.168.0.0/16", "fc00::/7"] # 亦接受 inet4-route-exclude-address / inet6-route-exclude-address
@@ -180,7 +181,9 @@ tun:
   # strict-route: false # 自动路由时，阻止所选输入绕过未捕获的 IPv6 地址族
   # include-interface: [lo, veth-client] # Linux ingress接口；本机output为lo；非空时忽略exclude-interface
   # exclude-interface: [veth-bypass] # 仅include为空时使用；两者均空保持仅本机捕获
-  # include-uid: [1001] # Linux 本机应用捕获范围；不解析 Android 包名
+  # Linux 按 UID 控制本机应用捕获范围。Android 可通过宿主提供的 UID 回调额外核验 TUN 流量。
+  # Android 四类 UID 条目合计最多 4096 项，其他平台与网络输入共享 256 项总额。范围计一项。
+  # include-uid: [1001]
   # include-uid-range: ["1001:1010"]
   # exclude-uid: [1005] # exclude 优先于 include
   # exclude-uid-range: ["2000:2010"]
@@ -757,8 +760,8 @@ proxies:
 # disable-udp 缺省 false；true 禁用该组的业务 UDP。规则模式跳过不支持 UDP 的目标，
 # 继续匹配后续规则；global 模式及显式 DNS 出口仍会拒绝。hidden/icon 为 Controller 元数据。
 # 节点与组的完整混合图必须无环。资源更新后保留仍存在的当前选择；显式选择或 default-selected 在对应成员出现或恢复后生效，否则使用默认/首成员。
-# 未显式定义 GLOBAL 时，自动追加一个 select 组；成员依次为 DIRECT、REJECT、
-# 所有节点和声明的组，默认 DIRECT。可显式声明 GLOBAL 覆盖其成员及初始选择。
+# 未显式定义 GLOBAL 时，自动追加一个 select 组；成员依次为全部可见声明组和静态节点，
+# 两者均为空时回退为 DIRECT；默认选中首项。可显式声明 GLOBAL 覆盖其成员及初始选择。
 #
 # select 的 default-selected 省略、null、空串或未命中时选中第一项；有效缓存选择优先。名称精确匹配。
 # url-test 按 URL 探测延迟选择，tolerance（毫秒，默认 0）抑制小幅切换；fallback
@@ -942,8 +945,10 @@ dns:
   ipv6-timeout: 100 # 毫秒；内部 A/AAAA 并发，A 完成后最多等待 AAAA；0 同缺省 100
   cache-max-size: 4096 # 每个 DNS 角色的结果总条目数；0 同缺省 4096，A/AAAA 和 wire 共用
   cache-algorithm: lru # 精确 arc 使用 ARC；缺省与其他字符串使用 LRU，与 Mihomo 一致
-  fallback: [] # A/AAAA 的备用解析组；不是 nameserver 内部的故障转移
-  fallback-lazy-query: false # false：与主组同时查询；true：确定需要时才查询
+  # nameserver-policy 优先。domain 命中时直接走备用组，包含非地址查询。
+  # 其余 A/AAAA 按主组结果与地址过滤条件回退，其他类型在主组全部失败且尚未超时时回退。
+  fallback: []
+  fallback-lazy-query: false # A/AAAA 默认两组并发，true 时按需查询备用组
   fallback-filter:
     geoip: true # 非本地地址且不属于 geoip-code 时使用 fallback
     geoip-code: CN
@@ -993,7 +998,7 @@ dns:
 # Linux 查询当前网络 namespace 的完整源/目标元组，再以 inode 找进程；macOS 使用公开 libproc，
 # Windows 使用 owner-PID 表与普通 limited-information 句柄。权限不足、LAN/跨 namespace、
 # wildcard/复用归属不明确或查询预算耗尽时身份未知，不提权；iOS/tvOS 无跨 App 进程信息。
-# Android 不新增宿主回调；受平台 /proc 权限约束，不承诺包名或任意应用身份可得。
+# Android 可由宿主回调确认 UID；回调返回已确认 UID 或 Unknown 时直接采纳结果、不再读取 /proc，仅回调不可用时回退 /proc。
 # 同时最多四个扫描，许可最多等待 100 ms，每扫描最多 100 ms/16384 项/1 MiB 表。
 # strict 无身份条件及 off 不扫描；一次决策不重试，Stop 等待已开始的系统查询结束。
 # CIDR 两种别名都按 payload 实际地址族解析；GEOIP/IP-ASN/CIDR/IP-SUFFIX/RULE-SET 可追加 src，自动禁止 DNS。

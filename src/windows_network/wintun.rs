@@ -190,10 +190,10 @@ impl NetworkLease {
             // protocol and site length. Capture is private to this host.
             row.Protocol = MIB_IPPROTO_NETMGMT;
             row.SitePrefixLength = range.prefix_len;
-            row.Loopback = false;
-            row.AutoconfigureAddress = false;
-            row.Publish = false;
-            row.Immortal = false;
+            row.Loopback = 0;
+            row.AutoconfigureAddress = 0;
+            row.Publish = 0;
+            row.Immortal = 0;
             row.NextHop = sockaddr(if range.network.is_ipv4() {
                 Ipv4Addr::UNSPECIFIED.into()
             } else {

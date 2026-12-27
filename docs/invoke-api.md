@@ -109,13 +109,14 @@ stopped -> preparing -> prepared -> starting -> running
 
 ```json
 {
-  "buildIdentity": "Vole;engine=rust;coreVersion=0.1.0",
+  "buildIdentity": "Vole;engine=rust;coreVersion=1.19.36",
+  "defaultUserAgent": "clash.meta/1.19.36 mihomo/1.19.36 vole/1.19.36",
   "engine": "rust",
-  "version": "0.1.0"
+  "version": "1.19.36"
 }
 ```
 
-`version` 和 `buildIdentity` 中的 `coreVersion` 取自 Cargo package version。源码 commit、lockfile 和产物 hash 由发布系统记录。
+`version`、`buildIdentity` 中的 `coreVersion` 和 `defaultUserAgent`（`clash.meta/<version> mihomo/<version> vole/<version>`，即未配置 `global-ua` 时的默认资源下载 `User-Agent`）均取自 Cargo package version。源码 commit、lockfile 和产物 hash 由发布系统记录。
 
 ### `getHttpDiagnostics`（仅 `http-diagnostics` 构建）
 
@@ -125,11 +126,7 @@ stopped -> preparing -> prepared -> starting -> running
 {"method":"getHttpDiagnostics","payload":{}}
 ```
 
-省略 `instanceId`，使用空 payload。此调用直接读取 [进程级观测](http-processing.md#编译期诊断)，无需初始化。`planEntered` 和 `quickjsEngineEntered` 分别记录静态计划和 QuickJS-NG 适配器的调用入口。执行是否成功仍看结果或成功计数。Apple 另提供本 Core 自有线程的 QoS 请求记录。累计量可比较同一进程的前后读数，峰值应按其实际覆盖范围解释。App 和 Network Extension 各自报告本进程。默认构建返回未知方法。
-
-### `runHttpScriptPlanValidation`（Apple 诊断构建）
-
-在同时启用 `http-diagnostics`、`inbound-http` 与 `invoke` 的 Apple 构建中，尚未初始化或创建实例的独立进程可提交 `{"method":"runHttpScriptPlanValidation","payload":{}}`。省略 `instanceId`，使用空 payload。该调用离线运行固定合成用例，比较静态 Plan 与 JavaScriptCore 的事务结果、预算及取消后的释放。结果包含实际执行的范围、用例结果和进程身份。开始验证后，后续业务须使用新进程。默认构建和其他平台返回未知方法。
+省略 `instanceId`，使用空 payload。此调用直接读取 [进程级观测](http-processing.md#编译期诊断)，无需初始化。`quickjsEngineEntered` 记录 QuickJS-NG 适配器的调用入口。执行是否成功仍看结果或成功计数。Apple 另提供本 Core 自有线程的 QoS 请求记录。累计量可比较同一进程的前后读数，峰值应按其实际覆盖范围解释。App 和 Network Extension 各自报告本进程。默认构建返回未知方法。
 
 ### `initialize`
 
@@ -204,7 +201,7 @@ stopped -> preparing -> prepared -> starting -> running
 ```
 
 `asn` 使用相同的 `required`、`available`、`updating`、`lastSuccess`、`nextCheck`、
-`lastError`、`etag` 和 `hash` 字段。
+`lastError`、`etag` 和 `hash` 字段。正在执行本进程下载或激活更新时，对应资源额外包含只读的 `progress` 对象：`{"phase":"downloading"|"verifying"|"saving","downloadedBytes":1234,"totalBytes":5678,"bytesPerSecond":65536}`（响应未提供 `Content-Length` 时 `totalBytes` 为 `null`）；空闲或更新完成后省略该字段。校验、保存期间可读取进度，资源元数据保持提交前的快照。轮询可能跳过短暂阶段。
 时间使用 Unix 秒，hash 为小写 SHA-256。活动会话只报告所引用类型及当前下载来源的状态，不合并其他来源的记录。调用不会创建实例、联网或改变更新调度。
 
 ### `createInstance`
@@ -231,9 +228,29 @@ stopped -> preparing -> prepared -> starting -> running
 
 实例仍处于 prepared、running 或 failed 时，先执行与 `stop` 等价的清理。取得命令锁后，无论清理成功、失败或 panic，ID 都会永久失效；只有因 busy 在取得命令锁前被拒绝时，实例才保留。
 
+### `resetConnections`
+
+实例级方法，仅在实例处于 `running` 状态时可用，用于宿主在物理网络切换或系统休眠唤醒后主动重置陈旧出站连接、取消进行中的拨号并淘汰空闲载体与 DNS 连接池，而不重启 Core：
+
+```json
+{
+  "method": "resetConnections",
+  "instanceId": "1",
+  "payload": {
+    "keepLocalAddrs": ["192.0.2.10"]
+  }
+}
+```
+
+- `keepLocalAddrs` 为可选 IP 字面量数组（最多 64 项，省略或空数组 `[]` 表示重置全部非回环出站连接并关闭对应活跃会话）；非空时保留本地地址匹配的已建立出站流（TCP、带 `EgressManager` 的动态出口 UDP，以及已 `connect` 的固定对端 UDP），未绑定特定本机地址的多目标未连接 UDP 及无 `EgressManager` 平台的 DNS 缓存/连接池仍会按新代次重建。
+- 重置会取消正在进行的非回环拨号，包括同一目标的串行重试、并发地址竞争、UDP 建连和 Linux TFO 拨号，并吊销已记录的 UDP/QUIC 载体代次，避免静默重绑存活。下一次拨号使用新的连接代次。
+- 回环连接（如 Controller、内置或命名 `type: direct` 访问本机回环服务，以及直连回环 DNS）不受影响。经远端代理访问回环目标的业务连接仍会被重置。
+- 复用的 UDP DNS socket 直接监听出站路径吊销，重置时立即中断在途查询并失效，无需等到下一次网络切换。
+- 成功返回 `{}`。
+
 ### `composeConfig`
 
-接收来源配置与完整覆写 YAML 原文，由 Core 离线解析和求值。可在初始化和创建实例前调用，省略 `instanceId`。成功返回组合候选 `data.configYaml`。失败返回 `data: null`，错误指向输入阶段、文档 ID 或其 `merge`／`js.source`。整次调用独立于文件、网络和活动实例。
+接收来源配置与纯 JavaScript 覆写脚本，由 Core 离线解析和求值。可在初始化和创建实例前调用，省略 `instanceId`。成功返回组合候选 `data.configYaml`。失败返回 `data: null`，错误指向输入阶段或脚本 ID。整次调用独立于文件、网络和活动实例。
 
 ```json
 {
@@ -243,12 +260,12 @@ stopped -> preparing -> prepared -> starting -> running
     "profileName": "Home",
     "globalOverrides": {
       "subscriptions": [
-        {"id":"residential","yaml":"name: Residential\nmerge:\n  proxies: [{name: Home, type: socks5, server: home.example, port: 1080, dialer-proxy: Sub}]"}
+        {"id":"residential","script":"// @name Residential\nfunction main(config) { config.proxies.push({name: 'Home', type: 'socks5', server: 'home.example', port: 1080, 'dialer-proxy': 'Sub'}); return config; }"}
       ]
     },
     "profileOverrides": {
       "local": [
-        {"id":"rules","yaml":"merge:\n  rules: ['DOMAIN,home.example,Home']\njs:\n  source: |\n    function main(config) { const last = config.rules.length - 1; if (config.rules[last] === 'MATCH,Sub') config.rules[last] = 'MATCH,Home'; return config; }"}
+        {"id":"rules","script":"function main(config, profileName) { config.rules.unshift('DOMAIN,home.example,Home'); const last = config.rules.length - 1; if (config.rules[last] === 'MATCH,Sub') config.rules[last] = 'MATCH,Home'; return config; }"}
       ]
     }
   }
@@ -258,34 +275,26 @@ stopped -> preparing -> prepared -> starting -> running
 `sourceYaml` 与 `profileName` 必填。`sourceYaml` 既可以是标准 Mihomo/Vole YAML 映射，也可以是纯代理 URI 列表或其 Base64 编码文本（复用 Core 的有界节点订阅转换器，自动归一化为 `proxies` 列表）。当来源配置为**纯节点配置**（存在至少一个受支持的非 `rematch` 节点或非空 `proxy-providers`，且未声明 `proxy-groups`、`rules` 和 `sub-rules`）时，Core 会在执行覆写前自动补齐缺失的默认运行段：
 
 - `mode`: `rule`（未声明时补齐）
-- `proxy-groups`: `PROXY`（`select`，成员 `[AUTO?, <受支持节点...>, DIRECT]`；存在 `proxy-providers` 时附加 `include-all-providers: true`），当存在 2 个及以上节点或 `proxy-providers` 时同时生成 `AUTO`（`url-test`，300 秒间隔，容差/测速目标/空回退均沿用 Mihomo 默认，含 `proxy-providers` 时附加 `include-all-providers: true`）；若 `PROXY`/`AUTO` 与源节点或覆写中声明的名称冲突，自动避让为 `Vole-PROXY`/`Vole-AUTO`（及数字后缀）
-- `rules`: `["MATCH,<PROXY>"]`，供后续全局智能覆写与自定义覆写前置分流规则
+- `proxy-groups`: `PROXY`（`select`，成员 `[AUTO?, <受支持节点...>, DIRECT]`；存在 `proxy-providers` 时附加 `include-all-providers: true`），当存在 2 个及以上节点或 `proxy-providers` 时同时生成 `AUTO`（`url-test`，300 秒间隔，容差/测速目标/空回退均沿用 Mihomo 默认，含 `proxy-providers` 时附加 `include-all-providers: true`）；若 `PROXY`/`AUTO` 与源节点名称冲突，自动避让为 `Vole-PROXY`/`Vole-AUTO`（及数字后缀）
+- `rules`: `["MATCH,<PROXY>"]`，供后续全局与配置覆写前置分流规则
 - `dns`（未声明或空映射 `{}` 时补齐）: `enable: true`、`enhanced-mode: redir-host`、`respect-rules: true`，配齐 `default-nameserver`（对齐 Mihomo 默认）、`proxy-server-nameserver`（IP DoH）、`direct-nameserver` 与 `nameserver`（对齐 Mihomo 默认 `https://doh.pub/dns-query`、`tls://223.5.5.5:853`）
 - `sniffer`（未声明或空映射 `{}` 时补齐）: `enable: true`，开启 `HTTP`（80, 8080-8880）、`TLS`（443, 8443）与 `QUIC`（443, 8443）嗅探，各协议统一继承顶层 `override-destination: true`
 
 完整配置（已含 `proxy-groups`、`rules` 或 `sub-rules`）或空映射 `{}` 不会触发自动补齐，在无覆写或空操作时仍逐字节返回原 `sourceYaml`。
 
-`globalOverrides` 和 `profileOverrides` 分别对应继承的全局覆写、当前配置（订阅或本地配置）的覆写。两个作用域及其列表皆可省略，含义为空。每个作用域接受 `subscriptions`、`local` 两个列表。调用方以界面的顺序传入每项的唯一 `id` 和整份 `yaml` 文本，最高优先级在首项。关闭全局继承时，调用方省略 `globalOverrides`。
+`globalOverrides` 和 `profileOverrides` 分别对应继承的全局覆写、当前配置（订阅或本地配置）的覆写。两个作用域及其列表皆可省略，含义为空。每个作用域接受 `subscriptions`、`local` 两个列表。调用方以界面的顺序传入每项的唯一 `id` 和非空 UTF-8 JavaScript `script` 文本，最高优先级在首项。关闭全局继承时，调用方省略 `globalOverrides`。
 
-Core 从来源开始，依次求值全局订阅、全局本地、当前配置订阅、当前配置本地。各列表从末项向首项执行。每个文件为单个 UTF-8 YAML 映射，可含非空白的显示名 `name`，至少提供 `merge` 映射或 `js: {source: …}` 其中一项。根和 `js` 内的未知字段、空脚本、重复键或多文档均失败。`merge: {}` 合法。逐份处理时固定先合并 `merge`，再执行同一文件的 `js.source`，字段书写顺序无关。下一份文件可读到上一份的完整结果，所有文件完成后统一核对引用。
-
-| `merge` 下的字段 | 合并方式 |
-| --- | --- |
-| `proxies`、`proxy-groups`、`rule-providers` | 按名称追加。节点和组共享命名空间。重名返回冲突来源，空声明保留已有条目。 |
-| `rules` | 整段前置，保留片段内顺序。空列表保留已有规则。节点、组及规则可以引用后续步骤的声明，组合结束后检查相应引用和循环。 |
-| `dns` | 按直接子字段整体替换，包括列表和策略表。省略的子字段沿用原值，显式空列表和空策略表可以清除旧值，策略表保留匹配顺序。 |
-| `hosts` | 提供该字段时替换整个映射，空映射可以清除已有 Hosts。 |
-| 其他字段（如 `sniffer`、`proxy-providers`、`tun`） | 两边都是映射时按键递归合并，普通空映射保留已有映射。其他类型组合直接采用新值，包括列表、`false` 和 `null`。 |
+Core 从来源开始，依次求值全局订阅、全局本地、当前配置订阅、当前配置本地。各列表从末项向首项执行。下一份脚本可读到上一份脚本返回的完整对象，所有脚本完成后统一核对节点、代理组、provider、规则与 `sub-rules` 引用和无环约束。
 
 离线检查会解析规则语法、规则集引用和静态节点或组的依赖。内联 proxy provider 可按声明的节点名引用。文件、远端 provider 和带名称改写的 provider 可以在物化时产生节点名，这些名称的最终解析交给运行配置校验。
 
-脚本入口为单个同步函数 `main(config, profileName)`，第二个形参可省略。返回的完整对象成为下一步的配置，省略的字段随之移除。脚本可用 `delete config.tun` 等成员删除操作修改映射，用数组赋值或 `filter` 精确替换规则、节点和组。无实际变更时返回源 YAML 原文。发生变更时重新序列化，注释和排版可能变化。经过 JS 的数据须能以 JSON 无损往返，包括整数精度、DNS 策略及 provider 声明顺序。YAML 语法、别名展开和深度沿用 Core 有界解析器。
+脚本入口为同步函数 `function main(config, profileName)`，第二个形参可省略。返回的完整普通对象成为下一步的配置，省略的字段随之移除。无实际变更时返回源 YAML 原文；发生变更时重新序列化（注释和排版可能变化），未改动的浮点标量（如 `1.0`）保留原始 YAML 数值表示。经过 JS 的数据须能以 JSON 无损往返，包括安全整数精度、DNS 策略及 provider 声明顺序，且不允许重新引入 YAML 合并键 `<<`。YAML 语法、别名展开和深度沿用 Core 有界解析器。
 
-Apple 由系统 JavaScriptCore 执行，其他平台由 QuickJS-NG 执行。两者接受同一组经过语法树检查的脚本语法，包括局部变量、条件、显式循环（含数组的 `for…of`）、对象和数组的展开语法、普通数组方法，以及带单参数表达式回调的 `map/filter/find/some/every`。正则支持字面量文字、锚点和简单分支的 `.test()`（可选 `i/u` 标志）。可使用 `throw new Error(...)` 拒绝本次配置。仅向脚本提供配置数据与名称，无文件、网络、时钟、动态求值或异步 API。脚本抛出的文本不会写入响应。
+所有平台（包括 Apple、Android、Linux 与 Windows）统一由 QuickJS-NG 执行完整的 ES2023 JavaScript，支持辅助函数、`try`/`catch`、正则表达式、可选链 `?.`、空值合并 `??`、`Set`/`Map`、展开语法、`for…of` 与头部注释（如 `// @name`），并提供静默的 `console.{log,info,warn,error,debug}`。仅向脚本提供配置数据与名称，无文件、网络、时钟或异步 API。脚本抛出的错误文本不会写入响应。
 
-单次最多 64 步，声明、脚本各计一步，混合文件计两步。文档 ID 由 1–96 个 ASCII 字母、数字、点、下划线或连字符组成，跨两个作用域唯一。源及最终 YAML 各至多 8 MiB。整份覆写文件至多 2 MiB，其中脚本解码后的 UTF-8 文本至多 64 KiB。来源和所有文件的 UTF-8 正文合计至多 16 MiB。单步 JS 默认 500 ms，链的总时限为 5 秒，在文档、脚本与输出边界检查。QuickJS-NG 的每步引擎堆上限为 48 MiB，使用 VM 中断回调。JavaScriptCore 使用公开 API、受限语法、循环检查点和有界数据操作。虚拟机在当前调用返回前释放。
+单次最多 64 份脚本。脚本 ID 由 1–96 个 ASCII 字母、数字、点、下划线或连字符组成，跨两个作用域唯一。源及最终 YAML 各至多 8 MiB。单份脚本至多 256 KiB，来源与所有脚本正文合计至多 16 MiB。单步 JS 时限 500 ms，链的总时限 5 秒。每步使用独立 QuickJS-NG 运行时（48 MiB 堆上限、512 KiB 栈上限、VM 中断回调），在当前调用返回前同步释放。
 
-所有覆写完成后，宿主既可以直接将纯组合 YAML 配合 `runtimeOverrides`（TUN fd/MTU/auto-route、IPv6、本地 Controller、初始 mode）交给 `start`，也可以在 YAML 中写入对应字段；宿主使用 `validateConfig` 校验主配置并直接读取其返回的 `summary` 摘要（`ipv6`、`tunMtu`、`dnsEnabled`、`configDigest`），无需在宿主侧重复解析或改写 YAML。预览、来源刷新和成功快照由调用方管理。
+所有覆写完成后，宿主既可以直接将纯组合 YAML 配合 `runtimeOverrides`（TUN fd/MTU/auto-route/auto-detect-interface、IPv6、本地 Controller、初始 mode）交给 `start`，也可以在 YAML 中写入对应字段；宿主使用 `validateConfig` 校验主配置并直接读取其返回的 `summary` 摘要（`ipv6`、`tunMtu`、`dnsEnabled`、`configDigest`），无需在宿主侧重复解析或改写 YAML。预览、来源刷新和成功快照由调用方管理。
 
 ### `validateConfig`
 
@@ -298,7 +307,26 @@ Apple 由系统 JavaScriptCore 执行，其他平台由 QuickJS-NG 执行。两�
 }
 ```
 
-无需 `initialize`，使用与 `start` 相同的主 YAML 读取规则。Core 忽略未知或已移除的字段，跳过不支持的代理协议，再删除不存在的代理组成员。其余内容仍执行大小、YAML、结构、共享 route-target 命名空间、引用和字段组合校验。节点的 `dialer-proxy` 可指定 DIRECT 或引用节点、组，保留的上游和组成员边（包括未选成员）统一做无环校验。不创建实例、不解析远端域名、不联网，也不读取 GeoData。资产缺失不影响纯配置校验。显式引用的客户端证书与密钥文件在校验时读取，相对路径使用已初始化的 dataDir，未初始化时使用当前工作目录。成功时另返回 `summary: {ipv6, tunMtu, dnsEnabled, configDigest}` 只读摘要（`tunMtu` 为原始声明的 MTU 或 `null`，`configDigest` 为原始 `configYaml` UTF-8 字节的 SHA-256 十六进制）。
+无需 `initialize`，使用与 `start` 相同的主 YAML 读取规则。Core 忽略未知或已移除的字段，跳过不支持的代理协议以及多节点配置中单个校验失败的节点，再删除不存在的代理组成员并级联剔除依赖该节点的 `dialer-proxy`；若已声明的支持协议节点全部校验失败，仍返回首个节点错误。其余内容仍执行大小、YAML、结构、共享 route-target 命名空间、引用和字段组合校验。节点的 `dialer-proxy` 可指定 DIRECT 或引用节点、组，保留的上游和组成员边（包括未选成员）统一做无环校验。不创建实例、不解析远端域名、不联网，也不读取 GeoData。资产缺失不影响纯配置校验。显式引用的客户端证书与密钥文件在校验时读取，相对路径使用已初始化的 dataDir，未初始化时使用当前工作目录。成功时另返回 `summary: {ipv6, tunMtu, dnsEnabled, configDigest}` 只读摘要（`tunMtu` 为原始声明的 MTU 或 `null`，`configDigest` 为原始 `configYaml` UTF-8 字节的 SHA-256 十六进制）。
+
+### `explainRoute`
+
+无需 `initialize`，严格零网络离线试算指定目标在配置中的命中规则与转发链：
+
+```json
+{
+  "method": "explainRoute",
+  "payload": {
+    "host": "api.example.com",
+    "configYaml": "rules:\n  - DOMAIN-SUFFIX,example.com,PROXY\n  - MATCH,DIRECT\n",
+    "mode": "rule",
+    "disabled": [0],
+    "dataDir": "/path/to/data"
+  }
+}
+```
+
+必填 `host`（域名、IP 或 HTTP(S) URL）与 `configYaml`；可选 `mode`（`rule`/`global`/`direct`）、`activeConfigYaml`、`disabled`（跳过的规则索引数组）、`runtimeTargets`、`groups`、`choices`、`delays` 与 `dataDir`。提供 `dataDir` 时仅只读加载已缓存的本地 GeoData（不创建目录、锁文件或发起下载）以本地求值 `GEOSITE`/`GEOIP`/`IP-ASN`，无法静态判定的规则保守停止并标明 `reason`（如 `"external"`）。成功返回 `{host, mode, ruleIndex?, ruleType?, rulePayload?, rule?, target?, path, group?, reason?}`。
 
 ### AGE
 
@@ -328,7 +356,7 @@ Apple 由系统 JavaScriptCore 执行，其他平台由 QuickJS-NG 执行。两�
 ```
 
 `prepare` 方法、`tunFd` 与 `tunFraming` 旧顶层 payload 已删除，提交这些旧输入会失败。
-宿主既可在 YAML 的 `tun` 中声明资源参数，也可通过可选的 `runtimeOverrides`（`mode`、`ipv6`、`tun: {enable, fileDescriptor, mtu, autoRoute}`、`controller: {http, tls, unix, secret}`）在启动时以结构化方式覆写，避免在扩展进程内解析与回写 YAML；其中除 `mode` 外的宿主绑定会在后续在线 `PUT /configs` 热更新时自动重放，且启动前原始声明的 `tun.mtu` 仍作为热更新兼容基线参与校验。平台包格式由内核选择。配置了 HTTP `external-controller`（含 `127.0.0.1:0` 临时端口）时，`start` 与 `reconnect` 成功响应的 `data` 中包含实际绑定的 `"controllerHttp": "<ip>:<port>"` 字段；未配置时返回 `{}`。
+宿主既可在 YAML 的 `tun` 中声明资源参数，也可通过可选的 `runtimeOverrides`（`mode`、`ipv6`、`tun: {enable, fileDescriptor, mtu, autoRoute, autoDetectInterface, includeUid, includeUidRange, excludeUid, excludeUidRange}`、`controller: {http, tls, unix, secret}`）在启动时以结构化方式覆写，避免在扩展进程内解析与回写 YAML；其中除 `mode` 外的宿主绑定会在后续在线 `PUT /configs` 热更新时自动重放，且启动前原始声明的 `tun.mtu` 仍作为热更新兼容基线参与校验。`runtimeOverrides` 的 JSON 编码在 Android 上限为 128 KiB，其他平台为 16 KiB。平台包格式由内核选择。配置了 HTTP `external-controller`（含 `127.0.0.1:0` 临时端口）时，`start` 与 `reconnect` 成功响应的 `data` 中包含实际绑定的 `"controllerHttp": "<ip>:<port>"` 字段；未配置时返回 `{}`。
 
 同一命令内先准备配置，再获取平台资源并启动：
 
@@ -454,7 +482,7 @@ Linux 可用可选路径 `dnsNetworkPath` 读取启动时的物理 DNS 快照。
 字节或 UTF-16 code unit；不会通过有损字符串转换。编码保留不替代文件系统对路径的合法性检查。
 
 `run` 同步占用当前调用直到会话结束；同一运行时只允许一个前台运行操作。它消费进程的
-标准输入和退出信号，并安装有界 stderr 诊断，适用于前台进程宿主。嵌入式、服务或 VPN
+标准输入和退出信号，并安装有界 stderr 诊断（可选 `logFormat`: `"text"` 或 `"json"`，默认 `"text"`；`"json"` 按每行单条结构化 JSONL 输出 `ts`/`seq`/`level`/`target`/`message`/`fields`），适用于前台进程宿主。嵌入式、服务或 VPN
 宿主继续用普通业务生命周期方法和自身的退出机制。
 解析后的配置直接交给同一启动路径，不重复读取或解析。
 CLI 与普通 `start` 共用统一的 TUN allocator 策略、内存诊断和 Stop 后回收；
@@ -504,7 +532,8 @@ reconnect required 的本地摘要并保留当前会话，HUP 不自动 Stop/sta
   "payload": {
     "configYamls": ["proxies:\n  - name: edge\n    ...\n"],
     "timeout": 5,
-    "url": "https://cp.cloudflare.com/"
+    "url": "https://cp.cloudflare.com/generate_204",
+    "warm": false
   }
 }
 ```
@@ -520,7 +549,7 @@ reconnect required 的本地摘要并保留当前会话，HUP 不自动 Stop/sta
 }
 ```
 
-- `configYamls` 接受 1–5 份非空节点配置，`timeout` 为 1–30 秒。
+- `configYamls` 接受 1–5 份非空节点配置，`timeout` 为 1–10 秒，`warm` 可选（默认 `false`；为 `true` 时复用已建立的 TCP/TLS 连接发送第二次 HTTP/1.1 HEAD 并仅计测第二次往返耗时。第二次请求失败时，该节点测速失败）。
 - 同一运行时一次只允许一个测速批次，最多并发五个私有工作器。
 - 测速 YAML 顶层只允许 `proxies` 和 `tls`，其中 `tls` 只允许客户端信任字段 `custom-certifactes`。节点使用共享解析器，忽略协议未识别的字段，仍须使用受支持的节点类型。
 - `dialer-proxy` 可指定 DIRECT 或引用具体节点。Vole 推导唯一链头，且该链必须覆盖全部节点。
@@ -556,8 +585,13 @@ public final class NativeVole {
 ```
 
 宿主声明必须与原生库一致；
-代码压缩和混淆必须保留该类、这些 native 方法以及 controller 的 `boolean protect(int)`
-方法名。`nativeInvoke` 的请求与响应均为标准 UTF-8 JSON `byte[]`，由 JVM 管理，
+代码压缩和混淆必须保留该类、这些 native 方法以及 controller 的 `boolean protect(int)` 与可选的
+`int resolveConnectionOwnerUid(int protocol, byte[] srcIp, int srcPort, byte[] dstIp, int dstPort)`
+方法名。当配置了 `tun.include-uid` / `tun.include-uid-range` / `tun.exclude-uid` / `tun.exclude-uid-range` 且 controller 实现了 `resolveConnectionOwnerUid` 时，Android TUN 在建立 TCP 连接、处理 DNS 及普通 UDP 首包/目的变化/500 毫秒复检时核验来源 socket UID。四类 UID 选择器合计最多 4096 项（规范化时自动排序合并），排除优先。回调返回负值、抛出异常、执行超时或 JNI 调用失败时丢弃对应连接或请求；Android 9（API < 29）宿主不应暴露恒返 `-1` 的该方法，使用 `include-uid` 时应按需包含系统 DNS UID（如 `1051`）。普通 UDP 关联的归属变化或无法确认时关闭旧关联，避免端口复用继承授权。未实现可选回调的宿主继续通过 `VpnService` 管理应用范围并记录一次告警日志。
+
+同一 UDP 关联的来源 UID 回调可以在独立 16 槽并发池上并行执行（不与 4 槽 `protect` 竞争），宿主应按每次传入的地址独立查询。Core 按[数据报入队顺序](tun-icmp-dns.md)处理核验结果；单次查询的 200 毫秒期限按阻塞调用实际完成时刻计算（包含排队时间），超期结果无效。
+
+`nativeInvoke` 的请求与响应均为标准 UTF-8 JSON `byte[]`，由 JVM 管理，
 不使用 C ABI 的 `VoleFree` 释放。
 
 Android TUN 通过 Invoke 之外的运行时本地回调注册：
@@ -589,7 +623,7 @@ ProtectFd(fd) -> bool
 
 ### Android HTTP 脚本
 
-Android 发行工具默认启用 `http-js-quickjs`，HTTP 脚本复用 Core 进程内的 QuickJS-NG；符合条件的静态文本计划直接在 Core 执行。宿主通过同一 `nativeInvoke` 交付 HTTP 插件和离线 `testHttp` 样本，TUN 实例继续按上述接口注册 protect controller。正文预算、执行期限、取消和同步停止沿用 [HTTP 处理](http-processing.md#内联-http-脚本)。
+Android 与其他平台统一使用 Core 进程内的 QuickJS-NG 执行 HTTP 脚本。宿主通过同一 `nativeInvoke` 交付 HTTP 插件（含预取的 `scripts` 缓存）和离线 `testHttp` 样本，TUN 实例继续按上述接口注册 protect controller。正文预算、执行期限、取消和同步停止沿用 [HTTP 处理](http-processing.md#http-javascript-脚本scripts)。
 
 ## Controller
 
@@ -673,7 +707,7 @@ Android 发行工具默认启用 `http-js-quickjs`，HTTP 脚本复用 Core 进�
 
 桥接把 YAML、进程顺序、路径和参数发布为 `vole-session-v2:<sha256>` Session Snapshot。参数引用的文件由调用方保持存在且不可变，Vole 不读取或摘要其内容。`getVpnStatus.data.snapshotToken` 返回该完整 Session token。
 
-- `startVpn` 的 payload 另支持可选的 `runtimeOverrides`（`mode`、`ipv6`、`tun: {enable, mtu, autoRoute}`、`controller: {http, tls, secret}`，其中 `tun.fileDescriptor` 不可非零、`tun.mtu` 限 `1280..=1400`、拒绝 `controller.unix`）以及与 `httpConfigYaml`/`httpConfigYamls` 互斥的托管 `httpPlugins`（沿用与 `start` 相同的原文、摘要、参数和权限契约）。`runtimeOverrides` 中除 `mode` 外的宿主绑定会在后续在线 `PUT /configs` 热更新时自动重放，并保留纯 `configYaml` 的 `config-digest`。
+- `startVpn` 的 payload 另支持可选的 `runtimeOverrides`（`mode`、`ipv6`、`tun: {enable, fileDescriptor, mtu, autoRoute, autoDetectInterface}`、`controller: {http, tls, unix, secret}`，其中 `tun.fileDescriptor` 不可非零、`tun.mtu` 限 `1280..=1400`、`controller.unix` 仅可省略或空字符串以清除源配置声明）以及与 `httpConfigYaml`/`httpConfigYamls` 互斥的托管 `httpPlugins`（沿用与 `start` 相同的原文、摘要和 `scripts` 缓存契约）。`runtimeOverrides` 中除 `mode` 外的宿主绑定会在后续在线 `PUT /configs` 热更新时自动重放，并保留纯 `configYaml` 的 `config-digest`。
 - `startVpn`、`getVpnStatus` 与 `stopVpn` 除 `status` 与 `snapshotToken` 外，结合 Session Host 发布的非敏感运行回执同步返回 `controllerHttp`（支持 `127.0.0.1:0` 临时端口的实际绑定地址）、`configDigest`、`physicalEgress`（只读物理出口摘要）与 `cleanedUp`（`stopVpn` 有界等待断开与清理完成后报告是否清理完毕）。回执不包含 YAML、`secret` 或 CA 私钥。
 
 `startVpn` 请求按字段有界准入，支持完整 8 MiB 主配置、托管 HTTP 插件、`httpContext`、`runtimeOverrides` 与 `sessionBackend`；其余控制方法（`getEnvironment`、`getVpnStatus`、`stopVpn`、`getStartupTaskStatus`、`setStartupTaskEnabled`）限制在 64 KiB 以内。桥接负责安装包身份、按名称选择的 VPN profile、不可变 Session Snapshot、连接/断开命令和系统 VPN 状态；Provider 负责激活 Session Host。桥接不公开 profile CRUD、内部文件路径、backend 描述、参数、PID、管道名称或 Snapshot 维护。数据包、Controller 流量查询、代理组查询/切换和业务生命周期不经过该 JSON 桥接。
@@ -695,7 +729,7 @@ Android 发行工具默认启用 `http-js-quickjs`，HTTP 脚本复用 Core 进�
 
 `validateConfig`、`start`、`reconnect` 及 Windows `startVpn` 可接收单份 `httpConfigYaml` 或有序的 `httpConfigYamls` 数组，也可以传入本机托管的 `httpPlugins`。三种输入互斥，YAML 统一按原始字符串交付。插件格式见 [HTTP 处理](http-processing.md)。
 
-宿主通过有序输入选择本次参与运行的插件，停用时从输入中移除对应插件。Core 按输入顺序采用插件，在业务请求或响应命中规则时执行相应的内联脚本。
+宿主通过有序输入选择本次参与运行的插件，停用时从输入中移除对应插件。Core 按输入顺序采用插件，在业务请求或响应命中规则时执行相应的声明式重写或 QuickJS-NG 脚本。
 
 ```json
 {
@@ -704,11 +738,11 @@ Android 发行工具默认启用 `http-js-quickjs`，HTTP 脚本复用 Core 进�
   "payload": {
     "configYaml": "rules: ['MATCH,DIRECT']",
     "httpConfigYamls": [
-      "targets: [{origins: ['https://api.example.com:8443'], rules: [{request: {headers: [{set: {x-client: vole}}]}}]}]"
+      "mitm: ['api.example.com:8443']\nrewrites: [{match: '^https://api\\\\.example\\\\.com:8443/ads/', action: reject-dict}]"
     ],
     "httpContext": {
       "mitmEnabled": true,
-      "excludeDomains": ["*.private.example"],
+      "excludeDomains": ["+.private.example"],
       "ca": {"certificate": "...PEM...", "privateKey": "...PEM..."}
     }
   }
@@ -717,25 +751,23 @@ Android 发行工具默认启用 `http-js-quickjs`，HTTP 脚本复用 Core 进�
 
 | `httpContext` 字段 | 默认值 | 用途 |
 | --- | --- | --- |
-| `mitmEnabled` | false | 允许从已启用插件的 HTTPS origins 选择性解密 |
-| `excludeDomains` | [] | 按域名排除所有插件的各个 HTTPS 端口 |
-| `rewriteEnabled` | true | 执行内置动作 |
-| `allowInterceptOnly` | false | 允许显式标为 `intercept-only: true` 的目标 |
-| `ca` | 省略 | 私密 CA 与私钥，MITM 开启且存在有效 HTTPS 目标时必需 |
+| `mitmEnabled` | false | 允许对已启用插件 `mitm` 列表中的 HTTPS 主机选择性解密 |
+| `excludeDomains` | [] | 最多 512 项，采用 Clash 显式域名语法（`example.com`、`.example.com`、`+.example.com` 及 `*` 单层通配）排除所有插件的各个 HTTPS 端口 |
+| `rewriteEnabled` | true | 执行插件的 `rewrites` 与 `scripts` |
+| `ca` | 省略 | 私密 CA 与私钥，MITM 开启且存在有效 HTTPS 主机时必需 |
 
-`ca` 仅由 `start`、`reconnect` 和 Windows `startVpn` 接受。私密 DTO 的 Debug 输出脱敏，临时密钥输入在释放时零化。`validateConfig` 静态校验提交的数据，返回 `httpResourcesValidated: true`、`httpsReady: false` 和有序的 `httpTargets`。每个目标报告来源及目标组索引、可选显示名、规范化的协议／主机／端口，以及内置动作、JS 和仅解密声明。静态校验无需 CA 或脚本后端。
+`httpContext` 的非私密设置和 Windows 会话快照中的 HTTP 设置上限均为 160 KiB。私密 CA 单独计量，证书和私钥各最多 32 KiB。
 
-托管输入每项包含 `id`、`yaml`、原文字节的十六进制 SHA-256 `digest`、可选 `parameters` 与 `permissions`。同一批输入的安装 ID 唯一。权限默认空。
+`ca` 仅由 `start`、`reconnect` 和 Windows `startVpn` 接受。私密 DTO 的 Debug 输出脱敏，临时密钥输入在释放时零化。
 
-| `permissions` 字段 | 用途 |
-| --- | --- |
-| `httpsOrigins` | 批准该插件声明的 HTTPS origin。采用 `httpTargets.origins[].origin` 中的完整字符串 |
-| `interceptOnly` | 允许该实例的仅解密目标，默认 false |
-| `upstreamOrigins` | 批准插件声明的固定跨源上游，采用插件返回的规范化目标列表 |
+托管输入 `httpPlugins[]` 每项包含：
 
-Core 验证原文摘要、已有参数声明及权限范围，并逐实例应用权限。HTTPS 目标受本机解密开关和排除项约束。托管脚本改写上游 URL 时限于同 origin。原生规则的固定跨源上游需由当前实例获准。
+- `id`：同一批输入内唯一的安装 ID（1–64 字节，无控制字符）
+- `yaml`：插件 YAML 原文
+- `digest`：原文字节的十六进制 SHA-256 摘要
+- `scripts`（可选对象）：宿主预取的 `script-url` → UTF-8 JavaScript 源码映射（每插件最多 16 个 URL、单脚本 256 KiB、单插件 1 MiB、全批 3 MiB；Core 不发起任何网络请求）
 
-`validateConfig` 的 `httpPlugins` 输出每份文档的名称、说明、类型化参数声明及固定的跨源上游。`httpTargets` 输出规则路径、ID、内容摘要、请求／响应阶段的原生动作、正文及 JS 正文模式，以及可静态确定的客户端重定向目标。规则摘要用于比较版本，授权校验使用整个插件原文的摘要。原文未获准执行时仍可校验并预览。
+`validateConfig` 静态校验提交的数据，另支持可选布尔字段 `allowMissingScripts`（默认 `false`；设为 `true` 时允许尚未缓存 `script-url` 的插件通过结构校验并在 `missingScriptUrls` 中列出待下载 URL）。成功返回 `httpResourcesValidated: true`、`httpsReady: false`、配置 `summary` 与有序的 `httpPlugins` 数组。每项报告 `id`、`name`、`description`、`i18n`、`mitmHosts`（规范化 `<pattern>[:<port>]`）、`rewriteCount`、`scriptCount`、`scriptUrls`、`missingScriptUrls` 与 `hasScripts`。静态校验无需 CA，但会对所有已提供的内联与缓存脚本执行 QuickJS-NG 语法检查。
 
 ### `generateCertificateAuthority`
 
@@ -753,15 +785,15 @@ Core 验证原文摘要、已有参数声明及权限范围，并逐实例应用
 
 ### `testHttp`
 
-运行时级离线演算，无需 `initialize` 或运行中的实例。执行使用提交的插件原文、非私密 `httpContext` 和显式样本，无业务网络、配置文件或 CA I/O。
+运行时级离线演算，无需 `initialize` 或运行中的实例。执行使用提交的插件原文（或托管 `httpPlugins`）、非私密 `httpContext` 和显式样本，无业务网络、配置文件或 CA I/O。
 
 ```json
 {
   "method":"testHttp",
   "payload":{
-    "httpConfigYaml":"targets: [{origins: ['https://example.com'], rules: [{request: {url: {reject: true}}}]}]",
+    "httpConfigYaml":"mitm: ['example.com']\nrewrites: [{match: '^https://example\\\\.com/ads', action: reject-dict}]",
     "httpContext":{"mitmEnabled":true},
-    "url":"https://example.com/path",
+    "url":"https://example.com/ads",
     "executeScripts": false,
     "request":{"method":"POST","headers":[["Content-Type","application/json"]],"bodyBase64":"e30="},
     "response":{"status":200,"headers":[["Content-Type","application/json"]],"bodyBase64":"e30="}
@@ -769,16 +801,16 @@ Core 验证原文摘要、已有参数声明及权限范围，并逐实例应用
 }
 ```
 
-method 默认 GET，response.status 必填。headers 保留顺序与重复项。bodyBase64 表示原始编码实体，空字符串明确提供零字节实体，省略表示正文未知。没有样本时报告可能匹配的规则和 `sampleRequired`，由请求和响应样本提供头及状态条件。
+method 默认 GET，response.status 必填。headers 保留顺序与重复项。bodyBase64 表示原始编码实体，空字符串明确提供零字节实体，省略表示正文未知。没有样本时报告可能匹配的脚本和 `sampleRequired`。
 
-`executeScripts` 只控制本次离线演算。默认 false 时使用样本演算原生动作，命中的脚本报告 `not-run`。显式传 true 时使用本机脚本后端执行命中的脚本。命中脚本需提供 request，未终止且需要执行响应阶段时还需提供 response。响应 JS 可读取请求阶段提交后的当前视图。请求本地回包、重定向、拒绝或终止会跳过后续阶段。每个脚本结果报告规则位置、可用的 ID、执行、跳过或回退原因。终止、阶段超时和后端失败通过 `terminal` 报告。样本和 Base64 输出受共享正文预算约束，并行演算最多两个。静态 `validateConfig` 只校验脚本源码。
+`executeScripts` 只控制本次离线演算。默认 false 时演算 `rewrites`，命中的脚本报告 `not-run`。显式传 true 时通过 QuickJS-NG 执行命中的脚本并采集 `console` 日志。命中脚本需提供 request，未终止且需要执行响应阶段时还需提供 response。响应 JS 可读取请求阶段提交后的当前视图。请求本地回包、重定向、拒绝或终止会跳过后续阶段。每个脚本结果报告插件/脚本索引、名称、正文模式、执行/跳过/失败/回退原因及 `logs`。终止通过 `terminal` 报告。样本和 Base64 输出受共享正文预算约束，并行演算最多两个。
 
-结果包含原始 URL、最终 URL、原生 URL 动作和各阶段的变换结果。`httpsReady` 始终为 false，真实 TLS 信任取决于运行环境。Core 不持久化样本。
+结果包含原始 URL、最终 URL、`rewrites` 动作和各阶段的变换结果。`httpsReady` 始终为 false，真实 TLS 信任取决于运行环境。Core 不持久化样本。
 
 ### foreground 私密文件
 
-`httpConfigPaths` 是有序的原始插件文件路径数组，合计最多 1 MiB。`httpParameterOverrides` 使用从 0 开始的文件序号绑定原始输入的参数覆盖，`httpContext` 提供本机开关和排除项。
+`httpConfigPaths` 是有序的原始插件文件路径数组，合计最多 1 MiB，`httpContext` 提供本机开关和排除项。
 
-`httpPluginsPath` 读取私密 JSON 对象，包含非空 `httpPlugins` 数组及可选 `httpContext`。数组沿用托管启动输入的原文、摘要、参数和权限格式及边界。文件内 `httpContext` 仅含设置，编码上限 64 KiB。指定该路径时，省略独立的 `httpConfigPaths`、`httpParameterOverrides` 和 `httpContext`。`validate` 读取并静态验证插件文件。
+`httpPluginsPath` 读取私密 JSON 对象，包含非空 `httpPlugins` 数组及可选 `httpContext`。数组沿用托管启动输入的 `id`、`yaml`、`digest` 与 `scripts` 缓存格式及边界。文件内 `httpContext` 仅含设置，编码上限 160 KiB。指定该路径时，省略独立的 `httpConfigPaths` 和 `httpContext`。`validate` 读取并静态验证插件文件。
 
 `httpCaPath` 是可选私密 CA 路径，格式为 `{"certificate":"...PEM...","privateKey":"...PEM..."}`。`run` 在实际需要 HTTPS 解密时读取。两个私密文件均拒绝空路径和 `-`，按启动工作目录解析相对路径。Unix 要求当前有效用户所有、group／other 权限全关闭，并拒绝符号链接。

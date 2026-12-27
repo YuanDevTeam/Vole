@@ -124,10 +124,21 @@ netstack 启动时继续要求每方向总预算为至少 4 KiB 的偶数。
 
 Linux 创建或借用的 raw-IP TUN 保留原 MTU、包格式及 fd 标志，GRO、GSO 与 VNET header 均关闭；`recv_multiple` 本身只使用现有设备能力。
 
+## Android 应用范围
+
+宿主通过 `VpnService` 设置应用捕获范围。若宿主提供[来源 UID 回调](invoke-api.md#android-protect)
+且配置了 `include-uid`、`include-uid-range`、`exclude-uid` 或 `exclude-uid-range`，
+Core 会额外核验交给 TUN 的 TCP 连接和 UDP 请求，包括 DNS。排除优先于包含。
+使用 `include-uid` 拦截系统 DNS 时，宿主应按需包含系统解析器 UID（如 `0:9999` 或 `AID_DNS` `1051`），否则劫持到的系统 DNS 请求会被丢弃。
+回调抛错、超时、返回负值或 JNI 调用失败时丢弃对应请求；Android 9（API < 29）无 `getConnectionOwnerUid` 时，宿主不应在 controller 上暴露始终返回 `-1` 的回调方法。未实现回调的宿主继续自行管理应用范围，并在首次命中 UID 过滤时记录告警日志。
+
+Android 的四类 UID 选择器合计最多 4096 项，每个范围计一项，其他网络输入合计最多 256 项。
+其他平台仍将 UID 选择器计入 256 项总额。
+
 ## Linux 自建 TUN 的系统网络
 
 `tun.file-descriptor: 0` 的 Linux 路径支持 `auto-route` 和 `auto-detect-interface`，
-两者缺省 true。其他平台缺省 false；借用 fd 路径不修改宿主网络，无论这两个字段的值。
+两者缺省 true。Windows 在显式启用 `auto-route: true` 且省略 `auto-detect-interface` 时亦默认启用 `auto-detect-interface`，其余平台或未开启 `auto-route` 时缺省 false；借用 fd 路径不修改宿主网络，无论这两个字段的值。
 
 - `auto-detect-interface` 启用后，Linux 和 OpenWrt 使用 Netlink 跟踪链路、地址和主表路由。
   物理首跳按地址族选择本机地址、最长直连前缀或最低 metric 的默认路由，排除本次 TUN。
@@ -137,7 +148,8 @@ Linux 创建或借用的 raw-IP TUN 保留原 MTU、包格式及 fd 标志，GRO
   全局/节点 `interface-name` 的显式非空值优先于自动识别，DNS `#接口` 优先于全局接口；
   system/DHCP 来源保留自己的物理接口约束。显式接口不存在或绑定失败不会回退自动识别。
 - `auto-route` 独占创建配置命名的 raw-IP TUN，已有同名接口失败。IPv4 使用
-  `dns.fake-ip-range` 的原始 IPv4 地址（默认 `198.18.0.1`），前缀固定 /30；IPv6 地址从 `inet6-address` 读取。
+  `dns.fake-ip-range` 所属网段首个 /30 的首个可用主机地址（即网络地址 + 1，默认 `198.18.0.1/30`；
+  相邻的 +2 为 DNS 端点，默认 `198.18.0.2`），前缀固定 /30；IPv6 地址从 `inet6-address` 读取。
   路由表 `iproute2-table-index`（缺省/0 为 2022）、规则优先级
   `iproute2-rule-index` 到 `+8`（缺省/0 从 9000 开始）必须空闲；保留主表的非默认路由，
   缺省仅本机未标记流量经 TUN，显式输入接口作用域见下节。物理 socket 保留全局/节点
@@ -173,8 +185,8 @@ CLI 的进程启动、后台管理及用户授权仍由调用方负责。
 `inet4-route-address`、`inet6-route-address`、`inet4-route-exclude-address` 与
 `inet6-route-exclude-address`（校验地址族并合并入同一项数预算）。
 每个可用地址族没有指定捕获网段时使用默认网段；排除网段优先，先做精确 CIDR 相减，
-再安装本会话独占表中的路由。保留 main 表的非默认路由；53 端口先尝试捕获表，
-排除网段仍可绕过。捕获作用域内的未标记流量进入规则，Core 的非零公开或私有出口 mark 不进入捕获。
+再安装本会话独占表中的路由。保留 main 表的非默认路由；仅当 `tun.dns-hijack` 匹配 53 端口时，
+53 端口才先尝试捕获表，排除网段仍可绕过。捕获作用域内的未标记流量进入规则，Core 的非零公开或私有出口 mark 不进入捕获。
 
 `include-interface/exclude-interface` 是 Linux RPDB 的输入接口名称筛选，不是物理出口。
 本机 output 使用 `lo`。非空 include 仅捕获所列输入，优先于 exclude（此时不使用 exclude）；
@@ -330,6 +342,6 @@ netstack 端点及纯 UDP codec，独立 crate 的通用 UDP endpoint 不在生�
 - Windows WinRT：Provider 为当前会话选择不可变的物理网络绑定；每个地址族只从非 link-local 地址中选择一个源 IP 和接口索引交给 Session Host，同时独立保留物理适配器全部去重的 on-link prefixes（包括 link-local）用于 VPN 路由。普通出站 socket 必须同时绑定源地址和 WinSock 接口索引。
 - Windows WinRT 只有配置中显式使用 `127.0.0.0/8` 范围内的 IPv4 字面量或 `::1` 的本地出站可以跳过物理绑定；物理代理服务器的域名解析到任何回环地址都会失败关闭。
 - Windows Wintun 在启用自动选卡或自动路由时监听地址、接口及路由变更，排除当前 Wintun。按本机地址、直连前缀、默认路由和接口与路由的合计 metric 选择出口。创建物理 socket 时以接口和源地址复核目标路由。旧绑定失效时停止复用，物理路径仍有效的活动连接可以排空。
-- UWP 的 Provider 通过 VpnChannel 配置路由和 DNS。开启 `auto-route` 时应用捕获与排除范围。显式开启 `auto-detect-interface` 后，Session Host 可在已批准的网卡之间调整新流。主传输失效或必需路由变化时，Provider 消抖复验后停止旧会话。符合条件的动态会话在清理完成并重新确认物理出口后请求重新连接，见 [Windows VPN](windows-vpn.md#网络变化)。
+- UWP 的 Provider 通过 VpnChannel 配置路由和 DNS。开启 `auto-route` 时应用捕获与排除范围。开启 `auto-detect-interface`（显式配置，或 `auto-route: true` 且省略时默认启用）后，Session Host 可在已批准的网卡之间调整新流。主传输失效或必需路由变化时，Provider 消抖复验后停止旧会话。符合条件的动态会话在清理完成并重新确认物理出口后请求重新连接，见 [Windows VPN](windows-vpn.md#网络变化)。
 
 主机测试只能证明帧、所有权、队列和生命周期逻辑；平台实测范围见 [验收矩阵](acceptance.md)。

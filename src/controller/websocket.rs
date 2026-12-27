@@ -1,7 +1,7 @@
 //! Bounded subscriptions over the existing Controller routes and lifecycle.
 use super::{
     CONTROLLER_BODY_TIMEOUT, ControllerIo, RequestContext, authorized, controller_token_eq,
-    header_values, write_error,
+    header_values, parse_log_level, write_error,
 };
 use crate::config::LogLevel;
 use base64::Engine as _;
@@ -35,7 +35,12 @@ enum Topic {
     Traffic,
     Memory,
     Connections,
-    Logs { level: LogLevel, structured: bool },
+    Logs {
+        level: LogLevel,
+        structured: bool,
+        replay: bool,
+        since: Option<u64>,
+    },
 }
 struct Options {
     topic: Topic,
@@ -52,6 +57,8 @@ impl Options {
         let mut interval = None;
         let mut level = None;
         let mut format = None;
+        let mut replay = None;
+        let mut since = None;
         for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
             match key.as_ref() {
                 "token" if token.is_none() => token = Some(value.into_owned()),
@@ -63,17 +70,20 @@ impl Options {
                     interval = Some(Duration::from_millis(value));
                 }
                 "level" if path == "/logs" && level.is_none() => {
-                    level = Some(match value.as_ref() {
-                        "debug" => LogLevel::Debug,
-                        "info" => LogLevel::Info,
-                        "warning" => LogLevel::Warning,
-                        "error" => LogLevel::Error,
-                        "silent" => LogLevel::Silent,
-                        _ => return Err(()),
-                    });
+                    level = Some(parse_log_level(&value).ok_or(())?);
                 }
                 "format" if path == "/logs" && format.is_none() => {
                     format = Some(value.into_owned())
+                }
+                "replay" if path == "/logs" && replay.is_none() => {
+                    replay = Some(match value.as_ref() {
+                        "true" | "1" => true,
+                        "false" | "0" => false,
+                        _ => return Err(()),
+                    });
+                }
+                "since" if path == "/logs" && since.is_none() => {
+                    since = Some(value.parse::<u64>().map_err(|_| ())?);
                 }
                 _ => return Err(()),
             }
@@ -85,6 +95,8 @@ impl Options {
             "/logs" => Topic::Logs {
                 level: level.unwrap_or(LogLevel::Info),
                 structured: format.as_deref() == Some("structured"),
+                replay: replay.unwrap_or(false) || since.is_some(),
+                since,
             },
             _ => return Err(()),
         };
@@ -201,15 +213,43 @@ pub(super) async fn handle<S: ControllerIo>(
         WebSocketStream::from_partially_read(io, request.buffered, Role::Server, Some(config))
             .await;
     match options.topic {
-        Topic::Logs { level, structured } => {
-            let mut subscription = context.logs.as_ref().unwrap().subscribe();
+        Topic::Logs {
+            level,
+            structured,
+            replay,
+            since,
+        } => {
+            let (replayed, mut subscription) = context
+                .logs
+                .as_ref()
+                .unwrap()
+                .subscribe_with_replay(replay, since);
+            let mut last_replayed_seq = since.unwrap_or(0);
+            for event in replayed {
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                let seq = event.seq();
+                if seq > last_replayed_seq {
+                    last_replayed_seq = seq;
+                }
+                if event.matches(level) {
+                    send_json(&mut websocket, &event.json(structured), &cancel).await?;
+                }
+            }
             loop {
                 tokio::select! { biased;
                     () = cancel.cancelled() => return Ok(()),
                     incoming = websocket.next() => { if !incoming_message(&mut websocket, incoming, &cancel).await? { return Ok(()); } },
                     event = subscription.recv() => {
                         let Some(event) = event else { return Ok(()); };
-                        if event.matches(level) { send_json(&mut websocket,&event.json(structured),&cancel).await?; }
+                        let seq = event.seq();
+                        if seq > 0 && seq <= last_replayed_seq {
+                            continue;
+                        }
+                        if event.matches(level) {
+                            send_json(&mut websocket, &event.json(structured), &cancel).await?;
+                        }
                     }
                 }
             }
@@ -238,7 +278,7 @@ pub(super) async fn handle<S: ControllerIo>(
                                 last = tokio::time::Instant::now();
                                 send_json(&mut websocket,&value,&cancel).await?;
                             }
-                            Topic::Memory => send_json(&mut websocket,&serde_json::json!({"inuse":crate::memory::resident_bytes(),"oslimit":null}),&cancel).await?,
+                            Topic::Memory => send_json(&mut websocket,&serde_json::json!({"inuse":crate::memory::current_bytes(),"oslimit":null}),&cancel).await?,
                             Topic::Connections => {
                                 let snapshot = registry.as_ref().unwrap().snapshot_bounded(MAX_SNAPSHOT_CONNECTIONS).ok_or_else(|| io::Error::other("Controller snapshot exceeds its subscription budget"))?;
                                 send_json(&mut websocket,&snapshot,&cancel).await?;
@@ -262,10 +302,14 @@ async fn send_json<T: Serialize + Sync, S: AsyncRead + AsyncWrite + Unpin>(
     value: &T,
     cancel: &CancellationToken,
 ) -> io::Result<()> {
-    let mut bytes = BoundedJson(Vec::new());
+    let mut bytes = super::BoundedJson::new(
+        MAX_MESSAGE_BYTES,
+        1024,
+        "Controller subscription exceeds its message budget",
+    );
     serde_json::to_writer(&mut bytes, value)
         .map_err(|_| io::Error::other("Controller subscription exceeds its message budget"))?;
-    let text = String::from_utf8(bytes.0).expect("JSON is UTF-8");
+    let text = String::from_utf8(bytes.into_inner()).expect("JSON is UTF-8");
     tokio::select! { biased;
         () = cancel.cancelled() => Ok(()),
         result = tokio::time::timeout(CONTROLLER_BODY_TIMEOUT,socket.send(Message::Text(text.into()))) => result.map_err(|_| timed_out())?.map_err(|_| io::Error::other("Controller subscription closed")),
@@ -293,35 +337,6 @@ async fn incoming_message<S: AsyncRead + AsyncWrite + Unpin>(
         }
         None => Ok(false),
         _ => Err(io::Error::other("Invalid Controller subscription frame")),
-    }
-}
-struct BoundedJson(Vec<u8>);
-impl io::Write for BoundedJson {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self
-            .0
-            .len()
-            .checked_add(bytes.len())
-            .is_none_or(|size| size > MAX_MESSAGE_BYTES)
-        {
-            return Err(io::Error::other(
-                "Controller subscription exceeds its message budget",
-            ));
-        }
-        let needed = self.0.len() + bytes.len();
-        if needed > self.0.capacity() {
-            let target = needed
-                .max(self.0.capacity().max(1024).saturating_mul(2))
-                .min(MAX_MESSAGE_BYTES);
-            self.0
-                .try_reserve_exact(target - self.0.len())
-                .map_err(|_| io::Error::other("Controller message allocation failed"))?;
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -384,6 +399,7 @@ mod tests {
                     registry: registry.clone(),
                     groups,
                 })),
+                connection_reset: None,
                 cors: Arc::new(super::super::cors::Policy::new(
                     &crate::config::ControllerCors::default(),
                 )),
@@ -396,6 +412,7 @@ mod tests {
     }
     fn info() -> crate::connections::ConnectionInfo {
         crate::connections::ConnectionInfo {
+            direct: false,
             metadata: crate::connections::ConnectionMetadata {
                 network: "tcp",
                 inbound_type: "Tun",
@@ -569,11 +586,16 @@ mod tests {
     #[test]
     fn controller_websocket_serialization_limits_before_growing_and_connections_are_not_truncated()
     {
-        let mut writer = BoundedJson(Vec::new());
+        let mut writer = super::super::BoundedJson::new(
+            MAX_MESSAGE_BYTES,
+            1024,
+            "Controller subscription exceeds its message budget",
+        );
         let value = vec!["x".repeat(1024); 512];
         assert!(serde_json::to_writer(&mut writer, &value).is_err());
-        assert!(writer.0.len() <= MAX_MESSAGE_BYTES);
-        assert!(writer.0.capacity() <= MAX_MESSAGE_BYTES);
+        let bytes = writer.into_inner();
+        assert!(bytes.len() <= MAX_MESSAGE_BYTES);
+        assert!(bytes.capacity() <= MAX_MESSAGE_BYTES);
         let (_, registry) = context();
         let _connection = registry.open(info());
         assert!(registry.snapshot_bounded(0).is_none());
@@ -601,25 +623,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(value["level"], "warn");
-        assert!(value["message"].as_str().unwrap().contains("bytes=7"));
-        assert!(
-            value["message"]
-                .as_str()
-                .unwrap()
-                .contains("synthetic credential")
-        );
-        assert!(
-            value["message"]
-                .as_str()
-                .unwrap()
-                .contains("synthetic message")
-        );
-        assert!(
-            value["message"]
-                .as_str()
-                .unwrap()
-                .contains("external::library")
-        );
+        assert_eq!(value["target"], "external::library");
+        assert_eq!(value["message"], "synthetic message");
+        assert_eq!(value["fields"]["bytes"], 7);
+        assert_eq!(value["fields"]["secret"], "synthetic credential");
+        let payload = value["payload"].as_str().unwrap();
+        assert!(payload.contains("bytes=7"));
+        assert!(payload.contains("synthetic credential"));
+        assert!(payload.contains("synthetic message"));
+        assert!(payload.contains("external::library"));
         cancel.cancel();
         task.await.unwrap().unwrap();
 
@@ -637,5 +649,89 @@ mod tests {
         client.read_to_end(&mut response).await.unwrap();
         assert!(response.starts_with(b"HTTP/1.1 401"));
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn controller_websocket_logs_replay_since_and_lag_notice_work_atomically() {
+        let (mut context, _) = context();
+        let filtered = crate::logging::dispatch(LogLevel::Info);
+        context.logs = tracing::dispatcher::with_default(&filtered, crate::logging::current);
+
+        tracing::dispatcher::with_default(&filtered, || {
+            tracing::info!(target: "vole::ws", id = 1_u64, "first");
+            tracing::warn!(target: "vole::ws", id = 2_u64, "second");
+            tracing::error!(target: "vole::ws", id = 3_u64, "third");
+        });
+
+        // replay=true delivers buffered events matching level, followed by live events.
+        let (mut client, task, cancel) = open(
+            "/logs?level=warning&format=structured&replay=true&token=token",
+            context.clone(),
+            4096,
+        )
+        .await;
+        let second = tokio::time::timeout(Duration::from_secs(1), json(&mut client))
+            .await
+            .unwrap();
+        assert_eq!(second["seq"], 2);
+        assert_eq!(second["message"], "second");
+        let third = tokio::time::timeout(Duration::from_secs(1), json(&mut client))
+            .await
+            .unwrap();
+        assert_eq!(third["seq"], 3);
+        assert_eq!(third["message"], "third");
+
+        tracing::dispatcher::with_default(&filtered, || {
+            tracing::warn!(target: "vole::ws", id = 4_u64, "fourth");
+        });
+        let fourth = tokio::time::timeout(Duration::from_secs(1), json(&mut client))
+            .await
+            .unwrap();
+        assert_eq!(fourth["seq"], 4);
+        assert_eq!(fourth["message"], "fourth");
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+
+        // since=<seq> implies replay for seq > since without duplicates.
+        let (mut client, task, cancel) = open(
+            "/logs?level=info&format=structured&since=2&token=token",
+            context.clone(),
+            4096,
+        )
+        .await;
+        let third = tokio::time::timeout(Duration::from_secs(1), json(&mut client))
+            .await
+            .unwrap();
+        assert_eq!(third["seq"], 3);
+        let fourth = tokio::time::timeout(Duration::from_secs(1), json(&mut client))
+            .await
+            .unwrap();
+        assert_eq!(fourth["seq"], 4);
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+
+        // Invalid replay/since parameters are rejected with 400.
+        for path in [
+            "/logs?replay=maybe&token=token",
+            "/logs?since=abc&token=token",
+            "/logs?replay=true&replay=false&token=token",
+        ] {
+            let (client, server) = tokio::io::duplex(4096);
+            let task = tokio::spawn(super::super::handle_connection(
+                super::super::H1Io(server),
+                context.clone(),
+                CancellationToken::new(),
+            ));
+            let error = tokio_tungstenite::client_async(format!("ws://controller{path}"), client)
+                .await
+                .unwrap_err();
+            match error {
+                tokio_tungstenite::tungstenite::Error::Http(response) => {
+                    assert_eq!(response.status(), 400, "{path}");
+                }
+                _ => panic!("expected 400 refusal for {path}"),
+            }
+            task.await.unwrap().unwrap();
+        }
     }
 }

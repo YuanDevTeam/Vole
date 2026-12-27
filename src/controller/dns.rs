@@ -33,10 +33,22 @@ pub(super) async fn query<S: ControllerIo>(
     let (result, path) = tokio::select! {
         biased;
         () = cancellation.cancelled() => return Ok(()),
-        result = crate::dns::trace::capture(snapshot.dns.query_upstream(&query)) => result,
+        result = crate::dns::trace::capture(snapshot.dns.query_upstream(&query.wire)) => result,
     };
-    let Ok(wire) = result else {
-        return write_error(stream, 500, "DNS query failed", &[]).await;
+    let wire = match result {
+        Ok(wire) => wire,
+        Err(error) => {
+            let detail = crate::outbound::bounded_diagnostic_message(&error);
+            tracing::warn!(
+                target: "vole::dns",
+                qname = %query.name,
+                qtype = query.qtype,
+                error = %detail,
+                "controller DNS query failed"
+            );
+            let message = format!("DNS query failed: {detail}");
+            return write_error(stream, 500, &message, &[]).await;
+        }
     };
     let Ok(body) = response(&wire, &path) else {
         return write_error(stream, 500, "DNS response invalid", &[]).await;
@@ -45,7 +57,13 @@ pub(super) async fn query<S: ControllerIo>(
     write_response(stream, 200, &[("Content-Type", "application/json")], &body).await
 }
 
-fn question(target: &str) -> Result<Vec<u8>, ()> {
+struct ParsedQuestion {
+    wire: Vec<u8>,
+    name: String,
+    qtype: u16,
+}
+
+fn question(target: &str) -> Result<ParsedQuestion, ()> {
     if target.contains('#') {
         return Err(());
     }
@@ -60,8 +78,14 @@ fn question(target: &str) -> Result<Vec<u8>, ()> {
             _ => return Err(()),
         }
     }
-    let kind = query_type(kind.as_deref().unwrap_or_default()).ok_or(())?;
-    crate::dns::build_wire_query(1, name.as_deref().unwrap_or_default(), kind).map_err(|_| ())
+    let qtype = query_type(kind.as_deref().unwrap_or_default()).ok_or(())?;
+    let name = name.as_deref().unwrap_or_default();
+    let wire = crate::dns::build_wire_query(1, name, qtype).map_err(|_| ())?;
+    Ok(ParsedQuestion {
+        wire,
+        name: name.to_owned(),
+        qtype,
+    })
 }
 
 /// Mihomo's Controller uses the case-sensitive miekg/dns v1.1.63 StringToType table.
@@ -172,9 +196,10 @@ fn response(wire: &[u8], path: &[&'static str]) -> Result<Vec<u8>, ()> {
     if question.qclass().to_int() != 1 {
         return Err(());
     }
-    let mut body = BoundedJson(Vec::new());
+    let mut body =
+        super::BoundedJson::new(MAX_JSON_BYTES, 512, "DNS diagnostic output exceeded budget");
     serde_json::to_writer(&mut body, &Response { wire, path }).map_err(|_| ())?;
-    Ok(body.0)
+    Ok(body.into_inner())
 }
 
 struct Response<'a> {
@@ -289,35 +314,6 @@ impl<T: fmt::Display> Serialize for DisplayValue<T> {
     }
 }
 
-struct BoundedJson(Vec<u8>);
-impl io::Write for BoundedJson {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let needed = self
-            .0
-            .len()
-            .checked_add(bytes.len())
-            .filter(|size| *size <= MAX_JSON_BYTES)
-            .ok_or_else(|| io::Error::other("DNS diagnostic output exceeded budget"))?;
-        if needed > self.0.capacity() {
-            let capacity = self
-                .0
-                .capacity()
-                .saturating_mul(2)
-                .max(512)
-                .max(needed)
-                .min(MAX_JSON_BYTES);
-            self.0
-                .try_reserve_exact(capacity - self.0.len())
-                .map_err(io::Error::other)?;
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,9 +349,9 @@ mod tests {
             ("None", 0),
             ("Reserved", 65535),
         ] {
-            let wire = question(&format!("/dns/query?name=Example.com&type={name}")).unwrap();
+            let parsed = question(&format!("/dns/query?name=Example.com&type={name}")).unwrap();
             assert_eq!(
-                crate::dns::classify_query(&wire)
+                crate::dns::classify_query(&parsed.wire)
                     .unwrap()
                     .question
                     .query_type,
@@ -468,9 +464,153 @@ mod tests {
                 Ok(())
             }
         }
-        let mut writer = BoundedJson(Vec::new());
+        let mut writer = super::super::BoundedJson::new(
+            MAX_JSON_BYTES,
+            512,
+            "DNS diagnostic output exceeded budget",
+        );
         assert!(serde_json::to_writer(&mut writer, &DisplayValue(Escaped)).is_err());
-        assert!(writer.0.len() <= MAX_JSON_BYTES);
-        assert!(writer.0.capacity() <= MAX_JSON_BYTES);
+        let bytes = writer.into_inner();
+        assert!(bytes.len() <= MAX_JSON_BYTES);
+        assert!(bytes.capacity() <= MAX_JSON_BYTES);
+    }
+
+    #[tokio::test]
+    async fn upstream_dns_failure_returns_bounded_detail_and_emits_warn_log() {
+        use crate::connections::Registry;
+        use crate::dispatch::{BoxStream, DatagramTransport, DispatchError, Dispatcher};
+        use crate::resource::control::{DnsSnapshot, RuntimeResources};
+        use crate::routing::{ProxyGroupError, ProxyGroups};
+        use crate::session::{DatagramSession, StreamSession};
+        use std::sync::Arc;
+        use tokio::io::AsyncReadExt;
+
+        struct FailingDispatcher;
+        #[async_trait::async_trait]
+        impl Dispatcher for FailingDispatcher {
+            async fn connect_tcp(&self, _: StreamSession) -> Result<BoxStream, DispatchError> {
+                Err(DispatchError::ConnectionRefused)
+            }
+            async fn open_datagram(
+                &self,
+                _: DatagramSession,
+            ) -> Result<Box<dyn DatagramTransport>, DispatchError> {
+                Err(DispatchError::Other(
+                    "synthetic upstream dns failure".into(),
+                ))
+            }
+        }
+
+        struct DnsOnlyResources {
+            dns: Arc<crate::dns::runtime::RuntimeDns>,
+            registry: Arc<Registry>,
+            groups: Arc<ProxyGroups>,
+        }
+        #[async_trait::async_trait]
+        impl RuntimeResources for DnsOnlyResources {
+            fn connections(&self) -> Arc<Registry> {
+                self.registry.clone()
+            }
+            fn configs(&self) -> Value {
+                Value::Null
+            }
+            fn rules(&self) -> Value {
+                json!({"rules":[]})
+            }
+            fn groups(&self) -> Arc<ProxyGroups> {
+                self.groups.clone()
+            }
+            fn select(&self, group: &str, member: &str) -> Result<(), ProxyGroupError> {
+                self.groups.select(group, member)
+            }
+            fn clear_fixed(&self, group: &str) -> Result<(), ProxyGroupError> {
+                self.groups.clear_fixed(group)
+            }
+            fn health(&self) -> Value {
+                json!({"proxies":{}})
+            }
+            fn providers(&self, _: bool) -> Value {
+                json!({"providers":{}})
+            }
+            fn dns(&self) -> Option<DnsSnapshot> {
+                Some(DnsSnapshot {
+                    dns: self.dns.clone(),
+                    _generation: Some(Arc::new(())),
+                })
+            }
+            async fn refresh(&self, _: bool, _: &str) -> Result<(), &'static str> {
+                Err("not configured")
+            }
+        }
+
+        let config = crate::config::Config::parse_yaml(
+            br#"
+mixed-port: 1080
+dns:
+  enable: true
+  nameserver:
+    - 192.0.2.53
+rules:
+  - MATCH,DIRECT
+"#,
+        )
+        .unwrap();
+        let dns = Arc::new(crate::dns::runtime::RuntimeDns::new(
+            &config.dns,
+            Arc::new(FailingDispatcher),
+        ));
+        let resources = DnsOnlyResources {
+            dns,
+            registry: Arc::new(Registry::default()),
+            groups: super::super::tests::test_groups(),
+        };
+
+        let filtered = crate::logging::dispatch(crate::config::LogLevel::Warning);
+        let logs = tracing::dispatcher::with_default(&filtered, crate::logging::current).unwrap();
+        let (mut client, server) = tokio::io::duplex(4096);
+        let mut io = super::super::H1Io(server);
+        let task = tokio::spawn(tracing::instrument::WithSubscriber::with_subscriber(
+            async move {
+                query(
+                    &mut io,
+                    "/dns/query?name=broken.example&type=A",
+                    Some(&resources),
+                    CancellationToken::new(),
+                )
+                .await
+            },
+            filtered,
+        ));
+        task.await.unwrap().unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        let raw = String::from_utf8(raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 500 "));
+        let body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let message = body["message"].as_str().unwrap();
+        assert!(message.starts_with("DNS query failed: "), "{message}");
+        assert!(
+            message.len()
+                <= "DNS query failed: ".len()
+                    + crate::outbound::MAX_OUTBOUND_DIAGNOSTIC_MESSAGE_BYTES
+        );
+
+        let history = logs.history(crate::config::LogLevel::Warning, None, 10);
+        let event = history
+            .records
+            .iter()
+            .map(|record| record.json(true))
+            .find(|record| {
+                record["target"] == "vole::dns"
+                    && record["message"] == "controller DNS query failed"
+            })
+            .expect("vole::dns warn log");
+        assert_eq!(event["fields"]["qname"], "broken.example");
+        assert_eq!(event["fields"]["qtype"], 1);
+        assert!(
+            event["fields"]["error"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+        );
     }
 }

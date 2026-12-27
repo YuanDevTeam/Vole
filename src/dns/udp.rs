@@ -95,8 +95,6 @@ impl Pool {
         generation: u64,
         question: &WireQuestion,
     ) -> io::Result<(Arc<Socket>, Lease, oneshot::Receiver<Vec<u8>>)> {
-        #[cfg(feature = "tun")]
-        let path = dialer.egress_lease(peer)?;
         #[cfg(target_os = "android")]
         let network_stop = {
             let revoked = dialer.dns_udp_network_revocation().ok_or_else(closed)?;
@@ -130,8 +128,6 @@ impl Pool {
             #[cfg(target_os = "android")]
             network_stop: network_stop.clone(),
             generation,
-            #[cfg(feature = "tun")]
-            path,
         });
         let (lease, reply) = socket.lease(question).ok_or_else(closed)?;
         let stop = socket.stop.clone();
@@ -160,7 +156,10 @@ impl Pool {
         self.stop.cancel();
     }
 
-    #[cfg(all(feature = "tun", target_os = "linux"))]
+    #[cfg(any(
+        feature = "invoke",
+        all(feature = "tun", any(target_os = "linux", test))
+    ))]
     pub(super) async fn retire_changed(&self) {
         self.sockets.lock().await.retain(|_, socket| {
             if socket.current() {
@@ -198,14 +197,16 @@ struct Socket {
     #[cfg(target_os = "android")]
     network_stop: CancellationToken,
     generation: u64,
-    #[cfg(feature = "tun")]
-    path: Option<crate::egress::Lease>,
 }
 
 impl Socket {
     fn current(&self) -> bool {
-        #[cfg(feature = "tun")]
-        if self.path.as_ref().is_some_and(|path| !path.is_current()) {
+        // Binding may attach a reset lease even without an egress manager.
+        #[cfg(any(
+            feature = "invoke",
+            all(feature = "tun", any(target_os = "linux", test))
+        ))]
+        if self.io.path().is_some_and(|path| !path.is_current()) {
             return false;
         }
         #[cfg(target_os = "android")]
@@ -280,25 +281,53 @@ impl Socket {
         #[cfg(target_os = "android")] network_stop: CancellationToken,
         state: Arc<Mutex<State>>,
     ) {
+        #[cfg(any(
+            feature = "invoke",
+            all(feature = "tun", any(target_os = "linux", test))
+        ))]
+        let revoked = io.path().map(|path| path.revoked().clone());
         // Read one extra byte to distinguish an oversized datagram from an
         // exactly full DNS message even if recv_from truncates the datagram.
         let mut buffer = vec![0; MAX_MESSAGE_SIZE + 1];
         loop {
+            let path_revoked = async {
+                #[cfg(any(
+                    feature = "invoke",
+                    all(feature = "tun", any(target_os = "linux", test))
+                ))]
+                if let Some(token) = &revoked {
+                    token.cancelled().await;
+                    return;
+                }
+                std::future::pending::<()>().await;
+            };
             #[cfg(target_os = "android")]
             let datagram = tokio::select! {
                 biased;
                 () = stop.cancelled() => break,
                 () = network_stop.cancelled() => break,
+                () = path_revoked => break,
                 packet = io.recv_from(&mut buffer) => packet,
             };
             #[cfg(not(target_os = "android"))]
             let datagram = tokio::select! {
                 biased;
                 () = stop.cancelled() => break,
+                () = path_revoked => break,
                 packet = io.recv_from(&mut buffer) => packet,
             };
             let Ok((len, source)) = datagram else { break };
             if stop.is_cancelled() {
+                break;
+            }
+            #[cfg(any(
+                feature = "invoke",
+                all(feature = "tun", any(target_os = "linux", test))
+            ))]
+            if revoked
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
                 break;
             }
             #[cfg(target_os = "android")]

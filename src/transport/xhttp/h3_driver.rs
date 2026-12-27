@@ -121,10 +121,6 @@ impl UdpAssociationControl {
         ))
     }
 
-    #[cfg(all(test, feature = "interop-test"))]
-    pub(super) fn was_raised(&self) -> bool {
-        self.raised.load(std::sync::atomic::Ordering::Acquire)
-    }
     pub(crate) fn raise(&self) {
         use std::sync::atomic::Ordering;
         if self.cancel.is_cancelled() || self.connection.close_reason().is_some() {

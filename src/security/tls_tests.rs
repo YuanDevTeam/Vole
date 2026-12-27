@@ -110,7 +110,7 @@ fn trusted(chain: &Chain) -> SecurityContext {
     let mut roots = RootCertStore::empty();
     roots.add(chain.certificates[2].clone()).unwrap();
     SecurityContext {
-        provider: Arc::new(rustls::crypto::ring::default_provider()),
+        provider: Arc::new(crate::security::ring_crypto_provider()),
         tls_roots: Arc::new(roots),
         identities: Arc::default(),
     }
@@ -157,7 +157,7 @@ fn server(
     version: &'static rustls::SupportedProtocolVersion,
     broken_signature: bool,
 ) -> Arc<ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::security::ring_crypto_provider());
     let mut key =
         CertifiedKey::from_der(chain.certificates.clone(), chain.key.clone_key(), &provider)
             .unwrap();

@@ -771,7 +771,7 @@ async fn assert_active_accepted_tail(drop_after_write: bool, send_total: usize) 
             receive_active_accepted_tail(&mut parts, &peer, sequence, &payload),
         );
         let mut byte = [0];
-        let mut read = Box::pin(stream.as_mut().unwrap().read(&mut byte));
+        let mut read = std::pin::pin!(stream.as_mut().unwrap().read(&mut byte));
         assert!(
             futures_util::poll!(read.as_mut()).is_pending(),
             "local write shutdown closed the receive half before peer FIN"

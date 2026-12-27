@@ -2,11 +2,11 @@
 //! URI/Base64 proxy subscriptions inside `composeConfig`.
 
 use super::{InvokeFailure, fail};
+use crate::config::yaml::{Mapping, Value};
 use crate::{
     config::{outbound_type_supported, yaml},
     resource::{age_provider::DecodeControl, provider_input},
 };
-use serde_yaml_ng::{Mapping, Value};
 use std::{collections::HashSet, time::Instant};
 
 const RESERVED_NAMES: &[&str] = &[
@@ -107,39 +107,6 @@ pub(super) fn parse_source(
             Err(fail("source", "invalid or oversized YAML"))
         }
     }
-}
-
-/// Best-effort scan of override documents to collect proxy/group names declared
-/// in `merge.proxies` and `merge.proxy-groups`, so synthesized default group
-/// names never collide with user-declared overrides. Malformed documents are
-/// skipped here and reported in exact evaluation order by the main loop.
-pub(super) fn scan_override_target_names(
-    yamls: impl IntoIterator<Item = impl AsRef<str>>,
-) -> HashSet<String> {
-    let mut names = HashSet::new();
-    for text in yamls {
-        let mut budget = crate::config::MAX_CONFIG_BYTES;
-        let Ok(Value::Mapping(doc)) =
-            yaml::parse_with_budget(text.as_ref().as_bytes(), &mut budget)
-        else {
-            continue;
-        };
-        let Some(merge) = doc.get("merge").and_then(Value::as_mapping) else {
-            continue;
-        };
-        for field in ["proxies", "proxy-groups"] {
-            if let Some(entries) = merge.get(field).and_then(Value::as_sequence) {
-                for item in entries {
-                    if let Some(name) = item.get("name").and_then(Value::as_str)
-                        && !name.is_empty()
-                    {
-                        names.insert(name.to_owned());
-                    }
-                }
-            }
-        }
-    }
-    names
 }
 
 fn is_absent_or_empty_seq(map: &Mapping, key: &str) -> bool {

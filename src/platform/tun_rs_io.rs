@@ -109,6 +109,10 @@ impl TunRsIo {
     #[cfg(target_os = "linux")]
     pub(crate) fn echo_prefixes(&self) -> io::Result<Vec<crate::config::IpCidr>> {
         use std::os::fd::AsFd;
+        #[cfg(test)]
+        if matches!(self.device.get_ref(), Device::SocketPair(_)) {
+            return Ok(Vec::new());
+        }
         super::linux_tun::interface_prefixes(self.device.get_ref().as_fd())
     }
 

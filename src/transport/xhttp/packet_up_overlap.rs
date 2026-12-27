@@ -90,7 +90,7 @@ impl Responses<'_> {
         });
     }
 
-    fn retire(&mut self, shared: &Shared) -> bool {
+    fn retire(&mut self, shared: &Shared) {
         let mut committed = None;
         while self.slots[0]
             .as_ref()
@@ -102,30 +102,10 @@ impl Responses<'_> {
         if let Some(committed) = committed {
             shared.state.lock().unwrap().committed = committed;
             shared.flush.wake();
-            true
-        } else {
-            false
         }
     }
 
-    #[cfg(test)]
-    fn publish(&self, shared: &Shared) {
-        let mut state = shared.state.lock().unwrap();
-        state.occupied_responses = self.slots.iter().flatten().count();
-        state.ready_responses = self
-            .slots
-            .iter()
-            .flatten()
-            .filter(|slot| slot.complete)
-            .count();
-        state.ready_out_of_order = self.slots[0]
-            .as_ref()
-            .is_some_and(|slot| !slot.finished || !slot.complete)
-            && self.slots[1..].iter().flatten().any(|slot| slot.complete);
-    }
-
     fn poll(&mut self, shared: &Shared, cx: &mut Context<'_>) -> io::Result<()> {
-        let mut completed = false;
         let mut failure = None;
         for slot in self.slots.iter_mut().flatten() {
             let Some(response) = &mut slot.response else {
@@ -137,7 +117,6 @@ impl Responses<'_> {
                 match result {
                     Ok(()) => {
                         slot.complete = true;
-                        completed = true;
                     }
                     Err(error) => {
                         failure.get_or_insert(error);
@@ -145,11 +124,7 @@ impl Responses<'_> {
                 }
             }
         }
-        let retired = self.retire(shared);
-        if completed || retired {
-            #[cfg(test)]
-            self.publish(shared);
-        }
+        self.retire(shared);
         if let Some(error) = failure {
             Err(error)
         } else {
@@ -164,10 +139,7 @@ impl Responses<'_> {
                 break;
             }
         }
-        if self.retire(shared) {
-            #[cfg(test)]
-            self.publish(shared);
-        }
+        self.retire(shared);
     }
 
     async fn drive<T>(
@@ -310,9 +282,6 @@ mod lease_memory_tests {
                 error: None,
                 closed,
                 in_flight: true,
-                occupied_responses: 0,
-                ready_responses: 0,
-                ready_out_of_order: false,
             }),
             changed: Notify::new(),
             finishing: AtomicBool::new(false),

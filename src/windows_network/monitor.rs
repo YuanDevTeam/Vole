@@ -61,13 +61,13 @@ impl Monitor {
         // SAFETY: each handle is cancelled before releasing the callback context.
         unsafe {
             this.register(|ctx, handle| {
-                NotifyRouteChange2(AF_UNSPEC, Some(route), ctx, false, handle)
+                NotifyRouteChange2(AF_UNSPEC, Some(route), ctx, 0, handle)
             })?;
             this.register(|ctx, handle| {
-                NotifyIpInterfaceChange(AF_UNSPEC, Some(interface), Some(ctx), false, handle)
+                NotifyIpInterfaceChange(AF_UNSPEC, Some(interface), Some(ctx), 0, handle)
             })?;
             this.register(|ctx, handle| {
-                NotifyUnicastIpAddressChange(AF_UNSPEC, Some(address), Some(ctx), false, handle)
+                NotifyUnicastIpAddressChange(AF_UNSPEC, Some(address), Some(ctx), 0, handle)
             })?;
         }
         // Subscribe before snapshotting; events racing with startup remain queued.

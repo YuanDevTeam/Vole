@@ -4,6 +4,7 @@ use serde::Deserialize;
 use std::net::{IpAddr, Ipv6Addr};
 
 pub(crate) const MAX_NETWORK_ITEMS: usize = 256;
+const MAX_ANDROID_UID_ITEMS: usize = 4_096;
 pub const DEFAULT_TUN_TABLE: u32 = 2022;
 pub const DEFAULT_TUN_RULE: u32 = 9000;
 
@@ -84,15 +85,22 @@ impl RawTunNetworkConfig {
             + self.inet6_route_exclude_address.len()
             + self.include_interface.len()
             + self.exclude_interface.len()
-            + self.include_uid.len()
-            + self.include_uid_range.len()
-            + self.exclude_uid.len()
-            + self.exclude_uid_range.len()
             + self.exclude_src_port.len()
             + self.exclude_src_port_range.len()
             + self.exclude_dst_port.len()
             + self.exclude_dst_port_range.len();
-        if count > MAX_NETWORK_ITEMS {
+        let uid_count = self.include_uid.len()
+            + self.include_uid_range.len()
+            + self.exclude_uid.len()
+            + self.exclude_uid_range.len();
+        // Android checks socket owners in Core. On other platforms keep
+        // counting UID selectors towards the bounded network plan.
+        let over_budget = if cfg!(target_os = "android") {
+            count > MAX_NETWORK_ITEMS || uid_count > MAX_ANDROID_UID_ITEMS
+        } else {
+            count + uid_count > MAX_NETWORK_ITEMS
+        };
+        if over_budget {
             return invalid("TUN network configuration exceeds its route-object budget");
         }
         let table_index = if self.table_index == 0 {
@@ -251,6 +259,21 @@ fn range(text: &str, maximum: u32) -> Result<(u32, u32)> {
         _ => invalid("TUN ranges require ordered start:end values"),
     }
 }
+pub(crate) fn merge_uid_ranges(mut ranges: Vec<UidRange>) -> Vec<UidRange> {
+    ranges.sort_unstable_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<UidRange> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end.saturating_add(1)
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
+}
+
 fn uid_ranges(values: Vec<u32>, ranges: Vec<String>) -> Result<Vec<UidRange>> {
     let mut result: Vec<_> = values
         .into_iter()
@@ -260,7 +283,7 @@ fn uid_ranges(values: Vec<u32>, ranges: Vec<String>) -> Result<Vec<UidRange>> {
         let (start, end) = range(&text, u32::MAX)?;
         result.push(UidRange { start, end });
     }
-    Ok(result)
+    Ok(merge_uid_ranges(result))
 }
 fn port_ranges(values: Vec<u16>, ranges: Vec<String>) -> Result<Vec<PortRange>> {
     let mut result: Vec<_> = values
@@ -283,6 +306,46 @@ fn port_ranges(values: Vec<u16>, ranges: Vec<String>) -> Result<Vec<PortRange>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tun_uid_selectors_respect_the_platform_network_budget() {
+        let max = if cfg!(target_os = "android") {
+            4096
+        } else {
+            255
+        };
+        let settings = |n| RawTunNetworkConfig {
+            exclude_src_port: vec![5353],
+            include_uid: (0..n).map(|n| 10000 + 2 * n).collect(),
+            ..Default::default()
+        };
+        assert!(settings(max).normalize().is_ok());
+        assert!(settings(max + 1).normalize().is_err());
+
+        // Overlapping/unsorted UID ranges normalize canonically without u32::MAX overflow.
+        let merged = merge_uid_ranges(vec![
+            UidRange {
+                start: u32::MAX - 1,
+                end: u32::MAX,
+            },
+            UidRange { start: 10, end: 12 },
+            UidRange { start: 13, end: 15 },
+            UidRange { start: 1, end: 1 },
+            UidRange { start: 11, end: 14 },
+        ]);
+        assert_eq!(
+            merged,
+            vec![
+                UidRange { start: 1, end: 1 },
+                UidRange { start: 10, end: 15 },
+                UidRange {
+                    start: u32::MAX - 1,
+                    end: u32::MAX
+                },
+            ]
+        );
+    }
+
     #[test]
     fn tun_network_fields_keep_host_addresses_and_real_mihomo_range_syntax() {
         let value = super::super::Config::parse_yaml(

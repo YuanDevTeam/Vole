@@ -240,6 +240,40 @@ def _windows_quickjs_variables(
     return variables
 
 
+def _apple_sdk_path(sdk: str, env: dict[str, str]) -> str:
+    return subprocess.run(
+        ["xcrun", "--sdk", sdk, "--show-sdk-path"],
+        env=env,
+        check=True,
+        stdout=subprocess.PIPE,
+        text=True,
+    ).stdout.strip()
+
+
+def _apple_quickjs_variables(target: str, env: dict[str, str]) -> dict[str, str]:
+    if target not in blake3.APPLE:
+        return {}
+    _, sdk, _, _ = blake3.APPLE[target]
+    sdk_path = _apple_sdk_path(sdk, env)
+    suffix = target.replace("-", "_")
+    target_name = f"BINDGEN_EXTRA_CLANG_ARGS_{target}"
+    underscored_name = f"BINDGEN_EXTRA_CLANG_ARGS_{suffix}"
+    output_name = target_name if target_name in env else underscored_name
+    existing = next(
+        (
+            env[key]
+            for key in (target_name, underscored_name, "BINDGEN_EXTRA_CLANG_ARGS")
+            if key in env
+        ),
+        "",
+    )
+    sysroot_flag = f"-isysroot {shlex.quote(sdk_path)}"
+    if "-isysroot" in existing:
+        return {}
+    combined = " ".join(part for part in (existing, sysroot_flag) if part)
+    return {output_name: combined}
+
+
 def _cargo_build(
     target: str,
     profile_flags: list[str],
@@ -258,6 +292,7 @@ def _cargo_build(
         env,
         backend,
     )
+    env.update(_apple_quickjs_variables(target, env))
     env.update(_windows_quickjs_variables(target, env, backend))
     _run(
         [
@@ -295,8 +330,8 @@ def prepare_native_dependencies(
         if platform.system() != "Darwin":
             raise RuntimeError("Apple dependencies require macOS")
         for variable, override, default in (
-            ("IPHONEOS", "VOLE_IOS_DEPLOYMENT_TARGET", "13.0"),
-            ("MACOSX", "VOLE_MACOS_DEPLOYMENT_TARGET", "10.15"),
+            ("IPHONEOS", "VOLE_IOS_DEPLOYMENT_TARGET", "15.0"),
+            ("MACOSX", "VOLE_MACOS_DEPLOYMENT_TARGET", "12.0"),
             ("TVOS", "VOLE_TVOS_DEPLOYMENT_TARGET", "17.0"),
         ):
             env.setdefault(variable + "_DEPLOYMENT_TARGET", _env(override, default))
@@ -329,6 +364,10 @@ def prepare_native_dependencies(
             )
     entries.extend(
         f"{name}={value}"
+        for name, value in _apple_quickjs_variables(target, env).items()
+    )
+    entries.extend(
+        f"{name}={value}"
         for name, value in _windows_quickjs_variables(target, env, backend).items()
     )
     if github_env is not None:
@@ -352,7 +391,7 @@ def build_cli(target: str | None = None, profile: str = "release") -> Path:
         else os.environ.copy()
     )
     if system == "Darwin":
-        minimum = "11.0" if architecture == "arm64" else "10.15"
+        minimum = _env("VOLE_MACOS_DEPLOYMENT_TARGET", "12.0")
         environment.setdefault("MACOSX_DEPLOYMENT_TARGET", minimum)
     built = _cargo_build(
         target,
@@ -473,15 +512,17 @@ def build_android() -> Path:
     if platform.system() not in {"Darwin", "Linux"}:
         raise RuntimeError("Android artifacts must be built on macOS or Linux")
     ndk_home = _android_ndk_home()
-    android_api = _env("VOLE_ANDROID_API", "24")
+    android_api = _env("VOLE_ANDROID_API", "26")
     profile_name, profile_flags = _profile()
     features = _production_features(_env("VOLE_FEATURES", QUICKJS_FFI_FEATURES))
     quickjs = any(
-        name.rsplit("/", 1)[-1] in {"http-js-quickjs", "invoke", "ffi", "cli"}
+        name.rsplit("/", 1)[-1]
+        in {"http-js-quickjs", "inbound-http", "tun", "invoke", "ffi", "cli"}
         for name in re.split(r"[,\s]+", features)
     )
     targets = _env(
-        "VOLE_ANDROID_TARGETS", "aarch64-linux-android x86_64-linux-android"
+        "VOLE_ANDROID_TARGETS",
+        "aarch64-linux-android armv7-linux-androideabi x86_64-linux-android",
     ).split()
     if not targets:
         raise RuntimeError("VOLE_ANDROID_TARGETS must not be empty")
@@ -571,8 +612,8 @@ def build_apple_target(target: str) -> Path:
     profile_name, profile_flags = _profile()
     features = _production_features(_env("VOLE_FEATURES", DEFAULT_FEATURES))
     env = os.environ.copy()
-    env["IPHONEOS_DEPLOYMENT_TARGET"] = _env("VOLE_IOS_DEPLOYMENT_TARGET", "13.0")
-    env["MACOSX_DEPLOYMENT_TARGET"] = _env("VOLE_MACOS_DEPLOYMENT_TARGET", "10.15")
+    env["IPHONEOS_DEPLOYMENT_TARGET"] = _env("VOLE_IOS_DEPLOYMENT_TARGET", "15.0")
+    env["MACOSX_DEPLOYMENT_TARGET"] = _env("VOLE_MACOS_DEPLOYMENT_TARGET", "12.0")
     env["TVOS_DEPLOYMENT_TARGET"] = tvos_deployment_target()
     if profile_name == "release":
         env["CARGO_PROFILE_RELEASE_PANIC"] = "unwind"

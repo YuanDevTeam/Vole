@@ -481,18 +481,6 @@ async fn wireguard_bound_http_route_loss_still_cancels_stale_channel_via_dispatc
 }
 
 #[cfg(test)]
-pub(super) fn pending_memory_pump(
-    packets: PacketStream,
-    channel: Arc<Channel>,
-    routes: Arc<Routes>,
-    cancel: CancellationToken,
-) -> impl std::future::Future<Output = ()> {
-    let slot = PeerSlot::default();
-    *slot.current.lock().unwrap() = Some(channel);
-    pump_output(packets, vec![slot].into(), routes, cancel)
-}
-
-#[cfg(test)]
 mod full_handoff_memory_tests {
     use super::*;
     use bytes::Bytes;

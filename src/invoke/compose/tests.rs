@@ -18,39 +18,25 @@ fn call(source: &str, mut in_evaluation_order: Value) -> Value {
     scoped(source, json!({}), json!({"local": in_evaluation_order}))
 }
 
-fn candidate(source: &str, documents: Value) -> serde_yaml_ng::Value {
-    let response = call(source, documents);
+fn candidate(source: &str, scripts: Value) -> crate::config::yaml::Value {
+    let response = call(source, scripts);
     assert_eq!(response["success"], true, "{response}");
-    serde_yaml_ng::from_str(response["data"]["configYaml"].as_str().unwrap()).unwrap()
-}
-fn document(id: &str, yaml: &str) -> Value {
-    json!({"id":id,"yaml":yaml})
+    crate::config::yaml::from_str(response["data"]["configYaml"].as_str().unwrap()).unwrap()
 }
 
-fn yaml(id: &str, fragment: &str) -> Value {
-    let mut text = String::from("merge:\n");
-    for line in fragment.lines() {
-        text.push_str("  ");
-        text.push_str(line);
-        text.push('\n');
-    }
-    document(id, &text)
-}
 fn js(id: &str, script: &str) -> Value {
-    document(
-        id,
-        &serde_yaml_ng::to_string(&json!({"js":{"source":script}})).unwrap(),
-    )
+    json!({"id": id, "script": script})
 }
+
 const SOURCE: &str =
     "# original\nmixed-port: 7890\nproxies: [{name: Sub, type: direct}]\nrules: ['MATCH,Sub']\n";
 
 #[test]
-fn whole_files_apply_by_scope_list_and_phase() {
+fn scripts_apply_by_scope_and_priority_order() {
     let global = json!({
         "subscriptions": [
             js("gs-first", "function main(c){c.order.push('gs-first');return c;}"),
-            document("gs-last", "name: Setup\nmerge: {order: [gs-last]}")
+            js("gs-last", "// @name Setup\nfunction main(c){c.order=['gs-last'];return c;}")
         ],
         "local": [
             js("gl-first", "function main(c){c.order.push('gl-first');return c;}"),
@@ -64,24 +50,22 @@ fn whole_files_apply_by_scope_list_and_phase() {
         ],
         "local": [
             js("pl-first", "function main(c){c.order.push('pl-first');return c;}"),
-            document("pl-last", r#"
-name: Same file
-js:
-  source: |
-    function main(c, profile) {
-      if (profile !== 'Home' || c.rules[0] !== 'DOMAIN,work.example,DIRECT') throw new Error('order');
-      c.order.push('pl-last');
-      return c;
-    }
-merge:
-  rules: ['DOMAIN,work.example,DIRECT']
+            js("pl-last", r#"
+// @name Same file
+// @description Profile local override
+function main(c, profile) {
+  if (profile !== 'Home') throw new Error('wrong profile');
+  c.rules.unshift('DOMAIN,work.example,DIRECT');
+  c.order.push('pl-last');
+  return c;
+}
 "#)
         ]
     });
     let result = scoped(SOURCE, global, profile);
     assert_eq!(result["success"], true, "{result}");
-    let out: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(result["data"]["configYaml"].as_str().unwrap()).unwrap();
+    let out: crate::config::yaml::Value =
+        crate::config::yaml::from_str(result["data"]["configYaml"].as_str().unwrap()).unwrap();
     assert_eq!(
         serde_json::to_value(&out["order"]).unwrap(),
         json!([
@@ -89,13 +73,12 @@ merge:
             "pl-first"
         ])
     );
+    assert_eq!(out["rules"][0], "DOMAIN,work.example,DIRECT");
     assert_eq!(out["rules"][1], "MATCH,Sub");
-    for key in ["name", "merge", "js"] {
-        assert!(out.get(key).is_none());
-    }
+
     let profile_only = invoke(json!({"method":"composeConfig","payload":{
         "sourceYaml":SOURCE,"profileName":"Home",
-        "profileOverrides":{"subscriptions":[document("own","merge: {ipv6: true}")]}
+        "profileOverrides":{"subscriptions":[js("own","function main(c){c.ipv6=true;return c;}")]}
     }}));
     assert_eq!(profile_only["success"], true, "{profile_only}");
     assert!(
@@ -104,6 +87,7 @@ merge:
             .unwrap()
             .contains("ipv6: true")
     );
+
     let empty = invoke(
         json!({"method":"composeConfig","payload":{"sourceYaml":SOURCE,"profileName":"Home"}}),
     );
@@ -111,116 +95,149 @@ merge:
 }
 
 #[test]
-fn document_schema_rejects_invalid_input_without_publishing_a_partial_merge() {
+fn es2023_features_helpers_try_catch_regex_collections_and_console_work() {
+    let script = r#"
+// @name Smart JS Override
+// @description Uses full ES2023 features
+// @version 1.0
+
+function buildRules(prefix, extras) {
+  const seen = new Set();
+  const out = [];
+  for (const item of extras) {
+    const clean = item?.trim?.() ?? "";
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(`${prefix},${clean},DIRECT`);
+    }
+  }
+  return out;
+}
+
+function main(config, profileName) {
+  console.log("composing", profileName);
+  console.info({ count: config.proxies?.length ?? 0 });
+  console.warn("warn");
+  console.error("err");
+  console.debug("dbg");
+
+  let parsed = null;
+  try {
+    parsed = JSON.parse('{"bad":');
+  } catch (e) {
+    parsed = { fallback: e instanceof SyntaxError };
+  }
+  if (!parsed.fallback) throw new Error("try/catch failed");
+
+  const re = /^sub$/i;
+  const matched = (config.proxies ?? []).filter((p) => re.test(p.name));
+  if (matched.length !== 1) throw new Error("regex failed");
+
+  const added = buildRules("DOMAIN", [" a.example ", "b.example", "a.example", null]);
+  config.rules = [...added, ...(config.rules ?? [])];
+  config["log-level"] = config["log-level"] ?? "info";
+  return config;
+}
+"#;
+    let out = candidate(SOURCE, json!([js("es2023", script)]));
+    assert_eq!(
+        serde_json::to_value(&out["rules"]).unwrap(),
+        json!([
+            "DOMAIN,a.example,DIRECT",
+            "DOMAIN,b.example,DIRECT",
+            "MATCH,Sub"
+        ])
+    );
+    assert_eq!(out["log-level"], "info");
+    assert!(
+        crate::config::Config::parse_yaml(crate::config::yaml::to_string(&out).unwrap().as_bytes())
+            .is_ok()
+    );
+}
+
+#[test]
+fn script_schema_rejects_invalid_input_without_publishing_a_partial_merge() {
     for text in [
         "",
-        "# only a comment",
-        "[]",
-        "{}",
-        "name: Alone",
-        "name: ' '\nmerge: {}",
-        "name: 1\nmerge: {}",
-        "rules: []",
-        "version: 1\nmerge: {}",
-        "merge: null",
-        "merge: []",
-        "merge: {1: value}",
-        "merge: {ipv6: true, ipv6: false}",
-        "merge: !custom {}",
-        "merge: {}\n---\nmerge: {}",
-        "merge: {}\njs: null",
-        "js: {}",
-        "js: {source: ''}",
-        "js: {source: '  '}",
-        "js: {source: 123}",
-        "js: {url: https://example.test/script}",
-        "js: {source: code, body: text}",
+        "   \n\t  ",
+        "function main(c) { return c; }\0",
+        "const x = 1;",
+        "function helper(c) { return c; }",
+        "function main( { return c; }",
     ] {
         let failed = call(
             SOURCE,
             json!([
-                document("valid", "merge: {ipv6: false}"),
-                document("invalid", text)
+                js("valid", "function main(c){c.ipv6=false;return c;}"),
+                js("invalid", text)
             ]),
         );
-        assert_eq!(failed["success"], false, "{text}: {failed}");
+        assert_eq!(failed["success"], false, "{text:?}: {failed}");
         assert!(
             failed["data"].is_null() && failed["error"].as_str().unwrap().contains("[invalid]"),
             "{failed}"
         );
     }
+
     let failed = call(
         SOURCE,
-        json!([document(
-            "mixed",
-            "merge: {ipv6: true}\njs: {source: 'function main(c){throw new Error(\"private-message\");}'}"
+        json!([js(
+            "thrower",
+            "function main(c){throw new Error('private-message');}"
         )]),
     );
     assert!(
-        failed["data"].is_null()
-            && failed["error"]
-                .as_str()
-                .unwrap()
-                .contains("[mixed.js.source]")
+        failed["data"].is_null() && failed["error"].as_str().unwrap().contains("[thrower]"),
+        "{failed}"
     );
     assert!(!failed.to_string().contains("private-message"));
-
-    let anchored = document(
-        "anchors",
-        "name: &label Document\nmerge:\n  js: {source: data}\n  first: &values {label: *label}\n  second: {<<: *values, more: true}",
-    );
-    let out = candidate(SOURCE, json!([anchored]));
-    assert_eq!(out["second"]["label"], "Document");
-    assert_eq!(out["js"]["source"], "data");
 }
 
 #[test]
-fn whole_documents_and_decoded_scripts_obey_shared_limits() {
+fn scripts_obey_step_count_id_and_size_limits() {
     let identity = "function main(c){return c;}";
-    let mixed = |i| {
-        document(
-            &format!("doc{i}"),
-            &format!("merge: {{}}\njs: {{source: '{identity}'}}"),
-        )
-    };
-    let half: Vec<_> = (0..16).map(mixed).collect();
-    let rest: Vec<_> = (16..32).map(mixed).collect();
-    let global = json!({"subscriptions":half});
-    let profile = json!({"local":rest});
+    let step = |i| js(&format!("step-{i}"), identity);
+    let half: Vec<_> = (0..32).map(step).collect();
+    let rest: Vec<_> = (32..64).map(step).collect();
+    let global = json!({"subscriptions": half});
+    let profile = json!({"local": rest});
     assert_eq!(
         scoped(SOURCE, global.clone(), profile.clone())["data"]["configYaml"],
         SOURCE
     );
+
     let failure = scoped(
         SOURCE,
         global,
-        json!({"local":profile["local"], "subscriptions":[document("extra","merge: {}")]}),
+        json!({"local": profile["local"], "subscriptions": [js("extra", identity)]}),
     );
+    assert_eq!(failure["success"], false);
     assert!(
-        failure["data"].is_null() && failure["error"].as_str().unwrap().contains("64 steps"),
+        failure["data"].is_null()
+            && failure["error"]
+                .as_str()
+                .unwrap()
+                .contains("too many override scripts"),
         "{failure}"
     );
-    let repeated = document("same", "merge: {}");
+
+    let repeated = js("same", identity);
     assert_eq!(
         scoped(
             SOURCE,
-            json!({"local":[repeated]}),
-            json!({"subscriptions":[repeated]})
+            json!({"local": [repeated]}),
+            json!({"subscriptions": [repeated]})
         )["success"],
         false
     );
 
-    let prefix = "merge: {}\n#";
-    let mut exact_document = format!("{prefix}{}", "x".repeat(super::MAX_DOCUMENT - prefix.len()));
-    assert_eq!(
-        call(SOURCE, json!([document("large", &exact_document)]))["data"]["configYaml"],
-        SOURCE
-    );
-    exact_document.push('x');
-    assert_eq!(
-        call(SOURCE, json!([document("large", &exact_document)]))["success"],
-        false
-    );
+    for bad_id in ["", "bad id", "bad/id", &"a".repeat(97)] {
+        assert_eq!(
+            call(SOURCE, json!([js(bad_id, identity)]))["success"],
+            false
+        );
+    }
+
     let prefix = format!("{identity}//");
     let mut exact_script = format!("{prefix}{}", "x".repeat(super::MAX_SCRIPT - prefix.len()));
     assert_eq!(
@@ -229,31 +246,31 @@ fn whole_documents_and_decoded_scripts_obey_shared_limits() {
     );
     exact_script.push('界');
     let rejected = call(SOURCE, json!([js("limit", &exact_script)]));
-    assert!(
-        rejected["error"].as_str().unwrap().contains("64 KiB"),
-        "{rejected}"
-    );
+    assert_eq!(rejected["success"], false, "{rejected}");
 }
 
 #[test]
-fn invoke_requires_documents_and_object_shaped_scopes() {
+fn invoke_requires_pure_js_entries_and_object_shaped_scopes() {
     for extra in [
         json!({"steps": []}),
-        json!({"globalOverrides":null}),
-        json!({"profileOverrides":[]}),
-        json!({"globalOverrides":{"unknown":[]}}),
-        json!({"globalOverrides":{"local":{}}}),
-        json!({"globalOverrides":{"local":[["id","merge: {}"]]}}),
-        json!({"profileOverrides":{"subscriptions":[{"id":"old","format":"yaml","text":"rules: []"}]}}),
+        json!({"globalOverrides": null}),
+        json!({"profileOverrides": []}),
+        json!({"globalOverrides": {"unknown": []}}),
+        json!({"globalOverrides": {"local": {}}}),
+        json!({"globalOverrides": {"local": [["id", "function main(c){return c;}"]]}}),
+        json!({"profileOverrides": {"subscriptions": [{"id": "old", "yaml": "merge: {}"}]}}),
+        json!({"profileOverrides": {"subscriptions": [{"id": "old", "format": "yaml", "text": "rules: []"}]}}),
+        json!({"profileOverrides": {"local": [{"id": "x", "script": "function main(c){return c;}", "extra": true}]}}),
     ] {
-        let mut payload = json!({"sourceYaml":SOURCE,"profileName":"Home"});
+        let mut payload = json!({"sourceYaml": SOURCE, "profileName": "Home"});
         payload
             .as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         assert_eq!(
-            invoke(json!({"method":"composeConfig", "payload":payload}))["success"],
-            false
+            invoke(json!({"method": "composeConfig", "payload": payload}))["success"],
+            false,
+            "accepted {extra}"
         );
     }
 }
@@ -263,23 +280,41 @@ fn ordered_forward_references_and_runtime_validation() {
     let res = call(
         SOURCE,
         json!([
-            yaml(
+            js(
                 "routes",
-                "rules: ['DOMAIN,home.example,Residential']\nproxy-groups: [{name: Preferred, type: fallback, proxies: [Mine, Sub], url: 'https://example.test', interval: 300}]"
+                r#"function main(c) {
+  c.rules = ['DOMAIN,home.example,Residential', ...c.rules];
+  c['proxy-groups'] = [{name: 'Preferred', type: 'fallback', proxies: ['Mine', 'Sub'], url: 'https://example.test', interval: 300}];
+  return c;
+}"#
             ),
             js(
                 "edit",
-                "function main(c, name){ if(name !== 'Home') throw new Error('wrong'); const matches=c.proxies.filter(p => /^Sub/.test(p.name)); c.rules[c.rules.length-1]='MATCH,Preferred'; c.hosts={'test.local':'127.0.0.1'}; if(matches.length !== 1) throw new Error('filter'); return c; }"
+                r#"function main(c, name) {
+  if (name !== 'Home') throw new Error('wrong');
+  const matches = c.proxies.filter(p => /^Sub/.test(p.name));
+  c.rules[c.rules.length - 1] = 'MATCH,Preferred';
+  c.hosts = {'test.local': '127.0.0.1'};
+  if (matches.length !== 1) throw new Error('filter');
+  return c;
+}"#
             ),
-            yaml(
+            js(
                 "nodes",
-                "proxies: [{name: Mine, type: direct}, {name: Residential, type: socks5, server: example.test, port: 1080, dialer-proxy: Sub}]\nrules: ['DOMAIN,first.example,DIRECT']"
+                r#"function main(c) {
+  c.proxies.push(
+    {name: 'Mine', type: 'direct'},
+    {name: 'Residential', type: 'socks5', server: 'example.test', port: 1080, 'dialer-proxy': 'Sub'}
+  );
+  c.rules.unshift('DOMAIN,first.example,DIRECT');
+  return c;
+}"#
             )
         ]),
     );
     assert_eq!(res["success"], true, "{res}");
     let out = res["data"]["configYaml"].as_str().unwrap();
-    let data: serde_yaml_ng::Value = serde_yaml_ng::from_str(out).unwrap();
+    let data: crate::config::yaml::Value = crate::config::yaml::from_str(out).unwrap();
     assert_eq!(data["rules"][0], "DOMAIN,first.example,DIRECT");
     assert_eq!(data["rules"][1], "DOMAIN,home.example,Residential");
     assert_eq!(data["rules"][2], "MATCH,Preferred");
@@ -287,41 +322,59 @@ fn ordered_forward_references_and_runtime_validation() {
     assert_eq!(data["mixed-port"], 7890);
     assert!(crate::config::Config::parse_yaml(out.as_bytes()).is_ok());
 }
+
 #[test]
 fn no_op_preserves_bytes_dns_order_and_explicit_empty_values() {
     let source = "# keep\ndns: {nameserver-policy: {'z.example': 1.1.1.1, 'a.example': 8.8.8.8}, nameserver: [1.1.1.1]}\nhosts: {x.test: 127.0.0.1}\n";
     let res = call(
         source,
-        json!([
-            document("empty", "# identity\nmerge: {}"),
-            js("identity", "function main(c){return c;}")
-        ]),
+        json!([js("identity", "function main(c){return c;}")]),
     );
     assert_eq!(res["data"]["configYaml"], source, "{res}");
+
     let res = call(
         source,
-        json!([yaml("dns", "dns: {nameserver: []}\nhosts: {}")]),
+        json!([js(
+            "dns",
+            "function main(c){c.dns.nameserver=[];c.hosts={};return c;}"
+        )]),
     );
     let out = res["data"]["configYaml"].as_str().unwrap();
     assert!(out.find("z.example") < out.find("a.example"));
     assert!(out.contains("nameserver: []") && out.contains("hosts: {}"));
 }
+
 #[test]
 fn failure_has_step_no_candidate_and_no_secret() {
     for (source, steps) in [
         (
             SOURCE,
-            json!([yaml("bad", "proxies: [{name: Sub, type: direct}]")]),
-        ),
-        (SOURCE, json!([yaml("bad", "rules: ['MATCH,missing']")])),
-        (
-            SOURCE,
-            json!([yaml(
+            json!([js(
                 "bad",
-                "proxies: [{name: A, type: socks5, dialer-proxy: B}]\nproxy-groups: [{name: B, type: select, proxies: [A]}]"
+                "function main(c){c.proxies.push({name:'Sub',type:'direct'});return c;}"
             )]),
         ),
-        (SOURCE, json!([yaml("bad", "dns: {nameserver: true}")])),
+        (
+            SOURCE,
+            json!([js(
+                "bad",
+                "function main(c){c.rules=['MATCH,missing'];return c;}"
+            )]),
+        ),
+        (
+            SOURCE,
+            json!([js(
+                "bad",
+                "function main(c){c.proxies.push({name:'A',type:'socks5','dialer-proxy':'B'});c['proxy-groups']=[{name:'B',type:'select',proxies:['A']}];return c;}"
+            )]),
+        ),
+        (
+            SOURCE,
+            json!([js(
+                "bad",
+                "function main(c){c.dns={nameserver:true};return c;}"
+            )]),
+        ),
         (
             SOURCE,
             json!([js("bad", "function main(c){c.rules={};return c;}")]),
@@ -357,6 +410,14 @@ fn failure_has_step_no_candidate_and_no_secret() {
             "future: 9007199254740993\n",
             json!([js("bad", "function main(c){return c;}")]),
         ),
+        (
+            SOURCE,
+            json!([js("bad", "function main(c){c.x = -0; return c;}")]),
+        ),
+        (
+            SOURCE,
+            json!([js("bad", "function main(c){c.x = NaN; return c;}")]),
+        ),
     ] {
         let res = call(source, steps);
         assert_eq!(res["success"], false, "{res}");
@@ -365,12 +426,13 @@ fn failure_has_step_no_candidate_and_no_secret() {
             res["error"]
                 .as_str()
                 .unwrap()
-                .starts_with("composeConfig [bad."),
+                .starts_with("composeConfig [bad]:"),
             "{res}"
         );
         assert!(!res.to_string().contains("private-secret"));
     }
 }
+
 #[test]
 fn timeout_unwinds_before_next_request() {
     let start = std::time::Instant::now();
@@ -393,37 +455,57 @@ fn boundaries_and_cross_step_diagnostics() {
     let res: Value =
         serde_json::from_slice(&invoke_bytes(&serde_json::to_vec(&wrong).unwrap())).unwrap();
     assert_eq!(res["success"], false);
+
     let bad = call(
         SOURCE,
         json!([
-            yaml("first", "proxies: [{name: Mine, type: direct}]"),
-            yaml("second", "proxy-groups: [{name: Mine, type: select}]")
+            js(
+                "first",
+                "function main(c){c.proxies.push({name:'Mine',type:'direct'});return c;}"
+            ),
+            js(
+                "second",
+                "function main(c){c['proxy-groups']=[{name:'Mine',type:'select'}];return c;}"
+            )
         ]),
     );
-    let msg = bad["error"].as_str().unwrap();
+    assert_eq!(bad["success"], false, "{bad}");
     assert!(
-        msg.contains("[second.merge]") && msg.contains("first.merge"),
+        bad["error"]
+            .as_str()
+            .unwrap()
+            .contains("duplicate proxy or group name"),
         "{bad}"
     );
-    for steps in [
-        vec![yaml("id", "{}"); 65],
-        vec![
-            yaml("same", "{}"),
-            js("same", "function main(c){return c;}"),
-        ],
-    ] {
-        assert_eq!(call(SOURCE, json!(steps))["success"], false);
-    }
+
     assert_eq!(
         call(
             SOURCE,
-            json!([yaml(
+            json!(vec![js("id", "function main(c){return c;}"); 65])
+        )["success"],
+        false
+    );
+    assert_eq!(
+        call(
+            SOURCE,
+            json!([
+                js("same", "function main(c){return c;}"),
+                js("same", "function main(c){return c;}")
+            ])
+        )["success"],
+        false
+    );
+    assert_eq!(
+        call(
+            SOURCE,
+            json!([js(
                 "unknown",
-                "proxy-groups: [{name: group1,type: missing}]"
+                "function main(c){c['proxy-groups']=[{name:'group1',type:'missing'}];return c;}"
             )])
         )["success"],
         false
     );
+
     let result = candidate(
         "dns: {enhanced-mode: fake-ip, nameserver: [8.8.8.8]}\n",
         json!([js("clear", "function main(c){c.dns={};return c;}")]),
@@ -436,9 +518,13 @@ fn untouched_source_compatibility_and_dns_policy_order() {
     let source = "proxy-groups: [{name: source-group, type: select, proxies: [absent, DIRECT]}]\nrules: ['MATCH,DIRECT']\n";
     let result = call(
         source,
-        json!([yaml("new", "rules: ['DOMAIN,local.example,DIRECT']")]),
+        json!([js(
+            "new",
+            "function main(c){c.rules.unshift('DOMAIN,local.example,DIRECT');return c;}"
+        )]),
     );
     assert_eq!(result["success"], true, "{result}");
+
     let source = "dns: {nameserver-policy: {a: 1.1.1.1, z: 8.8.8.8}}\n";
     let result = call(
         source,
@@ -474,7 +560,7 @@ fn identity_cannot_reorder_numeric_dns_selectors() {
 }
 
 #[test]
-fn mixed_steps_edit_the_whole_configuration_and_preserve_additive_sections() {
+fn chained_scripts_edit_the_whole_configuration_and_replace_root() {
     let source = r#"
 mode: rule
 future: {nested: {keep: 1, drop: true}, list: [old], scalar: old}
@@ -487,37 +573,42 @@ rules: ['MATCH,DIRECT']
     let result = candidate(
         source,
         json!([
-            yaml(
+            js(
                 "first",
-                r#"
-future: {nested: {added: 2}, list: [new], scalar: {value: 3}}
-proxy-providers: {subscription: {interval: 300}}
-dns: {fallback-filter: {geoip: false}}
-hosts: {}
-proxy-groups: [{name: Preferred, type: select, proxies: [Mine], use: [subscription]}]
-rules: ['DOMAIN,first.example,Preferred']
-"#
+                r#"function main(c) {
+  c.future.nested.added = 2;
+  c.future.list = ['new'];
+  c.future.scalar = { value: 3 };
+  c['proxy-providers'].subscription.interval = 300;
+  c.dns['fallback-filter'].geoip = false;
+  c.hosts = {};
+  c['proxy-groups'] = [{name: 'Preferred', type: 'select', proxies: ['Mine'], use: ['subscription']}];
+  c.rules.unshift('DOMAIN,first.example,Preferred');
+  return c;
+}"#
             ),
             js(
                 "middle",
                 r#"function main(c) {
-            if (c.future.list.length !== 1 || c.future.list[0] !== 'new' || c.future.scalar.value !== 3) throw new Error('merge');
-            delete c.future.nested.drop;
-            delete c['mode'];
-            c.future.list = [];
-            c.future.fromScript = true;
-            c['log-level'] = 'warning';
-            c.rules.unshift('DOMAIN,middle.example,Upstream');
-            return c;
-        }"#
+  if (c.future.list.length !== 1 || c.future.list[0] !== 'new' || c.future.scalar.value !== 3) throw new Error('chain');
+  delete c.future.nested.drop;
+  delete c['mode'];
+  c.future.list = [];
+  c.future.fromScript = true;
+  c['log-level'] = 'warning';
+  c.rules.unshift('DOMAIN,middle.example,Upstream');
+  return c;
+}"#
             ),
-            yaml(
+            js(
                 "last",
-                r#"
-future: {nested: {added: false}, scalar: null}
-proxies: [{name: Mine, type: direct}]
-rules: ['DOMAIN,last.example,Mine']
-"#
+                r#"function main(c) {
+  c.future.nested.added = false;
+  c.future.scalar = null;
+  c.proxies.push({name: 'Mine', type: 'direct'});
+  c.rules.unshift('DOMAIN,last.example,Mine');
+  return c;
+}"#
             )
         ]),
     );
@@ -532,7 +623,7 @@ rules: ['DOMAIN,last.example,Mine']
     assert_eq!(
         serde_json::to_value(&result["dns"]).unwrap(),
         json!({
-            "fallback-filter": {"geoip": false}, "nameserver": ["1.1.1.1"]
+            "fallback-filter": {"geoip": false, "geoip-code": "CN"}, "nameserver": ["1.1.1.1"]
         })
     );
     assert!(result["hosts"].as_mapping().unwrap().is_empty());
@@ -553,24 +644,24 @@ rules: ['DOMAIN,last.example,Mine']
             "MATCH,DIRECT"
         ])
     );
-    let final_yaml = serde_yaml_ng::to_string(&result).unwrap();
+    let final_yaml = crate::config::yaml::to_string(&result).unwrap();
     assert!(crate::config::Config::parse_yaml(final_yaml.as_bytes()).is_ok());
-}
 
-#[test]
-fn script_return_replaces_the_root_and_later_yaml_can_restore_fields() {
-    let result = candidate(
+    let replaced = candidate(
         SOURCE,
         json!([
             js(
                 "replace",
                 "function main(c){return {ipv6:false, rules:['MATCH,DIRECT']};}"
             ),
-            yaml("patch", "profile: {store-selected: false}\nipv6: true")
+            js(
+                "patch",
+                "function main(c){c.profile={'store-selected':false};c.ipv6=true;return c;}"
+            )
         ]),
     );
     assert_eq!(
-        serde_json::to_value(result).unwrap(),
+        serde_json::to_value(replaced).unwrap(),
         json!({
             "ipv6": true, "rules": ["MATCH,DIRECT"], "profile": {"store-selected": false}
         })
@@ -578,13 +669,7 @@ fn script_return_replaces_the_root_and_later_yaml_can_restore_fields() {
 }
 
 #[test]
-fn yaml_and_js_preserve_exact_numeric_values() {
-    let result = candidate(
-        "extra: {big: 9007199254740993, value: 1.0}\n",
-        json!([yaml("replace", "extra: {big: 9007199254740992.0}")]),
-    );
-    assert!(result["extra"]["big"].as_f64() == Some(9007199254740992.0));
-    assert!(result["extra"]["big"].is_f64());
+fn js_preserves_exact_yaml_numeric_values() {
     let source = "# typed numbers\nextra: {value: 1.0, values: [2.0]}\n";
     let identity = call(source, json!([js("id", "function main(c){return c;}")]));
     assert_eq!(identity["data"]["configYaml"], source);
@@ -593,8 +678,6 @@ fn yaml_and_js_preserve_exact_numeric_values() {
         json!([js("edit", "function main(c){c.extra.edit=true;return c;}")]),
     );
     assert!(result["extra"]["value"].is_f64() && result["extra"]["values"][0].is_f64());
-    let changed = candidate(source, json!([yaml("int", "extra: {value: 1}")]));
-    assert!(!changed["extra"]["value"].is_f64());
 }
 
 #[test]
@@ -603,9 +686,9 @@ fn offline_projection_checks_rule_syntax_and_defers_external_provider_node_names
     let output = candidate(
         source,
         json!([
-            yaml(
+            js(
                 "nodes",
-                "proxies: [{name: Exit, type: socks5, server: home.example, port: 1080, dialer-proxy: Remote}]"
+                "function main(c){c.proxies=[{name:'Exit',type:'socks5',server:'home.example',port:1080,'dialer-proxy':'Remote'}];return c;}"
             ),
             js(
                 "rules",
@@ -617,16 +700,17 @@ fn offline_projection_checks_rule_syntax_and_defers_external_provider_node_names
     for rule in ["UNKNOWN,v,Remote", "RULE-SET,missing,Remote"] {
         let response = call(
             source,
-            json!([yaml("broken", &format!("rules: ['{rule}']"))]),
+            json!([js(
+                "broken",
+                &format!("function main(c){{c.rules.unshift('{rule}');return c;}}")
+            )]),
         );
         assert!(
-            response["error"]
-                .as_str()
-                .unwrap()
-                .contains("[broken.merge]"),
+            response["error"].as_str().unwrap().contains("[broken]"),
             "{response}"
         );
     }
+
     let inline = "proxy-providers: {feed: {type: inline, payload: [{name: Remote, type: direct}]}}\nrules: ['MATCH,Remote']";
     let missing = call(
         inline,
@@ -636,18 +720,18 @@ fn offline_projection_checks_rule_syntax_and_defers_external_provider_node_names
         )]),
     );
     assert!(
-        missing["error"]
-            .as_str()
-            .unwrap()
-            .contains("[remove.js.source]"),
+        missing["error"].as_str().unwrap().contains("[remove]"),
         "{missing}"
     );
-    let missing = call(inline, json!([yaml("broken", "rules: ['MATCH,Absent']")]));
+    let missing = call(
+        inline,
+        json!([js(
+            "broken",
+            "function main(c){c.rules=['MATCH,Absent'];return c;}"
+        )]),
+    );
     assert!(
-        missing["error"]
-            .as_str()
-            .unwrap()
-            .contains("[broken.merge]"),
+        missing["error"].as_str().unwrap().contains("[broken]"),
         "{missing}"
     );
 }
@@ -657,16 +741,19 @@ fn host_writes_tun_after_all_overrides_before_runtime_validation() {
     let mut result = candidate(
         SOURCE,
         json!([
-            yaml("tun", "tun: {enable: true, mtu: 1400}"),
+            js(
+                "tun",
+                "function main(c){c.tun={enable:true,mtu:1400};return c;}"
+            ),
             js(
                 "change",
                 "function main(c){c.tun.mtu=1; c.tun['file-descriptor']=-1; c['log-level']='info'; return c;}"
             )
         ]),
     );
-    let validate = |document: &serde_yaml_ng::Value| {
+    let validate = |document: &crate::config::yaml::Value| {
         invoke(
-            json!({"method": "validateConfig", "payload": {"configYaml": serde_yaml_ng::to_string(document).unwrap()}}),
+            json!({"method": "validateConfig", "payload": {"configYaml": crate::config::yaml::to_string(document).unwrap()}}),
         )
     };
     assert_eq!(result["tun"]["mtu"], 1);
@@ -696,22 +783,22 @@ fn proxy_provider_order_and_group_references_survive_script_edits() {
         .map(|k| k.as_str().unwrap())
         .collect();
     assert_eq!(names, ["b", "a"]);
+
     let remove = js(
         "remove",
         "function main(c){delete c['proxy-providers'].a;return c;}",
     );
-    let failure = call(source, json!([remove]));
-    assert!(
-        failure["error"]
-            .as_str()
-            .unwrap()
-            .contains("[remove.js.source]")
-    );
+    let failure = call(source, json!([remove.clone()]));
+    assert!(failure["error"].as_str().unwrap().contains("[remove]"));
+
     let restored = candidate(
         source,
         json!([
             remove,
-            yaml("restore", "proxy-providers: {a: {type: inline}}")
+            js(
+                "restore",
+                "function main(c){c['proxy-providers'].a={type:'inline'};return c;}"
+            )
         ]),
     );
     assert_eq!(restored["proxy-providers"]["a"]["type"], "inline");
@@ -722,7 +809,10 @@ fn inherited_provider_targets_survive_and_removal_checks_remaining_rules() {
     let source = "proxy-providers: {p: {type: inline, payload: [{name: from-provider, type: direct}]}}\nrules: ['MATCH,from-provider']\n";
     let result = call(
         source,
-        json!([yaml("local", "rules: ['DOMAIN,local.example,DIRECT']")]),
+        json!([js(
+            "local",
+            "function main(c){c.rules.unshift('DOMAIN,local.example,DIRECT');return c;}"
+        )]),
     );
     assert_eq!(result["success"], true, "{result}");
     assert!(
@@ -736,12 +826,7 @@ fn inherited_provider_targets_survive_and_removal_checks_remaining_rules() {
         json!([js("remove", "function main(c){c.proxies=[];return c;}")]),
     );
     assert_eq!(bad["success"], false);
-    assert!(
-        bad["error"]
-            .as_str()
-            .unwrap()
-            .contains("[remove.js.source]")
-    );
+    assert!(bad["error"].as_str().unwrap().contains("[remove]"));
 }
 
 #[test]
@@ -755,7 +840,6 @@ fn sub_rules_references_edits_and_call_graph_are_checked_during_composition() {
         "rules: ['SUB-RULE,(DOMAIN,example.com),outer', 'MATCH,DIRECT']\n",
     );
 
-    // Removing a proxy referenced only inside sub-rules must fail composition.
     let removed_proxy = call(
         source,
         json!([js("drop-proxy", "function main(c){c.proxies=[];return c;}")]),
@@ -765,7 +849,7 @@ fn sub_rules_references_edits_and_call_graph_are_checked_during_composition() {
         removed_proxy["error"]
             .as_str()
             .unwrap()
-            .contains("[drop-proxy.js.source]"),
+            .contains("[drop-proxy]"),
         "{removed_proxy}"
     );
     assert!(
@@ -776,7 +860,6 @@ fn sub_rules_references_edits_and_call_graph_are_checked_during_composition() {
         "{removed_proxy}"
     );
 
-    // Removing a rule-provider referenced only inside sub-rules must fail composition.
     let removed_provider = call(
         source,
         json!([js(
@@ -789,11 +872,10 @@ fn sub_rules_references_edits_and_call_graph_are_checked_during_composition() {
         removed_provider["error"]
             .as_str()
             .unwrap()
-            .contains("[drop-provider.js.source]"),
+            .contains("[drop-provider]"),
         "{removed_provider}"
     );
 
-    // Removing a sub-rule program referenced by another sub-rule or top-level rule must fail.
     let removed_program = call(
         source,
         json!([js(
@@ -806,22 +888,8 @@ fn sub_rules_references_edits_and_call_graph_are_checked_during_composition() {
         removed_program["error"]
             .as_str()
             .unwrap()
-            .contains("[drop-sub.js.source]"),
+            .contains("[drop-sub]"),
         "{removed_program}"
-    );
-
-    // Editing sub-rules via merge or JS alone must trigger reference checks.
-    let broken_merge = call(
-        source,
-        json!([yaml("bad-sub", "sub-rules: {nested: ['MATCH,Missing']}")]),
-    );
-    assert_eq!(broken_merge["success"], false, "{broken_merge}");
-    assert!(
-        broken_merge["error"]
-            .as_str()
-            .unwrap()
-            .contains("[bad-sub.merge]"),
-        "{broken_merge}"
     );
 
     let broken_js = call(
@@ -836,11 +904,10 @@ fn sub_rules_references_edits_and_call_graph_are_checked_during_composition() {
         broken_js["error"]
             .as_str()
             .unwrap()
-            .contains("[bad-sub-js.js.source]"),
+            .contains("[bad-sub-js]"),
         "{broken_js}"
     );
 
-    // Introducing a cycle through an untouched source sub-rule must fail composition.
     let cycle = call(
         source,
         json!([js(
@@ -850,19 +917,15 @@ fn sub_rules_references_edits_and_call_graph_are_checked_during_composition() {
     );
     assert_eq!(cycle["success"], false, "{cycle}");
     assert!(
-        cycle["error"]
-            .as_str()
-            .unwrap()
-            .contains("[cycle.js.source]"),
+        cycle["error"].as_str().unwrap().contains("[cycle]"),
         "{cycle}"
     );
 
-    // Valid sub-rule edits succeed and pass full runtime configuration validation.
     let valid = call(
         source,
-        json!([yaml(
+        json!([js(
             "valid-sub",
-            "proxies: [{name: Alt, type: direct}]\nsub-rules: {nested: ['MATCH,Alt']}"
+            "function main(c){c.proxies.push({name:'Alt',type:'direct'});c['sub-rules'].nested=['MATCH,Alt'];return c;}"
         )]),
     );
     assert_eq!(valid["success"], true, "{valid}");
@@ -884,7 +947,10 @@ fn omitted_unsupported_source_proxies_do_not_trigger_composition_cycles() {
     );
     let result = call(
         source,
-        json!([yaml("rule", "rules: ['DOMAIN,example.com,DIRECT']")]),
+        json!([js(
+            "rule",
+            "function main(c){c.rules.unshift('DOMAIN,example.com,DIRECT');return c;}"
+        )]),
     );
     assert_eq!(result["success"], true, "{result}");
     assert!(
@@ -894,17 +960,16 @@ fn omitted_unsupported_source_proxies_do_not_trigger_composition_cycles() {
         .is_ok()
     );
 
-    // Override-declared targets still cannot depend on an omitted unsupported proxy.
     let bad = call(
         source,
-        json!([yaml(
+        json!([js(
             "bad-group",
-            "proxy-groups: [{name: Custom, type: select, proxies: [LegacySelf]}]"
+            "function main(c){c['proxy-groups'].push({name:'Custom',type:'select',proxies:['LegacySelf']});return c;}"
         )]),
     );
     assert_eq!(bad["success"], false, "{bad}");
     assert!(
-        bad["error"].as_str().unwrap().contains("[bad-group.merge]"),
+        bad["error"].as_str().unwrap().contains("[bad-group]"),
         "{bad}"
     );
 }
@@ -922,7 +987,7 @@ fn node_only_yaml_synthesizes_groups_match_redir_host_dns_and_sniffer() {
     }}));
     assert_eq!(res["success"], true, "{res}");
     let yaml_out = res["data"]["configYaml"].as_str().unwrap();
-    let parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml_out).unwrap();
+    let parsed: crate::config::yaml::Value = crate::config::yaml::from_str(yaml_out).unwrap();
     assert_eq!(parsed["mode"], "rule");
     assert_eq!(parsed["proxy-groups"][0]["name"], "PROXY");
     assert_eq!(parsed["proxy-groups"][0]["type"], "select");
@@ -966,14 +1031,14 @@ fn node_only_yaml_synthesizes_groups_match_redir_host_dns_and_sniffer() {
     assert_eq!(cfg.proxy_groups[1].tolerance, 0);
     assert_eq!(cfg.rules.len(), 1);
 
-    // Single routable node skips AUTO and builds only PROXY.
     let single = "proxies:\n  - {name: Solo, type: socks5, server: 192.0.2.1, port: 1080}\n";
     let res_single = invoke(json!({"method": "composeConfig", "payload": {
         "sourceYaml": single, "profileName": "Solo"
     }}));
     assert_eq!(res_single["success"], true, "{res_single}");
     let out_single = res_single["data"]["configYaml"].as_str().unwrap();
-    let parsed_single: serde_yaml_ng::Value = serde_yaml_ng::from_str(out_single).unwrap();
+    let parsed_single: crate::config::yaml::Value =
+        crate::config::yaml::from_str(out_single).unwrap();
     assert_eq!(
         parsed_single["proxy-groups"].as_sequence().unwrap().len(),
         1
@@ -984,7 +1049,6 @@ fn node_only_yaml_synthesizes_groups_match_redir_host_dns_and_sniffer() {
     );
     assert!(crate::config::Config::parse_yaml(out_single.as_bytes()).is_ok());
 
-    // Empty {} standalone preflight and explicit-rules sources stay byte-identical.
     let empty_doc = invoke(json!({"method": "composeConfig", "payload": {
         "sourceYaml": "{}\n", "profileName": ""
     }}));
@@ -992,33 +1056,31 @@ fn node_only_yaml_synthesizes_groups_match_redir_host_dns_and_sniffer() {
 }
 
 #[test]
-fn node_only_uri_and_base64_subscriptions_normalize_and_compose_with_smart_overrides() {
+fn node_only_uri_and_base64_subscriptions_normalize_and_compose_with_js_overrides() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-    // Include a colon-space inside the fragment (`#HK: 01`) to verify URI sniffing beats YAML parsing.
     let uri_list = "socks5://192.0.2.10:1080#HK%3A%2001\nsocks5://192.0.2.11:1080#JP-01\n";
     let b64 = format!("  {}\n", STANDARD.encode(uri_list));
-    let smart_override = document(
+    let smart_override = js(
         "smart-override",
-        concat!(
-            "name: Smart Override\n",
-            "merge:\n",
-            "  rules:\n",
-            "    - DOMAIN-SUFFIX,work.example,PASS\n",
-            "    - GEOSITE,CN,DIRECT\n",
-            "    - GEOIP,CN,DIRECT,no-resolve\n",
-            "  dns:\n",
-            "    direct-nameserver:\n",
-            "      - 223.5.5.5\n",
-            "      - 119.29.29.29\n",
-        ),
+        r#"// @name Smart Override
+function main(config) {
+  config.rules = [
+    'DOMAIN-SUFFIX,work.example,PASS',
+    'GEOSITE,CN,DIRECT',
+    'GEOIP,CN,DIRECT,no-resolve',
+    ...(config.rules ?? [])
+  ];
+  config.dns['direct-nameserver'] = ['223.5.5.5', '119.29.29.29'];
+  return config;
+}"#,
     );
 
     for raw in [uri_list, b64.as_str()] {
         let res = scoped(raw, json!({"subscriptions": [smart_override]}), json!({}));
         assert_eq!(res["success"], true, "{res}");
         let out = res["data"]["configYaml"].as_str().unwrap();
-        let parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(out).unwrap();
+        let parsed: crate::config::yaml::Value = crate::config::yaml::from_str(out).unwrap();
         assert_eq!(parsed["proxies"].as_sequence().unwrap().len(), 2);
         assert_eq!(parsed["proxies"][0]["name"], "HK: 01");
         assert_eq!(
@@ -1045,7 +1107,6 @@ fn node_only_uri_and_base64_subscriptions_normalize_and_compose_with_smart_overr
 
 #[test]
 fn node_only_defaults_preserve_explicit_dns_sniffer_handle_providers_and_avoid_name_collisions() {
-    // Explicit dns/sniffer in a node-only YAML are preserved, and name collisions with PROXY/AUTO are avoided.
     let source = concat!(
         "proxies:\n",
         "  - {name: PROXY, type: socks5, server: 192.0.2.1, port: 1080}\n",
@@ -1058,19 +1119,22 @@ fn node_only_defaults_preserve_explicit_dns_sniffer_handle_providers_and_avoid_n
     let res = scoped(
         source,
         json!({}),
-        json!({"local": [yaml("user-group", "proxy-groups: [{name: Vole-PROXY, type: select, proxies: [PROXY]}]")]}),
+        json!({"local": [js(
+            "user-group",
+            "function main(c){c['proxy-groups'].push({name:'Extra',type:'select',proxies:['PROXY']});return c;}"
+        )]}),
     );
     assert_eq!(res["success"], true, "{res}");
     let out = res["data"]["configYaml"].as_str().unwrap();
-    let parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(out).unwrap();
+    let parsed: crate::config::yaml::Value = crate::config::yaml::from_str(out).unwrap();
     assert_eq!(parsed["dns"]["enable"], false);
     assert_eq!(parsed["sniffer"]["enable"], false);
-    assert_eq!(parsed["proxy-groups"][0]["name"], "Vole-PROXY-2");
+    assert_eq!(parsed["proxy-groups"][0]["name"], "Vole-PROXY");
     assert_eq!(parsed["proxy-groups"][1]["name"], "Vole-AUTO");
-    assert_eq!(parsed["rules"][0], "MATCH,Vole-PROXY-2");
+    assert_eq!(parsed["proxy-groups"][2]["name"], "Extra");
+    assert_eq!(parsed["rules"][0], "MATCH,Vole-PROXY");
     assert!(crate::config::Config::parse_yaml(out.as_bytes()).is_ok());
 
-    // Provider-only source gets include-all-providers without overriding empty-fallback/url/tolerance.
     let provider_only = concat!(
         "proxy-providers:\n",
         "  airport:\n",
@@ -1083,11 +1147,14 @@ fn node_only_defaults_preserve_explicit_dns_sniffer_handle_providers_and_avoid_n
     let prov_res = scoped(
         provider_only,
         json!({}),
-        json!({"local": [yaml("disable-override", "sniffer: {override-destination: false}")]}),
+        json!({"local": [js(
+            "disable-override",
+            "function main(c){c.sniffer['override-destination']=false;return c;}"
+        )]}),
     );
     assert_eq!(prov_res["success"], true, "{prov_res}");
     let prov_out = prov_res["data"]["configYaml"].as_str().unwrap();
-    let prov_parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(prov_out).unwrap();
+    let prov_parsed: crate::config::yaml::Value = crate::config::yaml::from_str(prov_out).unwrap();
     assert_eq!(
         prov_parsed["proxy-groups"][0]["include-all-providers"],
         true

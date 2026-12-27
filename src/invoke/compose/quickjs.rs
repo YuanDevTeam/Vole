@@ -7,6 +7,7 @@ use std::{
 };
 
 const HEAP_BYTES: usize = 48 * 1024 * 1024;
+const STACK_BYTES: usize = 512 * 1024;
 
 unsafe extern "C" fn interrupt(_: *mut js::JSContext, opaque: *mut c_void) -> i32 {
     // The deadline is on the caller's stack and outlives the runtime.
@@ -68,7 +69,7 @@ pub(super) fn run(program: &str, input: &str, deadline: Instant) -> io::Result<S
     }
     let runtime = Runtime(raw);
     unsafe {
-        js::JS_SetMaxStackSize(raw, 512 * 1024);
+        js::JS_SetMaxStackSize(raw, STACK_BYTES);
         js::JS_SetMemoryLimit(raw, HEAP_BYTES);
         js::JS_SetCanBlock(raw, false);
         js::JS_SetInterruptHandler(
@@ -82,8 +83,6 @@ pub(super) fn run(program: &str, input: &str, deadline: Instant) -> io::Result<S
         return Err(io::ErrorKind::OutOfMemory.into());
     }
     let context = Context(raw_ctx);
-    context.eval("function __voleTick() {}")?;
-    context.eval(super::PRELUDE)?;
     context.eval(super::CONFIG_PRELUDE)?;
     context.eval(program)?;
     let input = CString::new(input)?;

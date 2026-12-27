@@ -8,9 +8,9 @@ import subprocess
 import tomllib
 from pathlib import Path
 
-VERSION = "0.4.20"
+VERSION = "0.4.21"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
-CRATE_SHA256 = "7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118"
+CRATE_SHA256 = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
 ROOT = Path(__file__).resolve().parents[3]
 
 

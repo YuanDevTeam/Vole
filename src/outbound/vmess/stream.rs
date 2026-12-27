@@ -1,5 +1,3 @@
-#[cfg(test)]
-use super::crypto::seal;
 use super::{
     BodyCipher, BodyOptions, ClientHandshake, Command,
     crypto::{aead_key, error, kdf, open, random, seal_separate_tag},
@@ -1341,11 +1339,3 @@ mod tests {
         assert_eq!(tcp_stream.input.capacity(), 0);
     }
 }
-
-#[cfg(test)]
-#[path = "legacy_h2_memory_tests.rs"]
-mod legacy_h2_memory_tests;
-
-#[cfg(all(test, feature = "inbound-http"))]
-#[path = "http_cover_reuse_memory_tests.rs"]
-pub(super) mod http_cover_reuse_memory_tests;

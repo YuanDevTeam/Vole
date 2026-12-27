@@ -78,7 +78,7 @@ impl IdentityMaterial {
         rustls::sign::CertifiedKey::from_der(
             self.certificates.clone(),
             self.key.clone_key(),
-            &rustls::crypto::ring::default_provider(),
+            &crate::security::ring_crypto_provider(),
         )
         .map(Arc::new)
         .map_err(|_| invalid())

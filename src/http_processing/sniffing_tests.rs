@@ -44,12 +44,11 @@ impl Dispatcher for SniffingOrigin {
     }
 }
 
-const NATIVE_HEADER: &str = r#"targets:
-  - origins: [http://allowed.example, http://203.0.113.1]
-    rules:
-      - response:
-          headers:
-            - {set: {X-Native: kept}}
+const NATIVE_HEADER: &str = r#"scripts:
+  - name: mark
+    match: '^http://(?:allowed\.example|203\.0\.113\.1)/'
+    type: response
+    source: '$done({headers: Object.assign({}, $response.headers, {"X-Native": "kept"})});'
 "#;
 const MAIN: &str = "sniffer:\n  enable: true\n  parse-pure-ip: true\n  override-destination: false\n  sniff:\n    HTTP: {ports: [80]}\nrules: ['GEOSITE,cn,DIRECT','MATCH,REJECT']\n";
 
@@ -151,11 +150,11 @@ async fn plain_h1_honors_explicit_override_and_discards_old_hint_on_origin_chang
     );
     let (_, selected) = exchange(
         MAIN,
-        r#"targets:
-  - origins: [http://allowed.example]
-    rules:
-      - request:
-          url: {replace: {value: http://final.example/, mode: match}}
+        r#"scripts:
+  - name: origin-change
+    match: '^http://allowed\.example/'
+    type: request
+    source: '$done({url: "http://final.example/"});'
 "#,
         "allowed.example",
     )
@@ -167,18 +166,15 @@ async fn plain_h1_honors_explicit_override_and_discards_old_hint_on_origin_chang
     assert_eq!(selected.sniffed_domain, None);
 }
 
-#[cfg(target_vendor = "apple")]
 #[tokio::test]
 async fn request_script_sees_the_sniffed_base_then_final_origin_replaces_its_hint() {
     let (_, selected) = exchange(
         MAIN,
-        r#"targets:
-  - origins: [http://allowed.example]
-    rules:
-      - name: final-target
-        request:
-          js:
-            source: 'function rewrite(input) { return {type:"modify",url:"http://script-final.example/"}; }'
+        r#"scripts:
+  - name: final-target
+    match: '^http://allowed\.example/'
+    type: request
+    source: '$done({url: "http://script-final.example/"});'
 "#,
         "allowed.example",
     )

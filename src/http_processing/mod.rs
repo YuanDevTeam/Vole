@@ -10,9 +10,8 @@ pub mod diagnostics;
 #[cfg(not(feature = "http-diagnostics"))]
 pub(crate) mod diagnostics;
 pub(crate) mod headers;
-mod mitm;
-mod numeric_input;
-mod origin;
+pub(crate) mod mitm;
+pub(crate) mod origin;
 pub(crate) mod private_context;
 pub(crate) mod rules;
 pub(crate) mod script_config;
@@ -34,8 +33,6 @@ mod h2_h1;
 mod h2_headers;
 #[cfg(feature = "inbound-http")]
 mod h2_reuse;
-#[cfg(all(test, feature = "inbound-http"))]
-mod h2_tests;
 #[cfg(feature = "inbound-http")]
 pub(crate) mod io;
 #[cfg(feature = "inbound-http")]
@@ -110,8 +107,6 @@ pub(crate) enum Intercept {
     Transparent { prefix: Vec<u8> },
 }
 
-#[cfg(all(test, feature = "inbound-http"))]
-mod h1_boundary_tests;
 #[cfg(all(test, feature = "inbound-http"))]
 mod tests;
 

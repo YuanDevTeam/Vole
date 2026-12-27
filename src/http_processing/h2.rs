@@ -6,7 +6,7 @@ use super::{
     h2_body::{self, IDLE},
     h2_h1, h2_headers, h2_reuse, headers,
     request::{Decision, Target},
-    rules::{HeaderView, Phase, RequestMatch},
+    rules::Phase,
     script_config::BodyMode,
     script_message::{
         self, LocalResponse, Message, OriginalSnapshot, Outcome, RequestSnapshot, ResponseSnapshot,
@@ -183,16 +183,12 @@ impl HttpContext {
             response.suppress_h3()?;
         }
         let base_session = session.clone();
-        let request_conditions = self
-            .policy()
-            .request_conditions(HeaderView::Map(request.headers()));
         let mut target = match self.plan_selected(
             original,
             request.method().clone(),
             session,
             Scheme::Https,
             (!asterisk, true),
-            request_conditions,
         ) {
             Ok(Decision::Reject) => return local(response, StatusCode::FORBIDDEN, None),
             Ok(Decision::Redirect { status, url }) => {
@@ -236,8 +232,8 @@ impl HttpContext {
         let wire = original_fields.as_ref().map(|fields| {
             WireBodyMeta::new(fields, &original_meta, Phase::Request, None, length, false)
         });
-        let scripts_selected = self.has_scripts(target.selection(), Phase::Request)
-            || self.has_scripts(target.response_selection(u64::MAX), Phase::Response);
+        let scripts_selected = self.has_scripts(&target.original, Phase::Request)
+            || self.has_scripts(&target.original, Phase::Response);
         let original_snapshot = scripts_selected.then(|| OriginalSnapshot {
             url: target.original.clone(),
             method: target.original_method.as_str().to_owned(),
@@ -249,17 +245,10 @@ impl HttpContext {
         }
         let (mut parts, body) = request.into_parts();
         parts.headers = h2_headers::clean(parts.headers, target.strip_origin_credentials, true)?;
-        headers::apply_map(
-            self.policy().rules(),
-            target.selection(),
-            Phase::Request,
-            &mut parts.headers,
-        );
         let (mut body, mut length, entity) = self
             .prepare_body(
                 h2_body::Source::h2(body),
-                target.selection(),
-                &mut parts.headers,
+                &target.original,
                 BodyMessage {
                     phase: Phase::Request,
                     wire,
@@ -278,7 +267,7 @@ impl HttpContext {
                 method: parts.method.as_str().to_owned(),
                 headers: fields,
             });
-        if self.has_scripts(target.selection(), Phase::Request) {
+        if self.has_scripts(&target.original, Phase::Request) {
             if let Some(request_snapshot) = final_request.take() {
                 let mut message = Message::request(
                     original_snapshot
@@ -289,8 +278,7 @@ impl HttpContext {
                     entity,
                     original_fields.as_ref().unwrap_or(&Vec::new()),
                     target.strip_origin_credentials,
-                )
-                .with_conditions(request_conditions, 0);
+                );
                 match script_message::run(
                     self.policy(),
                     &target.original,
@@ -315,7 +303,6 @@ impl HttpContext {
                             message.request.url.clone(),
                             base_session,
                             Scheme::Https,
-                            request_conditions,
                         )?;
                         // This flag is used for trailers, never a second ordinary
                         // credential cleanup after explicit script operations.
@@ -326,14 +313,9 @@ impl HttpContext {
                         let fully_collected = message.body.is_some();
                         drop(message);
                         if fully_collected {
-                            // The collector already returned the receive owner;
-                            // only obsolete buffered wire bytes remain here.
                             drop(body);
                             return send_local(response, local_response).await;
                         }
-                        // Keep the receive half alive until the final response
-                        // has been committed; dropping it first can reset the
-                        // stream before the client receives its local result.
                         let result = send_local(response, local_response).await;
                         drop(body);
                         return result;
@@ -343,7 +325,7 @@ impl HttpContext {
                     Err(_) => return local(response, StatusCode::BAD_GATEWAY, None),
                 }
             } else {
-                self.skip_unrepresentable(target.selection(), Phase::Request);
+                self.skip_unrepresentable(&target.original, Phase::Request);
             }
         }
         let request = Request::from_parts(parts, body);
@@ -426,31 +408,24 @@ impl HttpContext {
     async fn prepare_body(
         &self,
         source: h2_body::Source,
-        original: RequestMatch<'_>,
-        headers: &mut http::HeaderMap,
+        original: &url::Url,
         message: BodyMessage,
     ) -> io::Result<(h2_body::Source, Option<u64>, Option<Entity>)> {
         let Some(wire) = message.wire else {
             return Ok((source, message.expected, None));
         };
         if message.scripts && self.has_scripts(original, message.phase) {
-            let Some(mut fields) = headers::from_map(headers) else {
-                return Ok((source, message.expected, None));
-            };
+            let exclusions = self.policy().exclusions();
+            let mitm_enabled = self.policy().settings().mitm_enabled;
             let script_body = !message.asterisk
                 && self.policy().scripts().iter().any(|script| {
                     script.phase == message.phase
-                        && script.matches(original)
                         && script.body != BodyMode::None
+                        && script.matches(original, exclusions, mitm_enabled)
                 });
-            let Ok(transaction) = Transaction::begin_shared(
-                self.policy().body_budget(),
-                self.policy().rules(),
-                original,
-                message.phase,
-                &wire,
-                script_body,
-            ) else {
+            let Ok(transaction) =
+                Transaction::begin_shared(self.policy().body_budget(), &wire, script_body)
+            else {
                 return Ok((source, message.expected, None));
             };
             let prepared = h2_body::prepare_shared(
@@ -458,45 +433,26 @@ impl HttpContext {
                 transaction,
                 message.expected,
                 message.strip_credentials,
-                &mut fields,
             )
             .await?;
-            *headers = headers::to_map(fields).ok_or_else(failed)?;
             return Ok((prepared.source, prepared.expected, prepared.entity));
         }
-        let Ok(transaction) = Transaction::begin(
-            self.policy().body_budget(),
-            self.policy().rules(),
-            original,
-            message.phase,
-            &wire,
-        ) else {
-            return Ok((source, message.expected, None));
-        };
-        let prepared = h2_body::prepare(
-            source,
-            transaction,
-            message.expected,
-            message.strip_credentials,
-            headers,
-        )
-        .await?;
-        Ok((prepared.source, prepared.expected, None))
+        Ok((source, message.expected, None))
     }
-    fn has_scripts(&self, original: RequestMatch<'_>, phase: Phase) -> bool {
-        self.policy()
-            .scripts()
-            .iter()
-            .any(|script| script.phase == phase && script.matches(original))
+    fn has_scripts(&self, original: &url::Url, phase: Phase) -> bool {
+        let exclusions = self.policy().exclusions();
+        let mitm_enabled = self.policy().settings().mitm_enabled;
+        self.policy().scripts().iter().any(|script| {
+            script.phase == phase && script.matches(original, exclusions, mitm_enabled)
+        })
     }
 
-    fn skip_unrepresentable(&self, original: RequestMatch<'_>, phase: Phase) {
-        for script in self
-            .policy()
-            .scripts()
-            .iter()
-            .filter(|script| script.phase == phase && script.matches(original))
-        {
+    fn skip_unrepresentable(&self, original: &url::Url, phase: Phase) {
+        let exclusions = self.policy().exclusions();
+        let mitm_enabled = self.policy().settings().mitm_enabled;
+        for script in self.policy().scripts().iter().filter(|script| {
+            script.phase == phase && script.matches(original, exclusions, mitm_enabled)
+        }) {
             tracing::debug!(target: "vole::http_processing::script", script = %script.name, phase = ?phase,
                 reason="input-unrepresentable", "HTTP script skipped");
         }
@@ -526,22 +482,11 @@ impl HttpContext {
                 false,
             )
         });
-        let response_conditions = self
-            .policy()
-            .response_conditions(parts.status.as_u16(), HeaderView::Map(&parts.headers));
-        let selection = target.response_selection(response_conditions);
-        headers::apply_map(
-            self.policy().rules(),
-            selection,
-            Phase::Response,
-            &mut parts.headers,
-        );
         parts.headers = h2_headers::clean(parts.headers, false, false)?;
         let (mut source, mut expected, entity) = self
             .prepare_body(
                 source,
-                selection,
-                &mut parts.headers,
+                &target.original,
                 BodyMessage {
                     phase: Phase::Response,
                     wire,
@@ -553,7 +498,7 @@ impl HttpContext {
                 },
             )
             .await?;
-        if self.has_scripts(selection, Phase::Response) {
+        if self.has_scripts(&target.original, Phase::Response) {
             let script = script.ok_or_else(failed)?;
             if let (Some(request), Some(fields), Some(original_fields)) = (
                 script.request.as_ref(),
@@ -569,8 +514,7 @@ impl HttpContext {
                     },
                     entity,
                     original_fields,
-                )
-                .with_conditions(target.request_conditions, response_conditions);
+                );
                 match script_message::run(
                     self.policy(),
                     &target.original,
@@ -598,7 +542,7 @@ impl HttpContext {
                     Err(_) => return local(response, StatusCode::BAD_GATEWAY, None),
                 }
             } else {
-                self.skip_unrepresentable(selection, Phase::Response);
+                self.skip_unrepresentable(&target.original, Phase::Response);
             }
         }
         parts.version = Version::HTTP_2;
@@ -789,10 +733,6 @@ impl HttpContext {
                 result=&mut uploading=>{
                     // Preserve a valid final response after a late upload
                     // failure, while separately retiring future admission.
-                    #[cfg(test)]
-                    if result.is_err() && response.upstream_final_received() {
-                        completed_post_upload_error_memory_tests::observe_late_upload_error();
-                    }
                     if result.is_err() && !response.upstream_final_received() {
                         result
                     } else {
@@ -1102,7 +1042,3 @@ fn original_url(request: &Request<h2::RecvStream>) -> io::Result<(url::Url, bool
     }
     Ok((url, asterisk))
 }
-
-#[cfg(test)]
-#[path = "completed_post_upload_error_memory_tests.rs"]
-mod completed_post_upload_error_memory_tests;

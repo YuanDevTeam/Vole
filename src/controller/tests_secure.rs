@@ -9,6 +9,7 @@ fn context() -> RequestContext {
         traffic: None,
         proxy_groups: tests::test_groups(),
         resources: None,
+        connection_reset: None,
         cors: Arc::new(cors::Policy::new(&ControllerCors {
             allow_origins: vec!["https://*.example".into()],
             allow_private_network: true,
@@ -152,7 +153,7 @@ fn tls() -> (Arc<tls::ServerTls>, Arc<rustls::ClientConfig>) {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(material.cert.der().clone()).unwrap();
     let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        crate::security::ring_crypto_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

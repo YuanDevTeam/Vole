@@ -25,28 +25,27 @@ Windows 需先安装本架构的 Python 并加入 `PATH`；为上述 `uv run` �
 | --- | --- |
 | CLI | Linux GNU／musl、macOS、Windows 的 amd64、arm64，输出到 `target/<triple>/<profile>/vole[.exe]` |
 | Apple FFI | macOS/Xcode；`dist/apple/LibVole.xcframework`，iOS/tvOS ARM64 真机及模拟器、macOS universal 共五切片 |
-| Android FFI | macOS/Linux + NDK 30；`dist/android/<abi>`，ARM64、x86_64 的 `libvole.so` 与匹配的 `libc++_shared.so` |
+| Android FFI | macOS/Linux + NDK 30；`dist/android/<abi>`，ARM64、ARMv7、x86_64 的 `libvole.so` 与匹配的 `libc++_shared.so` |
 | Linux FFI | 原生 GNU 工具链；`dist/linux/<architecture>` 的静态库、动态库和头文件 |
 | Windows FFI | 原生 Visual Studio C++；`dist/windows/<architecture>/<backend>` 的 DLL/import library 和头文件；UWP 另含两个 host 程序 |
 
-Apple 构建的部署目标为 iOS 13、macOS 10.15、tvOS 17。ARM64 iOS 模拟器和 macOS 的部署目标
-分别为 14 和 11。旧系统运行支持需用相应系统版本验证。原生消费者需链接 libc++，module map
+Apple 构建的部署目标统一为 iOS 15.0、macOS 12.0、tvOS 17.0（含真机与模拟器）。
+旧系统运行支持需用相应系统版本验证。原生消费者需链接 libc++，module map
 已声明。Windows ARM64 还需要 LLVM 与 Ninja。
 Android 优先使用 `ANDROID_NDK_HOME`，否则在 `ANDROID_HOME/ndk` 中选择 NDK 30 的最新已安装正式版。
-`VOLE_ANDROID_NDK_VERSION` 可指定版本，`VOLE_ANDROID_API` 默认 24。
+`VOLE_ANDROID_NDK_VERSION` 可指定版本，`VOLE_ANDROID_API` 默认 26（Android 8.0）。
 `CARGO_TARGET_DIR` 按 Cargo 约定覆盖中间产物目录；其余本地覆盖见 `builds.py`。
 
-Android FFI、Linux CLI 和 FFI、Windows CLI、Wintun FFI 和 UWP FFI 启用 `http-js-quickjs`，
-通过 `libquickjs-ng-sys` 0.14.0 从源码编译 QuickJS-NG 0.18.0 静态库。
+Apple FFI 与 CLI、Android FFI、Linux CLI 和 FFI、Windows CLI、Wintun FFI 和 UWP FFI
+均通过 `libquickjs-ng-sys` 0.14.0 从源码编译 QuickJS-NG 0.18.0 静态库作为统一 JS 运行时。
+Apple 使用对应平台 SDK 的 Clang 与 `-isysroot` 生成绑定和编译静态库；
 Android 使用 NDK Clang 编译 C 源码，宿主需要 `libclang` 生成 Rust 绑定。
-本地 Android 构建可通过 `VOLE_FEATURES` 指定完整的 Cargo feature 列表，例如
-`VOLE_FEATURES=ffi` 可构建无 JS 引擎的 FFI。发布归档使用默认 feature。
 Linux 需要 `clang` 和 `libclang`。Windows 需要同架构 LLVM 的 `clang-cl.exe` 和
 `libclang.dll`，可将 `LIBCLANG_PATH` 指向包含这两个文件的 LLVM 目录。
 UWP 的 C 编译与绑定生成使用 `WINAPI_FAMILY=WINAPI_FAMILY_APP` 和
 `_WIN32_WINNT=0x0A00`。
 
-所有编译入口自动准备官方 BLAKE3 1.8.7 C 静态库。`native/blake3/vcpkg.json`
+所有编译入口自动准备官方 BLAKE3 1.8.9 C 静态库。`native/blake3/vcpkg.json`
 锁定正式 vcpkg registry/port 和 BLAKE3 版本。Linux musl 构建校验同版本官方源码的
 SHA-512，直接运行上游 CMake。其他目标使用 vcpkg bootstrap 和 install。
 首次准备使用宿主网络及用户缓存。默认缓存位于 macOS 的
@@ -86,7 +85,7 @@ CI 使用 `deps --github-env "$GITHUB_ENV"` 自动传给后续步骤。
 PR 最多运行五个 job。Linux 运行 Debug 和 Quality。普通 PR 执行代表性 feature 检查，依赖或 feature 合约变更以及
 `main` push 执行全量检查。Apple 在 ARM64 runner 上仅构建 macOS FFI 静态库。Windows ARM64
 仅构建 UWP FFI 和宿主，并检查 UWP COM 生命周期。
-Android 按相关文件改动独立构建两种 ABI。
+Android 按相关文件改动独立构建三种 ABI。
 CI 使用最新稳定 Python 3 和 uv。`actions/setup-python` 安装系统解释器，
 `astral-sh/setup-uv` 使用默认版本选择。脚本通过系统解释器运行锁定的项目依赖。
 CLI 构建后执行 `-h/-v/-t` 检查。发布矩阵的 Windows CLI、Wintun FFI、UWP FFI 分别使用独立的
@@ -107,7 +106,7 @@ CI 的依赖来源检查见 [TLS 依赖](../docs/tls-dependencies.md)。
 | `vole-linux-{amd64,arm64}-musl.gz` | 静态链接 musl 的 Linux CLI |
 | `vole-windows-{amd64,arm64}.zip` | `vole.exe`，Wintun 后端 |
 | `vole-ffi-apple.tar.gz` | XCFramework，含 headers/module maps |
-| `vole-ffi-android.tar.gz` | 两种 ABI 的核心库、C++ runtime 和 C 头文件 |
+| `vole-ffi-android.tar.gz` | 三种 ABI 的核心库、C++ runtime 和 C 头文件 |
 | `vole-ffi-linux-{amd64,arm64}.tar.gz` | `libvole.so`、`libvole.a` 和 C 头文件 |
 | `vole-ffi-windows-{wintun,uwp}-{amd64,arm64}.zip` | `vole.dll`、`vole.dll.lib` 和 C 头文件；UWP 另含 Provider Host、Session Host |
 

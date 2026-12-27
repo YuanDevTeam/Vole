@@ -3,6 +3,7 @@
 //! Only `http-diagnostics` builds retain counters. Concurrent snapshots are
 //! independently sampled atomics, not a transaction; use a quiescent snapshot
 //! after the real stop barrier for lifecycle conservation checks.
+#![allow(dead_code)]
 
 #[derive(Clone, Copy)]
 #[cfg_attr(
@@ -141,10 +142,7 @@ pub(crate) enum Counter {
     TunNetstackDriverWaitNotify,
     #[cfg_attr(not(feature = "tun"), allow(dead_code))]
     TunNetstackDriverWaitTimer,
-    #[cfg_attr(
-        not(all(feature = "http-js-quickjs", not(target_vendor = "apple"))),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(feature = "inbound-http"), allow(dead_code))]
     QuickjsEngineEntered,
 }
 
@@ -257,7 +255,7 @@ pub(crate) fn body_bypass(point: BodyPoint, reason: super::body::Bypass) {
     let _ = (point, reason);
 }
 
-#[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
+#[cfg(feature = "inbound-http")]
 #[inline]
 pub(crate) fn context_created() {
     #[cfg(feature = "http-diagnostics")]
@@ -274,7 +272,7 @@ pub(crate) fn context_created() {
     }
 }
 
-#[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
+#[cfg(feature = "inbound-http")]
 #[inline]
 pub(crate) fn context_released() {
     #[cfg(feature = "http-diagnostics")]
@@ -380,17 +378,7 @@ pub(crate) fn evaluation_finished(
 /// configuration, headers, body, certificate or private key is retained.
 #[cfg(feature = "http-diagnostics")]
 pub fn snapshot() -> serde_json::Value {
-    let value = enabled::STATS.snapshot();
-    #[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
-    {
-        let mut value = value;
-        value["scopedScriptOwner"] = super::scripts::scoped_owner_qos_snapshot();
-        value
-    }
-    #[cfg(not(all(feature = "inbound-http", target_vendor = "apple")))]
-    {
-        value
-    }
+    enabled::STATS.snapshot()
 }
 
 #[cfg(feature = "http-diagnostics")]
@@ -552,16 +540,13 @@ mod enabled {
 
     fn reason_index(reason: Bypass) -> usize {
         match reason {
-            Bypass::NoRules => 0,
             Bypass::ForbiddenBody => 1,
             Bypass::Streaming => 2,
             Bypass::Trailers => 3,
-            Bypass::Charset => 4,
             Bypass::Encoding => 5,
             Bypass::IdentityExcluded => 6,
             Bypass::Budget => 7,
             Bypass::Size => 8,
-            Bypass::InvalidText => 9,
             Bypass::Transform => 10,
         }
     }
@@ -709,7 +694,7 @@ mod enabled {
                 "units": {"timings": "microseconds", "stages": "microseconds", "callBuffers": "reserved bytes requested", "bodyWorkspace": "reservation bytes, not VM heap or RSS"},
                 "counters": counters,
                 "queue": {"current": load(&self.queue_current), "peak": load(&self.queue_peak)},
-                "contexts": {"current": load(&self.context_current), "peak": load(&self.context_peak), "kind": "JSGlobalContext; current implementation creates a unique group per context"},
+                "contexts": {"current": load(&self.context_current), "peak": load(&self.context_peak), "kind": "QuickJS-NG runtime and context (isolated per evaluation)"},
                 "timings": timings,
                 "stages": stages,
                 "ticks": self.ticks.snapshot(),

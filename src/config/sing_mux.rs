@@ -191,7 +191,7 @@ mod tests {
             ("\"\"", "0", (0, 0)),
             ("\"18446744073709551615 Bps\"", "0", (u64::MAX, 0)),
         ] {
-            let raw: RawSingMux = serde_yaml_ng::from_str(&format!(
+            let raw: RawSingMux = crate::config::yaml::from_str(&format!(
                 "enabled: true\nbrutal-opts: {{enabled: true, up: {up}, down: {down}}}"
             ))
             .unwrap();
@@ -205,7 +205,7 @@ mod tests {
             "\"1.5 Mbps\"",
             "\"1 MiBps\"",
         ] {
-            let raw: RawSingMux = serde_yaml_ng::from_str(&format!(
+            let raw: RawSingMux = crate::config::yaml::from_str(&format!(
                 "enabled: true\nbrutal-opts: {{enabled: true, up: {bandwidth}}}"
             ))
             .unwrap();
@@ -227,7 +227,7 @@ mod tests {
                 (2, 3, 4),
             ),
         ] {
-            let raw: RawSingMux = serde_yaml_ng::from_str(yaml).unwrap();
+            let raw: RawSingMux = crate::config::yaml::from_str(yaml).unwrap();
             let options = raw.normalize().unwrap().unwrap();
             assert_eq!(
                 (
@@ -243,7 +243,7 @@ mod tests {
     #[cfg(not(feature = "sing-mux"))]
     #[test]
     fn disabled_build_rejects_enabled_wrapper_but_allows_disabled_options() {
-        let enabled: RawSingMux = serde_yaml_ng::from_str("enabled: true").unwrap();
+        let enabled: RawSingMux = crate::config::yaml::from_str("enabled: true").unwrap();
         assert!(
             enabled
                 .normalize()
@@ -252,7 +252,7 @@ mod tests {
                 .contains("not enabled")
         );
         let disabled: RawSingMux =
-            serde_yaml_ng::from_str("enabled: false\nprotocol: yamux").unwrap();
+            crate::config::yaml::from_str("enabled: false\nprotocol: yamux").unwrap();
         assert!(disabled.normalize().unwrap().is_none());
     }
 }

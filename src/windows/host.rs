@@ -43,8 +43,9 @@ use crate::{
     config::{Config, MAX_CONFIG_BYTES, live_update::RuntimeOverrides},
     http_processing::config::PluginInput,
     invoke::http::{
-        HttpContextInput, MAX_MANAGED_INPUT_BYTES, candidate, candidate_managed,
-        check_document_values, check_managed_values, document_inputs, plugin_conflict,
+        HttpContextInput, MAX_MANAGED_INPUT_BYTES, MAX_RUNTIME_OVERRIDES_BYTES, candidate,
+        candidate_managed, check_context, check_document_values, check_managed_values,
+        document_inputs, plugin_conflict,
     },
     platform::validate_packet_channel_config,
 };
@@ -55,7 +56,6 @@ const BRIDGE_VERSION: u32 = 3;
 const MAX_CONTROL_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_START_REQUEST_BYTES: usize =
     MAX_CONFIG_BYTES * 6 + MAX_MANAGED_INPUT_BYTES + 2 * 1024 * 1024;
-const MAX_RUNTIME_OVERRIDES_RAW_BYTES: usize = 16 * 1024;
 const MAX_SESSION_BACKEND_RAW_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 4096;
 const STOP_CLEANUP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -255,14 +255,11 @@ fn check_start_envelope(payload: &RawValue) -> Result<(), String> {
         }
         check_managed_values(plugins).map_err(|error| error.message)?;
     }
-    if let Some(raw) = input.http_context
-        && raw.get().len()
-            > MAX_ERROR_BYTES * 2 + crate::http_processing::private_context::MAX_CA_INPUT
-    {
-        return Err("HTTP context exceeds input limit".to_owned());
+    if let Some(raw) = input.http_context {
+        check_context(raw, true).map_err(|error| error.message)?;
     }
     if let Some(raw) = input.runtime_overrides
-        && raw.get().len() > MAX_RUNTIME_OVERRIDES_RAW_BYTES
+        && raw.get().len() > MAX_RUNTIME_OVERRIDES_BYTES
     {
         return Err("runtimeOverrides exceeds size limit".to_owned());
     }
@@ -455,7 +452,7 @@ fn start_vpn(payload: StartPayload) -> Result<Value, String> {
                     .profile
                     .CustomConfiguration()
                     .map_err(display_error)?
-                    .to_string();
+                    .to_string_lossy();
                 if current == profile_configuration_json
                     && existing.profile.AlwaysOn().map_err(display_error)? == always_on
                 {
@@ -475,7 +472,7 @@ fn start_vpn(payload: StartPayload) -> Result<Value, String> {
     let previous = existing
         .as_ref()
         .and_then(|existing| existing.profile.CustomConfiguration().ok())
-        .and_then(|value| WindowsProfileConfiguration::parse(&value.to_string()).ok())
+        .and_then(|value| WindowsProfileConfiguration::parse(&value.to_string_lossy()).ok())
         .and_then(|configuration| configuration.session_reference().ok());
     let profile = existing
         .as_ref()
@@ -558,7 +555,7 @@ fn stop_vpn(payload: ProfilePayload) -> Result<Value, String> {
         .profile
         .CustomConfiguration()
         .ok()
-        .and_then(|value| WindowsProfileConfiguration::parse(&value.to_string()).ok())
+        .and_then(|value| WindowsProfileConfiguration::parse(&value.to_string_lossy()).ok())
         .map(|configuration| configuration.snapshot_token().to_owned());
     if profile.status == VpnManagementConnectionStatus::Disconnected {
         cancellation?;
@@ -711,15 +708,15 @@ fn package_environment() -> Result<PackageEnvironment, String> {
         .Id()
         .and_then(|id| id.FamilyName())
         .map_err(display_error)?
-        .to_string();
+        .to_string_lossy();
     let local_folder = ApplicationData::Current()
         .and_then(|data| data.LocalFolder())
         .and_then(|folder| folder.Path())
         .map_err(display_error)?;
     Ok(PackageEnvironment {
         family_name,
-        local_folder: PathBuf::from(local_folder.to_string()),
-        installed_folder: PathBuf::from(installed_folder.to_string()),
+        local_folder: PathBuf::from(local_folder.to_os_string()),
+        installed_folder: PathBuf::from(installed_folder.to_os_string()),
     })
 }
 
@@ -752,7 +749,10 @@ fn select_profile(
         let status = plugin.ConnectionStatus().map_err(display_error)?;
         if !matches_profile_name(
             profile_name,
-            &plugin.ProfileName().map_err(display_error)?.to_string(),
+            &plugin
+                .ProfileName()
+                .map_err(display_error)?
+                .to_string_lossy(),
             status,
         )? {
             continue;
@@ -840,7 +840,7 @@ fn profile_status_data(
         .profile
         .CustomConfiguration()
         .map_err(display_error)?
-        .to_string();
+        .to_string_lossy();
     let token = WindowsProfileConfiguration::parse(&profile_configuration)
         .ok()
         .map(|configuration| configuration.snapshot_token().to_owned());
@@ -1359,10 +1359,10 @@ mod tests {
     fn start_envelope_rejects_mixed_raw_and_managed_http_plugins() {
         let mixed = json!({
             "configYaml": "tun:\n  enable: true\n",
-            "httpConfigYamls": ["targets: []"],
+            "httpConfigYamls": ["rewrites: []"],
             "httpPlugins": [{
                 "id": "p1",
-                "yaml": "targets: []",
+                "yaml": "rewrites: []",
                 "digest": "0".repeat(64)
             }],
             "networkSettings": {

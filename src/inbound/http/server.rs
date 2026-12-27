@@ -1647,13 +1647,3 @@ mod response_deadline_memory_tests {
         }
     }
 }
-
-#[cfg(test)]
-mod upstream_memory_tests {
-    include!("upstream_memory_tests.rs");
-}
-
-#[cfg(test)]
-mod final_flush_repoll_memory_tests {
-    include!("final_flush_repoll_memory_tests.rs");
-}

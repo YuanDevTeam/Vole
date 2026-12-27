@@ -36,7 +36,7 @@ Read the relevant document completely before changing that area:
 
 - `src/invoke/` owns shared JSON dispatch, registry, lifecycle admission, panic containment, and engine completion. `start(configYaml)` performs internal preparation and platform acquisition; no public `prepare` or fd/framing payload exists. `validateConfig` needs no initialization.
 - `src/ffi/` adapts C ABI and Android JNI to Invoke and preserves native buffer/callback boundaries.
-- `src/cli.rs` owns argument parsing, Invoke request conversion, rendering, and exit status. `src/invoke/foreground.rs` owns file/stdin reads, native path metadata, environment defaults, process signals, stderr logging, and foreground cleanup. Foreground validation reads its input but does not initialize data, resolve remote endpoints, or inspect platform devices.
+- `src/cli.rs` owns argument parsing, Invoke request conversion, subcommand input assembly, rendering, and exit status; `src/cli/doctor.rs` owns the read-only local Controller diagnostic subcommand (`vole doctor`). `src/invoke/foreground.rs` owns foreground run/`-t` file/stdin reads, native path metadata, environment defaults, process signals, stderr logging, and foreground cleanup. Foreground validation reads its input but does not initialize data, resolve remote endpoints, or inspect platform devices.
 - `src/runtime.rs` prepares and owns DNS, routing, outbound graphs, listeners, GeoData, and long-lived tasks.
 - `src/tun_runtime.rs` connects platform raw-IP I/O to `vole-netstack` and dispatches TCP, UDP, DNS, ICMP, and sniffing.
 - `src/platform/` contains platform adapters. Keep framing internal, propagate configured MTU, and preserve original borrowed-fd flags and ownership. Windows backend selection occurs at compilation; keep Windows callback semantics here instead of simulating a Unix fd.
@@ -47,7 +47,7 @@ Read the relevant document completely before changing that area:
 
 # Development Rules
 
-1. Apply the same compatibility policy to main YAML validation and runtime materialization, including provider updates. Ignore unknown or obsolete fields, omit unsupported proxy protocols, and remove absent proxy-group members before validating the remaining graph. Preserve YAML parsing and resource limits, validation of supported fields, and the separate Invoke and HTTP plugin input contracts.
+1. Apply the same compatibility policy to main YAML validation and runtime materialization, including provider updates. Ignore unknown or obsolete fields, omit unsupported proxy protocols and individual invalid proxy nodes in multi-node configurations (failing with the first node error if all declared supported proxy nodes fail), and remove absent proxy-group members plus dependent `dialer-proxy` chains before validating the remaining graph. Preserve YAML parsing and resource limits, file identity boundaries, validation of supported fields, and the separate Invoke and HTTP plugin input contracts.
 2. Preserve bounded queues, packet/buffer/parser limits, cancellation, and synchronous stop barriers. Do not turn UDP callback paths into blocking waits.
 3. CLI and Controller logs preserve each emitted event's complete target, message and fields, including strings, errors and Debug values. Apply configured log levels and bounded subscription queues, without content redaction, field allowlists, truncation or additional rate limits. Do not add logging of configuration/request bodies or credentials merely to populate logs; API error and snapshot contracts remain separate.
 4. Platform trust boundaries fail closed. Android protect failure, unapproved WinRT VPN physical binding, invalid packet-buffer ownership, or unsupported target startup must not fall back to an unprotected socket. Desktop Wintun defaults to host-managed networking. Its optional auto-route lease must restore only resources it owns. The shared Windows physical monitor excludes the capture adapter.
@@ -58,6 +58,7 @@ Read the relevant document completely before changing that area:
 9. Keep every public surface—code, documentation, tests, examples, commits, issues, pull requests, reviews, CI output, and releases—limited to Vole and public dependencies. Keep private downstream repository or product identities, links, implementation details, status, artifacts, and roadmaps outside this repository and its GitHub surfaces. Before publishing, search the staged diff and proposed GitHub text for downstream identifiers.
 10. Make changes on a separate branch, never directly on `main`.
 11. Use the latest stable versions of third-party dependencies, including test-only experiments. Check current non-prerelease, non-yanked releases when selecting or upgrading them; reference projects' old pins are not a version policy. Keep lockfiles for reproducible validation, refresh affected dependency audits, and rerun applicable tests. If freshness conflicts with an explicitly approved dependency scope or a platform's compatible dependency set, report the conflict and obtain an explicit version exception or scope decision instead of silently retaining an old version or changing the security architecture. Version exceptions do not expand the source-change approvals in rule 8.
+12. Keep tests high-signal, black-box, and CI-executed. Write tests only for public or module-seam contracts: protocol wire codecs, YAML/config compatibility, routing/DNS/GeoData/Fake-IP/HTTP-rewrite semantics, Invoke/CLI APIs, fail-closed platform trust boundaries, core lifecycle cancellation barriers, and concrete bug regressions. Do not add white-box tests coupled to private struct layouts, internal helper hooks, or per-protocol micro-optimization choreography, and do not add `#[cfg(test)]`-only probe methods to production types purely to inspect internal state. Prefer `Default` or builder helpers in test fixtures so field additions do not churn unrelated tests. Keep large test suites in dedicated test files rather than multi-thousand-line inline `#[cfg(test)]` blocks. Every committed test must be pure in-memory and executed by CI (except explicit `#[ignore]` hardware/OS probes); do not commit unexecuted or host-listener tests—real-peer interop belongs in containerized benchmarks.
 
 ## Commit messages
 
@@ -94,12 +95,12 @@ Changes to FFI, shared runtime, TUN, socket creation, TLS, or packaging also req
 
 ### Issue tracker
 
-Before GitHub issue or PR operations, read the [issue tracker](docs/agents/issue-tracker.md) for repository selection and request/spec conventions.
+Issues and specs are tracked in GitHub Issues for `YuanDevTeam/Vole` via `gh`. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
-Before triage or label operations, read the [five-role label mapping](docs/agents/triage-labels.md).
+Default five-role triage vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
 
 ### Domain docs
 
-Before codebase exploration or design, read the [single-context domain workflow](docs/agents/domain.md) for terminology and ADR rules.
+Single-context layout (`GLOSSARY.md` at repo root and `docs/adr/`). See `docs/agents/domain.md`.

@@ -130,23 +130,25 @@ jobs:
           boring_source = f"git+{boring_repository}?rev={boring_revision}#{boring_revision}"
           from vole_scripts.h2_source import audit_h2_source
           audit_h2_source(workspace_root, metadata)
-          quickjs_spec = manifest["target"]['cfg(not(target_vendor = "apple"))']["dependencies"]["libquickjs-ng-sys"]
+          quickjs_spec = manifest["dependencies"]["libquickjs-ng-sys"]
           require(quickjs_spec == {"version": "=0.14.0", "optional": True}, "QuickJS-NG must use the locked optional release")
-          require(set(manifest["features"]["http-js-quickjs"]) == {"inbound-http", "dep:libquickjs-ng-sys"}, "Android, Linux and Windows must share the QuickJS-NG feature")
+          require(set(manifest["features"]["http-js-quickjs"]) == {"inbound-http", "dep:libquickjs-ng-sys"}, "All platforms must share the QuickJS-NG feature")
           require(package("libquickjs-ng-sys", "0.14.0").get("license") == "MIT", "unapproved QuickJS-NG binding license")
           require(not (workspace_root / "crates" / "vole-blake3-raw" / "vendor").exists(), "BLAKE3 must use the installed official C library")
           native_manifest = json.loads((workspace_root / "scripts" / "native" / "blake3" / "vcpkg.json").read_text(encoding="utf-8"))
-          require(native_manifest.get("builtin-baseline") == "9eec002df1cd109f8f104cd966a763daf9751489", "unapproved official BLAKE3 C registry baseline")
+          require(native_manifest.get("builtin-baseline") == "cc18cfca6967441217c7bacaf215e0c1855c870f", "unapproved official BLAKE3 C registry baseline")
           require(native_manifest.get("dependencies") == [{"name": "blake3", "default-features": False}], "BLAKE3 C must use the reviewed static-only package")
-          require(native_manifest.get("overrides") == [{"name": "blake3", "version": "1.8.7", "port-version": 0}], "unapproved official BLAKE3 C version")
-          for name, version in (("idna", "1.1.0"), ("url", "2.5.8")):
+          require(native_manifest.get("overrides") == [{"name": "blake3", "version": "1.8.9", "port-version": 0}], "unapproved official BLAKE3 C version")
+          for name, version in (("idna", "1.1.0"), ("url", "2.5.9")):
               require(package(name, version).get("license") == "MIT OR Apache-2.0", f"unapproved {name} license")
+          oxilangtag = package("oxilangtag", "0.1.6")
+          require(oxilangtag.get("license") == "MIT" and not features(oxilangtag), "unapproved oxilangtag license or features")
           for item in packages:
               if item["name"].startswith(("icu_", "unicode-")):
                   require(item.get("source") in registry, f"{item['name']} must use official registry Unicode data")
-          rust_blake3 = package("blake3", "1.8.7")
+          rust_blake3 = package("blake3", "1.8.9")
           require(rust_blake3.get("license") == "CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception", "unapproved Rust BLAKE3 license")
-          rustls = package("rustls", "0.23.46")
+          rustls = package("rustls", "0.23.49")
           package("tokio-rustls", "0.26.6")
           package("rustls-native-certs", "0.8.5")
           ring = package("ring")
@@ -157,17 +159,17 @@ jobs:
           require("rustls-ring" in features(quinn), "Quinn wrapper must use rustls/ring")
           require(not (features(proto) | features(quinn)) & {"aws-lc-rs", "aws-lc-rs-fips", "rustls-aws-lc-rs", "rustls-aws-lc-rs-fips"}, "Quinn must keep the approved ring TLS provider")
           require(proto["id"] in {dependency["pkg"] for dependency in nodes[quinn["id"]]["deps"]}, "Quinn wrapper must resolve the official protocol source")
-          h3 = package("h3", "0.0.8")
+          h3 = package("h3", "0.0.9")
           require(h3.get("license") == "MIT", "unapproved Quinn HTTP/3 license")
-          h3_quinn = package("h3-quinn", "0.0.10")
+          h3_quinn = package("h3-quinn", "0.0.12")
           require(h3["id"] in {dependency["pkg"] for dependency in nodes[h3_quinn["id"]]["deps"]}, "Quinn HTTP/3 adapter must resolve the official source")
-          quiche = package("quiche", "0.30.1")
+          quiche = package("quiche", "0.30.2")
           require(features(quiche) == {"boring", "boring-sys", "boringssl-boring-crate", "foreign-types-shared"}, "quiche must use the shared Boring provider without FFI or qlog")
           require(quiche.get("license") == "BSD-2-Clause", "unapproved quiche license")
           stack = package("smoltcp", "0.14.0", {smoltcp_source})
           require(stack.get("license") == "0BSD", "unapproved raw IP stack license")
           rsa = package("rsa", "0.10.0")
-          rcgen = package("rcgen", "0.14.10")
+          rcgen = package("rcgen", "0.14.12")
           require(features(rsa) == {"encoding", "std"}, "RSA is restricted to controller key generation")
           require(features(rcgen) == {"crypto", "ring", "x509-parser"}, "certificate generation must use ring and the reviewed CA parser")
           x509 = package("x509-parser", "0.18.1")
@@ -188,16 +190,16 @@ jobs:
           require(mieru_aead.get("source") in registry and "zeroize" in features(mieru_aead), "Mieru must use official zeroizing XChaCha20-Poly1305")
           mieru_proto = package("prost", "0.14.6")
           require(mieru_proto.get("license") == "Apache-2.0" and mieru_proto.get("source") in registry, "Mieru protobuf must use official Apache-2.0 prost")
-          hpke = package("hpke", "0.15.1")
+          hpke = package("hpke", "0.15.3")
           require(features(hpke) == {"alloc", "aes", "chacha", "x25519", "hkdfsha2", "nistp", "mlkem", "shake"}, "unapproved HPKE algorithms")
-          age = package("age", "0.11.5")
-          require(features(age) == {"armor"}, "AGE must use only native armored-file decoding")
-          package("age-core", "0.11.0")
+          age = package("age", "0.13.0")
+          require(features(age) == {"armor", "legacy", "legacy-decrypt"}, "AGE must use only native armored-file and X25519 decoding")
+          package("age-core", "0.13.0")
           package("x-wing", "0.1.1")
-          package("ml-kem", "0.3.4")
+          package("ml-kem", "0.3.8")
           native = {}
           for name, required in (("boring", {"reality", "client-fingerprint", "shadow-tls-v3", "jls"}), ("boring-sys", {"reality", "shadow-tls-v3", "jls"}), ("tokio-boring", set())):
-              item = package(name, "5.6.0", {boring_source})
+              item = package(name, "5.7.2", {boring_source})
               native[name] = item
               require(required <= features(item), f"{name} is missing required TLS features")
               require(not features(item) & {"fips", "fips-precompiled", "rpk", "pq-experimental", "restls"}, f"{name} enables an unapproved TLS mode")
@@ -255,11 +257,14 @@ jobs:
           targets=(
             ech_config ech_tls encryption_config reality_config jls_config
             security_capabilities retired_security feature_foundations limit_foundations
-            trojan trojan_config vmess_config vless_config vless_lifecycle
-            xhttp_config xhttp_budget h2_stream_regression stream_foundations stream_shutdown
-            xhttp_h3_shutdown hysteria2_paths hysteria2_config shadowsocks_backpressure
+            fingerprint_capture proxy_group_compat
+            trojan trojan_config vmess_codec vmess_config vmess_lifecycle
+            vless_codec vless_config vless_lifecycle vless_transports
+            xhttp_config xhttp_budget xhttp_requests xhttp_reuse xhttp_h3_shutdown
+            h2_stream_regression stream_foundations stream_shutdown
+            hysteria2_paths hysteria2_config shadowsocks_backpressure
             shadowtls_config shadowtls_stream uot_config shadowsocks_uot hysteria2_packet_ids
-            tuic_config tuic_memory httpupgrade_config httpupgrade_memory vmess_lifecycle
+            tuic_config tuic_memory httpupgrade_config httpupgrade_memory
             grpc_config grpc_pool grpc_protocol_pool
             sing_mux_config sing_mux
           )
@@ -271,35 +276,27 @@ jobs:
             python3 -c 'import json, sys
           [path] = [m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable") and m["profile"]["test"]]
           print(path)')"
-          # Keep this explicit allowlist: unfiltered legacy tests may open host listeners.
+          # Run pure in-memory module suites together; stateful or global-registry suites run isolated below.
           filters=(
-            geodata:: routing:: outbound::vless::encryption config::
-            connections::tests:: controller::configs::tests::
+            config:: geodata:: routing:: dns::
+            connections::tests:: controller::
             polled_datagram_
-            resource::http::tests:: sniffing::tests:: tcp_sniffer::tests::
-            resource::age_provider::tests:: resource::bundle::tests:: resource::bundle_limits::tests::
-            resource::cache::tests:: resource::subscription::tests::
-            dns::fallback::tests:: dns::runtime::tests::dns_fallback_
-            dns::runtime::tests::resolve_ipv6_
-            dns::source::tests:: dns::runtime::tests::dns_source_
-            dns::runtime::encrypted_tests::
-            dns::options::tests:: dns::runtime::quic_tests:: dns::runtime::ech_tests::
-            outbound::http::tests:: outbound::wireguard::tests:: inbound::mixed::tests:: inbound::socks5::association::tests::
-            outbound::wireguard::peer::pending_ingress_memory_tests::
-            inbound::http::parser::tests:: inbound::http::framing::tests::
-            http_processing::h2_frame_validation:: http_processing::tests::https_h1_reuse_memory_tests::
-            h2_remote_goaway_moves_unsent_post_to_fresh_origin_without_interrupting_inflight_get
-            outbound::hysteria2:: outbound::shadowsocks::tests::official_tcp_
-            outbound::anytls:: outbound::uot:: outbound::tuic:: transport::h2_write::tests::
-            outbound::trusttunnel:: outbound::mieru:: outbound::masque::
-            transport::quic:: transport::quinn_h3:: transport::quiche_h3:: transport::masque_codec:: transport::h3_connect::
-            transport::smux::tests:: transport::sing_mux::tests::
-            grpc_duplex_pool_keeps_response
-            outbound::sing_mux::tests:: outbound::udp_lease::tests:: dialer::native_init_memory_tests::
+            resource::
+            sniffing::tests:: tcp_sniffer:: quic_sniffer::tests:: udp_sniffing::tests::
+            outbound::
+            inbound::
+            http_processing::
+            transport::
+            dialer::
+            egress::tests:: limits::tests:: logging::tests:: memory::tests::
+            packet::tests:: process:: resources:: session::tests::
+            socks5::tests:: traffic::tests:: xudp::tests::
+            lifecycle::tests:: data_dir::tests:: dispatch::tests::
+            invoke::explain_route::tests::
           )
           # Check each selector against completed tests, even when its neighbours passed.
           batch_log="$(mktemp "$RUNNER_TEMP/vole-batch.XXXXXX")"
-          "$lib_test" "${filters[@]}" | tee "$batch_log"
+          "$lib_test" "${filters[@]}" --skip quickjs_engine::tests:: --skip script_h1_tests:: | tee "$batch_log"
           sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' "$batch_log" > "$batch_log.passed"
           for filter in "${filters[@]}"; do
             if ! grep -Fq -- "$filter" "$batch_log.passed"; then
@@ -308,72 +305,26 @@ jobs:
             fi
           done
           rm -f "$batch_log" "$batch_log.passed"
-          # Keep separate processes for platform state, global registries and runtime shutdown.
+          # Keep separate processes for platform state, global registries, JS engines, and runtime lifecycle.
           isolated_filters=(
-            platform::linux_network::tests:: platform::tun_rs_io::tests:: platform::windows_tun_io::tests::
-            platform::windows_wintun_io::tests:: tun_runtime::tests:: tun_runtime::echo::tests::
-            invoke::compose::tests:: invoke::foreground::tests:: invoke::ca::tests::
-            runtime::shutdown_tests:: runtime::providers::tests::
+            platform::linux_network:: platform::linux_tun::tests:: platform::tun_fd::tests::
+            platform::capture_routes::tests:: platform::tun_rs_io::tests::
+            platform::windows_tun_io::tests:: platform::windows_wintun_io::tests::
+            tun_runtime::tests:: tun_runtime::echo::tests::
+            invoke::compose::tests:: invoke::foreground:: invoke::age::tests:: invoke::ca::tests::
+            invoke::http::tests:: invoke::measure_delay::tests::
+            runtime::health::tests:: runtime::shutdown_tests:: runtime::providers::tests::
             runtime::providers::apply::tests:: runtime::providers::apply::http_tests::
-            resource::probe::tests:: invoke::measure_delay::tests::
           )
           for filter in "${isolated_filters[@]}"; do run_test 1 "$lib_test" "$filter"; done
-          # Configuration and routing tests are already covered above.
+          run_test 1 "$lib_test" runtime::tests:: --skip dns:: --skip tun_runtime::
+          run_test 1 "$lib_test" invoke::tests:: --test-threads=1
+          run_test 1 "$lib_test" invoke::http::evaluation::tests:: --test-threads=1
+          run_test 1 "$lib_test" platform::process_memory::tests::concurrent_samples_claim_each_threshold_once --exact
           run_test 1 "$lib_test" security:: --skip config::
-          run_test 1 "$lib_test" fake_ip_ --skip routing::
-          run_test 1 "$lib_test" controller_secure_ --skip config::
           run_test 1 "$lib_test" quickjs_engine::tests:: --test-threads=1
-          run_test 1 "$lib_test" http_processing::scripts::plan_dispatch_tests:: --test-threads=1
-          run_test 1 "${test_command[@]}" --bin vole cli::tests::
-          exact_tests=(
-            platform::process_memory::tests::concurrent_samples_claim_each_threshold_once
-            dialer::tests::disabled_ipv6_rejects_all_physical_socket_paths
-            dialer::tests::socket_initialization_churn_reclaims_completed_work
-            dialer::tests::socket_initialization_cancellation_joins_started_and_queued_work
-            dialer::tests::socket_initialization_shared_pool_contention_reclaims_cancelled_work
-            outbound::connector::tests::authenticated_continuation_keeps_group_choice_but_has_a_new_io_deadline
-            outbound::connector::tests::ingress_connector_dispatcher_preserves_user_for_dialer_proxy_and_continuations
-            runtime::tests::integration_feature_admission_is_explicit_without_opening_sockets
-            runtime::tests::prepared_program_routes_to_the_configured_proxy
-            runtime::tests::measurement_resolves_only_the_physical_root_and_its_download_leg
-            runtime::tests::proxy_graph_builds_protocol_combinations_and_long_chains
-            invoke::tests::version_and_state_use_the_fixed_response_envelope
-            invoke::http::evaluation::tests::platform_fixture_rewrites_each_origin_through_test_http
-            invoke::tests::initialize_is_idempotent_only_for_the_same_data_directory
-            invoke::tests::envelope_and_payload_are_strict
-            invoke::tests::config_yaml_input_is_strict_bounded_and_never_loaded_as_a_path
-            invoke::tests::validate_and_start_accept_the_same_compatible_clash_yaml
-            invoke::tests::validate_config_returns_summary_and_rejects_runtime_overrides
-            invoke::tests::update_config_invoke_shares_admission_and_keeps_lifecycle_command_serial
-            invoke::tests::update_config_raw_string_budget_and_strict_shape_precede_decoding
-            invoke::tests::reconnect_retains_frozen_http_on_omission_and_replaces_only_valid_input
-            invoke::tests::reconnect_restores_updated_rules_after_tun_startup_failure
-            invoke::tests::reconnect_stops_at_a_failed_shutdown_barrier
-            invoke::tests::runtime_thread_cannot_reenter_invoke
-            invoke::tests::engine_workers_preserve_invoke_admission_and_shutdown
-            invoke::tests::update_dns_network_raw_admission_is_bounded_before_value_or_registry_work
-            invoke::tests::update_dns_network_is_runtime_local_strict_and_monotonic
-            invoke::tests::engine_completion_notifies_after_panic_and_join_reports_failure
-            dns::runtime::tests::subrule_dns_rules_keep_round_robin_for_new_physical_connections
-            dns::runtime::tests::runtime_dns_separates_bootstrap_proxy_direct_and_hosts
-            dns::runtime::tests::udp_truncation_retries_the_same_upstream_over_tcp
-            dns::runtime::tests::pre_observed_exchange_uses_one_raii_query_guard_and_five_second_deadline
-            dns::runtime::tests::retained_wire_response_holds_query_observation_until_the_caller_drops_it
-            dns::runtime::tests::concurrent_redir_host_hint_reads_and_dns_updates_complete
-            dns::runtime::tests::domain_policies_use_specificity_and_preserve_geosite_order
-            dns::runtime::tests::dns_policy_selection_is_consistent_across_snapshot_swaps
-            dns::runtime::tests::classical_logical_selectors_drive_dns_policy_and_sniffing_without_egress
-            runtime::tests::prepares_builtin_routes_without_static_nodes_or_bootstrap
-            runtime::tests::prepares_udp_capabilities_through_runtime_wrappers
-            runtime::tests::prepares_shared_mux_capabilities_and_registers_only_final_graph_nodes
-            runtime::tests::controller_diagnostics_are_opt_in_for_business_routes
-            invoke::tests::null_invalid_utf8_and_oversized_input_return_json_failures
-            invoke::tests::same_instance_command_is_fail_fast
-            invoke::tests::android_protector_is_required_only_for_tun
-            invoke::tests::start_accepts_only_config_yaml_and_removed_prepare_is_unknown
-            invoke::tests::validation_reports_targets_from_ordered_raw_plugins
-          )
-          for test_name in "${exact_tests[@]}"; do run_test 1 "$lib_test" "$test_name" --exact; done
+          run_test 1 "$lib_test" http_processing::tests::script_h1_tests:: --test-threads=1
+          run_test 1 "${test_command[@]}" --bin vole cli::
           run_test 1 "${test_command[@]}" --test quic_datagram_foundations pending_send_is_not_restarted_and_stop_cancels_without_waiting_for_writable -- --exact
       - name: Compile all test targets
         if: matrix.profile == 'debug'

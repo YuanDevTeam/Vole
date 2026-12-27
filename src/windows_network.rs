@@ -121,7 +121,7 @@ pub(crate) fn snapshot(exclude: Option<u32>) -> io::Result<Vec<Route>> {
         if index == 0
             || Some(index) == exclude
             || source.ValidLifetime == 0
-            || source.SkipAsSource
+            || source.SkipAsSource != 0
             || source.DadState != IpDadStatePreferred
         {
             continue;
@@ -158,7 +158,7 @@ pub(crate) fn snapshot(exclude: Option<u32>) -> io::Result<Vec<Route>> {
             }
             return Err(error);
         }
-        if !family.Connected {
+        if family.Connected == 0 {
             continue;
         }
         let local = Route {
@@ -177,7 +177,7 @@ pub(crate) fn snapshot(exclude: Option<u32>) -> io::Result<Vec<Route>> {
             if row.InterfaceIndex != index
                 // SAFETY: both LUIDs are initialized scalar values.
                 || unsafe {row.InterfaceLuid.Value!=source.InterfaceLuid.Value}
-                || row.Loopback
+                || row.Loopback != 0
                 || row.ValidLifetime == 0
                 || (prefix != 0 && prefix != source.OnLinkPrefixLength)
             {

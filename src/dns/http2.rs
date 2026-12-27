@@ -80,7 +80,13 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static> Pool<K> {
         self.cancel.is_cancelled()
     }
 
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows, test)))]
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     pub(super) fn retain(&self, current: impl Fn(&K) -> bool) {
         let mut state = self.state.lock().unwrap();
         state.initialization.retain(|key, _| current(key));
@@ -147,6 +153,7 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static> Pool<K> {
         key: K,
         stream: BoxStream,
         physical: impl Send + 'static,
+        still_current: impl FnOnce() -> bool,
     ) -> io::Result<Lease<K>> {
         let (sender, connection) = h2::client::Builder::new()
             .enable_push(false)
@@ -178,7 +185,7 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static> Pool<K> {
         {
             // Serialize publication with shutdown, after the handshake.
             let _admission = self.admission.lock().unwrap();
-            if self.is_closed() {
+            if self.is_closed() || !still_current() {
                 return Err(closed());
             }
             self.state
@@ -485,7 +492,7 @@ mod tests {
         let pool = Pool::new();
         let physical = Arc::new(AtomicUsize::new(1));
         let first = pool
-            .connect((), Box::new(client), Physical(physical.clone()))
+            .connect((), Box::new(client), Physical(physical.clone()), || true)
             .await
             .unwrap();
         let query =

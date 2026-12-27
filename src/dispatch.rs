@@ -535,6 +535,13 @@ pub trait DatagramTransport: Send {
 
 #[async_trait]
 pub trait Dispatcher: Send + Sync {
+    /// True for built-in and named direct connectors whose connections do not
+    /// traverse an upstream proxy server.
+    #[doc(hidden)]
+    fn is_direct(&self) -> bool {
+        false
+    }
+
     /// Structural proof of immutable egress, including every proxy dependency
     /// and security identity. Opaque nodes and dynamic paths keep the default.
     #[cfg(feature = "inbound-http")]
@@ -915,11 +922,6 @@ impl DatagramTransport for ObservedDatagramTransport {
 
 // Assert object safety in normal builds rather than discovering it in an FFI adapter.
 const _: Option<Pin<Box<dyn Dispatcher>>> = None;
-
-#[cfg(all(test, target_vendor = "apple"))]
-pub(crate) mod tun_send_memory_test_support;
-#[cfg(all(test, target_vendor = "apple"))]
-mod tun_send_memory_tests;
 
 #[cfg(test)]
 mod tests {

@@ -288,7 +288,7 @@ impl HealthRuntime {
                 &target,
                 dispatcher,
                 request.timeout,
-                self.unified,
+                probe::DelayMode::select(request.unified, self.unified),
                 &request.expected,
                 cancel,
                 &self.security,
@@ -331,6 +331,11 @@ impl HealthRuntime {
         }
     }
 
+    pub(crate) fn records_health(&self, request: &DelayRequest) -> bool {
+        probe::DelayMode::select(request.unified, self.unified)
+            == probe::DelayMode::select(None, self.unified)
+    }
+
     pub async fn node_delay(
         &self,
         name: &str,
@@ -338,7 +343,10 @@ impl HealthRuntime {
         cancel: &CancellationToken,
     ) -> Result<u64, ProbeError> {
         let result = self.run_probe(name, request, cancel).await;
-        if !cancel.is_cancelled() && result != Err(ProbeError::NotFound) {
+        if !cancel.is_cancelled()
+            && result != Err(ProbeError::NotFound)
+            && self.records_health(request)
+        {
             self.record_manual(name, &request.url, &result);
             self.apply_group_health();
         }
@@ -371,11 +379,13 @@ impl HealthRuntime {
             url: configured_url.unwrap_or_else(|| request.url.clone()),
             timeout: request.timeout,
             expected: request.expected.clone(),
+            unified: request.unified,
         };
+        let record_health = self.records_health(&request);
         let request = &request;
         let work = state.all.into_iter().map(|name| async move {
             let result = self.run_probe(&name, request, cancel).await;
-            if !cancel.is_cancelled() {
+            if !cancel.is_cancelled() && record_health {
                 self.record_manual(&name, &request.url, &result);
             }
             (name, result)
@@ -383,14 +393,27 @@ impl HealthRuntime {
         let operation = async {
             let mut results = stream::iter(work).buffer_unordered(10);
             let mut delays = BTreeMap::new();
+            let mut saw_failed = false;
+            let mut saw_timeout = false;
             while let Some((name, result)) = results.next().await {
-                if let Ok(delay) = result {
-                    delays.insert(name, delay.delay);
+                match result {
+                    Ok(delay) => {
+                        delays.insert(name, delay.delay);
+                    }
+                    Err(ProbeError::Timeout) => saw_timeout = true,
+                    Err(ProbeError::Failed) => saw_failed = true,
+                    Err(_) => {}
                 }
             }
-            self.apply_group_health();
+            if record_health {
+                self.apply_group_health();
+            }
             if delays.is_empty() {
-                Err(ProbeError::Timeout)
+                if saw_failed && !saw_timeout {
+                    Err(ProbeError::Failed)
+                } else {
+                    Err(ProbeError::Timeout)
+                }
             } else {
                 Ok(delays)
             }
@@ -422,9 +445,10 @@ impl HealthRuntime {
             timeout: Duration::from_millis(if spec.timeout == 0 {
                 5000
             } else {
-                spec.timeout
+                spec.timeout.min(10_000)
             }),
             expected: status_ranges(&spec.expected_status).expect("validated provider health"),
+            unified: None,
         };
         let work = members.into_iter().map(|name| async {
             let result = self.run_probe(&name, &request, cancel).await;
@@ -544,9 +568,10 @@ impl HealthRuntime {
                 timeout: Duration::from_millis(if spec.timeout == 0 {
                     5000
                 } else {
-                    spec.timeout
+                    spec.timeout.min(10_000)
                 }),
                 expected: status_ranges(&spec.expected_status).expect("validated health status"),
+                unified: None,
             };
             let result = self.run_probe(&name, &request, cancel).await;
             (name, url, result)
@@ -764,6 +789,7 @@ proxy-groups:
             url: "http://example.test/health".to_owned(),
             timeout: Duration::from_secs(1),
             expected: vec![(204, 204)],
+            unified: None,
         };
         runtime.node_delay("a", &request, &cancel).await.unwrap();
         assert_status_selections(&runtime, "a");
@@ -823,6 +849,7 @@ proxy-groups:
                 url: format!("http://192.0.2.1/{index}"),
                 timeout: Duration::from_secs(1),
                 expected: vec![(204, 204)],
+                unified: None,
             };
             assert!(
                 runtime
@@ -838,6 +865,7 @@ proxy-groups:
             url: "http://192.0.2.1/unexpected".into(),
             timeout: Duration::from_secs(1),
             expected: vec![(200, 200)],
+            unified: None,
         };
         assert!(
             runtime
@@ -867,6 +895,7 @@ proxy-groups:
             url: "http://192.0.2.1/".into(),
             timeout: Duration::from_secs(60),
             expected: vec![],
+            unified: None,
         };
         assert_eq!(
             runtime.node_delay("DIRECT", &request, &cancel).await,
@@ -1100,5 +1129,113 @@ proxy-groups:
         assert_eq!(group("auto-longer").health.timeout, 5000);
         assert!(group("auto-inherit").health.enable);
         assert_eq!(group("auto-inherit").health.interval, 0);
+    }
+
+    #[tokio::test]
+    async fn warm_override_requires_reuse_even_with_unified_delay_enabled() {
+        let (mut runtime, nodes) = shared_status_runtime();
+        Arc::get_mut(&mut runtime).unwrap().unified = true;
+        // These peers answer the first HEAD and immediately close the stream.
+        let cancel = CancellationToken::new();
+        let mut request = DelayRequest {
+            url: "http://example.test/health".into(),
+            timeout: Duration::from_secs(1),
+            expected: vec![(204, 204)],
+            unified: None,
+        };
+        let delay = runtime.node_delay("b", &request, &cancel).await.unwrap();
+        assert!(delay >= 1);
+        assert!(runtime.states()["b"]["alive"].as_bool().unwrap());
+        request.unified = Some(true);
+        assert_eq!(
+            runtime.node_delay("b", &request, &cancel).await,
+            Err(ProbeError::Failed)
+        );
+        // Explicit warm=true failure must not poison healthy unified-delay samples.
+        assert!(runtime.states()["b"]["alive"].as_bool().unwrap());
+        assert_eq!(
+            runtime.group_delay("any", &request, &cancel).await,
+            Err(ProbeError::Failed)
+        );
+        assert!(runtime.states()["b"]["alive"].as_bool().unwrap());
+        finish_peers(&nodes).await;
+    }
+
+    #[tokio::test]
+    async fn warm_override_probe_reuses_stream_without_replacing_cold_sample() {
+        struct KeepAliveProbe {
+            heads_seen: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl Dispatcher for KeepAliveProbe {
+            async fn connect_tcp(&self, _: StreamSession) -> Result<BoxStream, DispatchError> {
+                let (client, mut peer) = tokio::io::duplex(2048);
+                let heads_seen = self.heads_seen.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let mut bytes = Vec::new();
+                        loop {
+                            let Ok(byte) = peer.read_u8().await else {
+                                return;
+                            };
+                            bytes.push(byte);
+                            if bytes.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        heads_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        let _ = peer
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        if bytes
+                            .windows(b"Connection: close".len())
+                            .any(|window| window == b"Connection: close")
+                        {
+                            return;
+                        }
+                    }
+                });
+                Ok(Box::new(client))
+            }
+            async fn open_datagram(
+                &self,
+                _: DatagramSession,
+            ) -> Result<Box<dyn crate::dispatch::DatagramTransport>, DispatchError> {
+                Err(DispatchError::NotAllowed)
+            }
+        }
+
+        let config = Config::parse_yaml(b"mixed-port: 1080\nrules:\n  - MATCH,DIRECT\n").unwrap();
+        let heads_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let direct = Arc::new(KeepAliveProbe {
+            heads_seen: heads_seen.clone(),
+        });
+        let groups = ProxyGroups::new(&config.proxy_groups, vec![], direct.clone()).unwrap();
+        let targets = RouteTargetDispatchers::with_proxy_groups(vec![], &groups).unwrap();
+        let runtime = HealthRuntime::new(
+            &config,
+            groups,
+            targets,
+            direct,
+            vec![],
+            None,
+            SecurityContext::new(),
+        );
+        let cancel = CancellationToken::new();
+        let warm_request = DelayRequest {
+            url: "http://192.0.2.1/generate_204".into(),
+            timeout: Duration::from_secs(2),
+            expected: vec![(204, 204)],
+            unified: Some(true),
+        };
+        let delay = runtime
+            .node_delay("DIRECT", &warm_request, &cancel)
+            .await
+            .unwrap();
+        assert!(delay > 0);
+        assert_eq!(heads_seen.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // Explicit warm override does not overwrite cold manual samples used for sorting.
+        assert!(runtime.manual_samples.lock().unwrap().is_empty());
     }
 }

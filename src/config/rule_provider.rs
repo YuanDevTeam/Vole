@@ -56,7 +56,7 @@ impl RuleCollection {
                     payload: Option<Vec<String>>,
                     rules: Option<Vec<String>>,
                 }
-                let payload: Payload = serde_yaml_ng::from_value(yaml::parse(bytes)?)
+                let payload: Payload = crate::config::yaml::from_value(yaml::parse(bytes)?)
                     .map_err(|_| VoleError::InvalidConfig("invalid rule provider YAML".into()))?;
                 payload
                     .payload

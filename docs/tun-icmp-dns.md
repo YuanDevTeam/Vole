@@ -87,6 +87,7 @@ HTTP/TLS 用于 TUN 与 mixed TCP；QUIC v1/v2 多包识别由 TUN 和已授权�
 HTTP rewrite 的 H3 回退使用同一有界 Initial 解析。它按获准的 HTTPS 目标启用，独立于路由嗅探设置，单独开启回退不会为路由提供新的域名提示。见 [选择性 HTTPS](http-processing.md#选择性-https)。
 `parse-pure-ip` 控制无域名目标，`force-dns-mapping` 控制 redir-host 提示，均默认 true。
 fake-IP 恢复后的域名与显式域名只在 `force-domain` 匹配时强制嗅探。
+映射已失效的合成 fake-IP 地址在启用嗅探且未被地址排除时也会进入嗅探，以尝试通过 TLS/HTTP/QUIC 恢复域名，不受 `parse-pure-ip: false` 限制。
 `skip-src-address` / `skip-dst-address` 在读取前排除地址；`skip-domain` 排除识别结果。
 域名项支持通配、GeoSite 和 domain/classical 规则集合；地址项支持 CIDR、GeoIP 与
 ipcidr/classical 集合。classical 对完整 AND/OR/NOT 求值；只提供对应域名或目标 IP，
@@ -113,7 +114,7 @@ SVCB/HTTPS 在选择 fake-IP 时返回空回答；过滤到真实地址的查询
 IPv4 池默认 `198.18.0.1/16`，IPv6 池默认关闭。每个池从网络地址 +4 开始分配，
 排除广播地址并循环复用；没有配置相应地址池时返回 NODATA。
 `fake-ip-ttl` 最小为一秒，只控制 DNS 回答 TTL。内存模式每个地址族最多保留 1,000 项，
-按使用情况淘汰。未知或已淘汰的合成地址不能作为真实目标拨号。
+按使用情况淘汰。未知或已淘汰的合成地址不能作为真实目标拨号；启用嗅探时可借助嗅探到的合法域名（经 `skip-domain` 过滤）恢复选路与建链，否则记录 stale fake-IP 警告并拒绝。
 
 `fake-ip-filter-mode` 支持 blacklist、whitelist 和 rule。前两种使用域名通配、GeoSite 或
 域名规则集合；rule 按声明顺序匹配域名规则并使用 `real-ip` / `fake-ip` 动作，未匹配时分配。
@@ -123,7 +124,7 @@ IPv4 池默认 `198.18.0.1/16`，IPv6 池默认关闭。每个池从网络地址
 热重载开启时也不会继承旧映射；非 fake-IP 模式下不生效。
 
 `profile.store-fake-ip: true` 将双向映射和分配位置写入 `dataDir/fake-ip.redb`，
-写入完成后才返回地址。磁盘存储的缓存有界，映射不受内存模式的 1,000 项限制。
+分配先在进程内事务可见并按批次（64 次）或时间间隔（30 秒）合并落盘，清空缓存与正常停止时强制同步到磁盘。磁盘存储的缓存有界，映射不受内存模式的 1,000 项限制。
 相同地址池在重启后保留系统 DNS 缓存中的旧地址；修改池范围时清除对应地址族映射。
 资源更新共享当前地址池，过滤器可独立更新。关闭持久化后重启不保证旧映射有效。
 活动 UDP 流保留首包选择和真实目标，并使用独立传输区分解析到相同真实端点的不同名称；
@@ -192,6 +193,7 @@ DoT/DoH/DoQ 的 `skip-cert-verify=true` 和 `name-cert-verify` 接共享 TLS 安
 `udp-reuse=true` 在 Linux 和 Android 上支持显式 `#DIRECT` 的 RFC 1918 私网 IPv4 UDP 上游。Linux 也支持 IPv4 环回上游。
 例如 `"udp://192.168.1.53:53#DIRECT&udp-reuse=true"`。该选项在同一解析角色的固定上游复用
 一个物理 socket，会减少 UDP 源端口的随机性，仅可用于可信网络中的上游。
+`resetConnections` 按绑定完成后的实际 socket 路径淘汰旧连接，即使没有启用自动选卡也生效。
 默认 `udp-reuse=false`，公网 DNS 及未启用复用的上游沿用每次尝试独立的 UDP socket。
 Linux 自动选卡按实际出口隔离 socket，显式接口绑定仍使用独立 socket。共享 socket 内每个事务 ID
 只分配一次。ID 用完或 DNS 网络代际变化时，新查询切到新 socket，旧 socket 处理完在途查询后释放。
@@ -282,20 +284,21 @@ Apple 使用宿主快照和 `IP_BOUND_IF`/`IPV6_BOUND_IF`；App 负责取得真�
 
 ## Fallback
 
-`fallback` 只作用于主 resolver 的 A/AAAA。先应用 nameserver-policy；命中的 policy
+`fallback` 作用于主 resolver。先应用 nameserver-policy；命中的 policy
 独立查询自己的上游，不再进入 fallback。否则，`fallback-filter.domain` 的 Clash 通配
-命中时直接查询 fallback，不启动主组。旧的 `fallback-filter.geosite` 字段会被忽略。
-GeoSite 分流使用 `nameserver-policy` 配置。
+命中时直接查询 fallback，不启动主组（包括 A/AAAA 以及 `HTTPS`/`SVCB`/`TXT`/`SRV` 等非地址 qtype）。
+旧的 `fallback-filter.geosite` 字段会被忽略。GeoSite 分流使用 `nameserver-policy` 配置。
 
-其余查询先取主组结果。主组失败、没有地址，或任一地址命中 `ipcidr` / GeoIP 条件时
+其余 A/AAAA 查询先取主组结果。主组失败、没有地址，或任一地址命中 `ipcidr` / GeoIP 条件时
 使用 fallback 的结果。`geoip` 默认 true、`geoip-code` 默认 CN：非本地且不属于该分类的
 地址触发 fallback；私有、回环、链路本地、多播和未指定地址不触发 GeoIP 条件，
 但仍可被显式 `ipcidr` 匹配。GeoData 与业务规则共用快照；缺失分类不当作反选全匹配。
+其余非地址 qtype 查询优先走主组，主组全部失败且未超总期限时回退至 fallback。
 
-`fallback-lazy-query` 默认 false，两组并发查询，主组结果可接受时立即返回并取消剩余尝试；
+`fallback-lazy-query` 默认 false，A/AAAA 两组并发查询，主组结果可接受时立即返回并取消剩余尝试；
 true 只在确定需要时发起 fallback。fallback 返回后不再次套用过滤条件。
 选定的最终结果进入主 resolver 缓存，fake-IP 回答和 hosts 不触发上游查询。
-bootstrap、单独配置的节点/直连 resolver，以及非地址 qtype 不使用这组 fallback。
+bootstrap 与单独配置的节点/直连 resolver 不使用这组 fallback。
 
 ## Wire 校验
 
@@ -441,6 +444,12 @@ Android 另保留最多 128 个近期 IPv4 DNS 数据报。自首次读入起 10
 运行时停止会取消 open、send、receive、retry 和 response-send，释放全部传输并等待已跟踪任务结束。停止返回后不得再向 TUN 回包。
 
 普通非 DNS UDP 关联不设固定总数，采用代次感知所有权和 `tun.udp-timeout` 空闲超时，缺省或零值为 300 秒；清理周期为该期限与 10 秒的较小值。只有成功入队的请求或响应刷新活动时间。
+
+Android 启用[应用范围核验](tun-platform.md#android-应用范围)时，关联任务在打开出站前核验首包；
+此后对目的地址或端口变化的数据报立即重新查询归属，对同一目的地址/端口的突发流量在 500 毫秒窗口内复用已验证归属并在窗口到期后复检。
+首包通过后，同一关联最多并行核验两个数据报，按入队顺序放行。查询使用独立于出站 socket 保护的 16 槽并发池，不阻塞公共 TUN reader。
+归属变化或无法确认时关闭旧关联，丢弃当前及排在其后的数据报，即使后一个查询先返回成功。
+新关联独立核验，不沿用旧的选路与授权。
 
 普通 TUN UDP 的 IP 目标在源关联内按目的 IP/端口固定规则 action，即五元组独立
 选路，不把整个源的所有目标固定到同一个动作。首包完成嗅探/选路后，活动流不随

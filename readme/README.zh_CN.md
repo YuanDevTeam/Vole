@@ -80,9 +80,9 @@ rules:
 
 请替换示例中的服务器地址与凭据。GeoSite/GeoIP 使用 `<dataDir>/geodata` 下的数据文件；缺失的必需资产通过配置出口下载，加载成功前对应规则不可用。详见[配置参考](../docs/config.yaml)与 [GeoData 行为](../docs/geodata.md)。
 
-`mixed-port` 在同一 TCP 端口接入 HTTP 与 SOCKS5，并在同端口启用 SOCKS5 UDP。`allow-lan` 控制绑定地址，与 `authentication` 独立：`authentication` 省略或为 `[]` 时，回环与通配绑定均免认证；配置凭据后 HTTP 与 SOCKS5 均校验。顶层 `port`、`socks-port`、`udp` 和 `listeners` 都会拒绝；代理节点的 `port` 与 `udp` 保留出站含义。
+`mixed-port` 在同一 TCP 端口接入 HTTP 与 SOCKS5，并在同端口启用 SOCKS5 UDP。`allow-lan` 控制绑定地址，与 `authentication` 独立：`authentication` 省略或为 `[]` 时，回环与通配绑定均免认证；配置凭据后 HTTP 与 SOCKS5 均校验。顶层 `default-proxy`、`port`、`socks-port`、`udp` 和 `listeners` 按 Mihomo 兼容策略忽略；代理节点的 `port` 与 `udp` 保留出站含义。
 
-兼容范围限于文档列出的 Mihomo 配置子集。未知字段与不支持的组合明确拒绝；当前平台和协议边界见 [Mihomo 兼容范围](../docs/mihomo-compatibility.md)与各项契约。
+兼容范围覆盖文档列出的 Mihomo 配置子集：未知或过时字段被忽略，不支持的代理协议及多节点配置中单个校验失败的节点会被跳过（若已声明的支持节点全部失败仍拒绝），同时保留已支持字段取值和剩余依赖图的严格校验。详见 [Mihomo 兼容范围](../docs/mihomo-compatibility.md)与各项契约。
 
 库接口由宿主使用内联 `configYaml` 启动实例；TUN 设备、描述符、MTU、DNS 拦截和 UDP 超时归属于 `tun` 配置，平台回调仍在运行时本地注册。CLI 通过同一 Invoke API 传递参数，由其前台操作读取 `-f` 指定的配置。Linux 自建 TUN 可配置自动路由与 systemd-resolved DNS；借用 fd 和 App 平台的网络仍由宿主管理。
 
@@ -96,7 +96,7 @@ vole -d /path/to/data -f ./config.yaml
 vole -t -f ./config.yaml
 ```
 
-`-d` 设置配置及数据目录，`-f` 独立指定配置文件；相对路径均从启动工作目录解析。省略 `-f` 时读取 `<数据目录>/config.yaml`，目录默认用户的 `.config/vole`，按 Mihomo 规则回落到 `XDG_CONFIG_HOME`。`-f -` 从标准输入读取。`VOLE_HOME_DIR` / `VOLE_CONFIG_FILE` 提供环境默认值，显式参数优先。`-t` 只校验配置，`-v` 显示版本与构建身份，`-h` 显示帮助。详见 [CLI 与 tag 发布](../docs/cli.md)。
+`-d` 设置配置及数据目录，`-f` 独立指定配置文件；相对路径均从启动工作目录解析。省略 `-f` 时读取 `<数据目录>/config.yaml`，目录默认用户的 `.config/vole`，按 Mihomo 规则回落到 `XDG_CONFIG_HOME`。`-f -` 从标准输入读取。`VOLE_HOME_DIR` / `VOLE_CONFIG_FILE` 提供环境默认值，显式参数优先。`-t` 只校验配置，`-v` 显示版本与构建身份，`-h` 显示帮助。CLI 另提供离线配置校验/覆写合成/路由解释/HTTP 脚本测试、CA 与 AGE 密钥工具、延迟探测及运行时 Controller 诊断（`vole doctor`）等子命令，详见 [CLI 与 tag 发布](../docs/cli.md)。
 
 ## 平台与集成
 
@@ -137,6 +137,8 @@ void VoleFree(char *response);
 Vole 使用并参考以下公开依赖、协议实现和平台资料：
 
 - TUN 依赖：自有 [`vole-netstack`](../crates/vole-netstack/README.md) 使用 [smoltcp](https://github.com/smoltcp-rs/smoltcp)，Unix 与 Windows Wintun 包 I/O 使用 [tun-rs](https://github.com/tun-rs/tun-rs)（Apache-2.0）。
+- HTTP 插件国际化元数据使用 [oxilangtag](https://crates.io/crates/oxilangtag)（MIT）进行语言标签校验。
+- 全平台 JavaScript 覆写与 HTTP 脚本重写统一通过 [libquickjs-ng-sys](https://crates.io/crates/libquickjs-ng-sys) 使用 [QuickJS-NG](https://github.com/quickjs-ng/quickjs)（均为 MIT）。
 - WireGuard：[boringtun](https://github.com/cloudflare/boringtun)（BSD-3-Clause），不启用 host-device、FFI 或 JNI。
 - [Wintun](https://www.wintun.net/)：运行时 DLL 由宿主提供，不随 Vole 捆绑。tun-rs 中的上游 [API 头文件](https://github.com/tun-rs/tun-rs/blob/2.8.11/src/platform/windows/tun/wintun.h) 版权为 2018–2021 WireGuard LLC，许可证为 `GPL-2.0 OR MIT`；分发链接的 API bindings 时须保留其版权和 MIT 可选许可证声明。
 - 网络与路由参考：[clash-rs](https://github.com/Watfaq/clash-rs)、[netstack-smoltcp](https://github.com/cavivie/netstack-smoltcp)、[Mihomo](https://github.com/MetaCubeX/mihomo)、[Xray-core](https://github.com/XTLS/Xray-core) 和 [Leaf](https://github.com/eycorsican/leaf)。这些参考项目并非 netstack 依赖。

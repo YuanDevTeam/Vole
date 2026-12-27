@@ -17,7 +17,7 @@ mod mptcp_gate;
 #[cfg(target_os = "linux")]
 #[path = "dialer_native.rs"]
 mod native;
-#[cfg(feature = "tun")]
+#[cfg(any(test, feature = "tun", feature = "invoke"))]
 #[path = "dialer_egress.rs"]
 mod physical;
 #[path = "dialer_server_tcp.rs"]
@@ -320,6 +320,20 @@ impl Resolver for SystemResolver {
     }
 }
 
+/// Result of querying the host platform for the local OS UID owning a TUN socket.
+#[cfg(any(target_os = "android", test))]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionOwnerUid {
+    /// Host platform or protector does not support owner-UID resolution.
+    Unavailable,
+    /// Host resolved the socket to a concrete local UID.
+    Resolved(u32),
+    /// Host resolver ran but reported no visible owner (for example when the
+    /// OS hides sockets outside the active VPN's configured UID scope).
+    Unknown,
+}
+
 /// Platform hook invoked after socket creation and before connect.
 pub trait SocketProtector: Send + Sync {
     fn protect(&self, socket: i32) -> io::Result<()>;
@@ -347,6 +361,19 @@ pub trait SocketProtector: Send + Sync {
     ) -> Option<i64> {
         None
     }
+
+    /// Resolves the local OS UID owning a TUN socket tuple when supported by
+    /// the host platform (for example Android `ConnectivityManager.getConnectionOwnerUid`).
+    #[cfg(any(target_os = "android", test))]
+    #[doc(hidden)]
+    fn connection_owner_uid(
+        &self,
+        _network: crate::config::Network,
+        _source: SocketAddr,
+        _destination: SocketAddr,
+    ) -> ConnectionOwnerUid {
+        ConnectionOwnerUid::Unavailable
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -362,6 +389,9 @@ fn android_network_revoked() -> io::Error {
         "Android network binding revoked",
     )
 }
+
+#[cfg(any(target_os = "android", test))]
+const MAX_OWNER_UID_LOOKUPS: usize = 16;
 
 /// Owns synchronous socket setup and its shutdown barrier. Platform/custom
 /// work stays on blocking workers; verified Linux native setup may instead
@@ -380,6 +410,8 @@ struct SocketInitialization {
     tasks: TaskTracker,
     submissions: Arc<Semaphore>,
     process_submissions: Arc<Semaphore>,
+    #[cfg(any(target_os = "android", test))]
+    owner_uid_submissions: Arc<Semaphore>,
 }
 
 impl Default for SocketInitialization {
@@ -392,6 +424,8 @@ impl Default for SocketInitialization {
             tasks: TaskTracker::new(),
             submissions: Arc::new(Semaphore::new(MAX_SOCKET_INITIALIZATIONS)),
             process_submissions: Arc::new(Semaphore::new(4)),
+            #[cfg(any(target_os = "android", test))]
+            owner_uid_submissions: Arc::new(Semaphore::new(MAX_OWNER_UID_LOOKUPS)),
         }
     }
 }
@@ -416,11 +450,16 @@ impl SocketAdmission {
 }
 
 impl SocketInitialization {
+    #[cfg(any(target_os = "linux", test))]
     async fn admit(&self) -> io::Result<SocketAdmission> {
+        self.admit_with(&self.submissions).await
+    }
+
+    async fn admit_with(&self, capacity: &Arc<Semaphore>) -> io::Result<SocketAdmission> {
         let permit = tokio::select! {
             biased;
             () = self.cancellation.cancelled() => return Err(socket_initialization_cancelled()),
-            permit = Arc::clone(&self.submissions).acquire_owned() => {
+            permit = Arc::clone(capacity).acquire_owned() => {
                 permit.map_err(|_| socket_initialization_cancelled())?
             }
         };
@@ -449,7 +488,15 @@ impl SocketInitialization {
         T: Send + 'static,
         F: FnOnce(&dyn Fn() -> io::Result<()>) -> io::Result<T> + Send + 'static,
     {
-        let admission = self.admit().await?;
+        self.run_with(&self.submissions, operation).await
+    }
+
+    async fn run_with<T, F>(&self, capacity: &Arc<Semaphore>, operation: F) -> io::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&dyn Fn() -> io::Result<()>) -> io::Result<T> + Send + 'static,
+    {
+        let admission = self.admit_with(capacity).await?;
         let (response, receiver) = tokio::sync::oneshot::channel();
         // Drop the operation and its response before releasing admission,
         // including when Tokio aborts the blocking job before it starts.
@@ -574,6 +621,14 @@ pub struct Dialer {
     windows_egress: Option<Arc<crate::egress::EgressManager>>,
     #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
     pub(crate) bound_path: Option<crate::egress::Lease>,
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
+    connection_reset: Option<Arc<crate::egress::ConnectionReset>>,
     ip_version: crate::config::IpVersion,
     connections: crate::config::ConnectionSettings,
     initialization: Arc<SocketInitialization>,
@@ -637,6 +692,14 @@ impl Default for Dialer {
             windows_egress: None,
             #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
             bound_path: None,
+            #[cfg(any(
+                feature = "invoke",
+                all(
+                    feature = "tun",
+                    any(target_os = "linux", target_vendor = "apple", windows, test)
+                )
+            ))]
+            connection_reset: None,
             ip_version: crate::config::IpVersion::Dual,
             connections: crate::config::ConnectionSettings::default(),
             initialization: Arc::new(SocketInitialization::default()),
@@ -1381,8 +1444,53 @@ impl Dialer {
         &self,
         query: crate::process::Query,
     ) -> io::Result<crate::process::Identity> {
+        #[cfg(target_os = "android")]
+        match self
+            .connection_owner_uid(query.network, query.source, query.destination)
+            .await
+        {
+            ConnectionOwnerUid::Resolved(uid) => {
+                return Ok(crate::process::Identity {
+                    uid: Some(uid),
+                    name: None,
+                    path: None,
+                });
+            }
+            ConnectionOwnerUid::Unknown => return Ok(crate::process::Identity::default()),
+            ConnectionOwnerUid::Unavailable => {}
+        }
         self.inspect_process(move |check| crate::process::lookup(query, check))
             .await
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) async fn connection_owner_uid(
+        &self,
+        network: crate::config::Network,
+        source: SocketAddr,
+        destination: SocketAddr,
+    ) -> ConnectionOwnerUid {
+        let Some(protector) = self.protector.clone() else {
+            return ConnectionOwnerUid::Unavailable;
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        let lookup =
+            self.initialization
+                .run_with(&self.initialization.owner_uid_submissions, move |_| {
+                    let owner = protector.connection_owner_uid(network, source, destination);
+                    // Enforce the lookup deadline at blocking-call completion so a
+                    // genuinely slow callback is rejected even if polling was
+                    // delayed, without penalizing a fast lookup behind a slow send.
+                    if tokio::time::Instant::now() < deadline {
+                        Ok(owner)
+                    } else {
+                        Ok(ConnectionOwnerUid::Unknown)
+                    }
+                });
+        match tokio::time::timeout_at(deadline, lookup).await {
+            Ok(Ok(owner)) => owner,
+            _ => ConnectionOwnerUid::Unknown,
+        }
     }
     async fn inspect_process<F>(&self, operation: F) -> io::Result<crate::process::Identity>
     where
@@ -1616,6 +1724,65 @@ impl Dialer {
         // nodes retain their existing exemption.
         self.validate_connected_endpoint(endpoint)?;
         let addresses = self.ordered_connected_addresses(&endpoint.addresses);
+        self.guard_tcp_dial(&addresses, self.connect_candidates(endpoint, &addresses))
+            .await
+    }
+
+    // One reset generation covers a full dial, including sequential retries
+    // and a connected fallback waiting for its preferred address family.
+    async fn guard_tcp_dial<T>(
+        &self,
+        addresses: &[SocketAddr],
+        dial: impl Future<Output = io::Result<T>>,
+    ) -> io::Result<T> {
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
+        {
+            let token = self.connection_reset.as_deref().and_then(|reset| {
+                addresses
+                    .iter()
+                    .any(|address| reset.tracks_destination(address.ip()))
+                    .then(|| reset.dial_token())
+            });
+            let cancelled = async {
+                match &token {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                () = cancelled => Err(io::ErrorKind::ConnectionAborted.into()),
+                result = dial => if token.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                    Err(io::ErrorKind::ConnectionAborted.into())
+                } else {
+                    result
+                },
+            }
+        }
+        #[cfg(not(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        )))]
+        {
+            let _ = addresses;
+            dial.await
+        }
+    }
+
+    async fn connect_candidates(
+        &self,
+        endpoint: &ResolvedEndpoint,
+        addresses: &[SocketAddr],
+    ) -> io::Result<PhysicalStream> {
         if self.connections.tcp_concurrent && !addresses.is_empty() {
             let preferred = match self.ip_version {
                 crate::config::IpVersion::Ipv4Prefer => Some(false),
@@ -1624,8 +1791,14 @@ impl Dialer {
             };
             // A successful fallback can still lose to the preferred family.
             // Only the returned socket belongs to the caller's carrier.
-            let race = race_connections(&addresses, preferred, |address| self.connect_one(address));
-            #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+            let race = race_connections(addresses, preferred, |address| self.connect_one(address));
+            #[cfg(any(
+                feature = "invoke",
+                all(
+                    feature = "tun",
+                    any(target_os = "linux", target_vendor = "apple", windows, test)
+                )
+            ))]
             {
                 let winner = crate::resources::CarrierPaths::independent(race).await?;
                 if let Some(path) = winner.path() {
@@ -1634,11 +1807,17 @@ impl Dialer {
                 }
                 return Ok(winner);
             }
-            #[cfg(not(all(feature = "tun", any(target_os = "linux", windows))))]
+            #[cfg(not(any(
+                feature = "invoke",
+                all(
+                    feature = "tun",
+                    any(target_os = "linux", target_vendor = "apple", windows, test)
+                )
+            )))]
             return race.await;
         }
         let mut last_error = None;
-        for address in addresses {
+        for &address in addresses {
             match self.connect_one(address).await {
                 Ok(stream) => return Ok(stream),
                 Err(error) => last_error = Some(error),
@@ -1659,7 +1838,8 @@ impl Dialer {
     /// Connects a direct TCP socket while applying the same platform protect
     /// hook and timeout used for the proxy-server dial path.
     pub async fn connect_address(&self, address: SocketAddr) -> io::Result<PhysicalStream> {
-        self.connect_one(address).await
+        self.guard_tcp_dial(&[address], self.connect_one(address))
+            .await
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1721,28 +1901,180 @@ impl Dialer {
             .await
     }
 
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
+    pub(super) fn configured_source_ip(&self, destination: SocketAddr) -> Option<IpAddr> {
+        let binding = self.source_binding?;
+        if destination.is_ipv6() {
+            binding.ipv6.map(IpAddr::V6)
+        } else {
+            binding.ipv4.map(IpAddr::V4)
+        }
+    }
+
+    #[cfg(all(
+        target_vendor = "apple",
+        any(
+            feature = "outbound-masque",
+            feature = "outbound-wireguard",
+            feature = "outbound-tuic"
+        )
+    ))]
+    pub(crate) async fn bind_connected_udp_for_with_options(
+        &self,
+        destination: SocketAddr,
+        options: UdpSocketOptions,
+    ) -> io::Result<PhysicalDatagram> {
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
+        let reset_dial = self
+            .connection_reset
+            .as_deref()
+            .filter(|reset| reset.tracks_destination(destination.ip()))
+            .map(crate::egress::ConnectionReset::dial_guard);
+        let operation = async {
+            let socket = self.bind_udp_socket(destination, options).await?;
+            socket.connect(destination).await?;
+            #[cfg(any(
+                feature = "invoke",
+                all(
+                    feature = "tun",
+                    any(target_os = "linux", target_vendor = "apple", windows, test)
+                )
+            ))]
+            let socket = if socket.path().is_none()
+                && let Some(reset) = self.connection_reset.as_deref()
+                && let Some((generation, _)) = reset_dial.as_ref()
+            {
+                let local_ip = socket
+                    .local_addr()
+                    .ok()
+                    .map(|addr| addr.ip())
+                    .filter(|ip| !ip.is_unspecified());
+                let lease = reset
+                    .lease_if_current(*generation, local_ip)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::ConnectionAborted))?;
+                socket.track_path(Some(lease))?
+            } else {
+                socket
+            };
+            Ok(socket)
+        };
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
+        if let Some((_, dial_token)) = reset_dial.as_ref() {
+            return tokio::select! {
+                biased;
+                () = dial_token.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
+                result = operation => {
+                    if dial_token.is_cancelled() {
+                        Err(io::ErrorKind::ConnectionAborted.into())
+                    } else {
+                        result
+                    }
+                }
+            };
+        }
+        operation.await
+    }
+
     async fn bind_udp(
         &self,
         destination: SocketAddr,
         options: UdpSocketOptions,
         #[cfg(target_os = "android")] bind_registered_dns_network: bool,
     ) -> io::Result<PhysicalDatagram> {
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
-        {
-            let pinned = self.pin_egress(destination)?;
-            let socket = pinned
-                .guard_setup(pinned.bind_udp_socket(destination, options))
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
+        let reset_dial = self
+            .connection_reset
+            .as_deref()
+            .filter(|reset| reset.tracks_destination(destination.ip()))
+            .map(crate::egress::ConnectionReset::dial_guard);
+        let operation = async {
+            #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+            let socket = {
+                let pinned = self.pin_egress(destination)?;
+                let socket = pinned
+                    .guard_setup(pinned.bind_udp_socket(destination, options))
+                    .await?;
+                socket.track_path(pinned.bound_path)?
+            };
+            #[cfg(not(all(feature = "tun", any(target_os = "linux", windows))))]
+            let socket = self
+                .bind_udp_socket(
+                    destination,
+                    options,
+                    #[cfg(target_os = "android")]
+                    bind_registered_dns_network,
+                )
                 .await?;
-            socket.track_path(pinned.bound_path)
+            #[cfg(any(
+                feature = "invoke",
+                all(
+                    feature = "tun",
+                    any(target_os = "linux", target_vendor = "apple", windows, test)
+                )
+            ))]
+            let socket = if socket.path().is_none()
+                && let Some(reset) = self.connection_reset.as_deref()
+                && let Some((generation, _)) = reset_dial.as_ref()
+            {
+                let local_ip = socket
+                    .local_addr()
+                    .ok()
+                    .map(|addr| addr.ip())
+                    .filter(|ip| !ip.is_unspecified());
+                let lease = reset
+                    .lease_if_current(*generation, local_ip)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::ConnectionAborted))?;
+                socket.track_path(Some(lease))?
+            } else {
+                socket
+            };
+            Ok(socket)
+        };
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
+        if let Some((_, dial_token)) = reset_dial.as_ref() {
+            return tokio::select! {
+                biased;
+                () = dial_token.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
+                result = operation => {
+                    if dial_token.is_cancelled() {
+                        Err(io::ErrorKind::ConnectionAborted.into())
+                    } else {
+                        result
+                    }
+                }
+            };
         }
-        #[cfg(not(all(feature = "tun", any(target_os = "linux", windows))))]
-        self.bind_udp_socket(
-            destination,
-            options,
-            #[cfg(target_os = "android")]
-            bind_registered_dns_network,
-        )
-        .await
+        operation.await
     }
 
     async fn bind_udp_socket(
@@ -1970,10 +2302,17 @@ impl Dialer {
         deadline: tokio::time::Instant,
     ) -> io::Result<(ObservedIo<fast_open::PendingFastOpen>, SocketAddr)> {
         let deadline = deadline.min(tokio::time::Instant::now() + self.connect_timeout);
+        let converted = self.connected_address(address)?;
         #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
-        let pinned = self.pin_egress(self.connected_address(address)?)?;
+        let pinned = self.pin_egress(converted)?;
         #[cfg(not(all(feature = "tun", any(target_os = "linux", windows))))]
         let pinned = self;
+        #[cfg(any(feature = "invoke", feature = "tun"))]
+        let reset_dial = self
+            .connection_reset
+            .as_deref()
+            .filter(|reset| reset.tracks_destination(converted.ip()))
+            .map(crate::egress::ConnectionReset::dial_guard);
         let operation = async {
             let (socket, guard, address) = pinned.prepare_tcp_socket(address).await?;
             let stream = tokio_tfo::TfoStream::connect_with_socket(socket, address).await?;
@@ -1982,10 +2321,44 @@ impl Dialer {
             let stream = ObservedIo::with_guard(stream, guard);
             #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
             let stream = stream.track_path(pinned.bound_path.clone())?;
+            #[cfg(any(feature = "invoke", feature = "tun"))]
+            let stream = if stream.path().is_none()
+                && let Some(reset) = self.connection_reset.as_deref()
+                && let Some((generation, _)) = reset_dial.as_ref()
+            {
+                let local_ip = stream
+                    .local_addr()
+                    .ok()
+                    .map(|addr| addr.ip())
+                    .filter(|ip| !ip.is_unspecified());
+                let lease = reset
+                    .lease_if_current(*generation, local_ip)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::ConnectionAborted))?;
+                stream.track_path(Some(lease))?
+            } else {
+                stream
+            };
             Ok((stream, address))
         };
         #[cfg(feature = "tun")]
         let operation = pinned.guard_setup(operation);
+        #[cfg(any(feature = "invoke", feature = "tun"))]
+        let operation = async {
+            if let Some((_, dial_token)) = reset_dial.as_ref() {
+                return tokio::select! {
+                    biased;
+                    () = dial_token.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
+                    result = operation => {
+                        if dial_token.is_cancelled() {
+                            Err(io::ErrorKind::ConnectionAborted.into())
+                        } else {
+                            result
+                        }
+                    }
+                };
+            }
+            operation.await
+        };
         tokio::select! {
             biased;
             () = self.initialization.cancellation.cancelled() => Err(socket_initialization_cancelled()),
@@ -2010,6 +2383,18 @@ impl Dialer {
             all(feature = "tun", any(target_os = "linux", windows))
         )))]
         let pinned = self;
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
+        let reset_generation = self
+            .connection_reset
+            .as_deref()
+            .filter(|reset| reset.tracks_destination(address.ip()))
+            .map(|reset| reset.dial_guard().0);
         let operation = async {
             let (socket, guard, address) = pinned.prepare_tcp_socket(address).await?;
             let stream = timeout(self.connect_timeout, socket.connect(address))
@@ -2021,25 +2406,56 @@ impl Dialer {
             let stream = ObservedIo::with_guard(stream, guard);
             #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
             let stream = stream.track_path(pinned.bound_path.clone())?;
+            #[cfg(any(
+                feature = "invoke",
+                all(
+                    feature = "tun",
+                    any(target_os = "linux", target_vendor = "apple", windows, test)
+                )
+            ))]
+            let stream = if stream.path().is_none()
+                && let Some(reset) = self.connection_reset.as_deref()
+                && let Some(generation) = reset_generation
+            {
+                let local_ip = stream
+                    .local_addr()
+                    .ok()
+                    .map(|addr| addr.ip())
+                    .filter(|ip| !ip.is_unspecified());
+                let lease = reset
+                    .lease_if_current(generation, local_ip)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::ConnectionAborted))?;
+                stream.track_path(Some(lease))?
+            } else {
+                stream
+            };
             Ok(stream)
         };
         #[cfg(target_os = "android")]
-        if let Some((_, revoked)) = android_network {
-            return tokio::select! {
-                biased;
-                () = revoked.cancelled() => Err(android_network_revoked()),
-                result = operation => {
-                    if revoked.is_cancelled() {
-                        Err(android_network_revoked())
-                    } else {
-                        result
-                    }
-                },
-            };
-        }
+        let run_guarded = async {
+            if let Some((_, revoked)) = android_network {
+                return tokio::select! {
+                    biased;
+                    () = revoked.cancelled() => Err(android_network_revoked()),
+                    result = operation => {
+                        if revoked.is_cancelled() {
+                            Err(android_network_revoked())
+                        } else {
+                            result
+                        }
+                    },
+                };
+            }
+            operation.await
+        };
         #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
-        let operation = pinned.guard_setup(operation);
-        operation.await
+        let run_guarded = pinned.guard_setup(operation);
+        #[cfg(not(any(
+            target_os = "android",
+            all(feature = "tun", any(target_os = "linux", windows))
+        )))]
+        let run_guarded = operation;
+        run_guarded.await
     }
 
     async fn prepare_tcp_socket(
@@ -2263,906 +2679,8 @@ fn interface_option_value(index: NonZeroU32, ipv6: bool) -> [u8; 4] {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{
-        net::{IpAddr, Ipv4Addr, Ipv6Addr},
-        sync::atomic::{AtomicUsize, Ordering},
-    };
-
-    use tokio::net::TcpListener;
-
-    #[test]
-    fn egress_clones_keep_the_protection_and_stop_owner() {
-        struct UncalledProtector;
-        impl SocketProtector for UncalledProtector {
-            fn protect(&self, _: i32) -> io::Result<()> {
-                unreachable!("memory-only test");
-            }
-        }
-        let initial = Dialer::default().with_protector(Arc::new(UncalledProtector));
-        let node = initial.clone().with_egress(&crate::config::EgressOptions {
-            interface: Some("Ethernet 网络 2".into()),
-            routing_mark: 0,
-        });
-        assert_eq!(node.egress.interface.as_deref(), Some("Ethernet 网络 2"));
-        assert!(Arc::ptr_eq(&initial.initialization, &node.initialization));
-        assert!(Arc::ptr_eq(&initial.dns_sources, &node.dns_sources));
-        assert!(Arc::ptr_eq(
-            initial.protector.as_ref().unwrap(),
-            node.protector.as_ref().unwrap()
-        ));
-        node.begin_shutdown();
-        assert!(*initial.initialization.closed.lock().unwrap());
-        let fresh = node.with_fresh_initialization();
-        assert!(!Arc::ptr_eq(&initial.initialization, &fresh.initialization));
-        assert_eq!(fresh.egress.interface.as_deref(), Some("Ethernet 网络 2"));
-    }
-
-    use super::*;
-
-    #[cfg(unix)]
-    struct CountingProtector(AtomicUsize);
-
-    #[cfg(unix)]
-    impl SocketProtector for CountingProtector {
-        fn protect(&self, _socket: i32) -> io::Result<()> {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        }
-    }
-
-    #[cfg(unix)]
-    struct RejectingProtector;
-
-    #[cfg(unix)]
-    impl SocketProtector for RejectingProtector {
-        fn protect(&self, _socket: i32) -> io::Result<()> {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "protect rejected",
-            ))
-        }
-    }
-
-    #[tokio::test]
-    async fn source_ip_is_selected_and_binds_tcp_and_udp() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let source = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let dialer = Dialer::default().with_source_ip(source);
-        assert_eq!(
-            dialer
-                .source_address_for(listener.local_addr().unwrap())
-                .unwrap(),
-            Some(SocketAddr::new(source, 0))
-        );
-
-        let stream = dialer
-            .connect_address(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (_, peer) = listener.accept().await.unwrap();
-        assert_eq!(stream.local_addr().unwrap().ip(), source);
-        assert_eq!(peer.ip(), source);
-
-        let udp = dialer
-            .bind_udp_for(SocketAddr::from(([127, 0, 0, 1], 9)))
-            .await
-            .unwrap();
-        assert_eq!(udp.local_addr().unwrap().ip(), source);
-    }
-
-    #[tokio::test]
-    async fn source_ip_rejects_another_address_family() {
-        let dialer = Dialer::default().with_source_ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
-        let error = dialer
-            .connect_address(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9))
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(
-            dialer
-                .bind_udp_for("[2001:db8::1]:9".parse().unwrap())
-                .await
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-    }
-
-    #[tokio::test]
-    async fn disabled_ipv6_rejects_all_physical_socket_paths() {
-        let dialer = Dialer::default().with_ipv6(false);
-        let address = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9);
-        let endpoint = ResolvedEndpoint {
-            logical_host: "localhost".to_owned(),
-            port: address.port(),
-            addresses: vec![address],
-        };
-
-        assert_eq!(
-            dialer.connect(&endpoint).await.unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        assert_eq!(
-            dialer.connect_address(address).await.unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        assert_eq!(
-            dialer.bind_udp_for(address).await.unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
-    }
-
-    #[cfg(all(windows, feature = "windows-uwp"))]
-    #[tokio::test]
-    async fn interface_binding_rejects_missing_non_loopback_address_family() {
-        let ipv4_only = Dialer::default().with_windows_interface(
-            Some((Ipv4Addr::new(192, 0, 2, 10), NonZeroU32::new(10).unwrap())),
-            None,
-        );
-        assert_eq!(
-            ipv4_only
-                .bind_udp_for("[2001:db8::1]:9".parse().unwrap())
-                .await
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-    }
-
-    #[cfg(all(windows, feature = "windows-uwp"))]
-    #[test]
-    fn winrt_udp_send_prefix_requires_provider_and_bound_peer_family() {
-        let peer = "192.0.2.11:443".parse().unwrap();
-        let dialer = Dialer::default().with_windows_interface(
-            Some((Ipv4Addr::new(192, 0, 2, 10), NonZeroU32::new(10).unwrap())),
-            None,
-        );
-        assert!(!dialer.permits_windows_udp_send_batch(peer));
-
-        let provider = dialer.with_physical_adapter("test-provider".into());
-        assert!(provider.permits_windows_udp_send_batch(peer));
-        let mut settings = provider.connections();
-        settings.quic.disable_gso = true;
-        assert!(
-            !provider
-                .clone()
-                .with_connections(settings)
-                .permits_windows_udp_send_batch(peer)
-        );
-        for peer in [
-            "127.0.0.1:443",
-            "[::ffff:192.0.2.11]:443",
-            "[2001:db8::11]:443",
-            "192.0.2.11:0",
-            "255.255.255.255:443",
-        ] {
-            assert!(!provider.permits_windows_udp_send_batch(peer.parse().unwrap()));
-        }
-    }
-
-    #[cfg(all(windows, feature = "windows-uwp"))]
-    #[tokio::test]
-    async fn windows_physical_binding_exempts_explicit_loopback_tcp_and_udp() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dialer = Dialer::default().with_windows_interface(
-            Some((Ipv4Addr::new(192, 0, 2, 10), NonZeroU32::new(10).unwrap())),
-            None,
-        );
-
-        let stream = dialer
-            .connect_address(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (_, peer) = listener.accept().await.unwrap();
-        assert!(stream.local_addr().unwrap().ip().is_loopback());
-        assert!(peer.ip().is_loopback());
-
-        let udp = dialer
-            .bind_udp_for(SocketAddr::from(([127, 0, 0, 1], 9)))
-            .await
-            .unwrap();
-        assert_eq!(
-            udp.local_addr().unwrap().ip(),
-            IpAddr::V4(Ipv4Addr::LOCALHOST)
-        );
-    }
-
-    #[cfg(all(windows, feature = "windows-uwp", feature = "interop-test"))]
-    #[test]
-    fn windows_test_egress_changes_only_the_exact_native_ipv4_destination() {
-        let primary = (Ipv4Addr::new(192, 0, 2, 10), NonZeroU32::new(10).unwrap());
-        let secondary = (Ipv4Addr::new(172, 20, 0, 1), NonZeroU32::new(20).unwrap());
-        let target = Ipv4Addr::new(172, 20, 0, 7);
-        let dialer = Dialer::default()
-            .with_windows_interface(Some(primary), None)
-            .with_test_ipv4_egress(vec![target], secondary);
-
-        for port in [80, 53, 443] {
-            let destination = SocketAddr::from((target, port));
-            assert!(dialer.uses_test_ipv4_egress(destination));
-            let selected = dialer
-                .clone()
-                .with_test_ipv4_binding_for(destination)
-                .unwrap();
-            assert_eq!(selected.interface_binding.unwrap().ipv4, Some(secondary));
-            assert_eq!(
-                selected.udp_bind_address(destination).unwrap(),
-                SocketAddr::from((secondary.0, 0))
-            );
-        }
-        let other = dialer
-            .clone()
-            .with_test_ipv4_binding_for("172.20.0.8:80".parse().unwrap())
-            .unwrap();
-        assert_eq!(other.interface_binding.unwrap().ipv4, Some(primary));
-        assert_eq!(dialer.interface_binding.unwrap().ipv4, Some(primary));
-        assert_eq!(
-            dialer
-                .with_test_ipv4_binding_for("[::ffff:172.20.0.7]:53".parse().unwrap())
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        assert_eq!(
-            Dialer::default()
-                .with_test_ipv4_egress(vec![target], secondary)
-                .with_test_ipv4_binding_for(SocketAddr::from((target, 53)))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::PermissionDenied
-        );
-    }
-
-    #[cfg(all(windows, feature = "windows-uwp"))]
-    #[test]
-    fn windows_interface_index_uses_win_sock_byte_order() {
-        let index = NonZeroU32::new(0x0102_0304).unwrap();
-        assert_eq!(interface_option_value(index, false), [1, 2, 3, 4]);
-        assert_eq!(
-            interface_option_value(index, true),
-            0x0102_0304_u32.to_ne_bytes()
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn protector_runs_before_connect() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let protector = Arc::new(CountingProtector(AtomicUsize::new(0)));
-        let dialer = Dialer::default().with_protector(protector.clone());
-        let endpoint = ResolvedEndpoint {
-            logical_host: "localhost".to_owned(),
-            port: address.port(),
-            addresses: vec![address],
-        };
-
-        let _stream = dialer.connect(&endpoint).await.unwrap();
-        assert_eq!(protector.0.load(Ordering::Relaxed), 1);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn protect_failure_prevents_connect() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let dialer = Dialer::default().with_protector(Arc::new(RejectingProtector));
-        let endpoint = ResolvedEndpoint {
-            logical_host: "localhost".to_owned(),
-            port: address.port(),
-            addresses: vec![address],
-        };
-
-        let error = dialer.connect(&endpoint).await.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert!(
-            timeout(Duration::from_millis(50), listener.accept())
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn literal_loopback_addresses_do_not_require_dns() {
-        for host in ["127.0.0.1", "127.0.0.2", "::1"] {
-            let endpoint = SystemResolver.resolve(host, 443).await.unwrap();
-            assert_eq!(endpoint.logical_host, host);
-            assert_eq!(endpoint.addresses.len(), 1);
-            assert!(endpoint.addresses[0].ip().is_loopback());
-        }
-    }
-
-    #[tokio::test]
-    async fn hostnames_resolving_to_loopback_fail_closed() {
-        for _ in 0..2 {
-            let error = SystemResolver.resolve("localhost", 443).await.unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        }
-        assert!(std::ptr::eq(dns_worker_pool(), dns_worker_pool()));
-    }
-
-    #[tokio::test]
-    async fn worker_pool_resolves_localhost_concurrently() {
-        let pool = Arc::new(DnsWorkerPool::default());
-        let barrier = Arc::new(tokio::sync::Barrier::new(MAX_DNS_WORKERS));
-        let mut tasks = Vec::new();
-
-        for _ in 0..MAX_DNS_WORKERS {
-            let pool = pool.clone();
-            let barrier = barrier.clone();
-            tasks.push(tokio::spawn(async move {
-                barrier.wait().await;
-                pool.resolve("localhost", 443).await
-            }));
-        }
-
-        for task in tasks {
-            let addresses = task.await.unwrap().unwrap();
-            assert!(!addresses.is_empty());
-            assert!(addresses.len() <= MAX_RESOLVED_ADDRESSES);
-            assert!(addresses.iter().all(|address| address.port() == 443));
-        }
-        assert!((1..=MAX_DNS_WORKERS).contains(&pool.worker_count()));
-    }
-
-    #[tokio::test]
-    async fn sequential_lookups_lazily_reuse_the_first_worker() {
-        let pool = DnsWorkerPool::default();
-        assert_eq!(pool.worker_count(), 0);
-
-        for _ in 0..3 {
-            let addresses = pool.resolve("localhost", 443).await.unwrap();
-            assert!(!addresses.is_empty());
-        }
-
-        assert_eq!(pool.worker_count(), 1);
-    }
-
-    #[tokio::test]
-    async fn worker_pool_waits_instead_of_rejecting_after_four_claimed_slots() {
-        let pool = Arc::new(DnsWorkerPool::default());
-        let mut leases = Vec::new();
-        for _ in 0..MAX_DNS_WORKERS {
-            leases.push(pool.claim_worker().await.unwrap());
-        }
-        assert_eq!(pool.worker_count(), MAX_DNS_WORKERS);
-
-        let waiting_pool = Arc::clone(&pool);
-        let mut waiting = tokio::spawn(async move { waiting_pool.claim_worker().await });
-        assert!(
-            timeout(Duration::from_millis(20), &mut waiting)
-                .await
-                .is_err(),
-            "worker request unexpectedly bypassed occupied slots"
-        );
-
-        let released = leases.pop().unwrap();
-        released.busy.store(false, Ordering::Release);
-        pool.available.notify_one();
-        let acquired = timeout(Duration::from_secs(1), waiting)
-            .await
-            .expect("waiting worker was not notified")
-            .unwrap()
-            .unwrap();
-        acquired.busy.store(false, Ordering::Release);
-
-        for lease in leases {
-            lease.busy.store(false, Ordering::Release);
-        }
-    }
-
-    #[test]
-    fn resolved_address_collection_enforces_the_limit() {
-        let addresses = (1..=MAX_RESOLVED_ADDRESSES + 3)
-            .map(|port| SocketAddr::from(([127, 0, 0, 1], port as u16)));
-        let addresses = take_resolved_addresses(addresses);
-
-        assert_eq!(addresses.len(), MAX_RESOLVED_ADDRESSES);
-        assert_eq!(
-            addresses.last().unwrap().port(),
-            MAX_RESOLVED_ADDRESSES as u16
-        );
-    }
-
-    #[tokio::test]
-    async fn process_inspection_small_concurrency_preserves_identity_and_joins_stop() {
-        let dialer = Dialer::default();
-        let mut work = tokio::task::JoinSet::new();
-        for uid in 1..=4 {
-            let dialer = dialer.clone();
-            work.spawn(async move {
-                dialer
-                    .inspect_process(move |check| {
-                        check()?;
-                        Ok(crate::process::Identity {
-                            uid: Some(uid),
-                            ..Default::default()
-                        })
-                    })
-                    .await
-                    .unwrap()
-            });
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        while let Some(identity) = work.join_next().await {
-            seen.insert(identity.unwrap().uid.unwrap());
-        }
-        assert_eq!(seen, [1, 2, 3, 4].into_iter().collect());
-        let (entered, entering) = tokio::sync::oneshot::channel();
-        let (release, released) = std::sync::mpsc::channel();
-        let owned = dialer.clone();
-        let caller = tokio::spawn(async move {
-            owned
-                .inspect_process(move |_check| {
-                    let _ = entered.send(());
-                    let _ = released.recv_timeout(Duration::from_secs(2));
-                    Ok(Default::default())
-                })
-                .await
-        });
-        entering.await.unwrap();
-        caller.abort();
-        let _ = caller.await;
-        let mut stopped = Box::pin(dialer.shutdown());
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), &mut stopped)
-                .await
-                .is_err()
-        );
-        release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), stopped)
-            .await
-            .unwrap();
-        assert!(
-            dialer
-                .inspect_process(|_| Ok(Default::default()))
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn process_inspection_shared_socket_capacity_has_its_own_deadline() {
-        let dialer = Dialer::default();
-        // Hold capacity directly: no socket/protect callback or OS lookup.
-        let occupied = dialer
-            .initialization
-            .submissions
-            .clone()
-            .acquire_many_owned(MAX_SOCKET_INITIALIZATIONS as u32)
-            .await
-            .unwrap();
-        let called = Arc::new(AtomicUsize::new(0));
-        let calls = called.clone();
-        let result = dialer
-            .inspect_process(move |_| {
-                calls.fetch_add(1, Ordering::Relaxed);
-                Ok(crate::process::Identity {
-                    uid: Some(1001),
-                    ..Default::default()
-                })
-            })
-            .await
-            .unwrap();
-        assert!(result.uid.is_none());
-        assert_eq!(called.load(Ordering::Relaxed), 0);
-        assert_eq!(
-            dialer
-                .initialization
-                .process_submissions
-                .available_permits(),
-            4
-        );
-        drop(occupied);
-        dialer.shutdown().await;
-    }
-
-    #[cfg(all(unix, feature = "ffi"))]
-    #[test]
-    fn socket_initialization_churn_reclaims_completed_work() {
-        use crate::resources::observation::ResourceProbe;
-
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .max_blocking_threads(4)
-            .enable_all()
-            .build()
-            .unwrap();
-        let probe = ResourceProbe::default();
-        runtime.block_on(probe.scope(async {
-            let protector = Arc::new(CountingProtector(AtomicUsize::new(0)));
-            let dialer = Dialer::default().with_protector(protector.clone());
-            let destination = SocketAddr::from(([192, 0, 2, 1], 443));
-            // Client-only socket setup: no listener, send, or network peer.
-            for _ in 0..32 {
-                let mut attempts = tokio::task::JoinSet::new();
-                for _ in 0..256 {
-                    let dialer = dialer.clone();
-                    let probe = probe.clone();
-                    attempts.spawn(async move {
-                        probe
-                            .scope(async move {
-                                drop(dialer.bind_udp_for(destination).await.unwrap());
-                            })
-                            .await;
-                    });
-                }
-                while let Some(result) = attempts.join_next().await {
-                    result.unwrap();
-                }
-            }
-            dialer.shutdown().await;
-            assert_eq!(protector.0.load(Ordering::Relaxed), 8192);
-            assert!(probe.snapshot().peak(ResourceKind::Task) <= MAX_SOCKET_INITIALIZATIONS);
-            assert!(probe.snapshot().is_idle(), "{:?}", probe.snapshot());
-        }));
-    }
-
-    #[cfg(all(unix, feature = "ffi"))]
-    #[test]
-    fn socket_initialization_cancellation_joins_started_and_queued_work() {
-        use crate::resources::observation::ResourceProbe;
-        use std::sync::Condvar;
-
-        #[derive(Default)]
-        struct GatedProtector {
-            released: Mutex<bool>,
-            wake: Condvar,
-            entered: AtomicUsize,
-        }
-        impl GatedProtector {
-            fn release(&self) {
-                *self.released.lock().unwrap() = true;
-                self.wake.notify_all();
-            }
-        }
-        impl SocketProtector for GatedProtector {
-            fn protect(&self, _socket: i32) -> io::Result<()> {
-                self.entered.fetch_add(1, Ordering::Release);
-                let released = self.released.lock().unwrap();
-                // A timeout keeps even a failing regression from trapping the
-                // runtime's synchronous destructor indefinitely.
-                let (_released, _) = self
-                    .wake
-                    .wait_timeout_while(released, Duration::from_secs(5), |released| !*released)
-                    .unwrap();
-                Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "test protector rejected before network connect",
-                ))
-            }
-        }
-        struct ReleaseOnDrop(Arc<GatedProtector>);
-        impl Drop for ReleaseOnDrop {
-            fn drop(&mut self) {
-                self.0.release();
-            }
-        }
-
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .max_blocking_threads(4)
-            .enable_all()
-            .build()
-            .unwrap();
-        let probe = ResourceProbe::default();
-        runtime.block_on(probe.scope(async {
-            let protector = Arc::new(GatedProtector::default());
-            let _release = ReleaseOnDrop(protector.clone());
-            let dialer = Dialer::default().with_protector(protector.clone());
-            let destination = SocketAddr::from(([192, 0, 2, 1], 443));
-            let callers_started = Arc::new(AtomicUsize::new(0));
-            let mut attempts = tokio::task::JoinSet::new();
-            for index in 0..4096 {
-                let dialer = dialer.clone();
-                let probe = probe.clone();
-                let callers_started = callers_started.clone();
-                attempts.spawn(async move {
-                    probe
-                        .scope(async move {
-                            callers_started.fetch_add(1, Ordering::Release);
-                            if index % 2 == 0 {
-                                dialer.connect_address(destination).await.map(drop)
-                            } else {
-                                dialer.bind_udp_for(destination).await.map(drop)
-                            }
-                        })
-                        .await
-                });
-            }
-            timeout(Duration::from_secs(3), async {
-                while callers_started.load(Ordering::Acquire) != 4096
-                    || probe.snapshot().current(ResourceKind::Task) < MAX_SOCKET_INITIALIZATIONS
-                    || protector.entered.load(Ordering::Acquire) < 4
-                {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            assert!(probe.snapshot().current(ResourceKind::Task) <= MAX_SOCKET_INITIALIZATIONS);
-            assert!(probe.snapshot().peak(ResourceKind::Task) <= MAX_SOCKET_INITIALIZATIONS);
-
-            attempts.abort_all();
-            while let Some(result) = attempts.join_next().await {
-                assert!(result.unwrap_err().is_cancelled());
-            }
-            let mut stopped = Box::pin(dialer.shutdown());
-            assert!(
-                timeout(Duration::from_millis(20), &mut stopped)
-                    .await
-                    .is_err(),
-                "Stop must not detach a started protect callback"
-            );
-            protector.release();
-            timeout(Duration::from_secs(3), &mut stopped).await.unwrap();
-            drop(stopped);
-            assert!(probe.snapshot().is_idle(), "{:?}", probe.snapshot());
-            assert_eq!(protector.entered.load(Ordering::Acquire), 4);
-            assert_eq!(
-                dialer.bind_udp_for(destination).await.unwrap_err().kind(),
-                io::ErrorKind::Interrupted
-            );
-
-            let fresh = dialer
-                .with_fresh_initialization()
-                .with_protector(Arc::new(CountingProtector(AtomicUsize::new(0))));
-            drop(fresh.bind_udp_for(destination).await.unwrap());
-            fresh.shutdown().await;
-            assert!(probe.snapshot().is_idle(), "{:?}", probe.snapshot());
-        }));
-    }
-
-    #[cfg(all(unix, feature = "ffi"))]
-    #[test]
-    fn socket_initialization_shared_pool_contention_reclaims_cancelled_work() {
-        use crate::resources::observation::ResourceProbe;
-        use std::sync::Condvar;
-
-        #[derive(Default)]
-        struct BlockingGate {
-            released: Mutex<bool>,
-            wake: Condvar,
-            entered: AtomicUsize,
-        }
-        impl BlockingGate {
-            fn wait(&self) -> bool {
-                self.entered.fetch_add(1, Ordering::Release);
-                let released = self.released.lock().unwrap();
-                // Test-only unrelated work, not a slow protect callback. The
-                // timeout and RAII release also cover assertion failures.
-                let (released, _) = self
-                    .wake
-                    .wait_timeout_while(released, Duration::from_secs(10), |released| !*released)
-                    .unwrap();
-                *released
-            }
-
-            fn release(&self) {
-                *self.released.lock().unwrap() = true;
-                self.wake.notify_all();
-            }
-        }
-        struct ReleaseOnDrop(Arc<BlockingGate>);
-        impl Drop for ReleaseOnDrop {
-            fn drop(&mut self) {
-                self.0.release();
-            }
-        }
-        struct FastRejectingProtector(AtomicUsize);
-        impl SocketProtector for FastRejectingProtector {
-            fn protect(&self, _socket: i32) -> io::Result<()> {
-                self.0.fetch_add(1, Ordering::Relaxed);
-                Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "test protector rejected before network connect",
-                ))
-            }
-        }
-
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .max_blocking_threads(4)
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            for submitted in [512, 4096] {
-                let probe = ResourceProbe::default();
-                let gate = Arc::new(BlockingGate::default());
-                let _release = ReleaseOnDrop(gate.clone());
-                let mut blockers = Vec::new();
-                for _ in 0..4 {
-                    let gate = gate.clone();
-                    // Deliberately do not inherit the initialization probe:
-                    // these jobs belong to the test, not to this Dialer.
-                    blockers.push(tokio::task::spawn_blocking(move || gate.wait()));
-                }
-                timeout(Duration::from_secs(3), async {
-                    while gate.entered.load(Ordering::Acquire) != 4 {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .unwrap();
-
-                let protector = Arc::new(FastRejectingProtector(AtomicUsize::new(0)));
-                let protector_lease = Arc::downgrade(&protector);
-                let dialer = Dialer::default().with_protector(protector.clone());
-                let destination = SocketAddr::from(([192, 0, 2, 1], 443));
-                let callers_started = Arc::new(AtomicUsize::new(0));
-                let mut attempts = tokio::task::JoinSet::new();
-                for index in 0..submitted {
-                    let dialer = dialer.clone();
-                    let probe = probe.clone();
-                    let callers_started = callers_started.clone();
-                    attempts.spawn(async move {
-                        probe
-                            .scope(async move {
-                                callers_started.fetch_add(1, Ordering::Release);
-                                if index % 2 == 0 {
-                                    dialer.connect_address(destination).await.map(drop)
-                                } else {
-                                    dialer.bind_udp_for(destination).await.map(drop)
-                                }
-                            })
-                            .await
-                    });
-                }
-                timeout(Duration::from_secs(3), async {
-                    while callers_started.load(Ordering::Acquire) != submitted
-                        || probe.snapshot().current(ResourceKind::Task) < MAX_SOCKET_INITIALIZATIONS
-                    {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .unwrap();
-                let before_cancel = probe.snapshot();
-                assert!(before_cancel.current(ResourceKind::Task) <= MAX_SOCKET_INITIALIZATIONS);
-                assert!(before_cancel.peak(ResourceKind::Task) <= MAX_SOCKET_INITIALIZATIONS);
-                assert_eq!(before_cancel.current(ResourceKind::Socket), 0);
-                assert_eq!(protector.0.load(Ordering::Relaxed), 0);
-
-                // Scope Stop must wake permit waiters without waiting for
-                // unrelated blocking jobs or requiring caller aborts.
-                dialer.begin_shutdown();
-                timeout(Duration::from_secs(3), async {
-                    while let Some(result) = attempts.join_next().await {
-                        assert_eq!(
-                            result.unwrap().unwrap_err().kind(),
-                            io::ErrorKind::Interrupted
-                        );
-                    }
-                })
-                .await
-                .unwrap();
-                let after_cancel = probe.snapshot();
-                assert!(after_cancel.current(ResourceKind::Task) <= MAX_SOCKET_INITIALIZATIONS);
-                assert!(after_cancel.peak(ResourceKind::Task) <= MAX_SOCKET_INITIALIZATIONS);
-                assert_eq!(after_cancel.current(ResourceKind::Socket), 0);
-                assert_eq!(protector.0.load(Ordering::Relaxed), 0);
-                gate.release();
-                timeout(Duration::from_secs(3), dialer.shutdown())
-                    .await
-                    .unwrap();
-                for blocker in blockers {
-                    assert!(
-                        timeout(Duration::from_secs(3), blocker)
-                            .await
-                            .unwrap()
-                            .unwrap()
-                    );
-                }
-                assert!(probe.snapshot().is_idle(), "{:?}", probe.snapshot());
-                assert_eq!(protector.0.load(Ordering::Relaxed), 0);
-                assert_eq!(
-                    dialer.bind_udp_for(destination).await.unwrap_err().kind(),
-                    io::ErrorKind::Interrupted
-                );
-
-                // A new lifecycle owner works after the shared pool recovers;
-                // the rejecting protector still prevents any TCP connect.
-                let fresh = dialer.clone().with_fresh_initialization();
-                assert_eq!(
-                    probe
-                        .scope(fresh.bind_udp_for(destination))
-                        .await
-                        .unwrap_err()
-                        .kind(),
-                    io::ErrorKind::PermissionDenied
-                );
-                fresh.shutdown().await;
-                assert_eq!(protector.0.load(Ordering::Relaxed), 1);
-                assert!(probe.snapshot().is_idle(), "{:?}", probe.snapshot());
-                drop(fresh);
-                drop(dialer);
-                drop(protector);
-                assert!(protector_lease.upgrade().is_none());
-            }
-        });
-    }
-    #[test]
-    fn connected_ip4p_conversion_precedes_family_and_source_binding_only_at_opted_in_seams() {
-        let encoded: SocketAddr = "[2001:0::1bb:c000:201]:8443".parse().unwrap();
-        let physical: SocketAddr = "192.0.2.1:443".parse().unwrap();
-        let dialer = Dialer::default()
-            .with_ipv6(false)
-            .with_ip_version(crate::config::IpVersion::Ipv4)
-            .with_connections(crate::config::ConnectionSettings {
-                dialer_ip4p_convert: true,
-                ..Default::default()
-            })
-            .with_source_ip("192.0.2.2".parse().unwrap());
-        assert_eq!(dialer.ordered_connected_addresses(&[encoded]), [physical]);
-        assert_eq!(
-            dialer.source_address_for(physical).unwrap(),
-            Some("192.0.2.2:0".parse().unwrap())
-        );
-        assert!(dialer.require_permitted(physical).is_ok());
-        assert!(dialer.ordered_addresses(&[encoded]).is_empty());
-        assert!(dialer.require_permitted(encoded).is_err());
-        assert!(dialer.source_address_for(encoded).is_err());
-        assert_eq!(
-            Dialer::default().ordered_connected_addresses(&[encoded]),
-            [encoded]
-        );
-    }
-    #[test]
-    fn ip4p_loopback_mapping_cannot_acquire_a_new_literal_exemption() {
-        let original: SocketAddr = "[2001:0::1bb:7f00:1]:8443".parse().unwrap();
-        let actual: SocketAddr = "127.0.0.1:443".parse().unwrap();
-        assert!(preserve_ip4p_loopback(original, actual, false).is_err());
-        assert!(preserve_ip4p_loopback(original, actual, true).is_ok());
-        assert!(preserve_ip4p_loopback(actual, actual, false).is_ok());
-        assert!(preserve_ip4p_loopback(original, "192.0.2.1:443".parse().unwrap(), false).is_ok());
-    }
-
-    #[cfg(all(target_os = "android", feature = "inbound-http", feature = "tun"))]
-    #[test]
-    fn pin_proxy_network_retains_original_registration_across_rotation() {
-        struct RotatingProtector {
-            current: std::sync::Mutex<(i64, u64, CancellationToken)>,
-        }
-        impl SocketProtector for RotatingProtector {
-            fn protect(&self, _socket: i32) -> io::Result<()> {
-                Ok(())
-            }
-            fn bound_android_network(&self) -> Option<(i64, u64, CancellationToken)> {
-                Some(self.current.lock().unwrap().clone())
-            }
-        }
-
-        let revoked_a = CancellationToken::new();
-        let protector = Arc::new(RotatingProtector {
-            current: std::sync::Mutex::new((1, 0x1111, revoked_a.clone())),
-        });
-        let peer: SocketAddr = "198.51.100.1:443".parse().unwrap();
-        let dialer = Dialer::default()
-            .with_protector(protector.clone())
-            .with_bound_proxy_sockets(peer);
-
-        let (pinned, pinned_revoked) = dialer.pin_proxy_network().unwrap();
-        let pinned_revoked = pinned_revoked.expect("pinned revocation token");
-        assert!(!pinned_revoked.is_cancelled());
-
-        // Rotate active registration A -> B and cancel A.
-        let revoked_b = CancellationToken::new();
-        *protector.current.lock().unwrap() = (2, 0x2222, revoked_b.clone());
-        revoked_a.cancel();
-
-        // Pinned dialer keeps A's handle and cancelled token; unpinned dialer sees B.
-        assert!(pinned_revoked.is_cancelled());
-        let (handle, bound_revoked) = pinned.bound_android_network().unwrap();
-        assert_eq!(handle, 0x1111);
-        assert!(bound_revoked.is_cancelled());
-        assert!(pinned.pin_proxy_network().is_err());
-
-        let latest_revoked = dialer.proxy_network_revocation().unwrap();
-        assert!(!latest_revoked.is_cancelled());
-        assert_eq!(dialer.bound_android_network().unwrap().0, 0x2222);
-    }
-}
+#[path = "dialer_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "dialer_native_init_memory_tests.rs"]

@@ -1,5 +1,5 @@
 use super::{InvokeFailure, fail};
-use serde_yaml_ng::{Mapping, Value};
+use crate::config::yaml::{Mapping, Value};
 use std::collections::{HashMap, HashSet};
 
 const BUILTINS: &[&str] = &[
@@ -138,131 +138,12 @@ fn dns_fields<'a>(
     Ok(())
 }
 
-fn merge_value(base: &mut Value, overlay: Value) {
-    match (base, overlay) {
-        (Value::Mapping(current), Value::Mapping(fields)) => {
-            for (key, value) in fields {
-                merge_value(current.entry(key).or_insert(Value::Null), value);
-            }
-        }
-        (current, value) => *current = value,
-    }
-}
-
 fn names(v: Option<&Value>) -> HashMap<&str, &Value> {
     v.and_then(Value::as_sequence)
         .into_iter()
         .flatten()
         .filter_map(|item| Some((item["name"].as_str()?, item)))
         .collect()
-}
-
-pub(super) fn layer(
-    root: &mut Value,
-    fields: Mapping,
-    id: &str,
-    origins: &mut Origins,
-) -> Result<(), InvokeFailure> {
-    let root = root.as_mapping_mut().unwrap();
-    for (key, value) in fields {
-        let field = key.as_str().unwrap();
-        structure(field, &value, id)?;
-        match (field, value) {
-            ("hosts", map) => {
-                root.insert(key, map);
-            }
-            ("dns", Value::Mapping(map)) => {
-                dns_fields(&map, id)?;
-                if !map.is_empty() {
-                    let dns = root
-                        .entry(key)
-                        .or_insert_with(|| Value::Mapping(Mapping::new()))
-                        .as_mapping_mut()
-                        .ok_or_else(|| fail(id, "source DNS is not a mapping"))?;
-                    for (k, v) in map {
-                        dns.insert(k, v);
-                    }
-                }
-            }
-            ("rule-providers", Value::Mapping(map)) if !map.is_empty() => {
-                let dst = root
-                    .entry(key)
-                    .or_insert_with(|| Value::Mapping(Mapping::new()))
-                    .as_mapping_mut()
-                    .ok_or_else(|| fail(id, "invalid source rule-providers"))?;
-                for (k, v) in map {
-                    let name = k.as_str().unwrap();
-                    if dst.contains_key(&k) {
-                        return Err(fail(
-                            id,
-                            &format!(
-                                "rule-providers name conflicts with {}",
-                                origins.providers.get(name).map_or("source", String::as_str)
-                            ),
-                        ));
-                    }
-                    origins.providers.insert(name.into(), id.into());
-                    dst.insert(k, v);
-                }
-                origins.last_graph_change = Some(id.into());
-            }
-            ("rules", Value::Sequence(mut new)) if !new.is_empty() => {
-                for rule in &new {
-                    origins
-                        .rules
-                        .insert(rule.as_str().unwrap().into(), id.into());
-                }
-                let existing = root
-                    .entry(key)
-                    .or_insert_with(|| Value::Sequence(vec![]))
-                    .as_sequence_mut()
-                    .ok_or_else(|| fail(id, "invalid source rules"))?;
-                new.append(existing);
-                *existing = new;
-                origins.last_graph_change = Some(id.into());
-            }
-            ("proxies" | "proxy-groups", Value::Sequence(new)) if !new.is_empty() => {
-                let mut occupied: HashSet<String> = ["proxies", "proxy-groups"]
-                    .into_iter()
-                    .flat_map(|k| names(root.get(k)).into_keys().map(str::to_owned))
-                    .collect();
-                for item in &new {
-                    let name = item["name"].as_str().unwrap();
-                    if BUILTINS.contains(&name) || !occupied.insert(name.into()) {
-                        return Err(fail(
-                            id,
-                            &format!(
-                                "{field} name conflicts with {}",
-                                origins.targets.get(name).map_or("source", String::as_str)
-                            ),
-                        ));
-                    }
-                    origins.targets.insert(name.into(), id.into());
-                }
-                root.entry(key)
-                    .or_insert_with(|| Value::Sequence(vec![]))
-                    .as_sequence_mut()
-                    .ok_or_else(|| fail(id, "invalid source target list"))?
-                    .extend(new);
-                origins.last_graph_change = Some(id.into());
-            }
-            // Empty additive sections contribute no declarations.
-            ("rule-providers" | "rules" | "proxies" | "proxy-groups", _) => {}
-            ("sub-rules", Value::Mapping(map)) => {
-                if !map.is_empty() {
-                    for name in map.keys() {
-                        origins
-                            .sub_rules
-                            .insert(name.as_str().unwrap().into(), id.into());
-                    }
-                    origins.last_graph_change = Some(id.into());
-                }
-                merge_value(root.entry(key).or_insert(Value::Null), Value::Mapping(map));
-            }
-            (_, value) => merge_value(root.entry(key).or_insert(Value::Null), value),
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn script(
@@ -466,8 +347,10 @@ pub(super) fn check_references(root: &Value, origins: &Origins) -> Result<(), In
                     return Err(fail(origin(n), "reserved name or unsupported proxy type"));
                 }
                 if k == "proxy-groups" {
-                    if serde_yaml_ng::from_value::<crate::config::GroupKind>(item["type"].clone())
-                        .is_err()
+                    if crate::config::yaml::from_value::<crate::config::GroupKind>(
+                        item["type"].clone(),
+                    )
+                    .is_err()
                     {
                         return Err(fail(origin(n), "unsupported proxy group type"));
                     }

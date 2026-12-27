@@ -5,20 +5,117 @@ use crate::config::{
 };
 use crate::routing::{GeoMatcher, RoutingContext};
 use crate::session::Destination;
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, backends::FileBackend};
+use redb::{
+    Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, backends::FileBackend,
+};
 use std::{
     collections::HashMap,
     io,
     net::IpAddr,
     path::Path,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 const MEMORY_ENTRIES: usize = 1000;
+const CHECKPOINT_OPS: usize = 64;
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
 const RANGES: TableDefinition<&str, &str> = TableDefinition::new("ranges");
 const OFFSETS: TableDefinition<&str, u128> = TableDefinition::new("offsets");
 fn storage_error(_: impl std::fmt::Display) -> io::Error {
     io::Error::other("fake-IP storage is unavailable")
+}
+
+struct DirtyState {
+    pending: usize,
+    first_dirty: Option<Instant>,
+    written_gen: u64,
+    synced_gen: u64,
+    #[cfg(test)]
+    immediate_commits: usize,
+}
+
+struct SharedStore {
+    database: Database,
+    dirty: Mutex<DirtyState>,
+}
+
+impl SharedStore {
+    fn new(database: Database) -> Self {
+        Self {
+            database,
+            dirty: Mutex::new(DirtyState {
+                pending: 0,
+                first_dirty: None,
+                written_gen: 0,
+                synced_gen: 0,
+                #[cfg(test)]
+                immediate_commits: 0,
+            }),
+        }
+    }
+
+    fn should_sync_for_lookup(&self) -> io::Result<bool> {
+        let state = self.dirty.lock().map_err(storage_error)?;
+        Ok(state.pending + 1 >= CHECKPOINT_OPS
+            || state
+                .first_dirty
+                .is_some_and(|first| first.elapsed() >= CHECKPOINT_INTERVAL))
+    }
+
+    fn record_lookup_commit(&self, durable: bool) -> io::Result<()> {
+        let mut state = self.dirty.lock().map_err(storage_error)?;
+        state.written_gen = state.written_gen.wrapping_add(1);
+        if durable {
+            state.synced_gen = state.written_gen;
+            state.pending = 0;
+            state.first_dirty = None;
+            #[cfg(test)]
+            {
+                state.immediate_commits += 1;
+            }
+        } else {
+            state.pending = state.pending.saturating_add(1);
+            state.first_dirty.get_or_insert_with(Instant::now);
+        }
+        Ok(())
+    }
+
+    fn record_immediate_commit(&self) -> io::Result<()> {
+        let mut state = self.dirty.lock().map_err(storage_error)?;
+        state.written_gen = state.written_gen.wrapping_add(1);
+        state.synced_gen = state.written_gen;
+        state.pending = 0;
+        state.first_dirty = None;
+        #[cfg(test)]
+        {
+            state.immediate_commits += 1;
+        }
+        Ok(())
+    }
+
+    fn sync_pending(&self) -> io::Result<()> {
+        let target = {
+            let state = self.dirty.lock().map_err(storage_error)?;
+            if state.synced_gen == state.written_gen {
+                return Ok(());
+            }
+            state.written_gen
+        };
+        let tx = self.database.begin_write().map_err(storage_error)?;
+        tx.commit().map_err(storage_error)?;
+        let mut state = self.dirty.lock().map_err(storage_error)?;
+        state.synced_gen = target;
+        if state.written_gen == state.synced_gen {
+            state.pending = 0;
+            state.first_dirty = None;
+        }
+        #[cfg(test)]
+        {
+            state.immediate_commits += 1;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct DomainFilter {
@@ -141,7 +238,7 @@ pub(crate) struct FakePools {
 }
 impl FakePools {
     pub(crate) fn open(config: &FakeIpConfig, ipv6: bool, path: Option<&Path>) -> io::Result<Self> {
-        let database = path
+        let store = path
             .map(|path| {
                 let file = std::fs::OpenOptions::new()
                     .read(true)
@@ -157,20 +254,20 @@ impl FakePools {
                 Database::builder()
                     .set_cache_size(2 * 1024 * 1024)
                     .create_with_backend(FileBackend::new(file))
-                    .map(Arc::new)
+                    .map(|database| Arc::new(SharedStore::new(database)))
                     .map_err(storage_error)
             })
             .transpose()?;
         Ok(Self {
             v4: config
                 .range
-                .map(|range| Pool::new(range, database.clone()))
+                .map(|range| Pool::new(range, store.clone()))
                 .transpose()?
                 .map(Mutex::new),
             v6: config
                 .range6
                 .filter(|_| ipv6)
-                .map(|range| Pool::new(range, database.clone()))
+                .map(|range| Pool::new(range, store.clone()))
                 .transpose()?
                 .map(Mutex::new),
         })
@@ -184,7 +281,29 @@ impl FakePools {
         let Some(pool) = self.v4.as_ref().or(self.v6.as_ref()) else {
             return Ok(false);
         };
-        Ok(pool.lock().map_err(storage_error)?.database.is_some())
+        Ok(pool.lock().map_err(storage_error)?.store.is_some())
+    }
+
+    /// Durably flushes any pending non-durable fake-IP allocations to disk.
+    pub(crate) fn sync_store(&self) -> io::Result<()> {
+        let v4 = self
+            .v4
+            .as_ref()
+            .map(|pool| pool.lock().map_err(storage_error))
+            .transpose()?;
+        let v6 = self
+            .v6
+            .as_ref()
+            .map(|pool| pool.lock().map_err(storage_error))
+            .transpose()?;
+        if let Some(store) = v4
+            .as_ref()
+            .and_then(|p| p.store.as_ref())
+            .or_else(|| v6.as_ref().and_then(|p| p.store.as_ref()))
+        {
+            store.sync_pending()?;
+        }
+        Ok(())
     }
 
     /// Forget forward bindings without immediately reusing addresses that may
@@ -201,17 +320,18 @@ impl FakePools {
             .as_ref()
             .map(|pool| pool.lock().map_err(storage_error))
             .transpose()?;
-        if let Some(db) = v4
+        if let Some(store) = v4
             .as_ref()
-            .and_then(|p| p.database.as_ref())
-            .or_else(|| v6.as_ref().and_then(|p| p.database.as_ref()))
+            .and_then(|p| p.store.as_ref())
+            .or_else(|| v6.as_ref().and_then(|p| p.store.as_ref()))
         {
-            let tx = db.begin_write().map_err(storage_error)?;
+            let tx = store.database.begin_write().map_err(storage_error)?;
             for pool in [v4.as_ref(), v6.as_ref()].into_iter().flatten() {
                 tx.delete_table(pool.hosts).map_err(storage_error)?;
                 tx.open_table(pool.hosts).map_err(storage_error)?;
             }
             tx.commit().map_err(storage_error)?;
+            store.record_immediate_commit()?;
         }
         for pool in [v4.as_mut(), v6.as_mut()].into_iter().flatten() {
             pool.memory.clear();
@@ -257,7 +377,7 @@ fn ip_value(address: IpAddr) -> u128 {
 struct Pool {
     range: FakeIpRange,
     next: u128,
-    database: Option<Arc<Database>>,
+    store: Option<Arc<SharedStore>>,
     family: &'static str,
     hosts: TableDefinition<'static, &'static str, u128>,
     ips: TableDefinition<'static, u128, &'static str>,
@@ -266,14 +386,14 @@ struct Pool {
     clock: u64,
 }
 impl Pool {
-    fn new(range: FakeIpRange, database: Option<Arc<Database>>) -> io::Result<Self> {
+    fn new(range: FakeIpRange, store: Option<Arc<SharedStore>>) -> io::Result<Self> {
         let ipv6 = range.cidr.network.is_ipv6();
         let family = if ipv6 { "6" } else { "4" };
         let hosts = TableDefinition::new(if ipv6 { "host6" } else { "host4" });
         let ips = TableDefinition::new(if ipv6 { "ip6" } else { "ip4" });
         let mut next = range.bounds().0 + 3;
-        if let Some(db) = &database {
-            let tx = db.begin_write().map_err(storage_error)?;
+        if let Some(store) = &store {
+            let tx = store.database.begin_write().map_err(storage_error)?;
             {
                 let mut ranges = tx.open_table(RANGES).map_err(storage_error)?;
                 let key = format!("{}/{}", range.cidr.network, range.cidr.prefix_len);
@@ -302,7 +422,7 @@ impl Pool {
         Ok(Self {
             range,
             next,
-            database,
+            store,
             family,
             hosts,
             ips,
@@ -313,8 +433,8 @@ impl Pool {
     }
     fn lookup(&mut self, host: &str) -> io::Result<IpAddr> {
         self.clock = self.clock.wrapping_add(1);
-        let previous = if let Some(db) = &self.database {
-            let tx = db.begin_read().map_err(storage_error)?;
+        let previous = if let Some(store) = &self.store {
+            let tx = store.database.begin_read().map_err(storage_error)?;
             let hosts = tx.open_table(self.hosts).map_err(storage_error)?;
             hosts.get(host).map_err(storage_error)?.map(|v| v.value())
         } else {
@@ -331,8 +451,12 @@ impl Pool {
         if next >= last {
             next = base + 4;
         }
-        if let Some(db) = &self.database {
-            let tx = db.begin_write().map_err(storage_error)?;
+        if let Some(store) = &self.store {
+            let durable = store.should_sync_for_lookup()?;
+            let mut tx = store.database.begin_write().map_err(storage_error)?;
+            if !durable {
+                tx.set_durability(Durability::None).map_err(storage_error)?;
+            }
             {
                 let mut hosts = tx.open_table(self.hosts).map_err(storage_error)?;
                 let mut ips = tx.open_table(self.ips).map_err(storage_error)?;
@@ -357,6 +481,7 @@ impl Pool {
                     .map_err(storage_error)?;
             }
             tx.commit().map_err(storage_error)?;
+            store.record_lookup_commit(durable)?;
         } else {
             if let Some(previous) = self.reverse.remove(&next)
                 && self
@@ -398,8 +523,8 @@ impl Pool {
     }
     fn reverse(&mut self, ip: u128) -> io::Result<Option<String>> {
         self.clock = self.clock.wrapping_add(1);
-        if let Some(db) = &self.database {
-            let tx = db.begin_read().map_err(storage_error)?;
+        if let Some(store) = &self.store {
+            let tx = store.database.begin_read().map_err(storage_error)?;
             let ips = tx.open_table(self.ips).map_err(storage_error)?;
             ips.get(ip)
                 .map_err(storage_error)
@@ -490,5 +615,65 @@ mod tests {
             pools.lookup("one.example", false).unwrap(),
             Some("198.19.0.4".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn fake_ip_persistence_batches_fsync_checkpoints_and_flushes_on_sync_and_close() {
+        let mut config = crate::config::DnsConfig::default().fake_ip;
+        config.range = FakeIpRange::parse("198.18.0.1/16", false).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("fake-ip.redb");
+
+        let mut allocated = Vec::new();
+        {
+            let pools = FakePools::open(&config, false, Some(&path)).unwrap();
+            let immediate_commits = || {
+                pools
+                    .v4
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .store
+                    .as_ref()
+                    .unwrap()
+                    .dirty
+                    .lock()
+                    .unwrap()
+                    .immediate_commits
+            };
+
+            for i in 0..100 {
+                let host = format!("batch-{i}.example");
+                let ip = pools.lookup(&host, false).unwrap().unwrap();
+                assert_eq!(pools.recover(ip).unwrap().as_deref(), Some(host.as_str()));
+                allocated.push((host, ip));
+            }
+            // 100 allocations trigger only 1 batched durable checkpoint (at CHECKPOINT_OPS = 64).
+            assert_eq!(immediate_commits(), 1);
+
+            // Explicit sync_store durably flushes the remaining 36 pending writes, and is a no-op once clean.
+            pools.sync_store().unwrap();
+            assert_eq!(immediate_commits(), 2);
+            pools.sync_store().unwrap();
+            assert_eq!(immediate_commits(), 2);
+
+            // Additional non-durable writes without an explicit sync_store still survive clean close.
+            for i in 100..105 {
+                let host = format!("tail-{i}.example");
+                let ip = pools.lookup(&host, false).unwrap().unwrap();
+                allocated.push((host, ip));
+            }
+            assert_eq!(immediate_commits(), 2);
+        }
+
+        let reopened = FakePools::open(&config, false, Some(&path)).unwrap();
+        for (host, ip) in &allocated {
+            assert_eq!(
+                reopened.recover(*ip).unwrap().as_deref(),
+                Some(host.as_str())
+            );
+            assert_eq!(reopened.lookup(host, false).unwrap(), Some(*ip));
+        }
     }
 }

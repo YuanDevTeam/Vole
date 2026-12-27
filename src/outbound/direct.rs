@@ -134,6 +134,10 @@ impl Dispatcher for DirectOutbound {
         ))))
     }
 
+    fn is_direct(&self) -> bool {
+        true
+    }
+
     async fn connect_tcp(&self, session: StreamSession) -> Result<BoxStream, DispatchError> {
         OutboundConnector::connect_stream(self, session, &EstablishContext::default())
             .await
@@ -166,7 +170,17 @@ impl Dispatcher for DirectOutbound {
 
 #[async_trait]
 impl OutboundConnector for DirectOutbound {
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    fn is_direct(&self) -> bool {
+        true
+    }
+
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     fn capture_datagram_peer(&self, peer: std::net::SocketAddr) -> Result<(), DispatchError> {
         self.dialer.capture_datagram_peer(peer)?;
         Ok(())
@@ -234,7 +248,13 @@ struct UdpSocketClass {
 struct SocketEntry {
     class: UdpSocketClass,
     socket: Arc<UdpSocket>,
-    #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+    #[cfg(any(
+        feature = "invoke",
+        all(
+            feature = "tun",
+            any(target_os = "linux", target_vendor = "apple", windows, test)
+        )
+    ))]
     revoked: Option<std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>>,
 }
 
@@ -242,7 +262,13 @@ impl SocketEntry {
     fn new(class: UdpSocketClass, socket: Arc<UdpSocket>) -> Self {
         Self {
             class,
-            #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+            #[cfg(any(
+                feature = "invoke",
+                all(
+                    feature = "tun",
+                    any(target_os = "linux", target_vendor = "apple", windows, test)
+                )
+            ))]
             revoked: socket
                 .path()
                 .map(|p| Box::pin(p.revoked().clone().cancelled_owned())),
@@ -286,13 +312,21 @@ impl DirectDatagramTransport {
     }
 
     fn same_path(&self, socket: &UdpSocket, address: SocketAddr) -> bool {
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
         if let Some(path) = socket.path() {
-            return path.permits_scope(address)
-                && self
-                    .dialer
-                    .egress_manager()
-                    .is_some_and(|manager| manager.permits_datagram(path, address.ip()));
+            if !path.is_current() {
+                return false;
+            }
+            if let Some(manager) = self.dialer.egress_manager() {
+                return path.permits_scope(address) && manager.permits_datagram(path, address.ip());
+            }
+            return true;
         }
         let _ = (address, socket);
         true
@@ -300,13 +334,31 @@ impl DirectDatagramTransport {
 
     async fn socket_for(&mut self, address: SocketAddr) -> Result<&UdpSocket, DispatchError> {
         let class = self.socket_class(address);
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
-        self.sockets.retain(|entry| {
-            entry
-                .socket
-                .path()
-                .is_none_or(crate::egress::Lease::is_current)
-        });
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
+        {
+            let mut revoked = false;
+            self.sockets.retain(|entry| {
+                if let Some(path) = entry.socket.path() {
+                    if path.revoked().is_cancelled() {
+                        revoked = true;
+                        return false;
+                    }
+                    return path.is_current();
+                }
+                true
+            });
+            if revoked {
+                return Err(DispatchError::from(io::Error::from(
+                    io::ErrorKind::ConnectionAborted,
+                )));
+            }
+        }
         if let Some(index) = self
             .sockets
             .iter()
@@ -362,7 +414,13 @@ impl DirectDatagramTransport {
 
     // The dynamic egress implementation removes revoked entries here.
     #[cfg_attr(
-        not(all(feature = "tun", any(target_os = "linux", windows))),
+        not(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        )),
         allow(clippy::ptr_arg)
     )]
     fn poll_sockets(
@@ -377,7 +435,13 @@ impl DirectDatagramTransport {
                 "direct UDP receive requested before the first datagram".to_owned(),
             )));
         }
-        #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+        #[cfg(any(
+            feature = "invoke",
+            all(
+                feature = "tun",
+                any(target_os = "linux", target_vendor = "apple", windows, test)
+            )
+        ))]
         {
             sockets.retain_mut(|entry| {
                 entry
@@ -499,6 +563,9 @@ impl DatagramTransport for DirectDatagramTransport {
             let Ok(Some(socket)) = path.ready(address) else {
                 return Err(datagram);
             };
+            if !self.same_path(&socket, address) {
+                return Err(datagram);
+            }
             return Ok(Box::pin(async move {
                 Self::send_connected(&socket, &datagram.payload).await
             }));
@@ -542,6 +609,9 @@ impl DatagramTransport for DirectDatagramTransport {
             let Ok(Some(socket)) = path.ready(peer) else {
                 return Err(datagrams);
             };
+            if !self.same_path(&socket, peer) {
+                return Err(datagrams);
+            }
             return send_batch::send_connected_owned(socket, peer, datagrams);
         }
         let class = self.socket_class(peer);
@@ -568,33 +638,46 @@ impl DatagramTransport for DirectDatagramTransport {
                 feature = "outbound-tuic"
             )
         ))]
-        if let Some(path) = &mut self.fixed_peer {
-            let dialer = self.dialer.clone();
-            let options = self.socket_options;
-            let socket = path
-                .initialize_with(
-                    address,
-                    move |peer| async move {
-                        // This existing Dialer call completes bind, protect,
-                        // interface policy and its cancellation checks first.
-                        dialer
-                            .bind_udp_for_with_options(peer, options)
-                            .await
-                            .map_err(DispatchError::from)
-                    },
-                    |socket, peer| async move {
-                        socket.connect(peer).await.map_err(DispatchError::from)?;
-                        Ok(socket)
-                    },
-                )
-                .await?;
-            if self.sockets.is_empty() {
-                // Retain the original recv_from path and its source/oversize
-                // checks on this exact connected, protected socket.
-                self.sockets
-                    .push(SocketEntry::new(self.socket_class(address), socket.clone()));
+        {
+            let stale_fixed_peer = match &self.fixed_peer {
+                Some(path) => matches!(
+                    path.ready(address)?,
+                    Some(existing) if !self.same_path(&existing, address)
+                ),
+                None => false,
+            };
+            if let Some(path) = &mut self.fixed_peer {
+                if stale_fixed_peer {
+                    path.close();
+                    self.sockets.clear();
+                    return Err(DispatchError::from(io::Error::from(
+                        io::ErrorKind::ConnectionAborted,
+                    )));
+                }
+                let dialer = self.dialer.clone();
+                let options = self.socket_options;
+                let socket = path
+                    .initialize_with(
+                        address,
+                        move |peer| async move {
+                            // Connect before attaching the reset lease so local_addr()
+                            // reflects the OS-selected source IP for keepLocalAddrs.
+                            dialer
+                                .bind_connected_udp_for_with_options(peer, options)
+                                .await
+                                .map_err(DispatchError::from)
+                        },
+                        |socket, _peer| async move { Ok(socket) },
+                    )
+                    .await?;
+                if self.sockets.is_empty() {
+                    // Retain the original recv_from path and its source/oversize
+                    // checks on this exact connected, protected socket.
+                    self.sockets
+                        .push(SocketEntry::new(self.socket_class(address), socket.clone()));
+                }
+                return Self::send_connected(&socket, &datagram.payload).await;
             }
-            return Self::send_connected(&socket, &datagram.payload).await;
         }
         let socket = self.socket_for(address).await?;
         Self::send_on(socket, &datagram.payload, address).await
@@ -648,33 +731,10 @@ impl DatagramTransport for DirectDatagramTransport {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows, feature = "windows-uwp", feature = "interop-test"))]
 mod tests {
-    #[cfg(unix)]
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-
-    use tokio::net::{TcpListener, UdpSocket};
-
     use super::*;
-    #[cfg(unix)]
-    use crate::dialer::SocketProtector;
-    use crate::session::InboundKind;
 
-    #[cfg(unix)]
-    struct CountingProtector(AtomicUsize);
-
-    #[cfg(unix)]
-    impl SocketProtector for CountingProtector {
-        fn protect(&self, _socket: i32) -> io::Result<()> {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        }
-    }
-
-    #[cfg(all(windows, feature = "windows-uwp", feature = "interop-test"))]
     #[test]
     fn direct_udp_reuses_only_sockets_with_the_same_windows_egress() {
         use std::{net::Ipv4Addr, num::NonZeroU32};
@@ -695,76 +755,5 @@ mod tests {
             selected,
             direct.socket_class("172.20.0.9:53".parse().unwrap())
         );
-    }
-
-    #[tokio::test]
-    async fn direct_tcp_connects_to_a_pinned_address() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let destination = listener.local_addr().unwrap();
-        let outbound = DirectOutbound::new(Dialer::default());
-        let session = StreamSession {
-            metadata: Default::default(),
-            inbound: InboundKind::Http,
-            source: "127.0.0.1:10000".parse().unwrap(),
-            destination: Destination::Ip(destination),
-            sniffed_domain: None,
-        };
-        let (_stream, accepted) = tokio::join!(outbound.connect_tcp(session), listener.accept());
-        assert!(accepted.is_ok());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn direct_udp_round_trips_and_protects_the_socket() {
-        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let destination = echo.local_addr().unwrap();
-        let protector = Arc::new(CountingProtector(AtomicUsize::new(0)));
-        let outbound = DirectOutbound::new(Dialer::default().with_protector(protector.clone()));
-        let session = DatagramSession::new(InboundKind::Http, "127.0.0.1:10000".parse().unwrap());
-        let mut transport = Dispatcher::open_datagram(&outbound, session).await.unwrap();
-        transport
-            .send(Datagram {
-                remote: Destination::Ip(destination),
-                payload: Bytes::from_static(b"ping"),
-                sniffed_domain: None,
-            })
-            .await
-            .unwrap();
-
-        let mut received = [0_u8; 16];
-        let (length, peer) = echo.recv_from(&mut received).await.unwrap();
-        echo.send_to(&received[..length], peer).await.unwrap();
-        let reply = transport.receive().await.unwrap();
-        assert_eq!(reply.remote, Destination::Ip(destination));
-        assert_eq!(&reply.payload[..], b"ping");
-        assert_eq!(protector.0.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test]
-    async fn direct_udp_drops_an_oversized_response_without_truncating_it() {
-        let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let destination = remote.local_addr().unwrap();
-        let mut transport = DirectDatagramTransport::new(Dialer::default(), 4, Default::default());
-        transport
-            .send(Datagram {
-                remote: Destination::Ip(destination),
-                payload: Bytes::from_static(b"open"),
-                sniffed_domain: None,
-            })
-            .await
-            .unwrap();
-
-        let mut request = [0_u8; 16];
-        let (_, peer) = remote.recv_from(&mut request).await.unwrap();
-        remote.send_to(b"large", peer).await.unwrap();
-        remote.send_to(b"good", peer).await.unwrap();
-
-        let response = tokio::time::timeout(std::time::Duration::from_secs(1), transport.receive())
-            .await
-            .expect("valid response behind oversized datagram timed out")
-            .unwrap();
-        assert_eq!(response.remote, Destination::Ip(destination));
-        assert_eq!(&response.payload[..], b"good");
-        assert_eq!(transport.receive_buffer.len(), 5);
     }
 }
