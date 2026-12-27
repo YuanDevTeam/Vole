@@ -63,17 +63,17 @@ cargo test --locked --features cli --lib invoke::foreground::tests::
 cargo test --locked --no-default-features --features cli --lib invoke::compose::tests::
 cargo test --locked --features cli --lib invoke::tests::envelope_and_payload_are_strict -- --exact
 cargo test --locked --features invoke --lib invoke::tests::update_dns_network
-cargo test --locked --features cli --bin vole cli::tests::
+cargo test --locked --features cli --bin vole cli::
 ```
 
 覆盖配置准入、GeoData、选择与缓存、资源回收、Controller 内存传输和 Invoke 边界。全量 `invoke::tests::` 共享全局实例注册表，执行时加 `--test-threads=1`。集成范围见[HTTP 会话边界](../docs/http-processing.md#会话边界)及 [Invoke API](../docs/invoke-api.md)。
 
-`invoke::compose::tests::` 验证完整覆写文件、全局与当前配置的列表顺序、同文件先声明后脚本、失败回滚和执行预算。Linux 隔离环境可另运行 `invoke::tests::start_accepts_final_yaml_after_host_replaces_composed_tun`，将宿主写入 TUN 设置后的最终 YAML 交给实例。
+`invoke::compose::tests::` 验证完整纯 JavaScript 覆写脚本、全局与当前配置的列表顺序、失败回滚和执行预算。Linux 隔离环境可另运行 `invoke::tests::start_accepts_final_yaml_after_host_replaces_composed_tun`，将宿主写入 TUN 设置后的最终 YAML 交给实例。
 
 CLI 启动 DNS 快照参数和 Linux 文件校验使用以下定向检查：
 
 ```sh
-cargo test --locked --features cli --bin vole cli::tests::dns_network_flag_transports_the_file_path_only_for_run_and_validate -- --exact
+cargo test --locked --features cli --bin vole cli::dns_network_flag_transports_the_file_path_only_for_run_and_validate -- --exact
 cargo test --locked --features cli --lib invoke::foreground::tests::dns_network_snapshot_
 ```
 
@@ -125,7 +125,7 @@ cargo test --locked --features invoke --lib quickjs_engine::tests:: -- --test-th
 cargo test --locked --features invoke --lib platform::apple_runtime_qos::tests::
 ```
 
-这些 Apple 用例验证本进程的事务、JSC 和线程请求等级。HTTPS 客户端信任、物理设备包 I/O 与性能单独运行。[HTTP 处理](../docs/http-processing.md) · [诊断 Invoke](../docs/invoke-api.md#方法)
+这些用例验证本进程的事务、QuickJS-NG 脚本引擎和 Apple 线程请求等级。HTTPS 客户端信任、物理设备包 I/O 与性能单独运行。[HTTP 处理](../docs/http-processing.md) · [诊断 Invoke](../docs/invoke-api.md#方法)
 
 跨平台用例共用 [HTTP JS 插件](fixtures/http-js-platform.yaml)。离线验收检查请求 bytes、响应 UTF-8、非法结果回退和本地响应。在 Linux 上运行同一份 fixture 和 QuickJS-NG 适配器回归：
 
@@ -154,9 +154,7 @@ WinRT 同源复用的回归使用内存路由表、双工流和内存 H3 对端�
 
 ```powershell
 cargo test --locked --profile ci-release --no-default-features --features ffi,windows-uwp,interop-test --lib windows_bound_origin
-cargo test --locked --profile ci-release --no-default-features --features ffi,windows-uwp,interop-test --lib bound_connect_reuse_preserves_leaf_and_ingress
 cargo test --locked --profile ci-release --no-default-features --features ffi,windows-uwp,interop-test --lib windows::route_epoch::tests::
-cargo test --locked --profile ci-release --no-default-features --features ffi,windows-uwp,interop-test --lib winrt_bound_carrier_origin
 ```
 
 内存 profile 的名称选择测试使用 Windows UWP feature：

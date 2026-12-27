@@ -100,8 +100,8 @@ VLESS/VMess/Trojan 接受 `network: raw` 作为 `tcp` 别名；URI 订阅逐行�
   客户端下一跳、转发、DHCP、RA、防火墙和 NAT 由宿主及网络配置管理。捕获范围与恢复见 [TUN 契约](tun-platform.md#linux-捕获范围)。
   六类进程规则与 find-process-mode 按真实可获取的本机身份工作，UID 仅 Linux/Android；
   不复制 port-only、跨 namespace 或任一同 UID 进程的弱归属推断。权限、预算或平台无法证明时未知，
-  不提权。Android 可通过[宿主回调](invoke-api.md#android-protect)确认来源 UID。
-  回调成功时，仅保留与该 UID 一致且经完整元组和 inode 核验的进程名与路径。
+  不提权。Android 可通过[宿主回调](invoke-api.md#android-protect)确认来源 UID；
+  回调返回已确认 UID 或 Unknown 时直接采纳结果、不再扫描 `/proc`，仅回调不可用时回退 `/proc`。
   范围和扫描预算见配置契约。
 
 平台编译、内存回归、CLI 对照诊断、协议互通和压力测试是不同的验证层次，见

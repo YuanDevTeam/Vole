@@ -307,7 +307,26 @@ Core 从来源开始，依次求值全局订阅、全局本地、当前配置订
 }
 ```
 
-无需 `initialize`，使用与 `start` 相同的主 YAML 读取规则。Core 忽略未知或已移除的字段，跳过不支持的代理协议，再删除不存在的代理组成员。其余内容仍执行大小、YAML、结构、共享 route-target 命名空间、引用和字段组合校验。节点的 `dialer-proxy` 可指定 DIRECT 或引用节点、组，保留的上游和组成员边（包括未选成员）统一做无环校验。不创建实例、不解析远端域名、不联网，也不读取 GeoData。资产缺失不影响纯配置校验。显式引用的客户端证书与密钥文件在校验时读取，相对路径使用已初始化的 dataDir，未初始化时使用当前工作目录。成功时另返回 `summary: {ipv6, tunMtu, dnsEnabled, configDigest}` 只读摘要（`tunMtu` 为原始声明的 MTU 或 `null`，`configDigest` 为原始 `configYaml` UTF-8 字节的 SHA-256 十六进制）。
+无需 `initialize`，使用与 `start` 相同的主 YAML 读取规则。Core 忽略未知或已移除的字段，跳过不支持的代理协议以及多节点配置中单个校验失败的节点，再删除不存在的代理组成员并级联剔除依赖该节点的 `dialer-proxy`；若已声明的支持协议节点全部校验失败，仍返回首个节点错误。其余内容仍执行大小、YAML、结构、共享 route-target 命名空间、引用和字段组合校验。节点的 `dialer-proxy` 可指定 DIRECT 或引用节点、组，保留的上游和组成员边（包括未选成员）统一做无环校验。不创建实例、不解析远端域名、不联网，也不读取 GeoData。资产缺失不影响纯配置校验。显式引用的客户端证书与密钥文件在校验时读取，相对路径使用已初始化的 dataDir，未初始化时使用当前工作目录。成功时另返回 `summary: {ipv6, tunMtu, dnsEnabled, configDigest}` 只读摘要（`tunMtu` 为原始声明的 MTU 或 `null`，`configDigest` 为原始 `configYaml` UTF-8 字节的 SHA-256 十六进制）。
+
+### `explainRoute`
+
+无需 `initialize`，严格零网络离线试算指定目标在配置中的命中规则与转发链：
+
+```json
+{
+  "method": "explainRoute",
+  "payload": {
+    "host": "api.example.com",
+    "configYaml": "rules:\n  - DOMAIN-SUFFIX,example.com,PROXY\n  - MATCH,DIRECT\n",
+    "mode": "rule",
+    "disabled": [0],
+    "dataDir": "/path/to/data"
+  }
+}
+```
+
+必填 `host`（域名、IP 或 HTTP(S) URL）与 `configYaml`；可选 `mode`（`rule`/`global`/`direct`）、`activeConfigYaml`、`disabled`（跳过的规则索引数组）、`runtimeTargets`、`groups`、`choices`、`delays` 与 `dataDir`。提供 `dataDir` 时仅只读加载已缓存的本地 GeoData（不创建目录、锁文件或发起下载）以本地求值 `GEOSITE`/`GEOIP`/`IP-ASN`，无法静态判定的规则保守停止并标明 `reason`（如 `"external"`）。成功返回 `{host, mode, ruleIndex?, ruleType?, rulePayload?, rule?, target?, path, group?, reason?}`。
 
 ### AGE
 

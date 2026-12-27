@@ -998,7 +998,7 @@ dns:
 # Linux 查询当前网络 namespace 的完整源/目标元组，再以 inode 找进程；macOS 使用公开 libproc，
 # Windows 使用 owner-PID 表与普通 limited-information 句柄。权限不足、LAN/跨 namespace、
 # wildcard/复用归属不明确或查询预算耗尽时身份未知，不提权；iOS/tvOS 无跨 App 进程信息。
-# Android 可由宿主回调确认 UID。若 /proc 可读，仅保留与已确认 UID 一致的进程名和路径。
+# Android 可由宿主回调确认 UID；回调返回已确认 UID 或 Unknown 时直接采纳结果、不再读取 /proc，仅回调不可用时回退 /proc。
 # 同时最多四个扫描，许可最多等待 100 ms，每扫描最多 100 ms/16384 项/1 MiB 表。
 # strict 无身份条件及 off 不扫描；一次决策不重试，Stop 等待已开始的系统查询结束。
 # CIDR 两种别名都按 payload 实际地址族解析；GEOIP/IP-ASN/CIDR/IP-SUFFIX/RULE-SET 可追加 src，自动禁止 DNS。
