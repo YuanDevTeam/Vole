@@ -2162,7 +2162,7 @@ pub(crate) fn parse(input: &[u8]) -> Result<Value> {
     parse_with_budget(input, &mut (MAX_CONFIG_BYTES * 4))
 }
 
-pub(crate) fn parse_with_budget(input: &[u8], budget: &mut usize) -> Result<Value> {
+pub fn parse_with_budget(input: &[u8], budget: &mut usize) -> Result<Value> {
     if input.len() > MAX_CONFIG_BYTES {
         return Err(VoleError::InvalidConfig(format!(
             "configuration exceeds the {MAX_CONFIG_BYTES}-byte limit"

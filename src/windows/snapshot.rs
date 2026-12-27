@@ -503,6 +503,16 @@ pub(crate) fn validate_windows_runtime_overrides(
                 "Windows VPN runtimeOverrides tun.mtu must be 1280..=1400",
             ));
         }
+        if tun.include_uid.is_some()
+            || tun.include_uid_range.is_some()
+            || tun.exclude_uid.is_some()
+            || tun.exclude_uid_range.is_some()
+        {
+            return Err(Error::new(
+                E_FAIL,
+                "Windows VPN runtimeOverrides does not accept UID filters",
+            ));
+        }
     }
     if let Some(controller) = &overrides.controller
         && controller
@@ -1022,5 +1032,14 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_windows_runtime_overrides(Some(&bad_unix)).is_err());
+
+        let bad_uid = RuntimeOverrides {
+            tun: Some(TunRuntimeOverrides {
+                exclude_uid: Some(vec![1000]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(validate_windows_runtime_overrides(Some(&bad_uid)).is_err());
     }
 }

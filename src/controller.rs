@@ -1282,16 +1282,6 @@ impl BoundedJson {
     pub(super) fn into_inner(self) -> Vec<u8> {
         self.bytes
     }
-
-    #[cfg(test)]
-    pub(super) fn as_slice(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    #[cfg(test)]
-    pub(super) fn capacity(&self) -> usize {
-        self.bytes.capacity()
-    }
 }
 
 impl io::Write for BoundedJson {

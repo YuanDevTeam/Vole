@@ -112,7 +112,6 @@ impl Document {
     ) -> io::Result<Self> {
         let mut seen_ids = BTreeSet::new();
         let mut entries = Vec::with_capacity(plugins.len());
-        let mut total_scripts_bytes = 0usize;
         for plugin in plugins {
             if plugin.id.is_empty()
                 || plugin.id.len() > 64
@@ -128,20 +127,11 @@ impl Document {
             if plugin.scripts.len() > MAX_PLUGIN_SCRIPT_URLS {
                 return Err(invalid());
             }
-            let mut scripts_total = 0usize;
             for (url, source) in &plugin.scripts {
                 validate_script_url(url)?;
                 if source.len() > MAX_SCRIPT_SOURCE_BYTES || source.as_bytes().contains(&0) {
                     return Err(invalid());
                 }
-                scripts_total = scripts_total
-                    .checked_add(source.len())
-                    .filter(|n| *n <= MAX_PLUGIN_SCRIPTS_BYTES)
-                    .ok_or_else(invalid)?;
-                total_scripts_bytes = total_scripts_bytes
-                    .checked_add(source.len())
-                    .filter(|n| *n <= MAX_TOTAL_SCRIPTS_BYTES)
-                    .ok_or_else(invalid)?;
             }
             entries.push((
                 plugin.yaml.as_str(),

@@ -954,21 +954,18 @@ fn read_http_plugin_inputs<R: Read>(
 }
 
 fn referenced_plugin_script_urls(yaml: &str, available: &BTreeMap<String, String>) -> Vec<String> {
-    let options = serde_saphyr::options! {
-        budget: serde_saphyr::budget! {
-            max_documents: 1,
-            max_depth: 65,
-            enforce_alias_anchor_ratio: false,
-        },
-        with_snippet: false,
-        merge_keys: serde_saphyr::MergeKeyPolicy::Merge,
-    };
-    if let Ok(Value::Object(map)) = serde_saphyr::from_str_with_options::<Value>(yaml, options)
-        && let Some(Value::Array(entries)) = map.get("scripts")
+    let mut budget = MAX_HTTP_ADDENDUM_BYTES * 4;
+    if let Ok(vole::config::yaml::Value::Mapping(map)) =
+        vole::config::yaml::parse_with_budget(yaml.as_bytes(), &mut budget)
+        && let Some(vole::config::yaml::Value::Sequence(entries)) = map.get("scripts")
     {
         return entries
             .iter()
-            .filter_map(|entry| entry.get("script-url").and_then(Value::as_str))
+            .filter_map(|entry| {
+                entry
+                    .get("script-url")
+                    .and_then(vole::config::yaml::Value::as_str)
+            })
             .filter(|url| available.contains_key(*url))
             .map(str::to_owned)
             .collect();

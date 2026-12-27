@@ -142,10 +142,7 @@ pub(crate) enum Counter {
     TunNetstackDriverWaitNotify,
     #[cfg_attr(not(feature = "tun"), allow(dead_code))]
     TunNetstackDriverWaitTimer,
-    #[cfg_attr(
-        not(all(feature = "http-js-quickjs", not(target_vendor = "apple"))),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(feature = "inbound-http"), allow(dead_code))]
     QuickjsEngineEntered,
 }
 
@@ -258,7 +255,7 @@ pub(crate) fn body_bypass(point: BodyPoint, reason: super::body::Bypass) {
     let _ = (point, reason);
 }
 
-#[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
+#[cfg(feature = "inbound-http")]
 #[inline]
 pub(crate) fn context_created() {
     #[cfg(feature = "http-diagnostics")]
@@ -275,7 +272,7 @@ pub(crate) fn context_created() {
     }
 }
 
-#[cfg(all(feature = "inbound-http", target_vendor = "apple"))]
+#[cfg(feature = "inbound-http")]
 #[inline]
 pub(crate) fn context_released() {
     #[cfg(feature = "http-diagnostics")]
@@ -697,7 +694,7 @@ mod enabled {
                 "units": {"timings": "microseconds", "stages": "microseconds", "callBuffers": "reserved bytes requested", "bodyWorkspace": "reservation bytes, not VM heap or RSS"},
                 "counters": counters,
                 "queue": {"current": load(&self.queue_current), "peak": load(&self.queue_peak)},
-                "contexts": {"current": load(&self.context_current), "peak": load(&self.context_peak), "kind": "JSGlobalContext; current implementation creates a unique group per context"},
+                "contexts": {"current": load(&self.context_current), "peak": load(&self.context_peak), "kind": "QuickJS-NG runtime and context (isolated per evaluation)"},
                 "timings": timings,
                 "stages": stages,
                 "ticks": self.ticks.snapshot(),

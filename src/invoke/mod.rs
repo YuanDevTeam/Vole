@@ -80,12 +80,6 @@ thread_local! {
 #[derive(Default)]
 struct RegistryInner {
     instance: Option<Arc<CoreController>>,
-    #[cfg(all(
-        feature = "http-diagnostics",
-        feature = "inbound-http",
-        target_vendor = "apple"
-    ))]
-    script_plan_validation_process: bool,
 }
 
 #[derive(Default)]
@@ -630,16 +624,6 @@ impl RuntimeRegistry {
     }
     fn create_instance(&self) -> Result<Arc<CoreController>, InvokeFailure> {
         let mut inner = lock(&self.inner);
-        #[cfg(all(
-            feature = "http-diagnostics",
-            feature = "inbound-http",
-            target_vendor = "apple"
-        ))]
-        if inner.script_plan_validation_process {
-            return Err(InvokeFailure::invalid_state(
-                "JS plan validation requires this process to exit before any business instance",
-            ));
-        }
         if inner.instance.is_some() {
             return Err(InvokeFailure::invalid_state(
                 "a public lifecycle instance already exists; destroy it before creating another",

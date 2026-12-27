@@ -1,5 +1,6 @@
 //! Unified synchronous QuickJS-NG runtime for Surge/Loon/Stash-style HTTP scripts.
 use super::super::body_budget::{Budget, BudgetedBytes, MAX_BODY};
+use super::super::diagnostics;
 use super::super::headers::Fields;
 use super::super::script_config::BodyMode;
 use libquickjs_ng_sys as qjs;
@@ -46,9 +47,20 @@ impl Drop for Runtime {
 }
 
 struct Context(*mut qjs::JSContext);
+impl Context {
+    fn new(runtime: &Runtime) -> io::Result<Self> {
+        let raw_ctx = unsafe { qjs::JS_NewContext(runtime.0) };
+        if raw_ctx.is_null() {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        diagnostics::context_created();
+        Ok(Self(raw_ctx))
+    }
+}
 impl Drop for Context {
     fn drop(&mut self) {
         unsafe { qjs::JS_FreeContext(self.0) };
+        diagnostics::context_released();
     }
 }
 
@@ -164,11 +176,7 @@ pub(crate) fn validate_syntax(source: &str) -> io::Result<()> {
         qjs::JS_SetMaxStackSize(raw_rt, STACK_LIMIT);
         qjs::JS_SetCanBlock(raw_rt, false);
     }
-    let raw_ctx = unsafe { qjs::JS_NewContext(runtime.0) };
-    if raw_ctx.is_null() {
-        return Err(io::ErrorKind::OutOfMemory.into());
-    }
-    let context = Context(raw_ctx);
+    let context = Context::new(&runtime)?;
     let wrapped = wrap_script(source);
     let flags = (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as i32;
     context
@@ -357,11 +365,7 @@ pub(crate) fn evaluate(
             ptr::from_ref(&state).cast_mut().cast(),
         );
     }
-    let raw_ctx = unsafe { qjs::JS_NewContext(runtime.0) };
-    if raw_ctx.is_null() {
-        return Err(io::ErrorKind::OutOfMemory.into());
-    }
-    let context = Context(raw_ctx);
+    let context = Context::new(&runtime)?;
     context.eval(PRELUDE, c"runtime.js", qjs::JS_EVAL_TYPE_GLOBAL as i32)?;
 
     let global = context.check(unsafe { qjs::JS_GetGlobalObject(context.0) })?;

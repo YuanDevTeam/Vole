@@ -43,11 +43,6 @@ impl MitmHost {
         &self.pattern
     }
 
-    #[cfg(test)]
-    pub(crate) fn port(&self) -> u16 {
-        self.port
-    }
-
     pub(crate) fn canonical(&self) -> String {
         if self.port == 443 {
             self.pattern.to_string()
@@ -128,7 +123,7 @@ mod tests {
     fn mitm_host_supports_clash_patterns_and_optional_port() {
         let host = MitmHost::parse("+.MEDIA.example.COM.:8443").unwrap();
         assert_eq!(host.pattern(), "+.media.example.com");
-        assert_eq!(host.port(), 8443);
+        assert_eq!(host.port, 8443);
         assert_eq!(host.canonical(), "+.media.example.com:8443");
 
         let index = PortDomainIndex::compile([host, MitmHost::parse("api.example.com").unwrap()]);

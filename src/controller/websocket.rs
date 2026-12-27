@@ -593,8 +593,9 @@ mod tests {
         );
         let value = vec!["x".repeat(1024); 512];
         assert!(serde_json::to_writer(&mut writer, &value).is_err());
-        assert!(writer.as_slice().len() <= MAX_MESSAGE_BYTES);
-        assert!(writer.capacity() <= MAX_MESSAGE_BYTES);
+        let bytes = writer.into_inner();
+        assert!(bytes.len() <= MAX_MESSAGE_BYTES);
+        assert!(bytes.capacity() <= MAX_MESSAGE_BYTES);
         let (_, registry) = context();
         let _connection = registry.open(info());
         assert!(registry.snapshot_bounded(0).is_none());

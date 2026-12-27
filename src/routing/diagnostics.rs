@@ -218,92 +218,65 @@ pub(super) fn rule_type_name(rule: &RuleKind) -> &'static str {
 }
 
 fn rule_description(rule: &RuleKind) -> (&'static str, String) {
-    match rule {
-        RuleKind::Domain(s) => ("Domain", s.clone()),
-        RuleKind::DomainSuffix(s) => ("DomainSuffix", s.clone()),
-        RuleKind::DomainKeyword(s) => ("DomainKeyword", s.clone()),
-        RuleKind::DomainWildcard(s) => ("DomainWildcard", s.clone()),
-        RuleKind::DomainRegex(r) => ("DomainRegex", r.as_str().into()),
-        RuleKind::GeoSite(s) => ("GeoSite", s.clone()),
-        RuleKind::GeoIp(s) => ("GeoIP", s.clone()),
-        RuleKind::SrcGeoIp(s) => ("SrcGeoIP", s.clone()),
-        RuleKind::IpAsn(s) => ("IPASN", s.clone()),
-        RuleKind::SrcIpAsn(s) => ("SrcIPASN", s.clone()),
-        RuleKind::InTypes(types) => (
-            "InType",
-            types
-                .iter()
-                .map(|kind| kind.name())
-                .collect::<Vec<_>>()
-                .join("/"),
-        ),
-        RuleKind::InNames(names) => ("InName", names.join("/")),
-        RuleKind::InUsers(users) => ("InUser", users.join("/")),
-        RuleKind::RematchNames(names) => ("RematchName", names.join("/")),
-        RuleKind::Process(rule) => (rule.description(), rule.pattern.clone()),
-        RuleKind::Uid(ranges) => (
-            "UID",
-            ranges
-                .iter()
-                .map(|range| {
-                    if range.start == range.end {
-                        range.start.to_string()
-                    } else {
-                        format!("{}-{}", range.start, range.end)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("/"),
-        ),
-        RuleKind::RuleSet { name, .. } => ("RuleSet", name.clone()),
-        RuleKind::IpSuffix(value) => ("IPSuffix", value.as_str().into()),
-        RuleKind::SrcIpSuffix(value) => ("SrcIPSuffix", value.as_str().into()),
-        RuleKind::IpCidr(cidr) => ("IPCIDR", format!("{}/{}", cidr.network, cidr.prefix_len)),
-        RuleKind::SrcIpCidr(cidr) => ("SrcIPCIDR", format!("{}/{}", cidr.network, cidr.prefix_len)),
-        RuleKind::SrcPorts(ports) | RuleKind::DstPorts(ports) | RuleKind::InPorts(ports) => (
-            if matches!(rule, RuleKind::SrcPorts(_)) {
-                "SrcPort"
-            } else if matches!(rule, RuleKind::InPorts(_)) {
-                "InPort"
-            } else {
-                "DstPort"
-            },
-            ports
-                .iter()
-                .map(|p| {
-                    if p.start == p.end {
-                        p.start.to_string()
-                    } else {
-                        format!("{}-{}", p.start, p.end)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("/"),
-        ),
-        RuleKind::Network(network) => (
-            "Network",
-            match network {
-                crate::config::Network::Tcp => "tcp",
-                crate::config::Network::Udp => "udp",
-            }
-            .into(),
-        ),
-        RuleKind::Dscp(value) => ("DSCP", value.clone()),
-        RuleKind::Match => ("Match", String::new()),
-        RuleKind::And(rules) | RuleKind::Or(rules) => (
-            if matches!(rule, RuleKind::And(_)) {
-                "AND"
-            } else {
-                "OR"
-            },
-            logical(rules.iter().map(|r| &r.kind)),
-        ),
-        RuleKind::Not(rule) => ("NOT", logical(std::iter::once(&rule.kind))),
-        RuleKind::Flow { predicate, .. } => rule_description(&predicate.kind),
-        RuleKind::SubRule { predicate, .. } => {
-            ("SubRule", logical(std::iter::once(&predicate.kind)))
+    let payload = match rule {
+        RuleKind::Domain(s)
+        | RuleKind::DomainSuffix(s)
+        | RuleKind::DomainKeyword(s)
+        | RuleKind::DomainWildcard(s)
+        | RuleKind::GeoSite(s)
+        | RuleKind::GeoIp(s)
+        | RuleKind::SrcGeoIp(s)
+        | RuleKind::IpAsn(s)
+        | RuleKind::SrcIpAsn(s)
+        | RuleKind::Dscp(s) => s.clone(),
+        RuleKind::DomainRegex(r) => r.as_str().into(),
+        RuleKind::InTypes(types) => types
+            .iter()
+            .map(|kind| kind.name())
+            .collect::<Vec<_>>()
+            .join("/"),
+        RuleKind::InNames(names) | RuleKind::RematchNames(names) => names.join("/"),
+        RuleKind::InUsers(users) => users.join("/"),
+        RuleKind::Process(rule) => rule.pattern.clone(),
+        RuleKind::Uid(ranges) => ranges
+            .iter()
+            .map(|range| {
+                if range.start == range.end {
+                    range.start.to_string()
+                } else {
+                    format!("{}-{}", range.start, range.end)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/"),
+        RuleKind::RuleSet { name, .. } => name.clone(),
+        RuleKind::IpSuffix(value) | RuleKind::SrcIpSuffix(value) => value.as_str().into(),
+        RuleKind::IpCidr(cidr) | RuleKind::SrcIpCidr(cidr) => {
+            format!("{}/{}", cidr.network, cidr.prefix_len)
         }
-    }
+        RuleKind::SrcPorts(ports) | RuleKind::DstPorts(ports) | RuleKind::InPorts(ports) => ports
+            .iter()
+            .map(|p| {
+                if p.start == p.end {
+                    p.start.to_string()
+                } else {
+                    format!("{}-{}", p.start, p.end)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/"),
+        RuleKind::Network(network) => match network {
+            crate::config::Network::Tcp => "tcp",
+            crate::config::Network::Udp => "udp",
+        }
+        .into(),
+        RuleKind::Match => String::new(),
+        RuleKind::And(rules) | RuleKind::Or(rules) => logical(rules.iter().map(|r| &r.kind)),
+        RuleKind::Not(rule) => logical(std::iter::once(&rule.kind)),
+        RuleKind::Flow { predicate, .. } => return rule_description(&predicate.kind),
+        RuleKind::SubRule { predicate, .. } => logical(std::iter::once(&predicate.kind)),
+    };
+    (rule_type_name(rule), payload)
 }
 fn logical<'a>(rules: impl Iterator<Item = &'a RuleKind>) -> String {
     format!(

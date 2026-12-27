@@ -470,8 +470,9 @@ mod tests {
             "DNS diagnostic output exceeded budget",
         );
         assert!(serde_json::to_writer(&mut writer, &DisplayValue(Escaped)).is_err());
-        assert!(writer.as_slice().len() <= MAX_JSON_BYTES);
-        assert!(writer.capacity() <= MAX_JSON_BYTES);
+        let bytes = writer.into_inner();
+        assert!(bytes.len() <= MAX_JSON_BYTES);
+        assert!(bytes.capacity() <= MAX_JSON_BYTES);
     }
 
     #[tokio::test]
