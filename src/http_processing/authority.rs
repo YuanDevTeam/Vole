@@ -1,7 +1,8 @@
 //! Host-owned CA identity and a small generation-owned leaf certificate cache.
 //! No files, trust installation, global issuer, detached task or private-key log.
 use rcgen::{
-    CertificateParams, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose, PublicKeyData,
+    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair,
+    KeyUsagePurpose, PublicKeyData,
 };
 use rustls::{
     ServerConfig,
@@ -19,8 +20,25 @@ use x509_parser::{parse_x509_certificate, time::ASN1Time};
 const MAX_IDENTITY: usize = 32 * 1024;
 const MAX_LEAVES: usize = 32;
 const MAX_LEAF_BYTES: usize = 256 * 1024;
+const MAX_COMMON_NAME_BYTES: usize = 64;
 const IDLE: Duration = Duration::from_secs(600);
 const LEAF_LIFETIME: i64 = 24 * 3600;
+
+/// Returns a DNS-aligned Subject Common Name bounded to RFC 5280 `ub-common-name` (64 bytes).
+fn leaf_common_name(name: &str) -> &str {
+    if name.len() <= MAX_COMMON_NAME_BYTES {
+        return name;
+    }
+    for (idx, ch) in name.char_indices() {
+        if ch == '.' {
+            let suffix = &name[idx + 1..];
+            if !suffix.is_empty() && suffix.len() <= MAX_COMMON_NAME_BYTES {
+                return suffix;
+            }
+        }
+    }
+    &name[..MAX_COMMON_NAME_BYTES]
+}
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -156,6 +174,9 @@ impl Authority {
                 "invalid MITM certificate subject",
             )
         })?;
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, leaf_common_name(name));
+        params.distinguished_name = dn;
         params.not_before = ASN1Time::from_timestamp((unix - 300).max(self.not_before))
             .map_err(|_| invalid())?
             .to_datetime();
@@ -315,6 +336,12 @@ mod tests {
         assert_eq!(client.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
         let certificates = client.get_ref().1.peer_certificates().unwrap();
         let (_, leaf) = parse_x509_certificate(certificates[0].as_ref()).unwrap();
+        let common_names: Vec<&str> = leaf
+            .subject()
+            .iter_common_name()
+            .filter_map(|attr| attr.as_str().ok())
+            .collect();
+        assert_eq!(common_names, vec!["one.example"]);
         use x509_parser::extensions::ParsedExtension;
         let leaf_id =
             leaf.extensions()
@@ -333,5 +360,15 @@ mod tests {
                 });
         assert!(leaf_id.is_some());
         assert_eq!(leaf_id, ca_id);
+    }
+
+    #[test]
+    fn leaf_common_name_respects_rfc5280_limit() {
+        assert_eq!(leaf_common_name("postman-echo.com"), "postman-echo.com");
+        let long_host = format!("{}.{}.example.com", "a".repeat(40), "b".repeat(40));
+        assert!(long_host.len() > MAX_COMMON_NAME_BYTES);
+        let cn = leaf_common_name(&long_host);
+        assert!(cn.len() <= MAX_COMMON_NAME_BYTES);
+        assert_eq!(cn, format!("{}.example.com", "b".repeat(40)));
     }
 }
