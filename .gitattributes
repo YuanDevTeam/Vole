@@ -8,3 +8,6 @@ Cargo.lock text eol=lf
 /vendor/h2/** -text
 # Unified diff context lines contain a required leading space.
 /scripts/native/h2/initial-write-buffer.patch -text whitespace=-blank-at-eol
+
+# Preserve exact byte identities of AGE encryption/decryption test fixtures.
+/tests/fixtures/provider-age/** -text
