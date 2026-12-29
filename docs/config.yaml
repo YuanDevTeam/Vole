@@ -895,7 +895,7 @@ hosts:
 # DNS 的 enable、ipv6 默认 false，use-hosts/use-system-hosts 默认 true。
 # enable 关闭时不接管 TUN DNS，内部解析使用系统 resolver；配置中的 hosts 仍可用于内部解析。
 # enable 开启时使用配置的 resolver，不因上游失败回退到系统 DNS。
-# nameserver 默认 [https://doh.pub/dns-query, tls://223.5.5.5:853]，不能显式留空。
+# nameserver 默认 [https://8.8.8.8/dns-query, https://1.1.1.1/dns-query]，不能显式留空。
 # 支持裸 IP、UDP/TCP、tls://、http(s)://、quic://（DoQ 默认 853），允许上游域名。
 # DoH GET 使用 ID 0 与无 padding
 # Base64URL dns=；清除原 query/fragment，URL userinfo 转 Basic，不进入 Host/path 或日志。
@@ -903,7 +903,7 @@ hosts:
 # prefer-h3: true 让 HTTPS 首次建连竞争已认证 H3 与 TCP TLS，第一条成功胜出；失败允许另一条继续。
 # HTTPS #h3=true 强制实际 H3，不降级 H2/H1；明文 HTTP 的 h3/prefer-h3 不改变 H1 行为。
 # DoT、DoH、DoQ 使用共享 TLS 信任根，校验证书与名称；QUIC 使用受控 UDP，不绕过 DNS 出口/平台绑定。
-# default-nameserver 接受 IP 上游或显式 system，用于 bootstrap。
+# default-nameserver 接受 IP 上游或显式 system，用于 bootstrap（默认 [system, tcp://8.8.8.8, tcp://1.1.1.1]）。
 # system、system://、dhcp://system 使用物理系统 DNS；dhcp://<精确接口名> 使用该接口的 DHCP DNS。
 # 各角色、policy、fallback 均支持；DHCP 接口不能用于 default-nameserver。来源始终物理直连，
 # fragment/代理规则不改变物理出口，但 ECS/类型过滤包装仍适用。
@@ -965,7 +965,7 @@ dns:
   use-hosts: true
   use-system-hosts: true
   respect-rules: false
-  default-nameserver: [114.114.114.114, 223.5.5.5, 8.8.8.8, 1.0.0.1]
+  default-nameserver: [system, tcp://8.8.8.8, tcp://1.1.1.1]
   proxy-server-nameserver: [223.5.5.5]
   proxy-server-nameserver-policy:
     "+.internal.example": 192.0.2.53

@@ -49,6 +49,8 @@ use uuid::Uuid;
 use crate::{Result, VoleError};
 
 mod dns;
+#[cfg(feature = "invoke")]
+pub(crate) use dns::{DEFAULT_DNS_BOOTSTRAP, DEFAULT_DNS_NAMESERVERS};
 mod egress;
 pub use egress::EgressOptions;
 mod domain_regex;

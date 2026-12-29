@@ -272,13 +272,13 @@ stopped -> preparing -> prepared -> starting -> running
 }
 ```
 
-`sourceYaml` 与 `profileName` 必填。`sourceYaml` 须为标准 Mihomo/Vole YAML 映射（不支持纯代理 URI 列表或 Base64 节点订阅）。当来源配置为**纯节点配置**（存在至少一个受支持的非 `rematch` 节点或非空 `proxy-providers`，且未声明 `proxy-groups`、`rules` 和 `sub-rules`）时，Core 会在执行覆写前自动补齐缺失的默认运行段：
+`sourceYaml` 与 `profileName` 必填。`sourceYaml` 须为标准 Mihomo/Vole YAML 映射（不支持纯代理 URI 列表或 Base64 节点订阅）。当来源配置为**纯节点配置**（存在至少一个受支持的非 `rematch`/`dns`/`reject` 节点或非空 `proxy-providers`，且未声明 `proxy-groups`、`rules` 和 `sub-rules`）时，Core 会在执行覆写前自动补齐缺失的默认运行段：
 
 - `mode`: `rule`（未声明时补齐）
-- `proxy-groups`: `PROXY`（`select`，成员 `[AUTO?, <受支持节点...>, DIRECT]`；存在 `proxy-providers` 时附加 `include-all-providers: true`），当存在 2 个及以上节点或 `proxy-providers` 时同时生成 `AUTO`（`url-test`，300 秒间隔，容差/测速目标/空回退均沿用 Mihomo 默认，含 `proxy-providers` 时附加 `include-all-providers: true`）；若 `PROXY`/`AUTO` 与源节点名称冲突，自动避让为 `Vole-PROXY`/`Vole-AUTO`（及数字后缀）
+- `proxy-groups`: `PROXY`（`select`，成员 `[AUTO?, <受支持节点...>, DIRECT]`；存在 `proxy-providers` 时附加 `include-all-providers: true`），当存在 2 个及以上节点或 `proxy-providers` 时同时生成 `AUTO`（`url-test`，300 秒间隔、50 毫秒容差，测速目标与空回退沿用 Core 默认，含 `proxy-providers` 时附加 `include-all-providers: true`）；若 `PROXY`/`AUTO` 与源节点名称冲突，自动避让为 `Vole-PROXY`/`Vole-AUTO`（及数字后缀）
 - `rules`: `["MATCH,<PROXY>"]`，供后续全局与配置覆写前置分流规则
-- `dns`（未声明或空映射 `{}` 时补齐）: `enable: true`、`enhanced-mode: redir-host`、`respect-rules: true`，配齐 `default-nameserver`（对齐 Mihomo 默认）、`proxy-server-nameserver`（IP DoH）、`direct-nameserver` 与 `nameserver`（对齐 Mihomo 默认 `https://doh.pub/dns-query`、`tls://223.5.5.5:853`）
-- `sniffer`（未声明或空映射 `{}` 时补齐）: `enable: true`，开启 `HTTP`（80, 8080-8880）、`TLS`（443, 8443）与 `QUIC`（443, 8443）嗅探，各协议统一继承顶层 `override-destination: true`
+- `dns`（未声明或空映射 `{}` 时补齐）: `enable: true`、`ipv6: true`（受顶层 `ipv6` 门禁约束）、`enhanced-mode: redir-host`、`respect-rules: true`，配齐全球化默认：`default-nameserver`（`system`、`tcp://8.8.8.8`、`tcp://1.1.1.1`）、`proxy-server-nameserver` 与 `direct-nameserver`（`system`、`https://8.8.8.8/dns-query`、`https://1.1.1.1/dns-query`）及 `nameserver`（`https://8.8.8.8/dns-query`、`https://1.1.1.1/dns-query`）
+- `sniffer`（未声明或空映射 `{}` 时补齐）: `enable: true`，开启 `HTTP`（80, 8080, 8880）、`TLS`（443, 8443）与 `QUIC`（443, 8443）嗅探，各协议统一继承顶层 `override-destination: true`
 
 完整配置（已含 `proxy-groups`、`rules` 或 `sub-rules`）或空映射 `{}` 不会触发自动补齐，在无覆写或空操作时仍逐字节返回原 `sourceYaml`。
 

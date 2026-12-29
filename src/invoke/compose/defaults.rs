@@ -2,7 +2,9 @@
 
 use super::{InvokeFailure, fail};
 use crate::config::yaml::{Mapping, Value};
-use crate::config::{outbound_type_supported, yaml};
+use crate::config::{
+    DEFAULT_DNS_BOOTSTRAP, DEFAULT_DNS_NAMESERVERS, outbound_type_supported, yaml,
+};
 use std::collections::HashSet;
 
 const RESERVED_NAMES: &[&str] = &[
@@ -16,16 +18,14 @@ const RESERVED_NAMES: &[&str] = &[
 ];
 
 const DEFAULT_URL_TEST_INTERVAL: u64 = 300;
+const DEFAULT_URL_TEST_TOLERANCE: u64 = 50;
 
-const DEFAULT_BOOTSTRAP_DNS: &[&str] = &["114.114.114.114", "223.5.5.5", "8.8.8.8", "1.0.0.1"];
 const DEFAULT_PROXY_SERVER_DNS: &[&str] = &[
-    "https://223.5.5.5/dns-query",
-    "https://1.12.12.12/dns-query",
-    "https://1.1.1.1/dns-query",
+    "system",
     "https://8.8.8.8/dns-query",
+    "https://1.1.1.1/dns-query",
 ];
-const DEFAULT_DIRECT_DNS: &[&str] = DEFAULT_BOOTSTRAP_DNS;
-const DEFAULT_NAMESERVER_DNS: &[&str] = &["https://doh.pub/dns-query", "tls://223.5.5.5:853"];
+const DEFAULT_DIRECT_DNS: &[&str] = DEFAULT_PROXY_SERVER_DNS;
 
 /// Parses `source_yaml` as a YAML configuration mapping.
 pub(super) fn parse_source(source_yaml: &str, budget: &mut usize) -> Result<Value, InvokeFailure> {
@@ -88,18 +88,19 @@ fn string_seq(items: &[&str]) -> Value {
 fn default_dns_mapping() -> Value {
     let mut dns = Mapping::new();
     dns.insert("enable".into(), Value::Bool(true));
+    dns.insert("ipv6".into(), Value::Bool(true));
     dns.insert("enhanced-mode".into(), Value::String("redir-host".into()));
     dns.insert("respect-rules".into(), Value::Bool(true));
     dns.insert(
         "default-nameserver".into(),
-        string_seq(DEFAULT_BOOTSTRAP_DNS),
+        string_seq(DEFAULT_DNS_BOOTSTRAP),
     );
     dns.insert(
         "proxy-server-nameserver".into(),
         string_seq(DEFAULT_PROXY_SERVER_DNS),
     );
     dns.insert("direct-nameserver".into(), string_seq(DEFAULT_DIRECT_DNS));
-    dns.insert("nameserver".into(), string_seq(DEFAULT_NAMESERVER_DNS));
+    dns.insert("nameserver".into(), string_seq(DEFAULT_DNS_NAMESERVERS));
     Value::Mapping(dns)
 }
 
@@ -109,7 +110,8 @@ fn default_sniffer_mapping() -> Value {
         "ports".into(),
         Value::Sequence(vec![
             Value::Number(80u64.into()),
-            Value::String("8080-8880".into()),
+            Value::Number(8080u64.into()),
+            Value::Number(8880u64.into()),
         ]),
     );
 
@@ -150,13 +152,13 @@ fn default_sniffer_mapping() -> Value {
 /// `sub-rules`), populates ready-to-use defaults for missing sections:
 ///
 /// - `mode: rule` (if absent)
-/// - `proxy-groups`: `PROXY` (`select`) + `AUTO` (`url-test` when 2+ nodes or providers)
+/// - `proxy-groups`: `PROXY` (`select`) + `AUTO` (`url-test`, 300s interval, 50ms tolerance when 2+ nodes or providers)
 /// - `rules`: `["MATCH,<PROXY>"]`
-/// - `dns`: `enable: true`, `enhanced-mode: redir-host`, `respect-rules: true` (if absent)
+/// - `dns`: `enable: true`, `ipv6: true`, `enhanced-mode: redir-host`, `respect-rules: true` with global upstreams (if absent)
 /// - `sniffer`: `enable: true` for HTTP/TLS/QUIC (if absent)
 ///
 /// Returns `true` when defaults were synthesized.
-pub(super) fn apply_node_only_defaults(root: &mut Value, override_names: &HashSet<String>) -> bool {
+pub(super) fn apply_node_only_defaults(root: &mut Value) -> bool {
     let Some(map) = root.as_mapping_mut() else {
         return false;
     };
@@ -188,6 +190,8 @@ pub(super) fn apply_node_only_defaults(root: &mut Value, override_names: &HashSe
             let proxy_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
             if outbound_type_supported(proxy_type)
                 && !proxy_type.eq_ignore_ascii_case("rematch")
+                && !proxy_type.eq_ignore_ascii_case("dns")
+                && !proxy_type.eq_ignore_ascii_case("reject")
                 && seen_routable.insert(name.to_owned())
             {
                 routable_nodes.push(name.to_owned());
@@ -201,7 +205,6 @@ pub(super) fn apply_node_only_defaults(root: &mut Value, override_names: &HashSe
 
     let mut occupied: HashSet<String> = RESERVED_NAMES.iter().map(|s| (*s).to_owned()).collect();
     occupied.extend(all_proxy_names);
-    occupied.extend(override_names.iter().cloned());
 
     let proxy_group_name = pick_unique_name("PROXY", "Vole-PROXY", &mut occupied);
     let need_auto = has_providers || routable_nodes.len() >= 2;
@@ -245,6 +248,10 @@ pub(super) fn apply_node_only_defaults(root: &mut Value, override_names: &HashSe
         auto_group.insert(
             "interval".into(),
             Value::Number(DEFAULT_URL_TEST_INTERVAL.into()),
+        );
+        auto_group.insert(
+            "tolerance".into(),
+            Value::Number(DEFAULT_URL_TEST_TOLERANCE.into()),
         );
         groups.push(Value::Mapping(auto_group));
     }

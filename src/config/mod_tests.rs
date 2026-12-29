@@ -2749,10 +2749,37 @@ authentication:
 fn current_config_validates_dns_upstreams_and_roles() {
     let config = Config::parse_yaml(b"mixed-port: 1080\ndns: {enable: true}\n").unwrap();
     assert!(!config.dns.ipv6);
+    assert_eq!(config.dns.default_nameservers.len(), 3);
+    assert_eq!(
+        config.dns.default_nameservers[0].address,
+        DnsAddress::Source(DnsSource::System)
+    );
+    assert_eq!(
+        config.dns.default_nameservers[1].transport,
+        DnsTransport::Tcp
+    );
+    assert_eq!(
+        config.dns.default_nameservers[1].address,
+        DnsAddress::Ip("8.8.8.8".parse().unwrap())
+    );
+    assert_eq!(
+        config.dns.default_nameservers[2].transport,
+        DnsTransport::Tcp
+    );
+    assert_eq!(
+        config.dns.default_nameservers[2].address,
+        DnsAddress::Ip("1.1.1.1".parse().unwrap())
+    );
+    assert_eq!(config.dns.nameservers.len(), 2);
     assert_eq!(config.dns.nameservers[0].transport, DnsTransport::Https);
     assert_eq!(
+        config.dns.nameservers[0].address,
+        DnsAddress::Ip("8.8.8.8".parse().unwrap())
+    );
+    assert_eq!(config.dns.nameservers[1].transport, DnsTransport::Https);
+    assert_eq!(
         config.dns.nameservers[1].address,
-        DnsAddress::Ip("223.5.5.5".parse().unwrap())
+        DnsAddress::Ip("1.1.1.1".parse().unwrap())
     );
     for dns in [
         "{enable: true, nameserver: []}",

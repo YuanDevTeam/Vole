@@ -981,6 +981,8 @@ fn node_only_yaml_synthesizes_groups_match_redir_host_dns_and_sniffer() {
         "  - {name: HK-01, type: socks5, server: 192.0.2.1, port: 1080}\n",
         "  - {name: JP-01, type: socks5, server: 192.0.2.2, port: 1080}\n",
         "  - {name: Legacy, type: unsupported-proto, server: 192.0.2.3, port: 1080}\n",
+        "  - {name: DnsOut, type: dns}\n",
+        "  - {name: BlockOut, type: reject}\n",
     );
     let res = invoke(json!({"method": "composeConfig", "payload": {
         "sourceYaml": source, "profileName": "Airport"
@@ -1001,35 +1003,64 @@ fn node_only_yaml_synthesizes_groups_match_redir_host_dns_and_sniffer() {
         serde_json::to_value(&parsed["proxy-groups"][1]["proxies"]).unwrap(),
         json!(["HK-01", "JP-01"])
     );
+    assert_eq!(parsed["proxy-groups"][1]["tolerance"], 50);
     assert_eq!(
         serde_json::to_value(&parsed["rules"]).unwrap(),
         json!(["MATCH,PROXY"])
     );
     assert_eq!(parsed["dns"]["enable"], true);
+    assert_eq!(parsed["dns"]["ipv6"], true);
     assert_eq!(parsed["dns"]["enhanced-mode"], "redir-host");
     assert_eq!(parsed["dns"]["respect-rules"], true);
     assert_eq!(
         serde_json::to_value(&parsed["dns"]["default-nameserver"]).unwrap(),
-        json!(["114.114.114.114", "223.5.5.5", "8.8.8.8", "1.0.0.1"])
+        json!(["system", "tcp://8.8.8.8", "tcp://1.1.1.1"])
+    );
+    assert_eq!(
+        serde_json::to_value(&parsed["dns"]["proxy-server-nameserver"]).unwrap(),
+        json!([
+            "system",
+            "https://8.8.8.8/dns-query",
+            "https://1.1.1.1/dns-query"
+        ])
+    );
+    assert_eq!(
+        serde_json::to_value(&parsed["dns"]["direct-nameserver"]).unwrap(),
+        json!([
+            "system",
+            "https://8.8.8.8/dns-query",
+            "https://1.1.1.1/dns-query"
+        ])
     );
     assert_eq!(
         serde_json::to_value(&parsed["dns"]["nameserver"]).unwrap(),
-        json!(["https://doh.pub/dns-query", "tls://223.5.5.5:853"])
+        json!(["https://8.8.8.8/dns-query", "https://1.1.1.1/dns-query"])
     );
     assert_eq!(parsed["sniffer"]["enable"], true);
+    assert_eq!(
+        serde_json::to_value(&parsed["sniffer"]["sniff"]["HTTP"]["ports"]).unwrap(),
+        json!([80, 8080, 8880])
+    );
     assert!(
         parsed["sniffer"]["sniff"]["HTTP"]
             .get("override-destination")
             .is_none()
     );
     assert!(parsed["proxy-groups"][1].get("url").is_none());
-    assert!(parsed["proxy-groups"][1].get("tolerance").is_none());
     let cfg = crate::config::Config::parse_yaml(yaml_out.as_bytes()).expect("valid Core config");
     assert!(cfg.dns.enable);
+    assert!(cfg.dns.ipv6);
     assert!(!cfg.dns.fake_ip.enabled);
     assert!(cfg.sniffer.enable);
-    assert_eq!(cfg.proxy_groups[1].tolerance, 0);
+    assert!(cfg.sniffer.matches_http_port(8080));
+    assert!(cfg.sniffer.matches_http_port(8880));
+    assert!(!cfg.sniffer.matches_http_port(8081));
+    assert_eq!(cfg.proxy_groups[1].tolerance, 50);
     assert_eq!(cfg.rules.len(), 1);
+    let ipv4_only_cfg =
+        crate::config::Config::parse_yaml(format!("ipv6: false\n{yaml_out}").as_bytes())
+            .expect("valid Core config with ipv6 disabled");
+    assert!(!ipv4_only_cfg.dns.ipv6);
 
     let single = "proxies:\n  - {name: Solo, type: socks5, server: 192.0.2.1, port: 1080}\n";
     let res_single = invoke(json!({"method": "composeConfig", "payload": {
@@ -1187,7 +1218,7 @@ fn node_only_defaults_preserve_explicit_dns_sniffer_handle_providers_and_avoid_n
             .is_none()
     );
     assert!(prov_parsed["proxy-groups"][1].get("url").is_none());
-    assert!(prov_parsed["proxy-groups"][1].get("tolerance").is_none());
+    assert_eq!(prov_parsed["proxy-groups"][1]["tolerance"], 50);
     assert_eq!(prov_parsed["dns"]["enable"], true);
     assert_eq!(prov_parsed["sniffer"]["enable"], true);
     assert_eq!(prov_parsed["sniffer"]["override-destination"], false);

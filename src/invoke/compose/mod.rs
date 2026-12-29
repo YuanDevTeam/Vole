@@ -280,7 +280,7 @@ fn compose(input: Request) -> Result<String, InvokeFailure> {
     let mut budget = MAX_CONFIG_BYTES * 4;
     let source = defaults::parse_source(&input.source_yaml, &mut budget)?;
     let mut root = source.clone();
-    let synthesized = defaults::apply_node_only_defaults(&mut root, &HashSet::new());
+    let synthesized = defaults::apply_node_only_defaults(&mut root);
     if !synthesized && input.documents.is_empty() {
         return Ok(input.source_yaml);
     }

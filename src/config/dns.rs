@@ -1,14 +1,20 @@
 use super::*;
 
+pub(crate) const DEFAULT_DNS_NAMESERVERS: &[&str] =
+    &["https://8.8.8.8/dns-query", "https://1.1.1.1/dns-query"];
+pub(crate) const DEFAULT_DNS_BOOTSTRAP: &[&str] = &["system", "tcp://8.8.8.8", "tcp://1.1.1.1"];
+
 pub(super) fn default_nameservers() -> Vec<String> {
-    ["https://doh.pub/dns-query", "tls://223.5.5.5:853"]
-        .map(str::to_owned)
-        .to_vec()
+    DEFAULT_DNS_NAMESERVERS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
 }
 pub(super) fn default_bootstrap() -> Vec<String> {
-    ["114.114.114.114", "223.5.5.5", "8.8.8.8", "1.0.0.1"]
-        .map(str::to_owned)
-        .to_vec()
+    DEFAULT_DNS_BOOTSTRAP
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
 }
 pub(super) fn redir_host() -> String {
     "redir-host".into()
