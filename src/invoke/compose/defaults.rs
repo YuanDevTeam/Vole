@@ -1,13 +1,9 @@
-//! Normalization and default completion for node-only configurations and
-//! URI/Base64 proxy subscriptions inside `composeConfig`.
+//! Default completion for node-only YAML configurations inside `composeConfig`.
 
 use super::{InvokeFailure, fail};
 use crate::config::yaml::{Mapping, Value};
-use crate::{
-    config::{outbound_type_supported, yaml},
-    resource::{age_provider::DecodeControl, provider_input},
-};
-use std::{collections::HashSet, time::Instant};
+use crate::config::{outbound_type_supported, yaml};
+use std::collections::HashSet;
 
 const RESERVED_NAMES: &[&str] = &[
     "DIRECT",
@@ -31,81 +27,12 @@ const DEFAULT_PROXY_SERVER_DNS: &[&str] = &[
 const DEFAULT_DIRECT_DNS: &[&str] = DEFAULT_BOOTSTRAP_DNS;
 const DEFAULT_NAMESERVER_DNS: &[&str] = &["https://doh.pub/dns-query", "tls://223.5.5.5:853"];
 
-fn looks_like_uri_list(text: &str) -> bool {
-    let Some(first) = text.lines().map(str::trim).find(|line| !line.is_empty()) else {
-        return false;
-    };
-    let Some((scheme, _)) = first.split_once("://") else {
-        return false;
-    };
-    if scheme.len() > 16 {
-        return false;
-    }
-    matches!(
-        scheme.to_ascii_lowercase().as_str(),
-        "hysteria2"
-            | "hy2"
-            | "tuic"
-            | "trojan"
-            | "vless"
-            | "vmess"
-            | "ss"
-            | "socks"
-            | "socks5"
-            | "socks5h"
-            | "http"
-            | "https"
-            | "anytls"
-            | "mierus"
-    )
-}
-
-fn wrap_proxy_nodes(nodes: Vec<Value>) -> Value {
-    let mut map = Mapping::new();
-    map.insert(Value::String("proxies".into()), Value::Sequence(nodes));
-    Value::Mapping(map)
-}
-
-/// Parses `source_yaml` as either a YAML configuration mapping or a plain/Base64
-/// proxy URI list (reusing Core's bounded `provider_input` converter).
-///
-/// Returns `(root_mapping, normalized_from_subscription)`.
-pub(super) fn parse_source(
-    source_yaml: &str,
-    budget: &mut usize,
-    until: Instant,
-) -> Result<(Value, bool), InvokeFailure> {
-    let control = DecodeControl::new(None, until);
-    if looks_like_uri_list(source_yaml) {
-        let nodes = provider_input::parse(source_yaml.as_bytes(), &control).map_err(|_| {
-            fail(
-                "source",
-                "invalid or unsupported proxy subscription content",
-            )
-        })?;
-        return Ok((wrap_proxy_nodes(nodes), true));
-    }
-
+/// Parses `source_yaml` as a YAML configuration mapping.
+pub(super) fn parse_source(source_yaml: &str, budget: &mut usize) -> Result<Value, InvokeFailure> {
     match yaml::parse_with_budget(source_yaml.as_bytes(), budget) {
-        Ok(value) if value.is_mapping() => Ok((value, false)),
-        Ok(_) => {
-            let trimmed = source_yaml.trim();
-            if !trimmed.is_empty()
-                && let Ok(nodes) = provider_input::parse(trimmed.as_bytes(), &control)
-            {
-                return Ok((wrap_proxy_nodes(nodes), true));
-            }
-            Err(fail("source", "configuration must be a mapping"))
-        }
-        Err(_) => {
-            let trimmed = source_yaml.trim();
-            if !trimmed.is_empty()
-                && let Ok(nodes) = provider_input::parse(trimmed.as_bytes(), &control)
-            {
-                return Ok((wrap_proxy_nodes(nodes), true));
-            }
-            Err(fail("source", "invalid or oversized YAML"))
-        }
+        Ok(value) if value.is_mapping() => Ok(value),
+        Ok(_) => Err(fail("source", "configuration must be a mapping")),
+        Err(_) => Err(fail("source", "invalid or oversized YAML")),
     }
 }
 

@@ -255,7 +255,7 @@ async fn file_candidate_keeps_read_mtime_when_source_is_replaced_before_commit()
 }
 
 #[tokio::test]
-async fn uri_provider_candidate_keeps_filters_override_and_authenticated_cache_identity() {
+async fn yaml_provider_candidate_keeps_filters_override_and_authenticated_cache_identity() {
     let root = tempfile::tempdir().unwrap();
     let configured = |password: &str| {
         Config::parse_yaml(
@@ -280,10 +280,14 @@ proxy-groups:
     };
     let source = configured("first");
     let mut cache = ProviderCache::open(root.path(), source.clone()).unwrap();
-    let uri = "socks5://candidate-user:candidate-password@192.0.2.1:1080#edge\nsocks5://192.0.2.2:1080#other\n";
+    let body = concat!(
+        "proxies:\n",
+        "  - {name: edge, type: socks5, server: 192.0.2.1, port: 1080, username: candidate-user, password: candidate-password}\n",
+        "  - {name: other, type: socks5, server: 192.0.2.2, port: 1080}\n",
+    );
     let candidate = fetch(
         &mut cache,
-        response(200, "Subscription-Userinfo: upload=7\r\n", uri),
+        response(200, "Subscription-Userinfo: upload=7\r\n", body),
     )
     .await
     .unwrap()
@@ -379,36 +383,45 @@ proxy-groups:
 }
 
 #[test]
-fn age_then_base64_uri_provider_uses_the_existing_candidate_parser() {
+fn age_then_yaml_provider_uses_the_existing_candidate_parser_and_rejects_uri_payloads() {
     use base64::Engine as _;
     use std::io::Write;
     let secret = include_str!("../../tests/fixtures/provider-age/x25519.key").trim();
     let identity = secret.parse::<age::x25519::Identity>().unwrap();
-    let encryptor = age::Encryptor::with_recipients(std::iter::once(
-        &identity.to_public() as &dyn age::Recipient
-    ))
-    .unwrap();
-    let mut encrypted = Vec::new();
-    let armor =
-        age::armor::ArmoredWriter::wrap_output(&mut encrypted, age::armor::Format::AsciiArmor)
-            .unwrap();
-    let mut writer = encryptor.wrap_output(armor).unwrap();
-    writer
-        .write_all(
-            base64::engine::general_purpose::STANDARD
-                .encode("socks5://192.0.2.1:1080#edge")
-                .as_bytes(),
-        )
+    let encrypt = |plaintext: &[u8]| {
+        let encryptor = age::Encryptor::with_recipients(std::iter::once(
+            &identity.to_public() as &dyn age::Recipient
+        ))
         .unwrap();
-    writer.finish().unwrap().finish().unwrap();
+        let mut encrypted = Vec::new();
+        let armor =
+            age::armor::ArmoredWriter::wrap_output(&mut encrypted, age::armor::Format::AsciiArmor)
+                .unwrap();
+        let mut writer = encryptor.wrap_output(armor).unwrap();
+        writer.write_all(plaintext).unwrap();
+        writer.finish().unwrap().finish().unwrap();
+        encrypted
+    };
+    let yaml_encrypted =
+        encrypt(b"proxies:\n  - {name: edge, type: socks5, server: 192.0.2.1, port: 1080}\n");
+    let b64_uri_encrypted = encrypt(
+        base64::engine::general_purpose::STANDARD
+            .encode("socks5://192.0.2.1:1080#edge")
+            .as_bytes(),
+    );
     let mut template = template();
     Arc::make_mut(&mut template).proxies[0].1.age_identities =
         super::super::age_provider::Identities::from_value(crate::config::yaml::Value::String(
             secret.into(),
         ))
         .unwrap();
+    assert!(
+        template
+            .parse_content(&template.proxies[0].1, &b64_uri_encrypted)
+            .is_err()
+    );
     let content = template
-        .parse_content(&template.proxies[0].1, &encrypted)
+        .parse_content(&template.proxies[0].1, &yaml_encrypted)
         .unwrap();
     assert!(
         matches!(content,ProviderContent::Proxies(ref proxies) if proxies.len()==1 && proxies[0]["name"].as_str()==Some("edge"))

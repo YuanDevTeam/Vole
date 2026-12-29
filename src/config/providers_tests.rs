@@ -352,40 +352,64 @@ proxy-groups:
 
 #[cfg(feature = "outbound-vless")]
 #[test]
-fn vless_subscription_nodes_are_validated_after_filters_and_overrides() {
+fn vless_provider_nodes_are_validated_after_filters_and_overrides_and_uris_are_rejected() {
+    use base64::Engine as _;
+
     const PROVIDER: &str = "proxy-providers:\n  nodes:\n    type: file\n    path: fixture.yaml\n";
-    const LINK: &str = "vless://00000000-0000-4000-8000-000000000001@proxy.invalid:443?";
     let template = |yaml: &str| {
         Arc::new(ProviderTemplate::extract(crate::config::yaml::from_str(yaml).unwrap()).unwrap())
     };
-    let materialize = |template: &Arc<ProviderTemplate>, uri: &str| {
+    let materialize = |template: &Arc<ProviderTemplate>, yaml: &str| {
         let content = template
-            .parse_content(&template.proxies[0].1, uri.as_bytes())
-            .expect("URI conversion precedes node validation");
+            .parse_content(&template.proxies[0].1, yaml.as_bytes())
+            .expect("YAML provider parsing precedes node validation");
         template.materialize(&ProviderContents::from([(
             ProviderTemplate::key(false, "nodes"),
             content,
         )]))
     };
     let unmodified = template(PROVIDER);
-    for query in [
-        "type=h2",
-        "type=http&security=tls",
-        "type=ws&ed=256&eh=X-Early",
+    let raw_uri = "vless://00000000-0000-4000-8000-000000000001@proxy.invalid:443?type=tcp#edge";
+    let b64_uri = base64::engine::general_purpose::STANDARD.encode(raw_uri);
+    assert!(
+        unmodified
+            .parse_content(&unmodified.proxies[0].1, raw_uri.as_bytes())
+            .is_err()
+    );
+    assert!(
+        unmodified
+            .parse_content(&unmodified.proxies[0].1, b64_uri.as_bytes())
+            .is_err()
+    );
+
+    for invalid_node in [
+        "proxies:\n  - {name: edge, type: vless, server: proxy.invalid, port: 443, uuid: 00000000-0000-4000-8000-000000000001, network: h2}\n",
+        "proxies:\n  - {name: edge, type: vless, server: proxy.invalid, port: 443, uuid: 00000000-0000-4000-8000-000000000001, network: h2, tls: true}\n",
+        "proxies:\n  - {name: edge, type: vless, server: proxy.invalid, port: 443, uuid: 00000000-0000-4000-8000-000000000001, network: ws, ws-opts: {max-early-data: 256, early-data-header-name: X-Early}}\n",
     ] {
         assert!(
-            materialize(&unmodified, &format!("{LINK}{query}#edge")).is_err(),
-            "{query}"
+            materialize(&unmodified, invalid_node).is_err(),
+            "{invalid_node}"
         );
     }
-    assert!(materialize(&unmodified, &format!("{LINK}type=tcp&headerType=http#edge")).is_ok());
+    assert!(
+        materialize(
+            &unmodified,
+            "proxies:\n  - {name: edge, type: vless, server: proxy.invalid, port: 443, uuid: 00000000-0000-4000-8000-000000000001, network: http}\n",
+        )
+        .is_ok()
+    );
 
     let overrides = r#"    filter: '^keep$'
     override:
       override-expr: ['."ws-opts"."early-data-header-name" = "Sec-WebSocket-Protocol"']
 "#;
-    let source = format!("{LINK}type=h2#omit\n{LINK}type=ws&ed=256&eh=X-Early#keep");
-    let candidate = materialize(&template(&format!("{PROVIDER}{overrides}")), &source).unwrap();
+    let source = concat!(
+        "proxies:\n",
+        "  - {name: omit, type: vless, server: proxy.invalid, port: 443, uuid: 00000000-0000-4000-8000-000000000001, network: h2}\n",
+        "  - {name: keep, type: vless, server: proxy.invalid, port: 443, uuid: 00000000-0000-4000-8000-000000000001, network: ws, ws-opts: {max-early-data: 256, early-data-header-name: X-Early}}\n",
+    );
+    let candidate = materialize(&template(&format!("{PROVIDER}{overrides}")), source).unwrap();
     assert_eq!(candidate.proxies.len(), 1);
     assert_eq!(candidate.proxies[0].tag, "keep");
 }

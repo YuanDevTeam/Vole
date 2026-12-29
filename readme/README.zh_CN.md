@@ -15,7 +15,7 @@ Vole 是用于 VPN 客户端和本地代理的 Rust 代理内核，提供原生�
 - **选择和串联代理：**嵌套 select/url-test/fallback/load-balance 组、健康检查与选择持久化；`dialer-proxy` 可引用节点或组。既有连接保留原路径。
 - **处理 DNS：**hosts、独立 bootstrap/节点/直连解析角色，UDP/TCP/DoH/DoT/DoQ、域名/GeoSite/rule-set policy、fallback、有界缓存、redir-host 和持久 fake-IP；按配置接管 TUN DNS。
 - **识别流量用于路由：**TUN/mixed TCP 的 HTTP1/HTTP2/TLS 嗅探与 TUN、SOCKS5 UDP 关联的 QUIC v1/v2 嗅探，支持强制/排除条件和目标覆盖开关；本地应答 ICMPv4/ICMPv6 Echo。
-- **管理路由数据：**HTTP/file/inline 节点与规则 providers、URI/Base64/AGE 订阅、动态组、筛选和覆盖；YAML/Text 及 domain/ipcidr MRS。GeoData 完整加载引用类别，支持指定出口下载和周期更新，坏更新保留旧状态。详见 [GeoData 边界](../docs/geodata.md#内存与安全边界)。
+- **管理路由数据：**HTTP/file/inline 节点与规则 providers、YAML 与 AGE 订阅、动态组、筛选和覆盖；YAML/Text 及 domain/ipcidr MRS。GeoData 完整加载引用类别，支持指定出口下载和周期更新，坏更新保留旧状态。详见 [GeoData 边界](../docs/geodata.md#内存与安全边界)。
 - **提供客户端控制：**组与资源状态、连接快照与关闭、规则命中、有效配置、有界 WebSocket 推送和 DNS 诊断；支持范围内的配置更新、TUN 流量与隔离的节点/代理链延迟测量。更新边界见 [Controller 契约](../docs/controller-api.md)。
 - **处理选定的业务 HTTP：**URL 改写和重定向，可使用宿主提供的 CA 对明确授权的 HTTPS 域名进行选择性解密，并以有界 H1/H2 流式转发。使用[独立 HTTP 配置](../docs/http-processing.md)。
 

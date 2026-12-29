@@ -553,7 +553,7 @@ const COMPOSE_USAGE: &str = concat!(
     "       vole compose [-f <file>] [--global-override <file.js>]... [--override <file.js>]... [options]\n",
     "\n",
     "Options:\n",
-    "  -f, --config <file>           Source YAML/URI/Base64 file (- reads stdin; minimal sample injected when omitted with overrides)\n",
+    "  -f, --config <file>           Source YAML file (- reads stdin; minimal sample injected when omitted with overrides)\n",
     "  --profile-name <name>         Profile name passed to override scripts (default: file stem or \"default\")\n",
     "  --global-override <file.js>   Global JS override script executed left-to-right (repeatable; - reads stdin)\n",
     "  --override <file.js>          Profile JS override script executed left-to-right after globals (repeatable; - reads stdin)\n",

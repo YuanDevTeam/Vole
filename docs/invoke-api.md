@@ -272,7 +272,7 @@ stopped -> preparing -> prepared -> starting -> running
 }
 ```
 
-`sourceYaml` 与 `profileName` 必填。`sourceYaml` 既可以是标准 Mihomo/Vole YAML 映射，也可以是纯代理 URI 列表或其 Base64 编码文本（复用 Core 的有界节点订阅转换器，自动归一化为 `proxies` 列表）。当来源配置为**纯节点配置**（存在至少一个受支持的非 `rematch` 节点或非空 `proxy-providers`，且未声明 `proxy-groups`、`rules` 和 `sub-rules`）时，Core 会在执行覆写前自动补齐缺失的默认运行段：
+`sourceYaml` 与 `profileName` 必填。`sourceYaml` 须为标准 Mihomo/Vole YAML 映射（不支持纯代理 URI 列表或 Base64 节点订阅）。当来源配置为**纯节点配置**（存在至少一个受支持的非 `rematch` 节点或非空 `proxy-providers`，且未声明 `proxy-groups`、`rules` 和 `sub-rules`）时，Core 会在执行覆写前自动补齐缺失的默认运行段：
 
 - `mode`: `rule`（未声明时补齐）
 - `proxy-groups`: `PROXY`（`select`，成员 `[AUTO?, <受支持节点...>, DIRECT]`；存在 `proxy-providers` 时附加 `include-all-providers: true`），当存在 2 个及以上节点或 `proxy-providers` 时同时生成 `AUTO`（`url-test`，300 秒间隔，容差/测速目标/空回退均沿用 Mihomo 默认，含 `proxy-providers` 时附加 `include-all-providers: true`）；若 `PROXY`/`AUTO` 与源节点名称冲突，自动避让为 `Vole-PROXY`/`Vole-AUTO`（及数字后缀）
