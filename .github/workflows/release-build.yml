@@ -55,15 +55,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang libclang-dev cmake ninja-build perl pkg-config
       - name: Configure native cache directory
+        id: native_cache
         shell: bash
-        run: printf 'VOLE_NATIVE_CACHE_DIR=%s/vole-native\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
-      - name: Cache official BLAKE3 static packages
+        run: |
+          printf 'VOLE_NATIVE_CACHE_DIR=%s/vole-native\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf 'image=%s-%s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+      - name: Cache official BLAKE3 glibc package
         uses: actions/cache@v6
         with:
-          path: |
-            ${{ runner.temp }}/vole-native/installed
-            ${{ runner.temp }}/vole-native/blake3
-          key: blake3-${{ matrix.runner }}-${{ hashFiles('scripts/native/blake3/**', 'scripts/src/vole_scripts/blake3.py', 'scripts/musl-release.Dockerfile') }}
+          path: ${{ runner.temp }}/vole-native/installed
+          key: blake3-linux-${{ matrix.arch }}-${{ steps.native_cache.outputs.image }}-${{ hashFiles('scripts/native/blake3/**', 'scripts/src/vole_scripts/blake3.py') }}
       - name: Cache native Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
@@ -71,7 +72,7 @@ jobs:
           workspaces: |
             . -> target
             . -> target-musl
-          env-vars: ImageOS ImageVersion SDKROOT DEVELOPER_DIR VOLE BORING AWS_LC LIBCLANG BINDGEN
+          env-vars: ImageOS ImageVersion SDKROOT DEVELOPER_DIR VOLE_BLAKE3 BORING AWS_LC LIBCLANG BINDGEN
           cache-bin: "false"
       - name: Locked source
         run: cargo fetch --locked
@@ -85,13 +86,17 @@ jobs:
           VOLE_GNU_TARGET: ${{ matrix.gnu_target }}
         run: |
           set -euo pipefail
-          tag_args=()
-          if [[ -n "$VOLE_RELEASE_TAG" ]]; then tag_args+=(--tag "$VOLE_RELEASE_TAG"); fi
           uv run --project scripts --locked python -m vole_scripts.release build-cli \
-            --target "$VOLE_GNU_TARGET" --output "dist/release/cli-linux-$VOLE_ARCH" "${tag_args[@]}"
+            --target "$VOLE_GNU_TARGET" --output "dist/release/cli-linux-$VOLE_ARCH"
           uv run --project scripts --locked python -m vole_scripts.release build-ffi \
             --platform linux --target "$VOLE_GNU_TARGET" \
-            --output "dist/release/ffi-linux-$VOLE_ARCH" "${tag_args[@]}"
+            --output "dist/release/ffi-linux-$VOLE_ARCH"
+          rm -rf "$RUNNER_TEMP/vole-linux-glibc"
+          mkdir -p "$RUNNER_TEMP/vole-linux-glibc"
+          mv \
+            "dist/release/cli-linux-$VOLE_ARCH/vole-linux-$VOLE_ARCH.gz" \
+            "dist/release/ffi-linux-$VOLE_ARCH/vole-ffi-linux-$VOLE_ARCH.tar.gz" \
+            "$RUNNER_TEMP/vole-linux-glibc/"
       - uses: docker/setup-buildx-action@v4
       - name: Build musl toolchain image
         uses: docker/build-push-action@v7
@@ -105,6 +110,17 @@ jobs:
           tags: vole-musl-toolchain:local
           cache-from: type=gha,scope=vole-musl-toolchain-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=vole-musl-toolchain-${{ matrix.arch }}
+      - name: Identify musl toolchain image
+        id: musl_image
+        shell: bash
+        run: |
+          image_id="$(docker image inspect -f '{{.Id}}' vole-musl-toolchain:local | tr ':' '-')"
+          printf 'id=%s\n' "$image_id" >> "$GITHUB_OUTPUT"
+      - name: Cache official BLAKE3 musl package
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/vole-native/blake3
+          key: blake3-musl-${{ matrix.arch }}-${{ steps.musl_image.outputs.id }}-${{ hashFiles('scripts/native/blake3/**', 'scripts/src/vole_scripts/blake3.py') }}
       - name: Build and package Linux musl CLI
         shell: bash
         env:
@@ -113,12 +129,12 @@ jobs:
         run: |
           set -euo pipefail
           cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-          mkdir -p target-musl "$VOLE_NATIVE_CACHE_DIR" "$cargo_home"
+          mkdir -p target-musl "$VOLE_NATIVE_CACHE_DIR/blake3" "$cargo_home"
           docker run --rm \
             --user "$(id -u):$(id -g)" \
             -v "$PWD:/workspace" \
             -v "$cargo_home:/cargo" \
-            -v "$VOLE_NATIVE_CACHE_DIR:/native-cache" \
+            -v "$VOLE_NATIVE_CACHE_DIR/blake3:/native-cache/blake3" \
             -w /workspace \
             -e HOME=/tmp \
             -e CARGO_HOME=/cargo \
@@ -128,7 +144,7 @@ jobs:
             -e VOLE_RELEASE_TAG="$VOLE_RELEASE_TAG" \
             -e GIT_CONFIG_COUNT=1 \
             -e GIT_CONFIG_KEY_0=safe.directory \
-            -e GIT_CONFIG_VALUE_0=* \
+            -e GIT_CONFIG_VALUE_0=/workspace \
             vole-musl-toolchain:local \
             python3 -m vole_scripts.release build-cli \
               --target "$VOLE_MUSL_TARGET" \
@@ -142,8 +158,8 @@ jobs:
           rm -rf dist/release/upload
           mkdir -p dist/release/upload
           cp \
-            "dist/release/cli-linux-$VOLE_ARCH/vole-linux-$VOLE_ARCH.gz" \
-            "dist/release/ffi-linux-$VOLE_ARCH/vole-ffi-linux-$VOLE_ARCH.tar.gz" \
+            "$RUNNER_TEMP/vole-linux-glibc/vole-linux-$VOLE_ARCH.gz" \
+            "$RUNNER_TEMP/vole-linux-glibc/vole-ffi-linux-$VOLE_ARCH.tar.gz" \
             "dist/release/cli-linux-${VOLE_ARCH}-musl/vole-linux-${VOLE_ARCH}-musl.gz" \
             dist/release/upload/
       - name: Upload Linux release archives
@@ -186,19 +202,22 @@ jobs:
           architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
       - uses: astral-sh/setup-uv@v10.4.1
       - name: Configure native cache directory
+        id: native_cache
         shell: bash
-        run: printf 'VOLE_NATIVE_CACHE_DIR=%s/vole-native\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+        run: |
+          printf 'VOLE_NATIVE_CACHE_DIR=%s/vole-native\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf 'image=%s-%s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
       - name: Cache official BLAKE3 static packages
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/vole-native/installed
-          key: blake3-${{ matrix.runner }}-${{ hashFiles('scripts/native/blake3/**', 'scripts/src/vole_scripts/blake3.py') }}
+          key: blake3-windows-${{ matrix.arch }}-${{ steps.native_cache.outputs.image }}-${{ hashFiles('scripts/native/blake3/**', 'scripts/src/vole_scripts/blake3.py') }}
       - name: Cache native Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
           key: release-windows-${{ matrix.arch }}-${{ hashFiles('scripts/src/vole_scripts/*.py', 'scripts/cmake/**', 'scripts/native/**') }}
           workspaces: ". -> target"
-          env-vars: ImageOS ImageVersion SDKROOT DEVELOPER_DIR VOLE BORING AWS_LC LIBCLANG BINDGEN
+          env-vars: ImageOS ImageVersion SDKROOT DEVELOPER_DIR VOLE_BLAKE3 BORING AWS_LC LIBCLANG BINDGEN
           cache-bin: "false"
       - name: Locked source
         run: cargo fetch --locked
@@ -209,14 +228,12 @@ jobs:
           VOLE_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          tag_args=()
-          if [[ -n "$VOLE_RELEASE_TAG" ]]; then tag_args+=(--tag "$VOLE_RELEASE_TAG"); fi
           # The CLI helper selects windows-wintun on MSVC, sharing all Wintun dependencies with FFI.
           uv run --project scripts --locked python -m vole_scripts.release build-cli \
-            --target "$VOLE_TARGET" --output "dist/release/cli-windows-wintun-$VOLE_ARCH" "${tag_args[@]}"
+            --target "$VOLE_TARGET" --output "dist/release/cli-windows-wintun-$VOLE_ARCH"
           uv run --project scripts --locked python -m vole_scripts.release build-ffi \
             --platform windows --target "$VOLE_TARGET" --backend wintun \
-            --output "dist/release/ffi-windows-wintun-$VOLE_ARCH" "${tag_args[@]}"
+            --output "dist/release/ffi-windows-wintun-$VOLE_ARCH"
       - name: Build and package Windows UWP FFI
         shell: bash
         env:
@@ -224,11 +241,9 @@ jobs:
           VOLE_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          tag_args=()
-          if [[ -n "$VOLE_RELEASE_TAG" ]]; then tag_args+=(--tag "$VOLE_RELEASE_TAG"); fi
           uv run --project scripts --locked python -m vole_scripts.release build-ffi \
             --platform windows --target "$VOLE_TARGET" --backend uwp \
-            --output "dist/release/ffi-windows-uwp-$VOLE_ARCH" "${tag_args[@]}"
+            --output "dist/release/ffi-windows-uwp-$VOLE_ARCH"
       - name: Check unpackaged Windows COM lifecycle
         shell: bash
         run: python scripts/check_windows_com.py --dll "dist/windows/${{ matrix.dist_arch }}/uwp/vole.dll"
@@ -307,7 +322,7 @@ jobs:
         with:
           key: release-ffi-android-${{ hashFiles('scripts/src/vole_scripts/*.py', 'scripts/cmake/**', 'scripts/native/**') }}
           workspaces: ". -> target"
-          env-vars: ImageOS ImageVersion SDKROOT DEVELOPER_DIR ANDROID_NDK_HOME VOLE BORING AWS_LC LIBCLANG BINDGEN
+          env-vars: ImageOS ImageVersion SDKROOT DEVELOPER_DIR ANDROID_NDK_HOME VOLE_BLAKE3 BORING AWS_LC LIBCLANG BINDGEN
           cache-bin: "false"
       - name: Locked source
         run: cargo fetch --locked
@@ -315,9 +330,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          args=(build-ffi --platform android --output dist/release/ffi-android)
-          if [[ -n "$VOLE_RELEASE_TAG" ]]; then args+=(--tag "$VOLE_RELEASE_TAG"); fi
-          uv run --project scripts --locked python -m vole_scripts.release "${args[@]}"
+          uv run --project scripts --locked python -m vole_scripts.release \
+            build-ffi --platform android --output dist/release/ffi-android
           test -f dist/release/ffi-android/vole-ffi-android.tar.gz
       - name: Upload Android release archive
         uses: actions/upload-artifact@v7
@@ -377,7 +391,7 @@ jobs:
         with:
           key: release-apple-${{ matrix.name }}-${{ steps.xcode.outputs.version }}-${{ hashFiles('scripts/src/vole_scripts/*.py', 'scripts/cmake/**', 'scripts/native/**') }}
           workspaces: ". -> target"
-          env-vars: ImageOS ImageVersion SDKROOT DEVELOPER_DIR VOLE BORING AWS_LC LIBCLANG BINDGEN
+          env-vars: ImageOS ImageVersion SDKROOT DEVELOPER_DIR VOLE_BLAKE3 BORING AWS_LC LIBCLANG BINDGEN
           cache-bin: "false"
       - name: Locked source
         run: cargo fetch --locked
@@ -429,7 +443,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: maxim-lobanov/setup-xcode@v1
-        id: xcode
         with:
           xcode-version: latest-stable
       - uses: actions/setup-python@v7
@@ -477,10 +490,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          args=(assemble --inputs dist/release-incoming --output dist/release-ready/assets
-            --notes dist/release-ready/notes.md --repository "$VOLE_RELEASE_REPOSITORY")
-          if [[ -n "$VOLE_RELEASE_TAG" ]]; then args+=(--tag "$VOLE_RELEASE_TAG"); fi
-          uv run --project scripts --locked python -m vole_scripts.release "${args[@]}"
+          uv run --project scripts --locked python -m vole_scripts.release \
+            assemble --inputs dist/release-incoming --output dist/release-ready/assets \
+            --notes dist/release-ready/notes.md --repository "$VOLE_RELEASE_REPOSITORY"
       - name: Upload release archives and notes
         uses: actions/upload-artifact@v7
         with:

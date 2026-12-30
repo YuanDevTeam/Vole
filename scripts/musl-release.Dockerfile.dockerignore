@@ -1,5 +1,6 @@
 # Keep Git metadata for release_info.
 target/
+target-musl/
 dist/
 scripts/.venv/
 **/__pycache__/
