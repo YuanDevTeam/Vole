@@ -1,7 +1,8 @@
 //! Host-owned CA identity and a small generation-owned leaf certificate cache.
 //! No files, trust installation, global issuer, detached task or private-key log.
 use rcgen::{
-    CertificateParams, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose, PublicKeyData,
+    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair,
+    KeyUsagePurpose, PublicKeyData,
 };
 use rustls::{
     ServerConfig,
@@ -19,8 +20,27 @@ use x509_parser::{parse_x509_certificate, time::ASN1Time};
 const MAX_IDENTITY: usize = 32 * 1024;
 const MAX_LEAVES: usize = 32;
 const MAX_LEAF_BYTES: usize = 256 * 1024;
+const MAX_COMMON_NAME_BYTES: usize = 64;
 const IDLE: Duration = Duration::from_secs(600);
 const LEAF_LIFETIME: i64 = 24 * 3600;
+
+/// Returns a DNS-aligned Subject Common Name bounded to RFC 5280 `ub-common-name` (64 bytes),
+/// or `None` when no multi-label suffix fits (the full hostname is still carried in SAN).
+fn leaf_common_name(name: &str) -> Option<&str> {
+    if name.len() <= MAX_COMMON_NAME_BYTES {
+        return Some(name);
+    }
+    for (idx, ch) in name.char_indices() {
+        if ch == '.' {
+            let suffix = &name[idx + 1..];
+            let trimmed = suffix.strip_suffix('.').unwrap_or(suffix);
+            if suffix.len() <= MAX_COMMON_NAME_BYTES && trimmed.contains('.') {
+                return Some(suffix);
+            }
+        }
+    }
+    None
+}
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -156,6 +176,11 @@ impl Authority {
                 "invalid MITM certificate subject",
             )
         })?;
+        let mut dn = DistinguishedName::new();
+        if let Some(cn) = leaf_common_name(name) {
+            dn.push(DnType::CommonName, cn);
+        }
+        params.distinguished_name = dn;
         params.not_before = ASN1Time::from_timestamp((unix - 300).max(self.not_before))
             .map_err(|_| invalid())?
             .to_datetime();
@@ -289,10 +314,7 @@ mod tests {
         assert!(state.bytes <= MAX_LEAF_BYTES);
         assert!(state.bytes >= state.leaves.len() * (cert.der().len() + 4096));
     }
-    #[tokio::test]
-    async fn issued_leaf_identifies_its_authority_in_a_memory_tls_handshake() {
-        let (cert, key) = identity();
-        let authority = Authority::load(&cert, &key).unwrap();
+    async fn handshake_leaf_der(authority: &Authority, host: &str) -> CertificateDer<'static> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(authority.certificate.clone()).unwrap();
         let mut client = rustls::ClientConfig::builder_with_provider(authority.provider.clone())
@@ -302,19 +324,55 @@ mod tests {
             .with_no_client_auth();
         client.alpn_protocols = vec![b"http/1.1".to_vec(), b"h2".to_vec()];
         let (client_io, server_io) = tokio::io::duplex(16 * 1024);
-        let acceptor =
-            tokio_rustls::TlsAcceptor::from(authority.server_config("one.example").unwrap());
+        let acceptor = tokio_rustls::TlsAcceptor::from(authority.server_config(host).unwrap());
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
         let (server, client) = tokio::join!(
             acceptor.accept(server_io),
-            connector.connect("one.example".try_into().unwrap(), client_io)
+            connector.connect(host.to_owned().try_into().unwrap(), client_io)
         );
         let server = server.unwrap();
         let client = client.unwrap();
         assert_eq!(server.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
         assert_eq!(client.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
-        let certificates = client.get_ref().1.peer_certificates().unwrap();
-        let (_, leaf) = parse_x509_certificate(certificates[0].as_ref()).unwrap();
+        client.get_ref().1.peer_certificates().unwrap()[0].clone()
+    }
+
+    fn leaf_cn_and_dns_sans(der: &[u8]) -> (Vec<String>, Vec<String>) {
+        use x509_parser::extensions::{GeneralName, ParsedExtension};
+        let (_, leaf) = parse_x509_certificate(der).unwrap();
+        let common_names = leaf
+            .subject()
+            .iter_common_name()
+            .filter_map(|attr| attr.as_str().ok().map(str::to_owned))
+            .collect();
+        let dns_sans = leaf
+            .extensions()
+            .iter()
+            .find_map(|ext| match ext.parsed_extension() {
+                ParsedExtension::SubjectAlternativeName(san) => Some(
+                    san.general_names
+                        .iter()
+                        .filter_map(|name| match name {
+                            GeneralName::DNSName(dns) => Some((*dns).to_owned()),
+                            _ => None,
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default();
+        (common_names, dns_sans)
+    }
+
+    #[tokio::test]
+    async fn issued_leaf_identifies_its_authority_in_a_memory_tls_handshake() {
+        let (cert, key) = identity();
+        let authority = Authority::load(&cert, &key).unwrap();
+        let leaf_der = handshake_leaf_der(&authority, "one.example").await;
+        let (common_names, dns_sans) = leaf_cn_and_dns_sans(leaf_der.as_ref());
+        assert_eq!(common_names, vec!["one.example"]);
+        assert_eq!(dns_sans, vec!["one.example"]);
+        let (_, leaf) = parse_x509_certificate(leaf_der.as_ref()).unwrap();
         use x509_parser::extensions::ParsedExtension;
         let leaf_id =
             leaf.extensions()
@@ -333,5 +391,26 @@ mod tests {
                 });
         assert!(leaf_id.is_some());
         assert_eq!(leaf_id, ca_id);
+    }
+
+    #[tokio::test]
+    async fn issued_leaves_bound_subject_cn_while_preserving_san() {
+        let (cert, key) = identity();
+        let authority = Authority::load(&cert, &key).unwrap();
+
+        let long_multi = format!("{}.{}.example.com", "a".repeat(40), "b".repeat(40));
+        assert!(long_multi.len() > MAX_COMMON_NAME_BYTES);
+        let multi_der = handshake_leaf_der(&authority, &long_multi).await;
+        let (multi_cns, multi_sans) = leaf_cn_and_dns_sans(multi_der.as_ref());
+        assert_eq!(multi_cns, vec![format!("{}.example.com", "b".repeat(40))]);
+        assert!(multi_cns[0].len() <= MAX_COMMON_NAME_BYTES);
+        assert_eq!(multi_sans, vec![long_multi]);
+
+        let long_second_level = format!("{}.{}.com", "a".repeat(20), "b".repeat(61));
+        assert!(long_second_level.len() > MAX_COMMON_NAME_BYTES);
+        let bare_tld_der = handshake_leaf_der(&authority, &long_second_level).await;
+        let (bare_tld_cns, bare_tld_sans) = leaf_cn_and_dns_sans(bare_tld_der.as_ref());
+        assert!(bare_tld_cns.is_empty());
+        assert_eq!(bare_tld_sans, vec![long_second_level]);
     }
 }

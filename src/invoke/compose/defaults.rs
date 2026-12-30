@@ -1,13 +1,11 @@
-//! Normalization and default completion for node-only configurations and
-//! URI/Base64 proxy subscriptions inside `composeConfig`.
+//! Default completion for node-only YAML configurations inside `composeConfig`.
 
 use super::{InvokeFailure, fail};
 use crate::config::yaml::{Mapping, Value};
-use crate::{
-    config::{outbound_type_supported, yaml},
-    resource::{age_provider::DecodeControl, provider_input},
+use crate::config::{
+    DEFAULT_DNS_BOOTSTRAP, DEFAULT_DNS_NAMESERVERS, outbound_type_supported, yaml,
 };
-use std::{collections::HashSet, time::Instant};
+use std::collections::HashSet;
 
 const RESERVED_NAMES: &[&str] = &[
     "DIRECT",
@@ -20,92 +18,14 @@ const RESERVED_NAMES: &[&str] = &[
 ];
 
 const DEFAULT_URL_TEST_INTERVAL: u64 = 300;
+const DEFAULT_URL_TEST_TOLERANCE: u64 = 50;
 
-const DEFAULT_BOOTSTRAP_DNS: &[&str] = &["114.114.114.114", "223.5.5.5", "8.8.8.8", "1.0.0.1"];
-const DEFAULT_PROXY_SERVER_DNS: &[&str] = &[
-    "https://223.5.5.5/dns-query",
-    "https://1.12.12.12/dns-query",
-    "https://1.1.1.1/dns-query",
-    "https://8.8.8.8/dns-query",
-];
-const DEFAULT_DIRECT_DNS: &[&str] = DEFAULT_BOOTSTRAP_DNS;
-const DEFAULT_NAMESERVER_DNS: &[&str] = &["https://doh.pub/dns-query", "tls://223.5.5.5:853"];
-
-fn looks_like_uri_list(text: &str) -> bool {
-    let Some(first) = text.lines().map(str::trim).find(|line| !line.is_empty()) else {
-        return false;
-    };
-    let Some((scheme, _)) = first.split_once("://") else {
-        return false;
-    };
-    if scheme.len() > 16 {
-        return false;
-    }
-    matches!(
-        scheme.to_ascii_lowercase().as_str(),
-        "hysteria2"
-            | "hy2"
-            | "tuic"
-            | "trojan"
-            | "vless"
-            | "vmess"
-            | "ss"
-            | "socks"
-            | "socks5"
-            | "socks5h"
-            | "http"
-            | "https"
-            | "anytls"
-            | "mierus"
-    )
-}
-
-fn wrap_proxy_nodes(nodes: Vec<Value>) -> Value {
-    let mut map = Mapping::new();
-    map.insert(Value::String("proxies".into()), Value::Sequence(nodes));
-    Value::Mapping(map)
-}
-
-/// Parses `source_yaml` as either a YAML configuration mapping or a plain/Base64
-/// proxy URI list (reusing Core's bounded `provider_input` converter).
-///
-/// Returns `(root_mapping, normalized_from_subscription)`.
-pub(super) fn parse_source(
-    source_yaml: &str,
-    budget: &mut usize,
-    until: Instant,
-) -> Result<(Value, bool), InvokeFailure> {
-    let control = DecodeControl::new(None, until);
-    if looks_like_uri_list(source_yaml) {
-        let nodes = provider_input::parse(source_yaml.as_bytes(), &control).map_err(|_| {
-            fail(
-                "source",
-                "invalid or unsupported proxy subscription content",
-            )
-        })?;
-        return Ok((wrap_proxy_nodes(nodes), true));
-    }
-
+/// Parses `source_yaml` as a YAML configuration mapping.
+pub(super) fn parse_source(source_yaml: &str, budget: &mut usize) -> Result<Value, InvokeFailure> {
     match yaml::parse_with_budget(source_yaml.as_bytes(), budget) {
-        Ok(value) if value.is_mapping() => Ok((value, false)),
-        Ok(_) => {
-            let trimmed = source_yaml.trim();
-            if !trimmed.is_empty()
-                && let Ok(nodes) = provider_input::parse(trimmed.as_bytes(), &control)
-            {
-                return Ok((wrap_proxy_nodes(nodes), true));
-            }
-            Err(fail("source", "configuration must be a mapping"))
-        }
-        Err(_) => {
-            let trimmed = source_yaml.trim();
-            if !trimmed.is_empty()
-                && let Ok(nodes) = provider_input::parse(trimmed.as_bytes(), &control)
-            {
-                return Ok((wrap_proxy_nodes(nodes), true));
-            }
-            Err(fail("source", "invalid or oversized YAML"))
-        }
+        Ok(value) if value.is_mapping() => Ok(value),
+        Ok(_) => Err(fail("source", "configuration must be a mapping")),
+        Err(_) => Err(fail("source", "invalid or oversized YAML")),
     }
 }
 
@@ -158,21 +78,30 @@ fn string_seq(items: &[&str]) -> Value {
     )
 }
 
+fn system_plus_nameservers() -> Value {
+    let mut items = Vec::with_capacity(1 + DEFAULT_DNS_NAMESERVERS.len());
+    items.push(Value::String("system".into()));
+    items.extend(
+        DEFAULT_DNS_NAMESERVERS
+            .iter()
+            .map(|s| Value::String((*s).to_owned())),
+    );
+    Value::Sequence(items)
+}
+
 fn default_dns_mapping() -> Value {
     let mut dns = Mapping::new();
     dns.insert("enable".into(), Value::Bool(true));
+    dns.insert("ipv6".into(), Value::Bool(true));
     dns.insert("enhanced-mode".into(), Value::String("redir-host".into()));
     dns.insert("respect-rules".into(), Value::Bool(true));
     dns.insert(
         "default-nameserver".into(),
-        string_seq(DEFAULT_BOOTSTRAP_DNS),
+        string_seq(DEFAULT_DNS_BOOTSTRAP),
     );
-    dns.insert(
-        "proxy-server-nameserver".into(),
-        string_seq(DEFAULT_PROXY_SERVER_DNS),
-    );
-    dns.insert("direct-nameserver".into(), string_seq(DEFAULT_DIRECT_DNS));
-    dns.insert("nameserver".into(), string_seq(DEFAULT_NAMESERVER_DNS));
+    dns.insert("proxy-server-nameserver".into(), system_plus_nameservers());
+    dns.insert("direct-nameserver".into(), system_plus_nameservers());
+    dns.insert("nameserver".into(), string_seq(DEFAULT_DNS_NAMESERVERS));
     Value::Mapping(dns)
 }
 
@@ -182,7 +111,8 @@ fn default_sniffer_mapping() -> Value {
         "ports".into(),
         Value::Sequence(vec![
             Value::Number(80u64.into()),
-            Value::String("8080-8880".into()),
+            Value::Number(8080u64.into()),
+            Value::Number(8880u64.into()),
         ]),
     );
 
@@ -223,13 +153,13 @@ fn default_sniffer_mapping() -> Value {
 /// `sub-rules`), populates ready-to-use defaults for missing sections:
 ///
 /// - `mode: rule` (if absent)
-/// - `proxy-groups`: `PROXY` (`select`) + `AUTO` (`url-test` when 2+ nodes or providers)
+/// - `proxy-groups`: `PROXY` (`select`) + `AUTO` (`url-test`, 300s interval, 50ms tolerance when 2+ nodes or providers)
 /// - `rules`: `["MATCH,<PROXY>"]`
-/// - `dns`: `enable: true`, `enhanced-mode: redir-host`, `respect-rules: true` (if absent)
+/// - `dns`: `enable: true`, `ipv6: true`, `enhanced-mode: redir-host`, `respect-rules: true` with global upstreams (if absent)
 /// - `sniffer`: `enable: true` for HTTP/TLS/QUIC (if absent)
 ///
 /// Returns `true` when defaults were synthesized.
-pub(super) fn apply_node_only_defaults(root: &mut Value, override_names: &HashSet<String>) -> bool {
+pub(super) fn apply_node_only_defaults(root: &mut Value) -> bool {
     let Some(map) = root.as_mapping_mut() else {
         return false;
     };
@@ -261,6 +191,8 @@ pub(super) fn apply_node_only_defaults(root: &mut Value, override_names: &HashSe
             let proxy_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
             if outbound_type_supported(proxy_type)
                 && !proxy_type.eq_ignore_ascii_case("rematch")
+                && !proxy_type.eq_ignore_ascii_case("dns")
+                && !proxy_type.eq_ignore_ascii_case("reject")
                 && seen_routable.insert(name.to_owned())
             {
                 routable_nodes.push(name.to_owned());
@@ -274,7 +206,6 @@ pub(super) fn apply_node_only_defaults(root: &mut Value, override_names: &HashSe
 
     let mut occupied: HashSet<String> = RESERVED_NAMES.iter().map(|s| (*s).to_owned()).collect();
     occupied.extend(all_proxy_names);
-    occupied.extend(override_names.iter().cloned());
 
     let proxy_group_name = pick_unique_name("PROXY", "Vole-PROXY", &mut occupied);
     let need_auto = has_providers || routable_nodes.len() >= 2;
@@ -318,6 +249,10 @@ pub(super) fn apply_node_only_defaults(root: &mut Value, override_names: &HashSe
         auto_group.insert(
             "interval".into(),
             Value::Number(DEFAULT_URL_TEST_INTERVAL.into()),
+        );
+        auto_group.insert(
+            "tolerance".into(),
+            Value::Number(DEFAULT_URL_TEST_TOLERANCE.into()),
         );
         groups.push(Value::Mapping(auto_group));
     }

@@ -430,13 +430,11 @@ impl ProviderTemplate {
             control,
             MAX_CONFIG_BYTES,
         )?;
-        let proxies = yaml::parse(decoded.as_ref())
-            .and_then(|raw| {
-                crate::config::yaml::from_value::<Payload>(raw)
-                    .map(|payload| payload.proxies)
-                    .map_err(|_| VoleError::InvalidConfig("invalid proxy provider YAML".into()))
-            })
-            .or_else(|_| crate::resource::provider_input::parse(decoded.as_ref(), control))?;
+        let proxies = yaml::parse(decoded.as_ref()).and_then(|raw| {
+            crate::config::yaml::from_value::<Payload>(raw)
+                .map(|payload| payload.proxies)
+                .map_err(|_| VoleError::InvalidConfig("invalid proxy provider YAML".into()))
+        })?;
         control.check()?;
         Ok(ProviderContent::Proxies(proxies))
     }

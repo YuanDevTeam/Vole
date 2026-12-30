@@ -167,13 +167,15 @@ Android 的四类 UID 选择器合计最多 4096 项，每个范围计一项，�
   最后释放自建接口。清理期间额外持有接口 fd，避免接口索引被提前复用。
   已被外部移除的自有路由视为完成，其他清理错误作为停止错误返回。
 
-安装包负责权限：`packaging/linux/post-install` 为 `/usr/bin/vole` 设置
-`CAP_NET_ADMIN`，并把执行权限限制给 `vole` 组。安装器为获授权用户添加组成员关系，
-将 `50-vole-resolved.rules` 安装到 `/usr/share/polkit-1/rules.d/`，并依赖 systemd-resolved、
-polkit 与提供 setcap 的包。deb postinst / rpm %post 每次更新二进制后执行该脚本。
+安装包负责权限：`packaging/linux/post-install` 为 `/usr/bin/vole` 设置 `0755`
+与 `CAP_NET_ADMIN`（无需额外的系统用户组或重新登录，本机用户均可直接运行），
+将 `50-vole-resolved.rules` 安装到 `/usr/share/polkit-1/rules.d/` 以授权本地活跃桌面会话
+（`subject.local && subject.active`），并依赖 systemd-resolved、polkit 与提供 setcap 的包。
+deb postinst / rpm %post / Arch pacman `post_install` 与 `post_upgrade` 每次更新二进制后执行该配置。
+无头服务器、SSH 会话或非 root `systemd` 后台服务不满足该桌面会话规则，需以 `root` 运行或由管理员配置专用 Polkit 规则。
 运行时不弹出提权请求，不使用 sudo，也不把 capability 传给 resolvectl 子进程；
 后者使用已安装的 [resolve1 授权](https://github.com/systemd/systemd/blob/main/src/resolve/org.freedesktop.resolve1.policy)。
-CLI 的进程启动、后台管理及用户授权仍由调用方负责。
+CLI 的进程启动与后台管理仍由调用方负责。
 
 ### Linux 捕获范围
 

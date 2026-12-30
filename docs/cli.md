@@ -153,7 +153,7 @@ vole compose --override ./local.js --check
 
 调用 `composeConfig`，按顺序执行全局与当前配置的纯 JavaScript 覆写脚本，默认向标准输出写入完整 YAML。宿主写入 TUN、Controller 等本机设置后可用 `vole -t -f final.yaml` 校验最终启动配置。 [请求示例与执行顺序](invoke-api.md#composeconfig)
 
-- `-f <file>` / `--config <file>`：源 YAML、代理 URI 列表或 Base64 订阅文件（`-` 读取标准输入）。仅提供覆写脚本而省略 `-f` 时，自动注入最小示例配置以便独立验证和演练 `.js` 覆写脚本。
+- `-f <file>` / `--config <file>`：源 YAML 文件（`-` 读取标准输入）。仅提供覆写脚本而省略 `-f` 时，自动注入最小示例配置以便独立验证和演练 `.js` 覆写脚本。
 - `--profile-name <name>`：传给覆写脚本的 `profileName`，默认取 `-f` 的 UTF-8 文件主干名，否则为 `"default"`。
 - `--global-override <file.js>`：全局 JS 覆写脚本，可重复传入（`-` 读取标准输入），按命令行从左到右的顺序执行。
 - `--override <file.js>`：当前配置 JS 覆写脚本，可重复传入（`-` 读取标准输入），在全局覆写之后按命令行从左到右的顺序执行。

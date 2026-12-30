@@ -1,4 +1,4 @@
-// Installed authorization for the group allowed to execute the VPN binary.
+// Allow local active desktop sessions to configure per-link systemd-resolved DNS for Vole TUN.
 polkit.addRule(function(action, subject) {
     var actions = [
         "org.freedesktop.resolve1.set-dns-servers",
@@ -6,7 +6,7 @@ polkit.addRule(function(action, subject) {
         "org.freedesktop.resolve1.set-default-route",
         "org.freedesktop.resolve1.revert"
     ];
-    if (subject.isInGroup("vole") && actions.indexOf(action.id) !== -1) {
+    if (subject.local && subject.active && actions.indexOf(action.id) !== -1) {
         return polkit.Result.YES;
     }
 });

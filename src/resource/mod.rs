@@ -10,5 +10,4 @@ pub(crate) mod http;
 pub(crate) mod paths;
 pub(crate) mod probe;
 pub(crate) mod profile;
-pub(crate) mod provider_input;
 pub(crate) mod subscription;

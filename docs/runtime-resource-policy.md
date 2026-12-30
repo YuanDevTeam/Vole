@@ -334,12 +334,9 @@ IP-only协议接点持有`ResolutionContext`，runtime DNS通过Weak绑定，不
 
 ## Provider 与 HTTP 资源
 
-Provider 在现有 AGE 解密后读取 YAML、URI 列表或标准 Base64 URI 订阅，转换结果继续走
+Provider 在现有 AGE 解密后仅解析 `{proxies: [...]}` YAML，结果继续走
 名称过滤、override、完整节点与依赖图校验及资源代次发布。输入和解密结果最多 8 MiB，
-URI 转换使用 32 MiB 保守空间计费，单行最多 64 KiB，嵌套最多 64 层。
-URL/query、凭据解码、JSON/YAML 转换和选项 clone 前按单行最坏结构预留临时空间；
-展开节点及名称索引单独保留计费，多端口来源逐个加入候选。外层 Base64 清理与解码
-先检查并存空间。JSON 先做不构建值树的语法检查，再复用有界 YAML visitor。
+YAML 解析沿用 8 MiB 输入与 32 MiB 有界展开计费。
 这份估算不包含调用者已持有的源文件，不代表 allocator 精确容量或进程 RSS 上界；
 不足时整个候选失败，不增加业务数量准入或新的配置字段。
 

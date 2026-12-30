@@ -981,6 +981,8 @@ fn node_only_yaml_synthesizes_groups_match_redir_host_dns_and_sniffer() {
         "  - {name: HK-01, type: socks5, server: 192.0.2.1, port: 1080}\n",
         "  - {name: JP-01, type: socks5, server: 192.0.2.2, port: 1080}\n",
         "  - {name: Legacy, type: unsupported-proto, server: 192.0.2.3, port: 1080}\n",
+        "  - {name: DnsOut, type: dns}\n",
+        "  - {name: BlockOut, type: reject}\n",
     );
     let res = invoke(json!({"method": "composeConfig", "payload": {
         "sourceYaml": source, "profileName": "Airport"
@@ -1001,35 +1003,64 @@ fn node_only_yaml_synthesizes_groups_match_redir_host_dns_and_sniffer() {
         serde_json::to_value(&parsed["proxy-groups"][1]["proxies"]).unwrap(),
         json!(["HK-01", "JP-01"])
     );
+    assert_eq!(parsed["proxy-groups"][1]["tolerance"], 50);
     assert_eq!(
         serde_json::to_value(&parsed["rules"]).unwrap(),
         json!(["MATCH,PROXY"])
     );
     assert_eq!(parsed["dns"]["enable"], true);
+    assert_eq!(parsed["dns"]["ipv6"], true);
     assert_eq!(parsed["dns"]["enhanced-mode"], "redir-host");
     assert_eq!(parsed["dns"]["respect-rules"], true);
     assert_eq!(
         serde_json::to_value(&parsed["dns"]["default-nameserver"]).unwrap(),
-        json!(["114.114.114.114", "223.5.5.5", "8.8.8.8", "1.0.0.1"])
+        json!(["system", "tcp://8.8.8.8", "tcp://1.1.1.1"])
+    );
+    assert_eq!(
+        serde_json::to_value(&parsed["dns"]["proxy-server-nameserver"]).unwrap(),
+        json!([
+            "system",
+            "https://8.8.8.8/dns-query",
+            "https://1.1.1.1/dns-query"
+        ])
+    );
+    assert_eq!(
+        serde_json::to_value(&parsed["dns"]["direct-nameserver"]).unwrap(),
+        json!([
+            "system",
+            "https://8.8.8.8/dns-query",
+            "https://1.1.1.1/dns-query"
+        ])
     );
     assert_eq!(
         serde_json::to_value(&parsed["dns"]["nameserver"]).unwrap(),
-        json!(["https://doh.pub/dns-query", "tls://223.5.5.5:853"])
+        json!(["https://8.8.8.8/dns-query", "https://1.1.1.1/dns-query"])
     );
     assert_eq!(parsed["sniffer"]["enable"], true);
+    assert_eq!(
+        serde_json::to_value(&parsed["sniffer"]["sniff"]["HTTP"]["ports"]).unwrap(),
+        json!([80, 8080, 8880])
+    );
     assert!(
         parsed["sniffer"]["sniff"]["HTTP"]
             .get("override-destination")
             .is_none()
     );
     assert!(parsed["proxy-groups"][1].get("url").is_none());
-    assert!(parsed["proxy-groups"][1].get("tolerance").is_none());
     let cfg = crate::config::Config::parse_yaml(yaml_out.as_bytes()).expect("valid Core config");
     assert!(cfg.dns.enable);
+    assert!(cfg.dns.ipv6);
     assert!(!cfg.dns.fake_ip.enabled);
     assert!(cfg.sniffer.enable);
-    assert_eq!(cfg.proxy_groups[1].tolerance, 0);
+    assert!(cfg.sniffer.matches_http_port(8080));
+    assert!(cfg.sniffer.matches_http_port(8880));
+    assert!(!cfg.sniffer.matches_http_port(8081));
+    assert_eq!(cfg.proxy_groups[1].tolerance, 50);
     assert_eq!(cfg.rules.len(), 1);
+    let ipv4_only_cfg =
+        crate::config::Config::parse_yaml(format!("ipv6: false\n{yaml_out}").as_bytes())
+            .expect("valid Core config with ipv6 disabled");
+    assert!(!ipv4_only_cfg.dns.ipv6);
 
     let single = "proxies:\n  - {name: Solo, type: socks5, server: 192.0.2.1, port: 1080}\n";
     let res_single = invoke(json!({"method": "composeConfig", "payload": {
@@ -1056,7 +1087,7 @@ fn node_only_yaml_synthesizes_groups_match_redir_host_dns_and_sniffer() {
 }
 
 #[test]
-fn node_only_uri_and_base64_subscriptions_normalize_and_compose_with_js_overrides() {
+fn node_only_yaml_composes_with_js_overrides_and_rejects_uri_or_base64_subscriptions() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
     let uri_list = "socks5://192.0.2.10:1080#HK%3A%2001\nsocks5://192.0.2.11:1080#JP-01\n";
@@ -1077,32 +1108,50 @@ function main(config) {
     );
 
     for raw in [uri_list, b64.as_str()] {
-        let res = scoped(raw, json!({"subscriptions": [smart_override]}), json!({}));
-        assert_eq!(res["success"], true, "{res}");
-        let out = res["data"]["configYaml"].as_str().unwrap();
-        let parsed: crate::config::yaml::Value = crate::config::yaml::from_str(out).unwrap();
-        assert_eq!(parsed["proxies"].as_sequence().unwrap().len(), 2);
-        assert_eq!(parsed["proxies"][0]["name"], "HK: 01");
-        assert_eq!(
-            serde_json::to_value(&parsed["rules"]).unwrap(),
-            json!([
-                "DOMAIN-SUFFIX,work.example,PASS",
-                "GEOSITE,CN,DIRECT",
-                "GEOIP,CN,DIRECT,no-resolve",
-                "MATCH,PROXY"
-            ])
+        let plain_res = scoped(raw, json!({}), json!({}));
+        assert_eq!(plain_res["success"], false, "{plain_res}");
+        let override_res = scoped(
+            raw,
+            json!({"subscriptions": [smart_override.clone()]}),
+            json!({}),
         );
-        assert_eq!(parsed["dns"]["enable"], true);
-        assert_eq!(parsed["dns"]["enhanced-mode"], "redir-host");
-        assert_eq!(parsed["dns"]["respect-rules"], true);
-        assert_eq!(
-            serde_json::to_value(&parsed["dns"]["direct-nameserver"]).unwrap(),
-            json!(["223.5.5.5", "119.29.29.29"])
-        );
-        let cfg = crate::config::Config::parse_yaml(out.as_bytes()).expect("valid Core config");
-        assert!(cfg.dns.enable);
-        assert!(!cfg.dns.fake_ip.enabled);
+        assert_eq!(override_res["success"], false, "{override_res}");
     }
+
+    let node_only_yaml = concat!(
+        "proxies:\n",
+        "  - {name: 'HK: 01', type: socks5, server: 192.0.2.10, port: 1080}\n",
+        "  - {name: JP-01, type: socks5, server: 192.0.2.11, port: 1080}\n",
+    );
+    let res = scoped(
+        node_only_yaml,
+        json!({"subscriptions": [smart_override]}),
+        json!({}),
+    );
+    assert_eq!(res["success"], true, "{res}");
+    let out = res["data"]["configYaml"].as_str().unwrap();
+    let parsed: crate::config::yaml::Value = crate::config::yaml::from_str(out).unwrap();
+    assert_eq!(parsed["proxies"].as_sequence().unwrap().len(), 2);
+    assert_eq!(parsed["proxies"][0]["name"], "HK: 01");
+    assert_eq!(
+        serde_json::to_value(&parsed["rules"]).unwrap(),
+        json!([
+            "DOMAIN-SUFFIX,work.example,PASS",
+            "GEOSITE,CN,DIRECT",
+            "GEOIP,CN,DIRECT,no-resolve",
+            "MATCH,PROXY"
+        ])
+    );
+    assert_eq!(parsed["dns"]["enable"], true);
+    assert_eq!(parsed["dns"]["enhanced-mode"], "redir-host");
+    assert_eq!(parsed["dns"]["respect-rules"], true);
+    assert_eq!(
+        serde_json::to_value(&parsed["dns"]["direct-nameserver"]).unwrap(),
+        json!(["223.5.5.5", "119.29.29.29"])
+    );
+    let cfg = crate::config::Config::parse_yaml(out.as_bytes()).expect("valid Core config");
+    assert!(cfg.dns.enable);
+    assert!(!cfg.dns.fake_ip.enabled);
 }
 
 #[test]
@@ -1169,7 +1218,7 @@ fn node_only_defaults_preserve_explicit_dns_sniffer_handle_providers_and_avoid_n
             .is_none()
     );
     assert!(prov_parsed["proxy-groups"][1].get("url").is_none());
-    assert!(prov_parsed["proxy-groups"][1].get("tolerance").is_none());
+    assert_eq!(prov_parsed["proxy-groups"][1]["tolerance"], 50);
     assert_eq!(prov_parsed["dns"]["enable"], true);
     assert_eq!(prov_parsed["sniffer"]["enable"], true);
     assert_eq!(prov_parsed["sniffer"]["override-destination"], false);
