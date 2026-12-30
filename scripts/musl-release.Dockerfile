@@ -1,7 +1,8 @@
-FROM docker.io/library/rust:1-alpine AS build
+FROM docker.io/library/rust:1-alpine AS toolchain
 RUN apk add --no-cache bash binutils build-base clang clang-dev cmake curl git \
     libstdc++-dev linux-headers llvm-libunwind-dev llvm-libunwind-static ninja perl pkgconf python3
 
+FROM toolchain AS build
 WORKDIR /workspace
 COPY . .
 ENV PYTHONPATH=scripts/src

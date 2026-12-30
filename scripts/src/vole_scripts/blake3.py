@@ -155,6 +155,101 @@ def _cache_dir(env: dict[str, str]) -> Path:
     return root / "vole/native"
 
 
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _package_digests(target: str, package: Path) -> dict[str, str]:
+    archive = "blake3.lib" if target.endswith("-msvc") else "libblake3.a"
+    header = package / "include" / "blake3.h"
+    library = package / "lib" / archive
+    _paths(target, str(header.parent), str(library.parent))
+    return {
+        "include/blake3.h": _file_sha256(header),
+        f"lib/{archive}": _file_sha256(library),
+    }
+
+
+def _verify_ready_marker(ready: Path, triplet: str, target: str, package: Path) -> bool:
+    try:
+        payload = json.loads(ready.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or payload.get("triplet") != triplet:
+            return False
+        return payload.get("files") == _package_digests(target, package)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _write_ready_marker(ready: Path, triplet: str, digests: dict[str, str]) -> None:
+    payload = json.dumps({"triplet": triplet, "files": digests}, sort_keys=True) + "\n"
+    ready.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        "w",
+        encoding="utf-8",
+        dir=ready.parent,
+        prefix=".vole-blake3-ready-",
+        delete=False,
+    ) as stream:
+        stream.write(payload)
+        temporary = Path(stream.name)
+    os.replace(temporary, ready)
+
+
+def _toolchain_fingerprint(target: str, env: dict[str, str]) -> bytes:
+    """Capture compiler/SDK identity so cached archives never cross ABI changes."""
+    parts: list[bytes] = []
+    if target in APPLE:
+        _, sdk, _, _ = APPLE[target]
+        version = subprocess.run(
+            ["xcrun", "--sdk", sdk, "--show-sdk-build-version"],
+            env=env,
+            check=True,
+            stdout=subprocess.PIPE,
+            text=True,
+        ).stdout.strip()
+        parts.append(f"apple-sdk-build={version}".encode())
+    elif target in ANDROID_ABIS:
+        properties = Path(env["ANDROID_NDK_HOME"]).resolve() / "source.properties"
+        if properties.is_file():
+            parts.append(properties.read_bytes())
+    elif target.endswith("-unknown-linux-gnu"):
+        suffix = target.replace("-", "_")
+        compiler = env.get(f"CC_{suffix}", env.get("CC", "cc"))
+        version = subprocess.run(
+            [compiler, "--version"],
+            env=env,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        ).stdout.strip()
+        parts.append(f"linux-cc={version}".encode())
+    elif target.endswith("-pc-windows-msvc"):
+        upper_env = {key.upper(): value for key, value in env.items()}
+        for key in (
+            "VCTOOLSVERSION",
+            "WINDOWSSDKVERSION",
+            "WINDOWSSDKLIBVERSION",
+            "UCRTVERSION",
+            "VSCMD_VER",
+        ):
+            if value := upper_env.get(key):
+                parts.append(f"{key}={value}".encode())
+        suffix = target.replace("-", "_")
+        compiler = env.get(f"CC_{suffix}")
+        if compiler and Path(compiler).stem.lower() != "cl":
+            version = subprocess.run(
+                [compiler, "--version"],
+                env=env,
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            ).stdout.strip()
+            parts.append(f"windows-cc={version}".encode())
+    return b"\n".join(parts)
+
+
 def _paths(target: str, include: str, lib: str) -> dict[str, str]:
     suffix = "_" + target.upper().replace("-", "_")
     archive = "blake3.lib" if target.endswith("-msvc") else "libblake3.a"
@@ -275,13 +370,22 @@ def environment(
         return env | _paths(target, str(package / "include"), str(package / "lib"))
     registry = json.loads(manifest)["builtin-baseline"]
     triplet_text, tracked = _triplet(target, env, backend)
-    # Only our small package configuration enters this cache identity. Third-
-    # party source acquisition and package ABI tracking remain vcpkg's job.
-    identity = hashlib.sha256(manifest + triplet_text.encode())
+    # Hash package configuration plus target compiler/SDK identity so cached
+    # static archives never cross toolchain or ABI upgrades.
+    identity = hashlib.sha256(
+        manifest + triplet_text.encode() + _toolchain_fingerprint(target, env)
+    )
     for path in tracked:
         identity.update(path.read_bytes())
     triplet = f"{target.replace('_', '-')}-vole-{identity.hexdigest()[:12]}"
     cache = _cache_dir(env)
+    installed = cache / "installed" / triplet
+    package = installed / triplet
+    ready = installed / ".vole-blake3-ready"
+    if ready.is_file():
+        if _verify_ready_marker(ready, triplet, target, package):
+            return env | _paths(target, str(package / "include"), str(package / "lib"))
+        ready.unlink(missing_ok=True)
     overlay = cache / "triplets"
     overlay.mkdir(parents=True, exist_ok=True)
     (overlay / (triplet + ".cmake")).write_text(triplet_text, encoding="utf-8")
@@ -324,7 +428,6 @@ def environment(
     host_system = {"Windows": "windows", "Darwin": "osx", "Linux": "linux"}[
         platform.system()
     ]
-    installed = cache / "installed" / triplet
     command = [
         str(executable),
         "install",
@@ -352,5 +455,6 @@ def environment(
                 print(f"\n{stage}/{log.name}:\n", flush=True)
                 print(detail, flush=True)
         raise
-    package = installed / triplet
-    return env | _paths(target, str(package / "include"), str(package / "lib"))
+    prepared = _paths(target, str(package / "include"), str(package / "lib"))
+    _write_ready_marker(ready, triplet, _package_digests(target, package))
+    return env | prepared
