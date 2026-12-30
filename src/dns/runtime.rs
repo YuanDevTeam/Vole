@@ -1394,9 +1394,11 @@ impl RuntimeDns {
     }
 
     /// Only a tree of literal DIRECT servers can prove its physical paths
-    /// before a query. Include every fallback, policy and bootstrap endpoint.
-    /// System discovery, proxy routing and hostname resolution always require
-    /// invalidation. The answer family says nothing about the resolver path.
+    /// before a query. Include every fallback and policy endpoint across active
+    /// roles; `self.bootstrap` is only reached for `DnsAddress::Domain`
+    /// upstreams, which already return `None` below. System discovery, proxy
+    /// routing and hostname resolution always require invalidation. The answer
+    /// family says nothing about the resolver path.
     #[cfg(any(
         feature = "invoke",
         all(
@@ -1413,7 +1415,6 @@ impl RuntimeDns {
         let mut servers = HashMap::new();
         for resolver in [
             Some(self),
-            self.bootstrap.as_deref(),
             self.proxy_resolver.as_deref(),
             self.direct_resolver.as_deref(),
         ]
