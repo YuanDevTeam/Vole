@@ -232,6 +232,15 @@ class Blake3DependencyTests(unittest.TestCase):
         self.assertIn("--x-manifest-root=" + str(blake3.CONFIG_DIR), commands[-1])
         include = prepared["VOLE_BLAKE3_INCLUDE_DIR_X86_64_UNKNOWN_LINUX_GNU"]
         self.assertTrue((Path(include) / "blake3.h").is_file())
+        # Subsequent calls reuse the cached installed package without vcpkg or git.
+        with (
+            patch.object(blake3.platform, "system", return_value="Linux"),
+            patch.object(blake3, "_run") as cached_run,
+            patch.object(blake3.subprocess, "run") as cached_subproc,
+        ):
+            self.assertEqual(blake3.environment(target, target, env), prepared)
+        cached_run.assert_not_called()
+        cached_subproc.assert_not_called()
 
     def test_native_musl_checks_the_source_digest_before_extraction(self):
         target = "x86_64-unknown-linux-musl"

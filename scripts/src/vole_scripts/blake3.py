@@ -282,6 +282,14 @@ def environment(
         identity.update(path.read_bytes())
     triplet = f"{target.replace('_', '-')}-vole-{identity.hexdigest()[:12]}"
     cache = _cache_dir(env)
+    installed = cache / "installed" / triplet
+    package = installed / triplet
+    ready = installed / ".vole-blake3-ready"
+    if ready.is_file():
+        try:
+            return env | _paths(target, str(package / "include"), str(package / "lib"))
+        except RuntimeError:
+            pass
     overlay = cache / "triplets"
     overlay.mkdir(parents=True, exist_ok=True)
     (overlay / (triplet + ".cmake")).write_text(triplet_text, encoding="utf-8")
@@ -324,7 +332,6 @@ def environment(
     host_system = {"Windows": "windows", "Darwin": "osx", "Linux": "linux"}[
         platform.system()
     ]
-    installed = cache / "installed" / triplet
     command = [
         str(executable),
         "install",
@@ -352,5 +359,6 @@ def environment(
                 print(f"\n{stage}/{log.name}:\n", flush=True)
                 print(detail, flush=True)
         raise
-    package = installed / triplet
-    return env | _paths(target, str(package / "include"), str(package / "lib"))
+    prepared = _paths(target, str(package / "include"), str(package / "lib"))
+    ready.write_text(triplet + "\n", encoding="utf-8")
+    return env | prepared
