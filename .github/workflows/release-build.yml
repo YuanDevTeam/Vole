@@ -22,8 +22,6 @@ jobs:
     name: Linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
-    env:
-      VOLE_NATIVE_CACHE_DIR: ${{ runner.temp }}/vole-native
     strategy:
       fail-fast: false
       matrix:
@@ -56,6 +54,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang libclang-dev cmake ninja-build perl pkg-config
+      - name: Configure native cache directory
+        shell: bash
+        run: printf 'VOLE_NATIVE_CACHE_DIR=%s/vole-native\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Cache official BLAKE3 static packages
         uses: actions/cache@v6
         with:
@@ -157,8 +158,6 @@ jobs:
     name: Windows ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
-    env:
-      VOLE_NATIVE_CACHE_DIR: ${{ runner.temp }}/vole-native
     strategy:
       fail-fast: false
       matrix:
@@ -186,6 +185,9 @@ jobs:
           check-latest: true
           architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
       - uses: astral-sh/setup-uv@v10.4.1
+      - name: Configure native cache directory
+        shell: bash
+        run: printf 'VOLE_NATIVE_CACHE_DIR=%s/vole-native\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Cache official BLAKE3 static packages
         uses: actions/cache@v6
         with:
@@ -255,8 +257,6 @@ jobs:
     name: FFI Android
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    env:
-      VOLE_NATIVE_CACHE_DIR: ${{ runner.temp }}/vole-native
     steps:
       - uses: actions/checkout@v7
         with:
@@ -294,6 +294,9 @@ jobs:
           ndk_version="${ndk_package#ndk;}"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk_version" >> "$GITHUB_ENV"
           echo "version=$ndk_version" >> "$GITHUB_OUTPUT"
+      - name: Configure native cache directory
+        shell: bash
+        run: printf 'VOLE_NATIVE_CACHE_DIR=%s/vole-native\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Cache official BLAKE3 static packages
         uses: actions/cache@v6
         with:
@@ -328,8 +331,6 @@ jobs:
     name: Apple ${{ matrix.label }}
     runs-on: xcode-27
     timeout-minutes: 120
-    env:
-      VOLE_NATIVE_CACHE_DIR: ${{ runner.temp }}/vole-native
     strategy:
       fail-fast: false
       matrix:
@@ -363,6 +364,9 @@ jobs:
           check-latest: true
           architecture: arm64
       - uses: astral-sh/setup-uv@v10.4.1
+      - name: Configure native cache directory
+        shell: bash
+        run: printf 'VOLE_NATIVE_CACHE_DIR=%s/vole-native\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Cache official BLAKE3 static packages
         uses: actions/cache@v6
         with:
