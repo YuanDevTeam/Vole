@@ -3,6 +3,7 @@ Cargo.lock text eol=lf
 
 # Shell scripts run in Linux/macOS/Docker toolchains and must always use LF.
 *.sh text eol=lf
+/packaging/linux/post-install text eol=lf
 
 # Preserve the reviewed third-party package and patch byte identities.
 /vendor/h2/** -text
