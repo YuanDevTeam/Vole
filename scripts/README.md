@@ -88,16 +88,12 @@ PR 最多运行五个 job。Linux 运行 Debug 和 Quality。普通 PR 执行代
 Android 按相关文件改动独立构建三种 ABI。
 CI 使用最新稳定 Python 3 和 uv。`actions/setup-python` 安装系统解释器，
 `astral-sh/setup-uv` 使用默认版本选择。脚本通过系统解释器运行锁定的项目依赖。
-CLI 构建后执行 `-h/-v/-t` 检查。发布矩阵的 Windows CLI、Wintun FFI、UWP FFI 分别使用独立的
-x64/ARM64 job，每个 job 的 runner、Python、工具链和验证产物必须同架构；
-UWP 的 COM 回归只加载当前 job 构建的 DLL。ARM64 MSVC 使用原生 `vcvarsall arm64`，
-不使用 `amd64_arm64` 交叉工具链。
-Linux musl CLI 在对应架构的 Linux runner 上通过 Docker Buildx Actions 构建，每次拉取官方 `rust:1-alpine`。
-打包前检查 ELF 没有动态解释器和共享库依赖，再执行 CLI 冒烟检查。
-Apple 发布使用四个 Apple Silicon job。macOS job 按架构相邻编译 CLI 和 FFI，共享依赖缓存，
-其中 x86_64 CLI 通过 Rosetta 执行冒烟检查。iOS 和 tvOS 各自在一个 job 内编译真机与模拟器
-目标。`FFI Apple` 汇总六个静态库，将 macOS 两个架构合并为一个切片，生成并打包五切片
-XCFramework。Apple CI 通过 `setup-xcode` 在 `xcode-27` 镜像上选择最新正式版。
+CLI 构建后执行 `-h/-v/-t` 检查。发布矩阵按平台与架构合并为 7 个并行构建 job（外加 Apple XCFramework 汇总和最终 16 归档汇总）：
+- Linux 按 `amd64`/`arm64` 各用一个原生 runner，先相邻编译 glibc CLI 与 FFI（复用全部依赖与 BLAKE3 静态包缓存），再复用同一 `CARGO_HOME`、独立 `target-musl` 缓存与缓存的 `rust:1-alpine` 工具链镜像构建 musl 静态 CLI（打包前检查 ELF 没有动态解释器和共享库依赖，再执行 CLI 冒烟检查）。
+- Windows 按 `amd64`/`arm64` 各用一个同架构 runner，先后编译 Wintun CLI、Wintun FFI（复用全部 Wintun 依赖）与 UWP FFI（复用宿主过程宏、toolchain 与 BLAKE3 缓存），每个 job 的 runner、Python、工具链和验证产物必须同架构；UWP 的 COM 回归只加载当前 job 构建的 DLL。ARM64 MSVC 使用原生 `vcvarsall arm64`，不使用 `amd64_arm64` 交叉工具链。
+- Android 在单个 Linux runner 上编译三种 ABI 的 `cdylib` FFI。
+- Apple 使用三个 Apple Silicon job：`Apple macOS` 按架构相邻编译 CLI 与 FFI 静态库（其中 `x86_64` CLI 通过 Rosetta 冒烟），`Apple iOS & tvOS` 在同一 runner 上依次编译四个移动与电视端静态库，`FFI Apple` 汇总六个静态库并将 macOS 两个架构合并为一个切片，生成并打包五切片 XCFramework。Apple CI 通过 `setup-xcode` 在 `xcode-27` 镜像上选择最新正式版。
+- 各 FFI 构建通过 `cargo rustc --crate-type` 仅生成目标平台实际分发的库类型（Apple 仅 `staticlib`，Android 与 Windows Wintun 仅 `cdylib`，Linux 为 `staticlib,cdylib`），跳过无关产物的 LTO 与链接。
 CI 的依赖来源检查见 [TLS 依赖](../docs/tls-dependencies.md)。
 
 | 归档 | 内容 |

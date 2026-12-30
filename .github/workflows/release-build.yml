@@ -18,182 +18,159 @@ env:
   VOLE_RELEASE_REPOSITORY: ${{ github.repository }}
 
 jobs:
-  cli:
-    name: CLI ${{ matrix.label }}
+  linux:
+    name: Linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    env:
+      VOLE_NATIVE_CACHE_DIR: ${{ runner.temp }}/vole-native
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: cli-linux-amd64
-            label: Linux amd64
-            target: x86_64-unknown-linux-gnu
+          - arch: amd64
             runner: ubuntu-24.04
-            platform: linux
-            archive: vole-linux-amd64.gz
-          - name: cli-linux-arm64
-            label: Linux arm64
-            target: aarch64-unknown-linux-gnu
+            gnu_target: x86_64-unknown-linux-gnu
+            musl_target: x86_64-unknown-linux-musl
+            docker_platform: linux/amd64
+          - arch: arm64
             runner: ubuntu-24.04-arm
-            platform: linux
-            archive: vole-linux-arm64.gz
-          - name: cli-linux-amd64-musl
-            label: Linux amd64 (musl)
-            target: x86_64-unknown-linux-musl
-            runner: ubuntu-24.04
-            platform: linux-musl
-            docker-platform: linux/amd64
-            archive: vole-linux-amd64-musl.gz
-          - name: cli-linux-arm64-musl
-            label: Linux arm64 (musl)
-            target: aarch64-unknown-linux-musl
-            runner: ubuntu-24.04-arm
-            platform: linux-musl
-            docker-platform: linux/arm64
-            archive: vole-linux-arm64-musl.gz
-          - name: cli-windows-wintun-amd64
-            label: Windows amd64
-            target: x86_64-pc-windows-msvc
-            runner: windows-latest
-            platform: windows
-            archive: vole-windows-amd64.zip
-          - name: cli-windows-wintun-arm64
-            label: Windows arm64
-            target: aarch64-pc-windows-msvc
-            runner: windows-11-arm
-            platform: windows
-            archive: vole-windows-arm64.zip
+            gnu_target: aarch64-unknown-linux-gnu
+            musl_target: aarch64-unknown-linux-musl
+            docker_platform: linux/arm64
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-        if: matrix.platform != 'linux-musl'
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.gnu_target }}
       - uses: actions/setup-python@v7
-        if: matrix.platform != 'linux-musl'
         with:
           python-version: "3.x"
           check-latest: true
           architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
       - uses: astral-sh/setup-uv@v10.4.1
-        if: matrix.platform != 'linux-musl'
       - name: Linux native dependencies
-        if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y clang libclang-dev cmake ninja-build perl pkg-config
+      - name: Cache official BLAKE3 static packages
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ runner.temp }}/vole-native/installed
+            ${{ runner.temp }}/vole-native/blake3
+          key: blake3-${{ matrix.runner }}-${{ hashFiles('scripts/native/blake3/**', 'scripts/src/vole_scripts/blake3.py', 'scripts/musl-release.Dockerfile') }}
       - name: Cache native Rust dependencies
-        if: matrix.platform != 'linux-musl'
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.name }}-${{ hashFiles('scripts/src/vole_scripts/*.py', 'scripts/cmake/**', 'scripts/native/**') }}
-          workspaces: ". -> target"
+          key: release-linux-${{ matrix.arch }}-${{ hashFiles('scripts/src/vole_scripts/*.py', 'scripts/cmake/**', 'scripts/native/**', 'scripts/musl-release.Dockerfile', 'scripts/musl-rustc-wrapper.sh') }}
+          workspaces: |
+            . -> target
+            . -> target-musl
           env-vars: ImageOS ImageVersion SDKROOT DEVELOPER_DIR VOLE BORING AWS_LC LIBCLANG BINDGEN
           cache-bin: "false"
-      - name: Build and package production CLI
-        if: matrix.platform != 'linux-musl'
+      - name: Locked source
+        run: cargo fetch --locked
+      - name: Audit the official h2 dependency
+        if: matrix.arch == 'amd64'
+        run: uv run --project scripts --locked python -m vole_scripts.h2_source
+      - name: Build and package Linux glibc CLI and FFI
         shell: bash
         env:
-          VOLE_TARGET: ${{ matrix.target }}
-          VOLE_GROUP: ${{ matrix.name }}
-          VOLE_ARCHIVE: ${{ matrix.archive }}
+          VOLE_ARCH: ${{ matrix.arch }}
+          VOLE_GNU_TARGET: ${{ matrix.gnu_target }}
         run: |
           set -euo pipefail
-          args=(build-cli --target "$VOLE_TARGET" --output "dist/release/$VOLE_GROUP")
-          if [[ -n "$VOLE_RELEASE_TAG" ]]; then args+=(--tag "$VOLE_RELEASE_TAG"); fi
-          # The CLI helper selects windows-wintun on MSVC, never UWP or FFI.
-          uv run --project scripts --locked python -m vole_scripts.release "${args[@]}"
-          test -f "dist/release/$VOLE_GROUP/$VOLE_ARCHIVE"
+          tag_args=()
+          if [[ -n "$VOLE_RELEASE_TAG" ]]; then tag_args+=(--tag "$VOLE_RELEASE_TAG"); fi
+          uv run --project scripts --locked python -m vole_scripts.release build-cli \
+            --target "$VOLE_GNU_TARGET" --output "dist/release/cli-linux-$VOLE_ARCH" "${tag_args[@]}"
+          uv run --project scripts --locked python -m vole_scripts.release build-ffi \
+            --platform linux --target "$VOLE_GNU_TARGET" \
+            --output "dist/release/ffi-linux-$VOLE_ARCH" "${tag_args[@]}"
       - uses: docker/setup-buildx-action@v4
-        if: matrix.platform == 'linux-musl'
-      - name: Build and package production musl CLI
-        if: matrix.platform == 'linux-musl'
+      - name: Build musl toolchain image
         uses: docker/build-push-action@v7
         with:
           context: .
           file: scripts/musl-release.Dockerfile
-          platforms: ${{ matrix.docker-platform }}
+          target: toolchain
+          platforms: ${{ matrix.docker_platform }}
           pull: true
-          build-args: |
-            RUST_TARGET=${{ matrix.target }}
-            VOLE_RELEASE_TAG=${{ inputs.tag }}
-          outputs: type=local,dest=dist/release/${{ matrix.name }}
-      - name: Upload release archive
+          load: true
+          tags: vole-musl-toolchain:local
+          cache-from: type=gha,scope=vole-musl-toolchain-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=vole-musl-toolchain-${{ matrix.arch }}
+      - name: Build and package Linux musl CLI
+        shell: bash
+        env:
+          VOLE_ARCH: ${{ matrix.arch }}
+          VOLE_MUSL_TARGET: ${{ matrix.musl_target }}
+        run: |
+          set -euo pipefail
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          mkdir -p target-musl "$VOLE_NATIVE_CACHE_DIR" "$cargo_home"
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -v "$PWD:/workspace" \
+            -v "$cargo_home:/cargo" \
+            -v "$VOLE_NATIVE_CACHE_DIR:/native-cache" \
+            -w /workspace \
+            -e HOME=/tmp \
+            -e CARGO_HOME=/cargo \
+            -e CARGO_TARGET_DIR=/workspace/target-musl \
+            -e VOLE_NATIVE_CACHE_DIR=/native-cache \
+            -e PYTHONPATH=scripts/src \
+            -e VOLE_RELEASE_TAG="$VOLE_RELEASE_TAG" \
+            -e GIT_CONFIG_COUNT=1 \
+            -e GIT_CONFIG_KEY_0=safe.directory \
+            -e GIT_CONFIG_VALUE_0=* \
+            vole-musl-toolchain:local \
+            python3 -m vole_scripts.release build-cli \
+              --target "$VOLE_MUSL_TARGET" \
+              --output "dist/release/cli-linux-${VOLE_ARCH}-musl"
+      - name: Stage Linux release archives
+        shell: bash
+        env:
+          VOLE_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          rm -rf dist/release/upload
+          mkdir -p dist/release/upload
+          cp \
+            "dist/release/cli-linux-$VOLE_ARCH/vole-linux-$VOLE_ARCH.gz" \
+            "dist/release/ffi-linux-$VOLE_ARCH/vole-ffi-linux-$VOLE_ARCH.tar.gz" \
+            "dist/release/cli-linux-${VOLE_ARCH}-musl/vole-linux-${VOLE_ARCH}-musl.gz" \
+            dist/release/upload/
+      - name: Upload Linux release archives
         uses: actions/upload-artifact@v7
         with:
-          name: vole-release-build-${{ matrix.name }}-${{ github.sha }}
-          path: dist/release/${{ matrix.name }}/${{ matrix.archive }}
+          name: vole-release-build-linux-${{ matrix.arch }}-${{ github.sha }}
+          path: dist/release/upload
           if-no-files-found: error
           retention-days: 14
 
-  ffi:
-    name: FFI ${{ matrix.label }}
+  windows:
+    name: Windows ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 120
+    env:
+      VOLE_NATIVE_CACHE_DIR: ${{ runner.temp }}/vole-native
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: ffi-android
-            label: Android
-            platform: android
-            runner: ubuntu-24.04
-            targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
-            target: ""
-            backend: ""
-            archive: vole-ffi-android.tar.gz
-          - name: ffi-linux-amd64
-            label: Linux amd64
-            platform: linux
-            runner: ubuntu-24.04
-            targets: x86_64-unknown-linux-gnu
-            target: x86_64-unknown-linux-gnu
-            backend: ""
-            archive: vole-ffi-linux-amd64.tar.gz
-          - name: ffi-linux-arm64
-            label: Linux arm64
-            platform: linux
-            runner: ubuntu-24.04-arm
-            targets: aarch64-unknown-linux-gnu
-            target: aarch64-unknown-linux-gnu
-            backend: ""
-            archive: vole-ffi-linux-arm64.tar.gz
-          - name: ffi-windows-wintun-amd64
-            label: Windows amd64 (Wintun)
-            platform: windows
+          - arch: amd64
+            dist_arch: x64
             runner: windows-latest
-            targets: x86_64-pc-windows-msvc
             target: x86_64-pc-windows-msvc
-            backend: wintun
-            archive: vole-ffi-windows-wintun-amd64.zip
-          - name: ffi-windows-wintun-arm64
-            label: Windows arm64 (Wintun)
-            platform: windows
+          - arch: arm64
+            dist_arch: arm64
             runner: windows-11-arm
-            targets: aarch64-pc-windows-msvc
             target: aarch64-pc-windows-msvc
-            backend: wintun
-            archive: vole-ffi-windows-wintun-arm64.zip
-          - name: ffi-windows-uwp-amd64
-            label: Windows amd64 (UWP)
-            platform: windows
-            runner: windows-latest
-            targets: x86_64-pc-windows-msvc
-            target: x86_64-pc-windows-msvc
-            backend: uwp
-            archive: vole-ffi-windows-uwp-amd64.zip
-          - name: ffi-windows-uwp-arm64
-            label: Windows arm64 (UWP)
-            platform: windows
-            runner: windows-11-arm
-            targets: aarch64-pc-windows-msvc
-            target: aarch64-pc-windows-msvc
-            backend: uwp
-            archive: vole-ffi-windows-uwp-arm64.zip
     steps:
       - uses: actions/checkout@v7
         with:
@@ -202,25 +179,105 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
-          targets: ${{ matrix.targets }}
+          targets: ${{ matrix.target }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.x"
           check-latest: true
           architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
       - uses: astral-sh/setup-uv@v10.4.1
+      - name: Cache official BLAKE3 static packages
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/vole-native/installed
+          key: blake3-${{ matrix.runner }}-${{ hashFiles('scripts/native/blake3/**', 'scripts/src/vole_scripts/blake3.py') }}
+      - name: Cache native Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows-${{ matrix.arch }}-${{ hashFiles('scripts/src/vole_scripts/*.py', 'scripts/cmake/**', 'scripts/native/**') }}
+          workspaces: ". -> target"
+          env-vars: ImageOS ImageVersion SDKROOT DEVELOPER_DIR VOLE BORING AWS_LC LIBCLANG BINDGEN
+          cache-bin: "false"
       - name: Locked source
         run: cargo fetch --locked
-      - name: Audit the official h2 dependency
-        if: matrix.name == 'ffi-linux-amd64'
-        run: uv run --project scripts --locked python -m vole_scripts.h2_source
+      - name: Build and package Windows Wintun CLI and FFI
+        shell: bash
+        env:
+          VOLE_ARCH: ${{ matrix.arch }}
+          VOLE_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          tag_args=()
+          if [[ -n "$VOLE_RELEASE_TAG" ]]; then tag_args+=(--tag "$VOLE_RELEASE_TAG"); fi
+          # The CLI helper selects windows-wintun on MSVC, sharing all Wintun dependencies with FFI.
+          uv run --project scripts --locked python -m vole_scripts.release build-cli \
+            --target "$VOLE_TARGET" --output "dist/release/cli-windows-wintun-$VOLE_ARCH" "${tag_args[@]}"
+          uv run --project scripts --locked python -m vole_scripts.release build-ffi \
+            --platform windows --target "$VOLE_TARGET" --backend wintun \
+            --output "dist/release/ffi-windows-wintun-$VOLE_ARCH" "${tag_args[@]}"
+      - name: Build and package Windows UWP FFI
+        shell: bash
+        env:
+          VOLE_ARCH: ${{ matrix.arch }}
+          VOLE_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          tag_args=()
+          if [[ -n "$VOLE_RELEASE_TAG" ]]; then tag_args+=(--tag "$VOLE_RELEASE_TAG"); fi
+          uv run --project scripts --locked python -m vole_scripts.release build-ffi \
+            --platform windows --target "$VOLE_TARGET" --backend uwp \
+            --output "dist/release/ffi-windows-uwp-$VOLE_ARCH" "${tag_args[@]}"
+      - name: Check unpackaged Windows COM lifecycle
+        shell: bash
+        run: python scripts/check_windows_com.py --dll "dist/windows/${{ matrix.dist_arch }}/uwp/vole.dll"
+      - name: Stage Windows release archives
+        shell: bash
+        env:
+          VOLE_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          rm -rf dist/release/upload
+          mkdir -p dist/release/upload
+          cp \
+            "dist/release/cli-windows-wintun-$VOLE_ARCH/vole-windows-$VOLE_ARCH.zip" \
+            "dist/release/ffi-windows-wintun-$VOLE_ARCH/vole-ffi-windows-wintun-$VOLE_ARCH.zip" \
+            "dist/release/ffi-windows-uwp-$VOLE_ARCH/vole-ffi-windows-uwp-$VOLE_ARCH.zip" \
+            dist/release/upload/
+      - name: Upload Windows release archives
+        uses: actions/upload-artifact@v7
+        with:
+          name: vole-release-build-windows-${{ matrix.arch }}-${{ github.sha }}
+          path: dist/release/upload
+          if-no-files-found: error
+          retention-days: 14
+
+  android:
+    name: FFI Android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      VOLE_NATIVE_CACHE_DIR: ${{ runner.temp }}/vole-native
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+          check-latest: true
+          architecture: x64
+      - uses: astral-sh/setup-uv@v10.4.1
       - name: Linux runner native dependencies
-        if: matrix.platform == 'linux' || matrix.platform == 'android'
         run: |
           sudo apt-get update
           sudo apt-get install -y clang libclang-dev cmake ninja-build perl pkg-config
       - name: Android toolchain
-        if: matrix.platform == 'android'
+        id: android_ndk
         shell: bash
         run: |
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -234,68 +291,57 @@ jobs:
           ' | sort -Vu | tail -n 1)"
           test -n "$ndk_package" || { echo "Stable NDK r30 is unavailable" >&2; exit 1; }
           "$sdkmanager" --channel=0 "$ndk_package"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${ndk_package#ndk;}" >> "$GITHUB_ENV"
+          ndk_version="${ndk_package#ndk;}"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk_version" >> "$GITHUB_ENV"
+          echo "version=$ndk_version" >> "$GITHUB_OUTPUT"
+      - name: Cache official BLAKE3 static packages
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/vole-native/installed
+          key: blake3-android-${{ steps.android_ndk.outputs.version }}-${{ hashFiles('scripts/native/blake3/**', 'scripts/src/vole_scripts/blake3.py') }}
       - name: Cache native Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.name }}-${{ hashFiles('scripts/src/vole_scripts/*.py', 'scripts/cmake/**', 'scripts/native/**') }}
+          key: release-ffi-android-${{ hashFiles('scripts/src/vole_scripts/*.py', 'scripts/cmake/**', 'scripts/native/**') }}
           workspaces: ". -> target"
           env-vars: ImageOS ImageVersion SDKROOT DEVELOPER_DIR ANDROID_NDK_HOME VOLE BORING AWS_LC LIBCLANG BINDGEN
           cache-bin: "false"
-      - name: Build and package production FFI
+      - name: Locked source
+        run: cargo fetch --locked
+      - name: Build and package production Android FFI
         shell: bash
-        env:
-          VOLE_PLATFORM: ${{ matrix.platform }}
-          VOLE_TARGET: ${{ matrix.target }}
-          VOLE_BACKEND: ${{ matrix.backend }}
-          VOLE_GROUP: ${{ matrix.name }}
-          VOLE_ARCHIVE: ${{ matrix.archive }}
         run: |
           set -euo pipefail
-          args=(build-ffi --platform "$VOLE_PLATFORM" --output "dist/release/$VOLE_GROUP")
-          if [[ -n "$VOLE_TARGET" ]]; then args+=(--target "$VOLE_TARGET"); fi
-          if [[ -n "$VOLE_BACKEND" ]]; then args+=(--backend "$VOLE_BACKEND"); fi
+          args=(build-ffi --platform android --output dist/release/ffi-android)
           if [[ -n "$VOLE_RELEASE_TAG" ]]; then args+=(--tag "$VOLE_RELEASE_TAG"); fi
           uv run --project scripts --locked python -m vole_scripts.release "${args[@]}"
-          test -f "dist/release/$VOLE_GROUP/$VOLE_ARCHIVE"
-      - name: Check unpackaged Windows COM lifecycle
-        if: matrix.platform == 'windows' && matrix.backend == 'uwp'
-        shell: bash
-        env:
-          VOLE_TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          case "$VOLE_TARGET" in
-            x86_64-pc-windows-msvc) architecture=x64 ;;
-            aarch64-pc-windows-msvc) architecture=arm64 ;;
-            *) exit 1 ;;
-          esac
-          python scripts/check_windows_com.py --dll "dist/windows/$architecture/uwp/vole.dll"
-      - name: Upload release archive
+          test -f dist/release/ffi-android/vole-ffi-android.tar.gz
+      - name: Upload Android release archive
         uses: actions/upload-artifact@v7
         with:
-          name: vole-release-build-${{ matrix.name }}-${{ github.sha }}
-          path: dist/release/${{ matrix.name }}/${{ matrix.archive }}
+          name: vole-release-build-ffi-android-${{ github.sha }}
+          path: dist/release/ffi-android/vole-ffi-android.tar.gz
           if-no-files-found: error
           retention-days: 14
 
   apple_build:
-    name: Apple ${{ matrix.platform }}
+    name: Apple ${{ matrix.label }}
     runs-on: xcode-27
     timeout-minutes: 120
+    env:
+      VOLE_NATIVE_CACHE_DIR: ${{ runner.temp }}/vole-native
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: macOS
-            primary: aarch64-apple-darwin
-            secondary: x86_64-apple-darwin
-          - platform: iOS
-            primary: aarch64-apple-ios
-            secondary: aarch64-apple-ios-sim
-          - platform: tvOS
-            primary: aarch64-apple-tvos
-            secondary: aarch64-apple-tvos-sim
+          - name: macOS
+            label: macOS
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            ffi_targets: aarch64-apple-darwin x86_64-apple-darwin
+          - name: mobile
+            label: iOS & tvOS
+            targets: aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-apple-tvos,aarch64-apple-tvos-sim
+            ffi_targets: aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-tvos aarch64-apple-tvos-sim
     steps:
       - uses: actions/checkout@v7
         with:
@@ -306,63 +352,66 @@ jobs:
         with:
           xcode-version: latest-stable
       - name: Verify Rosetta for the macOS amd64 CLI
-        if: matrix.platform == 'macOS'
+        if: matrix.name == 'macOS'
         run: /usr/bin/arch -x86_64 /usr/bin/true
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.primary }},${{ matrix.secondary }}
+          targets: ${{ matrix.targets }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.x"
           check-latest: true
           architecture: arm64
       - uses: astral-sh/setup-uv@v10.4.1
+      - name: Cache official BLAKE3 static packages
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/vole-native/installed
+          key: blake3-apple-${{ matrix.name }}-${{ steps.xcode.outputs.version }}-${{ hashFiles('scripts/native/blake3/**', 'scripts/src/vole_scripts/blake3.py') }}
       - name: Cache native Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-apple-${{ matrix.platform }}-${{ steps.xcode.outputs.version }}-${{ hashFiles('scripts/src/vole_scripts/*.py', 'scripts/cmake/**', 'scripts/native/**') }}
+          key: release-apple-${{ matrix.name }}-${{ steps.xcode.outputs.version }}-${{ hashFiles('scripts/src/vole_scripts/*.py', 'scripts/cmake/**', 'scripts/native/**') }}
           workspaces: ". -> target"
           env-vars: ImageOS ImageVersion SDKROOT DEVELOPER_DIR VOLE BORING AWS_LC LIBCLANG BINDGEN
           cache-bin: "false"
-      - name: Build and package the macOS arm64 CLI
-        if: matrix.platform == 'macOS'
-        run: >-
-          uv run --project scripts --locked python -m vole_scripts.release build-cli
-          --target ${{ matrix.primary }} --output dist/release/cli-darwin-arm64
-      - name: Build the primary static library
-        run: >-
-          uv run --project scripts --locked python -m vole_scripts.release build-apple-target
-          --target ${{ matrix.primary }} --output dist/apple-targets/${{ matrix.primary }}
-      - name: Build and package the macOS amd64 CLI
-        if: matrix.platform == 'macOS'
-        run: >-
-          uv run --project scripts --locked python -m vole_scripts.release build-cli
-          --target ${{ matrix.secondary }} --output dist/release/cli-darwin-amd64
-      - name: Build the secondary static library
-        run: >-
-          uv run --project scripts --locked python -m vole_scripts.release build-apple-target
-          --target ${{ matrix.secondary }} --output dist/apple-targets/${{ matrix.secondary }}
+      - name: Locked source
+        run: cargo fetch --locked
+      - name: Build Apple targets
+        shell: bash
+        env:
+          VOLE_APPLE_GROUP: ${{ matrix.name }}
+          VOLE_FFI_TARGETS: ${{ matrix.ffi_targets }}
+        run: |
+          set -euo pipefail
+          if [[ "$VOLE_APPLE_GROUP" == "macOS" ]]; then
+            rm -rf dist/release/upload-cli
+            mkdir -p dist/release/upload-cli
+          fi
+          for target in $VOLE_FFI_TARGETS; do
+            if [[ "$VOLE_APPLE_GROUP" == "macOS" ]]; then
+              arch="arm64"
+              if [[ "$target" == x86_64-* ]]; then arch="amd64"; fi
+              uv run --project scripts --locked python -m vole_scripts.release build-cli \
+                --target "$target" --output "dist/release/cli-darwin-$arch"
+              cp "dist/release/cli-darwin-$arch/vole-darwin-$arch.gz" dist/release/upload-cli/
+            fi
+            uv run --project scripts --locked python -m vole_scripts.release build-apple-target \
+              --target "$target" --output "dist/apple-targets/$target"
+          done
       - name: Upload Apple static libraries
         uses: actions/upload-artifact@v7
         with:
-          name: vole-apple-${{ matrix.platform }}-${{ github.sha }}
+          name: vole-apple-${{ matrix.name }}-${{ github.sha }}
           path: dist/apple-targets
           if-no-files-found: error
           retention-days: 14
-      - name: Upload macOS arm64 CLI
-        if: matrix.platform == 'macOS'
+      - name: Upload macOS CLI archives
+        if: matrix.name == 'macOS'
         uses: actions/upload-artifact@v7
         with:
-          name: vole-release-build-cli-darwin-arm64-${{ github.sha }}
-          path: dist/release/cli-darwin-arm64/vole-darwin-arm64.gz
-          if-no-files-found: error
-          retention-days: 14
-      - name: Upload macOS amd64 CLI
-        if: matrix.platform == 'macOS'
-        uses: actions/upload-artifact@v7
-        with:
-          name: vole-release-build-cli-darwin-amd64-${{ github.sha }}
-          path: dist/release/cli-darwin-amd64/vole-darwin-amd64.gz
+          name: vole-release-build-cli-darwin-${{ github.sha }}
+          path: dist/release/upload-cli
           if-no-files-found: error
           retention-days: 14
 
@@ -376,6 +425,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: maxim-lobanov/setup-xcode@v1
+        id: xcode
         with:
           xcode-version: latest-stable
       - uses: actions/setup-python@v7
@@ -402,7 +452,7 @@ jobs:
 
   assemble:
     name: Assemble
-    needs: [cli, ffi, apple]
+    needs: [linux, windows, android, apple_build, apple]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
