@@ -126,7 +126,9 @@ class BuildTests(unittest.TestCase):
             self.assertEqual("--bins" in command, backend == "uwp")
             if backend == "wintun":
                 self.assertEqual(command[:2], ["cargo", "rustc"])
-                self.assertEqual(command[command.index("--crate-type") + 1], "cdylib")
+                self.assertEqual(
+                    command[command.index("--crate-type") + 1], "rlib,cdylib"
+                )
             else:
                 self.assertEqual(command[:2], ["cargo", "build"])
         for _, env in self.commands[:2]:
@@ -153,11 +155,7 @@ class BuildTests(unittest.TestCase):
             [command[command.index("--features") + 1] for command, _ in self.commands],
             ["cli", "ffi,http-js-quickjs"],
         )
-        self.assertEqual(self.commands[1][0][:2], ["cargo", "rustc"])
-        self.assertEqual(
-            self.commands[1][0][self.commands[1][0].index("--crate-type") + 1],
-            "staticlib,cdylib",
-        )
+        self.assertEqual(self.commands[1][0][:2], ["cargo", "build"])
 
     def test_native_musl_cli_selects_a_static_crt_and_keeps_ffi_gnu_only(self):
         for machine in ("x86_64", "aarch64"):
@@ -515,7 +513,7 @@ class BuildTests(unittest.TestCase):
             )
         for command, env in self.commands[:3]:
             self.assertEqual(command[:2], ["cargo", "rustc"])
-            self.assertEqual(command[command.index("--crate-type") + 1], "cdylib")
+            self.assertEqual(command[command.index("--crate-type") + 1], "rlib,cdylib")
             self.assertEqual(
                 command[command.index("--features") + 1], "ffi,http-js-quickjs"
             )
@@ -579,7 +577,7 @@ class BuildTests(unittest.TestCase):
         self.assertTrue(
             all(
                 command[command.index("--features") + 1] == "ffi"
-                and command[command.index("--crate-type") + 1] == "staticlib"
+                and command[command.index("--crate-type") + 1] == "rlib,staticlib"
                 and "-isysroot /sdks/"
                 in env[
                     "BINDGEN_EXTRA_CLANG_ARGS_"
@@ -593,15 +591,26 @@ class BuildTests(unittest.TestCase):
             self.commands[-1][0][:2], ["xcodebuild", "-create-xcframework"]
         )
 
-        # macOS CLI and FFI share identical Cargo environment so dependencies reuse.
+        # macOS CLI and FFI share identical Cargo environment even when an outer
+        # MACOSX_DEPLOYMENT_TARGET is present, so release dependencies reuse.
         self.commands.clear()
         with (
             patch.object(builds.platform, "system", return_value="Darwin"),
             patch.object(builds, "native_target", return_value="aarch64-apple-darwin"),
+            patch.dict(os.environ, {"MACOSX_DEPLOYMENT_TARGET": "14.0"}),
         ):
             builds.build_cli("aarch64-apple-darwin")
             builds.build_apple_target("aarch64-apple-darwin")
         self.assertEqual(self.commands[0][1], self.commands[1][1])
+        self.assertEqual(self.commands[0][1]["MACOSX_DEPLOYMENT_TARGET"], "12.0")
+
+        # Release builds fail closed if an external override tries to set panic=abort.
+        with (
+            patch.object(builds.platform, "system", return_value="Darwin"),
+            patch.dict(os.environ, {"CARGO_PROFILE_RELEASE_PANIC": "abort"}),
+            self.assertRaisesRegex(RuntimeError, "panic=unwind"),
+        ):
+            builds.build_apple_target("aarch64-apple-darwin")
 
         # A separate runner only has downloaded libraries, not Cargo outputs.
         downloaded = {

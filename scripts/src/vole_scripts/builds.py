@@ -283,6 +283,10 @@ def _cargo_build(
     crate_types: tuple[str, ...] | None = None,
 ) -> Path:
     _production_features(features)
+    if "--release" in profile_flags and env.get(
+        "CARGO_PROFILE_RELEASE_PANIC", "unwind"
+    ) not in {"", "unwind"}:
+        raise RuntimeError("release builds require panic=unwind")
     backend = "uwp" if "windows-uwp" in re.split(r"[,\s]+", features) else "wintun"
     host = native_target()
     env = _windows_runtime_environment(target, env, backend)
@@ -421,7 +425,6 @@ def build_linux(target: str | None = None) -> Path:
         ["--release"],
         QUICKJS_FFI_FEATURES,
         environment,
-        crate_types=("staticlib", "cdylib"),
     )
     output = CORE_DIR / "dist/linux" / architecture
     shutil.rmtree(output, ignore_errors=True)
@@ -592,7 +595,13 @@ def build_android() -> Path:
             # The binding selects a compiler explicitly and honors TARGET_CC.
             env["TARGET_CC"] = str(linker)
             env[bindgen_key] += " " + shlex.quote(f"--sysroot={toolchain / 'sysroot'}")
-        _cargo_build(target, profile_flags, features, env, crate_types=("cdylib",))
+        _cargo_build(
+            target,
+            profile_flags,
+            features,
+            env,
+            crate_types=("rlib", "cdylib"),
+        )
         artifact = _cargo_target_dir(env) / target / profile_name / "libvole.so"
         destination = output / abi / "libvole.so"
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -625,7 +634,9 @@ def build_apple_target(target: str) -> Path:
             "VOLE_MACOS_DEPLOYMENT_TARGET", minimum
         )
     return (
-        _cargo_build(target, profile_flags, features, env, crate_types=("staticlib",))
+        _cargo_build(
+            target, profile_flags, features, env, crate_types=("rlib", "staticlib")
+        )
         / "libvole.a"
     )
 
@@ -840,7 +851,7 @@ def build_windows(backend: str = "uwp") -> Path:
         features,
         env,
         ("--lib", "--bins") if backend == "uwp" else ("--lib",),
-        crate_types=None if backend == "uwp" else ("cdylib",),
+        crate_types=None if backend == "uwp" else ("rlib", "cdylib"),
     )
     artifacts = ["vole.dll", "vole.dll.lib"]
     headers = ["vole.h"]

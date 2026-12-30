@@ -93,7 +93,7 @@ CLI 构建后执行 `-h/-v/-t` 检查。发布矩阵按平台与架构合并为 
 - Windows 按 `amd64`/`arm64` 各用一个同架构 runner，先后编译 Wintun CLI、Wintun FFI（复用全部 Wintun 依赖）与 UWP FFI（复用宿主过程宏、toolchain 与 BLAKE3 缓存），每个 job 的 runner、Python、工具链和验证产物必须同架构；UWP 的 COM 回归只加载当前 job 构建的 DLL。ARM64 MSVC 使用原生 `vcvarsall arm64`，不使用 `amd64_arm64` 交叉工具链。
 - Android 在单个 Linux runner 上编译三种 ABI 的 `cdylib` FFI。
 - Apple 使用三个 Apple Silicon job：`Apple macOS` 按架构相邻编译 CLI 与 FFI 静态库（其中 `x86_64` CLI 通过 Rosetta 冒烟），`Apple iOS & tvOS` 在同一 runner 上依次编译四个移动与电视端静态库，`FFI Apple` 汇总六个静态库并将 macOS 两个架构合并为一个切片，生成并打包五切片 XCFramework。Apple CI 通过 `setup-xcode` 在 `xcode-27` 镜像上选择最新正式版。
-- 各 FFI 构建通过 `cargo rustc --crate-type` 仅生成目标平台实际分发的库类型（Apple 仅 `staticlib`，Android 与 Windows Wintun 仅 `cdylib`，Linux 为 `staticlib,cdylib`），跳过无关产物的 LTO 与链接。
+- Apple（`rlib,staticlib`）、Android 与 Windows Wintun（`rlib,cdylib`）通过 `cargo rustc --crate-type` 保留 `rlib` 以与 CLI 共享同一 LTO 依赖产物并跳过未分发的 `cdylib`/`staticlib`；Linux FFI（同时分发 `staticlib` 与 `cdylib`）及 Windows UWP（`--lib --bins`）沿用 `cargo build`。
 CI 的依赖来源检查见 [TLS 依赖](../docs/tls-dependencies.md)。
 
 | 归档 | 内容 |
