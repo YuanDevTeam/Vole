@@ -20,13 +20,6 @@ const RESERVED_NAMES: &[&str] = &[
 const DEFAULT_URL_TEST_INTERVAL: u64 = 300;
 const DEFAULT_URL_TEST_TOLERANCE: u64 = 50;
 
-const DEFAULT_PROXY_SERVER_DNS: &[&str] = &[
-    "system",
-    "https://8.8.8.8/dns-query",
-    "https://1.1.1.1/dns-query",
-];
-const DEFAULT_DIRECT_DNS: &[&str] = DEFAULT_PROXY_SERVER_DNS;
-
 /// Parses `source_yaml` as a YAML configuration mapping.
 pub(super) fn parse_source(source_yaml: &str, budget: &mut usize) -> Result<Value, InvokeFailure> {
     match yaml::parse_with_budget(source_yaml.as_bytes(), budget) {
@@ -85,6 +78,17 @@ fn string_seq(items: &[&str]) -> Value {
     )
 }
 
+fn system_plus_nameservers() -> Value {
+    let mut items = Vec::with_capacity(1 + DEFAULT_DNS_NAMESERVERS.len());
+    items.push(Value::String("system".into()));
+    items.extend(
+        DEFAULT_DNS_NAMESERVERS
+            .iter()
+            .map(|s| Value::String((*s).to_owned())),
+    );
+    Value::Sequence(items)
+}
+
 fn default_dns_mapping() -> Value {
     let mut dns = Mapping::new();
     dns.insert("enable".into(), Value::Bool(true));
@@ -95,11 +99,8 @@ fn default_dns_mapping() -> Value {
         "default-nameserver".into(),
         string_seq(DEFAULT_DNS_BOOTSTRAP),
     );
-    dns.insert(
-        "proxy-server-nameserver".into(),
-        string_seq(DEFAULT_PROXY_SERVER_DNS),
-    );
-    dns.insert("direct-nameserver".into(), string_seq(DEFAULT_DIRECT_DNS));
+    dns.insert("proxy-server-nameserver".into(), system_plus_nameservers());
+    dns.insert("direct-nameserver".into(), system_plus_nameservers());
     dns.insert("nameserver".into(), string_seq(DEFAULT_DNS_NAMESERVERS));
     Value::Mapping(dns)
 }
