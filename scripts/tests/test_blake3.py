@@ -232,15 +232,63 @@ class Blake3DependencyTests(unittest.TestCase):
         self.assertIn("--x-manifest-root=" + str(blake3.CONFIG_DIR), commands[-1])
         include = prepared["VOLE_BLAKE3_INCLUDE_DIR_X86_64_UNKNOWN_LINUX_GNU"]
         self.assertTrue((Path(include) / "blake3.h").is_file())
-        # Subsequent calls reuse the cached installed package without vcpkg or git.
+        # Subsequent calls verify digests and skip git/vcpkg when toolchain matches.
         with (
             patch.object(blake3.platform, "system", return_value="Linux"),
             patch.object(blake3, "_run") as cached_run,
-            patch.object(blake3.subprocess, "run") as cached_subproc,
+            patch.object(
+                blake3.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, registry + "\n"),
+            ),
         ):
             self.assertEqual(blake3.environment(target, target, env), prepared)
         cached_run.assert_not_called()
-        cached_subproc.assert_not_called()
+
+        # Tampering with a cached archive invalidates the marker and triggers reinstall.
+        lib_dir = Path(prepared["VOLE_BLAKE3_LIB_DIR_X86_64_UNKNOWN_LINUX_GNU"])
+        (lib_dir / "libblake3.a").write_bytes(b"corrupted archive")
+        reinstalled = []
+        with (
+            patch.object(blake3.platform, "system", return_value="Linux"),
+            patch.object(
+                blake3,
+                "_run",
+                side_effect=lambda cmd, e: (reinstalled.append(cmd), install(cmd, e)),
+            ),
+            patch.object(
+                blake3.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, registry + "\n"),
+            ),
+        ):
+            self.assertEqual(blake3.environment(target, target, env), prepared)
+        self.assertTrue(any("install" in cmd for cmd in reinstalled))
+
+        # A compiler/toolchain upgrade changes the triplet identity instead of
+        # reusing a stale ABI.
+        upgraded = []
+        with (
+            patch.object(blake3.platform, "system", return_value="Linux"),
+            patch.object(
+                blake3,
+                "_run",
+                side_effect=lambda cmd, e: (upgraded.append(cmd), install(cmd, e)),
+            ),
+            patch.object(
+                blake3.subprocess,
+                "run",
+                side_effect=lambda cmd, **kw: subprocess.CompletedProcess(
+                    cmd, 0, "gcc 99.0\n" if "--version" in cmd else registry + "\n"
+                ),
+            ),
+        ):
+            prepared_upgraded = blake3.environment(target, target, env)
+        self.assertNotEqual(
+            prepared_upgraded["VOLE_BLAKE3_LIB_DIR_X86_64_UNKNOWN_LINUX_GNU"],
+            prepared["VOLE_BLAKE3_LIB_DIR_X86_64_UNKNOWN_LINUX_GNU"],
+        )
+        self.assertTrue(any("install" in cmd for cmd in upgraded))
 
     def test_native_musl_checks_the_source_digest_before_extraction(self):
         target = "x86_64-unknown-linux-musl"
