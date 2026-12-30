@@ -62,7 +62,7 @@ class BuildTests(unittest.TestCase):
         self.commands.append((command, env))
         if command[:2] == ["xcrun", "lipo"]:
             Path(command[-1]).write_bytes(b"universal library")
-        elif command[:2] == ["cargo", "build"]:
+        elif command[:2] in (["cargo", "build"], ["cargo", "rustc"]):
             target = command[command.index("--target") + 1]
             for name in (
                 "vole",
@@ -124,6 +124,11 @@ class BuildTests(unittest.TestCase):
                 command[command.index("--features") + 1], f"ffi,windows-{backend}"
             )
             self.assertEqual("--bins" in command, backend == "uwp")
+            if backend == "wintun":
+                self.assertEqual(command[:2], ["cargo", "rustc"])
+                self.assertEqual(command[command.index("--crate-type") + 1], "cdylib")
+            else:
+                self.assertEqual(command[:2], ["cargo", "build"])
         for _, env in self.commands[:2]:
             self.assertEqual(env["TARGET_CC"], str(self.llvm_bin / "clang-cl.exe"))
             self.assertEqual(env["LIBCLANG_PATH"], str(self.llvm_bin))
@@ -147,6 +152,11 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(
             [command[command.index("--features") + 1] for command, _ in self.commands],
             ["cli", "ffi,http-js-quickjs"],
+        )
+        self.assertEqual(self.commands[1][0][:2], ["cargo", "rustc"])
+        self.assertEqual(
+            self.commands[1][0][self.commands[1][0].index("--crate-type") + 1],
+            "staticlib,cdylib",
         )
 
     def test_native_musl_cli_selects_a_static_crt_and_keeps_ffi_gnu_only(self):
@@ -504,6 +514,8 @@ class BuildTests(unittest.TestCase):
                 (output / abi / "libc++_shared.so").read_bytes(), abi.encode()
             )
         for command, env in self.commands[:3]:
+            self.assertEqual(command[:2], ["cargo", "rustc"])
+            self.assertEqual(command[command.index("--crate-type") + 1], "cdylib")
             self.assertEqual(
                 command[command.index("--features") + 1], "ffi,http-js-quickjs"
             )
@@ -562,23 +574,34 @@ class BuildTests(unittest.TestCase):
             {"vole.h", "module.modulemap"},
         )
         self.assertEqual(
-            sum(command[:2] == ["cargo", "build"] for command, _ in self.commands), 6
+            sum(command[:2] == ["cargo", "rustc"] for command, _ in self.commands), 6
         )
         self.assertTrue(
             all(
                 command[command.index("--features") + 1] == "ffi"
+                and command[command.index("--crate-type") + 1] == "staticlib"
                 and "-isysroot /sdks/"
                 in env[
                     "BINDGEN_EXTRA_CLANG_ARGS_"
                     + command[command.index("--target") + 1].replace("-", "_")
                 ]
                 for command, env in self.commands
-                if command[:2] == ["cargo", "build"]
+                if command[:2] == ["cargo", "rustc"]
             )
         )
         self.assertEqual(
             self.commands[-1][0][:2], ["xcodebuild", "-create-xcframework"]
         )
+
+        # macOS CLI and FFI share identical Cargo environment so dependencies reuse.
+        self.commands.clear()
+        with (
+            patch.object(builds.platform, "system", return_value="Darwin"),
+            patch.object(builds, "native_target", return_value="aarch64-apple-darwin"),
+        ):
+            builds.build_cli("aarch64-apple-darwin")
+            builds.build_apple_target("aarch64-apple-darwin")
+        self.assertEqual(self.commands[0][1], self.commands[1][1])
 
         # A separate runner only has downloaded libraries, not Cargo outputs.
         downloaded = {

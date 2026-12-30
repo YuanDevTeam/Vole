@@ -280,6 +280,7 @@ def _cargo_build(
     features: str,
     env: dict[str, str],
     artifacts: tuple[str, ...] = ("--lib",),
+    crate_types: tuple[str, ...] | None = None,
 ) -> Path:
     _production_features(features)
     backend = "uwp" if "windows-uwp" in re.split(r"[,\s]+", features) else "wintun"
@@ -294,23 +295,23 @@ def _cargo_build(
     )
     env.update(_apple_quickjs_variables(target, env))
     env.update(_windows_quickjs_variables(target, env, backend))
-    _run(
-        [
-            "cargo",
-            "build",
-            "--manifest-path",
-            str(CORE_DIR / "Cargo.toml"),
-            "--locked",
-            "--target",
-            target,
-            *profile_flags,
-            "--no-default-features",
-            "--features",
-            features,
-            *artifacts,
-        ],
-        env=env,
-    )
+    command: list[str | os.PathLike[str]] = [
+        "cargo",
+        "rustc" if crate_types else "build",
+        "--manifest-path",
+        str(CORE_DIR / "Cargo.toml"),
+        "--locked",
+        "--target",
+        target,
+        *profile_flags,
+        "--no-default-features",
+        "--features",
+        features,
+        *artifacts,
+    ]
+    if crate_types:
+        command.extend(["--crate-type", ",".join(crate_types)])
+    _run(command, env=env)
     profile = "release" if "--release" in profile_flags else "debug"
     return _cargo_target_dir(env) / target / profile
 
@@ -391,8 +392,9 @@ def build_cli(target: str | None = None, profile: str = "release") -> Path:
         else os.environ.copy()
     )
     if system == "Darwin":
-        minimum = _env("VOLE_MACOS_DEPLOYMENT_TARGET", "12.0")
-        environment.setdefault("MACOSX_DEPLOYMENT_TARGET", minimum)
+        environment["MACOSX_DEPLOYMENT_TARGET"] = _env(
+            "VOLE_MACOS_DEPLOYMENT_TARGET", "12.0"
+        )
     built = _cargo_build(
         target,
         ["--release"] if profile == "release" else [],
@@ -419,6 +421,7 @@ def build_linux(target: str | None = None) -> Path:
         ["--release"],
         QUICKJS_FFI_FEATURES,
         environment,
+        crate_types=("staticlib", "cdylib"),
     )
     output = CORE_DIR / "dist/linux" / architecture
     shutil.rmtree(output, ignore_errors=True)
@@ -539,8 +542,6 @@ def build_android() -> Path:
             "ANDROID_NDK": str(ndk_home),
         }
     )
-    if profile_name == "release":
-        base_env["CARGO_PROFILE_RELEASE_PANIC"] = "unwind"
 
     for target in targets:
         abi, clang, cargo_name = _android_target(target, android_api)
@@ -591,7 +592,7 @@ def build_android() -> Path:
             # The binding selects a compiler explicitly and honors TARGET_CC.
             env["TARGET_CC"] = str(linker)
             env[bindgen_key] += " " + shlex.quote(f"--sysroot={toolchain / 'sysroot'}")
-        _cargo_build(target, profile_flags, features, env)
+        _cargo_build(target, profile_flags, features, env, crate_types=("cdylib",))
         artifact = _cargo_target_dir(env) / target / profile_name / "libvole.so"
         destination = output / abi / "libvole.so"
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -609,15 +610,24 @@ def build_apple_target(target: str) -> Path:
         raise RuntimeError("Apple artifacts must be built on macOS")
     if target not in APPLE_TARGETS:
         raise ValueError("unsupported Apple Rust target")
-    profile_name, profile_flags = _profile()
+    _, profile_flags = _profile()
     features = _production_features(_env("VOLE_FEATURES", DEFAULT_FEATURES))
     env = os.environ.copy()
-    env["IPHONEOS_DEPLOYMENT_TARGET"] = _env("VOLE_IOS_DEPLOYMENT_TARGET", "15.0")
-    env["MACOSX_DEPLOYMENT_TARGET"] = _env("VOLE_MACOS_DEPLOYMENT_TARGET", "12.0")
-    env["TVOS_DEPLOYMENT_TARGET"] = tvos_deployment_target()
-    if profile_name == "release":
-        env["CARGO_PROFILE_RELEASE_PANIC"] = "unwind"
-    return _cargo_build(target, profile_flags, features, env) / "libvole.a"
+    system, _, deployment, minimum = blake3.APPLE[target]
+    if system == "tvOS":
+        env[deployment + "_DEPLOYMENT_TARGET"] = tvos_deployment_target()
+    elif system == "iOS":
+        env[deployment + "_DEPLOYMENT_TARGET"] = _env(
+            "VOLE_IOS_DEPLOYMENT_TARGET", minimum
+        )
+    else:
+        env[deployment + "_DEPLOYMENT_TARGET"] = _env(
+            "VOLE_MACOS_DEPLOYMENT_TARGET", minimum
+        )
+    return (
+        _cargo_build(target, profile_flags, features, env, crate_types=("staticlib",))
+        / "libvole.a"
+    )
 
 
 def assemble_apple(artifacts: dict[str, Path]) -> Path:
@@ -830,6 +840,7 @@ def build_windows(backend: str = "uwp") -> Path:
         features,
         env,
         ("--lib", "--bins") if backend == "uwp" else ("--lib",),
+        crate_types=None if backend == "uwp" else ("cdylib",),
     )
     artifacts = ["vole.dll", "vole.dll.lib"]
     headers = ["vole.h"]
